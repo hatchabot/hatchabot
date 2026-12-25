@@ -59,6 +59,7 @@ async function init() {
   ways = Array.isArray(info.channels) && info.channels.length ? info.channels : [{ kind: 'telegram' }];
   // Signed in here already (HB-1149): they choose whether the seat is that account's. Never their own agent's.
   const you = info.own || info.alreadyMember ? '' : info.signedInAs || '';
+  joinAsId = you ? info.signedInId || '' : '';
   const passwords = info.authMode === 'accounts' || !!info.localAccounts;
   inviteCard.innerHTML = html`
     <div style="color:var(--dim);font-size:14px">You've been invited to</div>
@@ -127,6 +128,8 @@ async function setupSignIn(onToken = join) {
   document.head.appendChild(s);
 }
 
+/** The account "Join as <name>" is (the invite's `signedInId`): another one signed in here since is refused, not joined (HB-0457 review). */
+let joinAsId = '';
 /** `asAccount`: "Join as <name>" was pressed, so the seat is the account this browser is signed in as (HB-1149). */
 async function join(idToken, asAccount = false) {
   const btn = document.getElementById('joinBtn'), asBtn = document.getElementById('joinAsBtn');
@@ -137,7 +140,7 @@ async function join(idToken, asAccount = false) {
   try {
     const res = await fetch('/v1/join', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ code, name: document.getElementById('name').value, idToken, channel: chosen, ...(asAccount ? { asAccount: true } : {}) }),
+      body: JSON.stringify({ code, name: document.getElementById('name').value, idToken, channel: chosen, ...(asAccount ? { asAccount: true, ...(joinAsId ? { account: joinAsId } : {}) } : {}) }),
     });
     const data = await res.json();
     // Signed in, but this address wants their second factor first: said, and the app only is still there.
@@ -198,6 +201,9 @@ function initWebChat(info) {
   const google = info.authMode === 'identity';
   const passwords = info.authMode === 'accounts' || !!info.localAccounts;
   webYou = info.signedInAs || '';
+  webAccount = webYou ? info.signedInId || '' : '';
+  // Signed in here, short of a second factor: the invite does not say as whom, but it is somebody's session (HB-0457).
+  webSession = !!(webYou || info.factor);
   if (info.own) {
     inviteCard.innerHTML = html`
       <div class="agent">${info.agentName}</div>
@@ -225,7 +231,7 @@ function initWebChat(info) {
         <label>Password</label><input id="pass" type="password" autocomplete="current-password">
       </div>` : ''}
     ${passwords || webYou ? html`<button id="joinBtn"></button>` : ''}
-    ${passwords && webYou ? html`<div class="hint" id="otherWrap"><a href="#" id="otherAcct">Not you? Sign in with your own account</a></div>` : ''}
+    ${passwords ? html`<div class="hint" id="otherWrap" hidden><a href="#" id="otherAcct"></a></div>` : ''}
     ${google ? html`<div class="hint" style="margin-top:16px">${googleHint}</div><div id="gsi" style="display:flex;justify-content:center;margin:8px 0 4px"></div>` : ''}
     <div class="err" id="err"></div>`;
   // Signed in already (or signed in, short of the second factor): join with that session; else the form.
@@ -234,17 +240,51 @@ function initWebChat(info) {
   const btn = document.getElementById('joinBtn');
   if (btn) btn.onclick = () => joinWebAccount();
   const other = document.getElementById('otherAcct');
-  if (other) other.onclick = (e) => { e.preventDefault(); webYou = ''; setWebMode('form'); document.getElementById('user').focus(); };
+  if (other) other.onclick = (e) => { e.preventDefault(); void signOutForAnother(); };
   if (google) setupSignIn(joinWeb);
 }
 
-/** Who this browser is signed in as here (the label the invite answered), and which way the button joins. */
-let webYou = '', webMode = 'session';
+/**
+ * Someone else at this browser: their own account, from the form (HB-0457). The session here is signed out first, as
+ * the app's Sign out does (POST /v1/logout, which also ends its public pass); one that could not be ended is said, and
+ * the page stays as it was. Not while a join is waiting for its answer: it would change the page under that answer.
+ */
+async function signOutForAnother() {
+  if (webPending) return;
+  const err = document.getElementById('err'), link = document.getElementById('otherAcct');
+  webPending = true; link.setAttribute('aria-disabled', 'true'); err.textContent = '';
+  try {
+    let r;
+    try { r = await fetch('/v1/logout', { method: 'POST' }); }
+    catch (e) { throw new Error(`Not signed out: Hatchabot did not answer (${e.message}). This browser is still signed in as before; try again.`); }
+    // 401: signed out already, which is what was wanted.
+    if (!r.ok && r.status !== 401) {
+      const d = await r.json().catch(() => ({}));
+      throw new Error(`Not signed out: ${d.error || r.statusText} This browser is still signed in as before.`);
+    }
+    webYou = ''; webAccount = ''; webSession = false;
+    document.getElementById('factorNote').hidden = true;
+    setWebMode('form'); document.getElementById('user').focus();
+  } catch (e) { err.textContent = e.message; }
+  finally { webPending = false; link.removeAttribute('aria-disabled'); }
+}
+
+/**
+ * Who this browser is signed in as here (the label the invite answered), whether it is signed in at all (a session short
+ * of its second factor is not named), and which way the button joins. A session here can be someone else's: the form
+ * for their own account is offered beside it.
+ */
+let webYou = '', webSession = false, webMode = 'session';
+/** The account the page joins as by the session (JoinBody's `account`): the invite's, or its own sign-in's. A join or a sign-out under way: webPending. */
+let webAccount = '', webPending = false;
 function setWebMode(mode) {
   webMode = mode;
   const acct = document.getElementById('acct'), btn = document.getElementById('joinBtn'), other = document.getElementById('otherWrap');
   if (acct) acct.hidden = mode !== 'form';
-  if (other) other.hidden = mode === 'form' || !webYou;
+  if (other) {
+    other.hidden = mode === 'form' || !webSession;
+    document.getElementById('otherAcct').textContent = webYou ? 'Not you? Sign in with your own account' : 'Sign in with another account';
+  }
   if (btn) btn.textContent = mode === 'form' ? 'Sign in and join' : webYou ? `Join as ${webYou}` : 'Join';
 }
 
@@ -259,19 +299,22 @@ function showFactorNote(f) {
 
 /** Join with the session this browser has, or sign in with the form first; told why when the second factor is what is missing. */
 async function joinWebAccount() {
+  if (webPending) return;
   const btn = document.getElementById('joinBtn'), err = document.getElementById('err'), note = document.getElementById('factorNote');
-  btn.disabled = true; err.textContent = ''; note.hidden = true;
+  btn.disabled = true; err.textContent = ''; note.hidden = true; webPending = true;
   try {
     if (webMode === 'form') {
       const r = await fetch('/v1/login', { method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ username: document.getElementById('user').value, password: document.getElementById('pass').value }) });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || 'Sign-in failed');
-      webYou = '';
+      // Signed in: the page joins as this account, and what was typed is not left in the form for the next one.
+      webYou = ''; webSession = true; webAccount = typeof d.id === 'string' ? d.id : '';
+      document.getElementById('user').value = ''; document.getElementById('pass').value = '';
     }
     const out = await postJoin();
     if (out.signIn) {
-      webYou = '';
+      webYou = ''; webAccount = ''; webSession = false;
       if (!document.getElementById('acct')) throw new Error('Sign in with Google below to join.');
       setWebMode('form'); document.getElementById('user').focus();
       return;
@@ -280,7 +323,7 @@ async function joinWebAccount() {
     if (out.secondFactor) { setWebMode('session'); showFactorNote(out); return; }
     webChatDone(out);
   } catch (e) { err.textContent = e.message; }
-  finally { btn.disabled = false; }
+  finally { btn.disabled = false; webPending = false; }
 }
 
 /** Identity mode: the Google sign-in joins, then starts their session here so the app opens signed in. */
@@ -289,6 +332,8 @@ async function joinWeb(idToken) {
   err.textContent = '';
   try {
     const out = await postJoin(idToken);
+    // This address wants the account's own second factor first (HB-0457 review): said; nothing was used.
+    if (out.secondFactor) { showFactorNote(out); return; }
     let note = '';
     // The join is done (the invite is spent): a session that cannot be started
     // is said under it, however it fails. One that never reached the server
@@ -308,7 +353,7 @@ async function joinWeb(idToken) {
 
 async function postJoin(idToken) {
   const res = await fetch('/v1/join', { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ code, name: document.getElementById('name').value, idToken }) });
+    body: JSON.stringify({ code, name: document.getElementById('name').value, idToken, ...(!idToken && webAccount ? { account: webAccount } : {}) }) });
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && data.signIn) return { signIn: true };
   if (res.status === 401 && data.secondFactor) return { secondFactor: data.secondFactor, error: data.error };

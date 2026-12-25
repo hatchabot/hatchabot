@@ -617,16 +617,22 @@ it('preserves the row and list fields used by each viewer when the optional feat
     memoryCapHits memoryKills swapAllowanceEffective swapInEffect swapBytes rebuild`);
   const ownerList = values(`hostName peersPending imageTrial imageIsDefault progress modelWarm
     budget budgetPaused budgetSwitch budgetCheaper handoverCutOff machineBudget machineStep spendStep
-    spike accessAlert stuck searchTrouble capabilityAlerts diskOver telegramSkipped contextReset botDisplayName
+    spike accessAlert stuck searchTrouble capabilityAlerts instructionSize diskOver telegramSkipped contextReset botDisplayName
     botPooled botNamePending botNamedAt swapAllowanceDefault swapWithheld swapFix`);
   const row = { ...b.store.getAgent('garden')!, ...sharedRow, ...ownerRow, model: 'next model' };
   const extra = { ...sharedList, ...ownerList, webChat: true };
-  const mine = publicAgent(row, 'keeper', extra);
-  const member = publicAgent(row, 'reader', extra);
-  expect(mine).toMatchObject({ ...sharedRow, ...ownerRow, ...sharedList, ...ownerList,
-    model: row.appliedModel, modelOverride: row.model, pendingModel: 'm', profileDefaultModel: 'm',
+  // Each viewer with the role of its seat, as the roster and the detail route give it (store.accessRole).
+  const roleOf = (viewer: string) => b.store.accessRole('garden', viewer);
+  expect([roleOf('keeper'), roleOf('reader')]).toEqual(['owner', 'user']);
+  const mine = publicAgent(row, 'keeper', { ...extra, role: roleOf('keeper') });
+  const member = publicAgent(row, 'reader', { ...extra, role: roleOf('reader') });
+  // A model switch under way: the owner sees what it is switching to and whether a rebuild waits.
+  expect(mine).toMatchObject({ ...sharedRow, ...ownerRow, ...sharedList, ...ownerList, role: 'owner',
+    model: row.appliedModel, modelOverride: row.model, pendingModel: 'm', rebuildWaits: true, profileDefaultModel: 'm',
     hasGateway: true, keepsLogins: true, hasParamFiles: false, busy: false });
-  expect(member).toMatchObject({ ...sharedRow, ...sharedList, webChat: true, model: row.appliedModel,
-    archiving: { step: 'saving' }, busy: false });
+  // The member's reply whole, as it goes on the wire: a computed owner field added to it
+  // (pendingModel, modelOverride, rebuildWaits during this switch) fails here (HB-1699).
+  expect(JSON.parse(JSON.stringify(member))).toEqual({ ...memberDetail, ...sharedRow, ...sharedList, webChat: true, role: 'user',
+    model: row.appliedModel, movedAway: true, archiving: { at: 'now', step: 'saving' } });
   for (const field of [...Object.keys(ownerRow), ...Object.keys(ownerList)]) expect(member).not.toHaveProperty(field);
 });

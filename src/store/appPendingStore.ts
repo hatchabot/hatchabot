@@ -9,6 +9,13 @@ import type Database from 'better-sqlite3';
 export interface AppPending {
   source: string;
   ref: string;
+  /**
+   * The commit the page's inspection read, installed in place of what `ref`
+   * points to when it runs (HB-1939); none from an older client or release.
+   * Kept in the row's values as `__commit`, beside `__fromCreation`: an older
+   * release reads it as a value no field of the app has, and installs `ref`.
+   */
+  commit?: string;
   values: Record<string, unknown>;
   fromCreation?: boolean;
   createdAt: string;
@@ -42,13 +49,13 @@ export class AppPendingStore {
   getAppPending(agentId: string): AppPending | undefined {
     const r = this.db.prepare(`SELECT * FROM agent_app_pending WHERE agent_id = ?`).get(agentId) as Record<string, any> | undefined;
     if (!r) return;
-    const { __fromCreation, ...values } = JSON.parse(r.vals);
-    return { source: r.source, ref: r.ref, values, ...(typeof __fromCreation === 'boolean' ? { fromCreation: __fromCreation } : {}),
+    const { __fromCreation, __commit, ...values } = JSON.parse(r.vals);
+    return { source: r.source, ref: r.ref, ...(typeof __commit === 'string' ? { commit: __commit } : {}), values, ...(typeof __fromCreation === 'boolean' ? { fromCreation: __fromCreation } : {}),
       createdAt: r.created_at, error: r.error ?? undefined, gen: r.gen ?? null };
   }
 
   /** Save the waiting install, replacing any before it; its new `gen`. */
-  setAppPending(agentId: string, p: { source: string; ref: string; values: Record<string, unknown>; fromCreation?: boolean }): string {
+  setAppPending(agentId: string, p: { source: string; ref: string; commit?: string; values: Record<string, unknown>; fromCreation?: boolean }): string {
     return this.db.transaction(() => {
       // A replacement can follow a run already reading its source. After Stop
       // deletes the row, a fresh request must never revive that older run.
@@ -57,7 +64,7 @@ export class AppPendingStore {
       const gen = first ? `${first}:${randomUUID()}` : randomUUID();
       this.db.prepare(`INSERT INTO agent_app_pending (agent_id, source, ref, vals, created_at, error, gen) VALUES (?, ?, ?, ?, ?, NULL, ?)
          ON CONFLICT(agent_id) DO UPDATE SET source=excluded.source, ref=excluded.ref, vals=excluded.vals, created_at=excluded.created_at, error=NULL, gen=excluded.gen`)
-        .run(agentId, p.source, p.ref, JSON.stringify({ ...p.values, __fromCreation: p.fromCreation }), new Date().toISOString(), gen);
+        .run(agentId, p.source, p.ref, JSON.stringify({ ...p.values, __fromCreation: p.fromCreation, __commit: p.commit }), new Date().toISOString(), gen);
       return gen;
     }).immediate();
   }

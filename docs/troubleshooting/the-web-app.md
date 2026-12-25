@@ -214,3 +214,12 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Upgrade and reopen **New agent**. The dialog reads your current usage and remaining slots, including reservations, on either address. At zero slots it shows which limit prevents creation. Reopening the dialog also discards any late response from its previous opening.
 - **Fixed in:** — (unreleased, HB-1930).
 - **Code:** `src/api/machine/configRoutes.ts`, `src/orchestrator/reach/appConfig.ts` — `publicConfigView`. `web/app/create.js` — `openCreateDialog`.
+
+### Switching agents in the settings header opens a copy that was moved away
+
+- **Symptom:** with an unsaved edit, you choose another agent in the settings header and answer **Discard changes**. The sheet then opens an agent that was moved to another machine, archived or deleted while the question was open.
+- **Check:** the sheet's own menu is no help here: it always lists the agent it shows. Open the settings of another agent and look at its header's menu. If the agent you chose is not listed there, it was moved, archived or deleted. A deleted agent has no tile on the home screen either.
+- **Cause:** the switcher checked the chosen agent before asking about the unsaved edit, and not again after the answer. A list refresh while the question was open went unseen.
+- **Fix:** if an edit of yours is still on screen, save it, or copy it, before you close the sheet. Then open the agent you want from the home screen. After upgrading, the chosen agent is checked again after **Discard changes**. If it was moved, archived or deleted, the sheet stays on the agent it was on, with your edit kept, and a line under its header says why.
+- **Fixed in:** `v2.211.0` (HB-2017).
+- **Code:** `web/app/sheet.js` — `v2SwitchAgent`, `v2Switchable`, `v2SwitchRefusal`, `v2SheetSay`; `web/index.html` — `v2SheetNote`.

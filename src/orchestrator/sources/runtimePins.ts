@@ -113,11 +113,15 @@ export async function clearStaleRuntimePins(provider: RuntimeProvider, runtimeRe
   return cleared;
 }
 
-/** The same, after a start or a wake: wait for the gateway first (up to ~2 min), then clear. Never throws. */
+/**
+ * The same, after a start or a wake: wait for the gateway first (up to ~2 min), then clear. Never throws.
+ * `stopped`: the service stopping ends the wait (its `sleep` should end with it): a gateway that stayed
+ * unhealthy held the stop's drain to its deadline (HB-1698 review).
+ */
 export async function clearStaleRuntimePinsWhenUp(provider: RuntimeProvider, runtimeRef: string, slug: string, log: Log = () => {},
-  sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)), attempts = 24): Promise<string[]> {
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)), attempts = 24, stopped?: AbortSignal): Promise<string[]> {
   try {
-    for (let i = 0; i < attempts; i++) {
+    for (let i = 0; i < attempts && !stopped?.aborted; i++) {
       const st = await provider.status(runtimeRef).catch(() => undefined);
       if (st?.phase === 'running' && st.healthy) return await clearStaleRuntimePins(provider, runtimeRef, slug, log);
       if (st?.phase === 'stopped' || st?.phase === 'error') return [];

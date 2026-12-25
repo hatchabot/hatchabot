@@ -1,4 +1,4 @@
-import { fixtureBin, fixtureToolPath, readerHome, readerOptions, scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, fixtureBin, fixtureToolPath, readerHome, readerOptions, scriptEnv } from './helpers/scriptEnv.js';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
@@ -394,7 +394,7 @@ describe('the look at a recovery turn\'s process (in-container shell, HB-0887)',
       writeFileSync(join(home, 'proc', pid, 'stat'), `${pid} (node (a) b) ${state} 1 ${pid} ${pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${start} 0 0\n`);
     };
     const look = (proc: { pid: string; start: string }) =>
-      execFileSync('/bin/sh', ['-c', recoveryCheckScript(proc)], { cwd: home, env: scriptEnv(home, bin, { TMPDIR: home }) }).toString().trim();
+      execFileSync('/bin/sh', ['-c', recoveryCheckScript(proc)], { cwd: home, env: scriptEnv(home, pathEntry(bin), { TMPDIR: home }) }).toString().trim();
     return { home, stat, look };
   }
 

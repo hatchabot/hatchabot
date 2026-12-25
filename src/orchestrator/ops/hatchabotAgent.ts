@@ -11,8 +11,9 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { createAgentRecord } from '../provisioning/setup.js';
+import { createDoormen } from './doormen.js';
 import { slugify } from '../../domain/slug.js';
-import { coalescer, keyedLock } from '../../util/queues.js';
+import { keyedLock } from '../../util/queues.js';
 
 /** The manager's jail reaches only internet AI services, so it cannot run on a local model. */
 export const OPS_NO_LOCAL = "The Hatchabot agent can't use a local model: its locked-down network reaches only the internet AI services. Pick a Claude, OpenAI or Gemini source.";
@@ -43,8 +44,8 @@ export type SuggestOutcome =
  *  - `opsAgentOf`, `runTurn` and `notifier`: one turn in its own
  *    conversation, and the notes Hatchabot posts there (src/ops/notify.ts);
  *  - `suggest`: "Help me decide what agents to add";
- *  - `peerOk`: who may use the management agents' door (their doormen'
- *    addresses, re-read on a miss);
+ *  - `peerOk`: who may use the management agents' door by address (their
+ *    doormen, as a look finds them: src/orchestrator/ops/doormen.ts);
  *  - `setOperatorProfile`: the operator's "about you", pushed into their
  *    running agents one owner at a time.
  *
@@ -92,7 +93,7 @@ export interface HatchabotAgentDeps {
   openDoor: OpsDoor['open'];
   /** Is this loopback peer a doorman, by where that door is bound (its listener's `loopbackDoorman`)? */
   loopbackDoorman: (ip: string) => boolean;
-  /** A runtime with no network jail may still host the manager (tests, and `allowUnjailedOps`). */
+  /** A runtime with no network jail may still host the manager (tests, and `allowUnjailedOps`): it has no doormen, so the door lets anyone present a key. */
   unjailedOk: () => boolean;
   /** The fleet's default runtime image, which the manager is pinned to as it is born. */
   defaultBase: string;
@@ -149,64 +150,12 @@ export function createHatchabotAgent(deps: HatchabotAgentDeps,
   turns = createOpsTurns(() => deps.store.listAllActiveAgents(), deps.providerFor, deps.forgetSessions, (detail, event) => deps.log.info(detail, event)),
 ): HatchabotAgent {
   const { opsAgentOf, runTurn: runOpsTurn, notifier: opsNotifier } = turns;
-  const { store, providerFor, trace, loopbackDoorman: allowsLoopback } = deps;
+  const { store, providerFor, trace } = deps;
   const operatorFanout = keyedLock({ name: 'operatorFanout' }); // per-owner turns for the operator-profile push
 
-  /**
-   * Who may use the management agents' door: their own doormen, nobody else.
-   * Every legitimate connection arrives from one of those containers, so an
-   * ordinary agent on this machine is turned away before its key is looked at
-   * (docs/ops-agent-design.md). Addresses change when a doorman is replaced,
-   * so they are re-read on a miss, at most once every few seconds.
-   */
-  let doormen = { at: 0, ips: new Set<string>(), supported: false };
-  /** The doormen's read under way, which a look asked for meanwhile shares (key ''). */
-  const doormenRefreshing = coalescer<void>();
-  let doormenLastLook = 0;
-  const refreshDoormen = (): Promise<void> => doormenRefreshing.run('', async () => {
-    const ips = new Set<string>();
-    let supported = false;
-    for (const a of store.listOpsAgents()) {
-      // Call it ON its jails: detaching the method loses `this`, and the
-      // lookup then throws into the catch below — every doorman looked
-      // unknown and the agent lost its AI (2026-09-19).
-      const jails = providerFor(a.hostId).opsJails;
-      if (!jails) continue;
-      supported = true;
-      const found = await jails.doormanAddresses(a.id).catch((err: unknown) => {
-        deps.log.warn({ agentId: a.id, err: String(err) }, 'ops.doorman_lookup_failed');
-        return [] as string[];
-      });
-      for (const ip of found) ips.add(ip);
-    }
-    doormen = { at: Date.now(), ips, supported };
-  });
-
-  const DOORMEN_FRESH_MS = 15_000;  // a known address is re-checked this often
-  const DOORMEN_LOOK_MS = 1_000;    // an unknown one triggers at most one look per second
-  const opsPeerOk = async (ip: string): Promise<boolean> => {
-    if (!ip) return false;
-    if (doormen.ips.has(ip)) {
-      // Allow it, but keep the list honest: a doorman that is gone must not
-      // keep an address that docker could hand to some other container.
-      if (Date.now() - doormen.at > DOORMEN_FRESH_MS) void refreshDoormen().catch((err) => deps.log.warn({ err: String(err) }, 'ops.doorman_refresh_failed')); // an agent on a removed host throws (HB-0374)
-      return true;
-    }
-    // Unknown: a rebuild replaces the doorman and it comes back with a new
-    // address, so look again before turning it away (this refused a management
-    // agent its AI for half a minute, 2026-09-19).
-    if (Date.now() - doormenLastLook > DOORMEN_LOOK_MS) {
-      doormenLastLook = Date.now();
-      await refreshDoormen();
-      if (doormen.ips.has(ip)) return true;
-    }
-    // Docker Desktop: the door is on loopback and the doorman's connection
-    // arrives from the VM's forwarder, so no container address can ever match.
-    // The key still authorises; this only decides who may present one.
-    if (allowsLoopback(ip)) return true;
-    // A runtime with no doormen at all (the mock in tests) keeps the old behaviour.
-    return !doormen.supported;
-  };
+  // Who may use the management agents' door by address: its doormen, as a
+  // look finds them (src/orchestrator/ops/doormen.ts, HB-1641).
+  const opsPeerOk = createDoormen({ store, providerFor, loopbackDoorman: deps.loopbackDoorman, unjailedOk: deps.unjailedOk, log: deps.log });
 
   /**
    * "Help me decide what agents to add." Hands the management agent the opener

@@ -109,7 +109,7 @@ pending_gate() {
   ours="$(git ls-remote --tags origin 'refs/tags/v*')" || die "Could not list origin's tags."
   # vX.Y.Z only: the publisher never publishes a pre-release tag, so one never comes to wait for.
   for t in $(printf '%s\n' "$ours" | sed -nE 's#.*refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$#\1#p'); do
-    printf '%s\n' "$pubs" | grep -qxF "$t" && continue
+    grep -qxF -- "$t" <<<"$pubs" && continue
     [ -z "$top" ] || older "$top" "$t" || continue
     # Read from origin's tag, not a local one that may be missing or stale.
     git fetch -q --no-tags origin "+refs/tags/$t:refs/hatchabot-pending/$t" \
@@ -133,16 +133,19 @@ pending_gate() {
 # guessed wrong when a file came back (final audit, 2026-10-22). Of those
 # still to come, WAITING_SAME names one asking for BLOB and WAITING_OTHER
 # one asking for another file (or none: a tag with no channels.json stops
-# the publisher). Also sets PUBC and PUBBLOBS.
+# the publisher). Also sets PUBC.
 waiting_tag() {
   local list pubdates cur tn td tb newest=""
   WAITING_SAME=""; WAITING_OTHER=""
   git fetch -q --no-tags "$PUBLIC" main || die "Could not fetch main from the public repo."
   PUBC="$(git rev-parse FETCH_HEAD)"
-  # Every channels.json the public main has had.
-  PUBBLOBS="$(git log -n 500 --format= --raw --no-abbrev "$PUBC" -- channels.json | awk '{ print $4 }')"
   cur="$(git rev-parse -q --verify "$PUBC:channels.json" 2>/dev/null || true)"
-  pubdates="$(git log -n 2000 --format='%at %s' "$PUBC" | sed -n 's/^\([0-9][0-9]*\) Update channels$/\1/p')"
+  # Every fast-lane commit, however far back: the newest 2000 commits held
+  # none once that many others had come since, and a tag the publisher had
+  # long published read as still to come; the promote said it was waiting
+  # and asked nothing of the file lost since (HB-2018). git picks them out;
+  # the subject is matched whole here.
+  pubdates="$(git log --grep='^Update channels$' --format='%at %s' "$PUBC" | sed -n 's/^\([0-9][0-9]*\) Update channels$/\1/p')"
   # origin's tags, read whole into a namespace of their own (emptied first,
   # so a tag deleted on origin is gone here too).
   git for-each-ref --format='%(refname)' refs/hatchabot-fl/ | while read -r r; do git update-ref -d "$r"; done
@@ -182,9 +185,14 @@ waiting_refusal() {
 # (a release tagged before the promote, audit 2026-10-20), it asks again.
 fast_lane() {
   git fetch -q origin main || die "Could not fetch main from origin."
-  local c pub name blob had=0 msg ch from to
+  local c file pub name blob had=0 msg ch from to
   c="$(git rev-parse origin/main)"
-  git show "$c:channels.json" | grep -q "\"$CH\": \"$TAG\"" \
+  # Read whole, then looked in: git show piped to grep -q, under pipefail,
+  # dies of SIGPIPE when grep finds the line early in a long file and goes,
+  # and a promote that had landed read as one that had not (HB-0502 review).
+  # Git's own failure stays its own.
+  file="$(git show "$c:channels.json")" || die "Could not read channels.json on origin/main."
+  grep -qF -- "\"$CH\": \"$TAG\"" <<<"$file" \
     || die "origin/main's channels.json does not say $CH → $TAG."
   blob="$(git rev-parse "$c:channels.json")"
   waiting_tag "$blob"
@@ -193,10 +201,16 @@ fast_lane() {
     echo "✓ $CH → $TAG is waiting for the publisher (the fast-lane tag $WAITING_SAME asks for this channels.json)."; return 0
   fi
   [ -z "$WAITING_OTHER" ] || waiting_refusal "$WAITING_OTHER"
-  printf '%s\n' "$PUBBLOBS" | grep -qxF "$blob" && had=1
   if [ "$pub" = "$(git show "$c:channels.json")" ]; then
     echo "✓ $CH points at $TAG on the public repo."; return 0
   fi
+  # Had it once? Asked only here, of the whole history of that one small
+  # file: one that stopped at 500 changes missed a file older than that, and
+  # the warning with it (HB-2018). awk reads all of it, so nothing is cut
+  # off under pipefail (printf piped to grep -q died of SIGPIPE once grep had
+  # found the line, which read as "not had", HB-0502); git's failure stays its own.
+  had="$(git log --format= --raw --no-abbrev "$PUBC" -- channels.json | awk -v b="$blob" '$4 == b { f = 1 } END { print f ? 1 : 0 }')" \
+    || die "Could not read the history of channels.json on the public main."
   [ "$had" = 0 ] || echo "⚠ The public repo had this channels.json once and has lost it since (a release tagged before the promote?) — asking the publisher again."
   # The publisher's gate refuses a channel moved back (against the public
   # file) unless the tag's message states it: `rollback <channel> <from> → <to>`.

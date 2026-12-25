@@ -7,6 +7,7 @@ import { as, makeWorld, seedRunningAgent, type World } from './support/world.js'
 import { isBusy } from '../src/orchestrator/coordination/busy.js';
 import type { MockProvider } from '../src/providers/mockProvider.js';
 import { until } from './helpers/until.js';
+import { BUDGET_READ, DOCS_SYNC_READ } from './helpers/agentsMdReads.js';
 
 /**
  * HB-0230 (follow-up to audit #096): the AGENTS.md docs sync reads the file,
@@ -17,9 +18,8 @@ import { until } from './helpers/until.js';
  * (the budget sync), writes only if the file is still what it read.
  */
 
-const SYNC_READ = /^cat "[^"]*\/AGENTS\.md" 2>\/dev\/null \|\| true$/;
-/** The budget sync's read: the file's bytes, as base64 (syncMemoryBudget). */
-const BUDGET_READ = /^cat "[^"]*\/AGENTS\.md" 2>\/dev\/null \| base64$/;
+/** The docs sync's read of AGENTS.md, and the budget sync's (its bytes, as base64): readWholeCoreFile's (HB-2061). */
+const SYNC_READ = DOCS_SYNC_READ;
 
 /** Pause the first docs-sync read of AGENTS.md until released. */
 function pauseSync(provider: MockProvider) {
@@ -68,7 +68,7 @@ describe('docs syncs run with the agent held (HB-0230)', () => {
         text = Buffer.from(/echo "([A-Za-z0-9+/=]+)"/.exec(script)![1]!, 'base64').toString();
         return { code: 0, stdout: '', stderr: '' };
       }
-      if (script.startsWith('head ')) { snapshotReads++; return { code: 0, stdout: script.includes('/AGENTS.md') ? text : 'Other file', stderr: '' }; }
+      if (script.startsWith('head ') || script.startsWith('node - ')) { snapshotReads++; return { code: 0, stdout: script.includes('/AGENTS.md') ? text : 'Other file', stderr: '' }; }
       return shell(ref, script, opts);
     };
     expect((await w.f.inject({ method: 'PATCH', url: `/v1/agents/${id}`, headers: as(), payload: { memoryCap: '4g' } })).statusCode).toBe(200);

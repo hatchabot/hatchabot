@@ -3,17 +3,17 @@ import { signinLink } from '../scripts/signin-link.mjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative } from 'node:path';
 // @ts-expect-error — plain .mjs helpers; importing them never loads the install's env
 import { browserSession, CHROMIUM_PROCESS_PROBE, chromiumProcessCheck, runBrowserScenarios, gatewayComingUp } from '../scripts/browser-live-helpers.mjs';
 // @ts-expect-error — the live-test register is a plain .mjs script
 import { LIVE_TESTS, resultOf } from '../scripts/live.mjs';
+import { pathEntry, readerHome } from './helpers/scriptEnv.js';
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
-function home() { const dir = mkdtempSync(join(tmpdir(), 'hb-browser-live-')); dirs.push(dir); return dir; }
+function home() { const dir = readerHome('hb-browser-live-'); dirs.push(dir); return dir; }
 
 describe('the browser live-test process probe (HB-1586)', () => {
   function probe(processes: Array<{ name: string; uids?: string; unreadable?: boolean }>, vanish = false) {
@@ -31,12 +31,20 @@ describe('the browser live-test process probe (HB-1586)', () => {
     const source = vanish ? CHROMIUM_PROCESS_PROBE.replace('name= uids=', 'name= uids=\n  case "$status" in */2/status) vanish-status "$status" ;; esac') : CHROMIUM_PROCESS_PROBE;
     // No real /proc, install, Docker or commands on the machine's PATH.
     const r = spawnSync('/bin/sh', ['-c', source, 'sh', proc], {
-      encoding: 'utf8', timeout: 5000, env: { HOME: dir, PATH: dir, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' },
+      encoding: 'utf8', timeout: 5000, env: { HOME: dir, PATH: pathEntry(dir), GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' },
     });
     return chromiumProcessCheck({ code: r.status ?? -1, out: `${r.stdout}${r.stderr}` });
   }
   it('reads every Chromium process, ignoring the exec shell and its root uid', () => {
     expect(probe([{ name: 'sh', uids: '0 0 0 0' }, { name: 'chromium' }, { name: 'chromium' }, { name: 'chrome_crashpad' }]).ok).toBe(true);
+  });
+  it('makes its fixture where a TMPDIR set relative names, as one absolute folder (HB-1915)', () => {
+    const parent = readerHome('hb-browser-relative-'); dirs.push(parent);
+    vi.stubEnv('TMPDIR', relative(process.cwd(), parent));
+    try {
+      expect(probe([{ name: 'chromium' }]).ok).toBe(true);
+      expect(realpathSync(dirname(dirs.at(-1)!))).toBe(realpathSync(parent));
+    } finally { vi.unstubAllEnvs(); }
   });
   it.each(['0 0 0 0', '1001 0 1001 1001', '1001 1001 0 1001', '1001 1001 1001 0', '1000 1000 1000 1000', '1001'])
     ('rejects a single process with wrong or incomplete uid fields: %s', (uids) => {

@@ -5,6 +5,7 @@ import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { budgetSwitchNote } from '../src/cli.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 /**
  * HB-1299 on the CLI: a budget's switch to a cheaper model does not travel.
@@ -16,7 +17,7 @@ import { budgetSwitchNote } from '../src/cli.js';
  */
 
 const sandbox = mkdtempSync(join(tmpdir(), 'hb-cli-budget-switch-'));
-const emptyPath = mkdtempSync(join(sandbox, 'bin-'));
+const emptyPath = pathEntry(mkdtempSync(join(sandbox, 'bin-')));
 afterAll(() => rmSync(sandbox, { recursive: true, force: true }));
 
 const AGENT = { id: 'agent-0002-test', name: 'Pantry Helper', slug: 'pantry-helper', state: 'RUNNING', botUsername: 'made_up_pantry_bot' };

@@ -1,14 +1,16 @@
-import { runReader } from './helpers/usageReader.js';
+import { runReader, usageReaderFixture } from './helpers/usageReader.js';
+import { readerOptions, systemTool } from './helpers/scriptEnv.js';
 import { provisionRunning } from './helpers/provisionRunning.js';
 import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { testWorld } from './helpers/testWorld.js';
-import { agentUsage } from '../src/orchestrator/usage/usage.js';
-import { fakeUsage } from './helpers/usageFake.js';
+import { agentUsage, HOUR_FIELDS, usageFromReader, type HourField } from '../src/orchestrator/usage/usage.js';
+import { fakeUsage, fakeWindowModel } from './helpers/usageFake.js';
 import { sampleAgentUsage } from '../src/orchestrator/usage/sourceUsage.js';
 
 const OWNER = 'user-owner';
@@ -371,28 +373,246 @@ const HOUR = 3_600_000, DAY = 86_400_000;
 
 const NOW = Date.parse('2026-10-20T12:00:00Z');
 
+/** An agent on a mock runtime, and the usage pass's sample of it with its reader answering `answer` at `at`. */
+async function sampledAgent() {
+  const db = new Database(':memory:');
+  const store = new Store(db);
+  const provider = new MockProvider();
+  store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+  store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
+  const { runtimeRef } = await provider.provision({ agentId: 'a', slug: 'a', workspace: { files: {}, configPatch: { agentId: 'a', authMode: 'api-key' } as never }, env: {} });
+  await provider.start(runtimeRef);
+  store.insertAgent({ id: 'a', ownerId: OWNER, name: 'A', slug: 'a', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef, persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);
+  const logs: Array<[string, Record<string, unknown>]> = [];
+  const sample = async (answer: unknown, at: number) => {
+    provider.usage.set(runtimeRef, answer);
+    await sampleAgentUsage({ store, providerFor: () => provider, log: (event, detail) => { logs.push([event, detail]); } }, store.getAgent('a')!, at);
+  };
+  /** Every token sample stored of the agent, oldest first. */
+  const rows = () => db.prepare(`SELECT at, total FROM token_samples WHERE agent_id = 'a' ORDER BY at, rowid`).all() as Array<{ at: string; total: number }>;
+  return { store, provider, runtimeRef, sample, rows, logs };
+}
+
 describe('a partial transcript read is not a counter reading (usage #3)', () => {
   it('rows the reader could not decode: the profile is kept, no token total is written', async () => {
-    const store = new Store(new Database(':memory:'));
-    const provider = new MockProvider();
-    store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
-    store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
-    const { runtimeRef } = await provider.provision({ agentId: 'a', slug: 'a', workspace: { files: {}, configPatch: { agentId: 'a', authMode: 'api-key' } as never }, env: {} });
-    await provider.start(runtimeRef);
-    store.insertAgent({ id: 'a', ownerId: OWNER, name: 'A', slug: 'a', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef, persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);
+    const { store, sample } = await sampledAgent();
     const read = (input: number, bad: number) => ({ models: { 'claude-opus-4-8': { calls: 2, input, output: 10, cacheRead: 0, cacheWrite: 0, sessions: 1 } }, sessions: 1, first: NOW - HOUR, last: NOW, bad, window: { since: NOW - 30 * DAY, models: {} } });
-    const deps = { store, providerFor: () => provider };
-    provider.usage.set(runtimeRef, read(2_000_000, 0));
-    await sampleAgentUsage(deps, store.getAgent('a')!, NOW);
+    await sample(read(2_000_000, 0), NOW);
     expect(store.latestTokenTotal('a')).toBe(2_000_010);
     // A row that would not decode: the total read is smaller than the truth. Not stored.
-    provider.usage.set(runtimeRef, read(1_000_000, 1));
-    await sampleAgentUsage(deps, store.getAgent('a')!, NOW + 10 * 60_000);
+    await sample(read(1_000_000, 1), NOW + 10 * 60_000);
     expect(store.latestTokenTotal('a')).toBe(2_000_010);
     expect(store.modelProfiles(['a']).get('a')).toBeTruthy();
     // The next whole read counts only what is new.
-    provider.usage.set(runtimeRef, read(2_100_000, 0));
-    await sampleAgentUsage(deps, store.getAgent('a')!, NOW + 20 * 60_000);
+    await sample(read(2_100_000, 0), NOW + 20 * 60_000);
     expect(store.latestTokenTotal('a')).toBe(2_100_010);
+  });
+});
+
+// The agent's volume is the agent's to write: a FIFO at a path the reader
+// opened held its pass to the exec's 60-second limit (HB-2012).
+describe('the reader opens what the agent left without waiting, reads only regular files, and the rest of its pass (HB-2012)', () => {
+  const call = (id: string, input: number) => JSON.stringify({ type: 'message', id, timestamp: new Date().toISOString(),
+    message: { role: 'assistant', model: 'claude-sonnet-5', usage: { input, output: 0, cacheRead: 0, cacheWrite: 0 } } });
+  const mkfifo = systemTool('mkfifo');
+  const fifo = (home: string, p: string) => { mkdirSync(dirname(p), { recursive: true }); execFileSync(mkfifo, [p], readerOptions(home)); };
+  const put = (p: string, text: string) => { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, text); };
+  /** Two agent directories with a call each (kitchen 40 tokens, main 2), what `build` adds, read once; `before` runs ahead of the reader. */
+  function readVolume(build: (v: { home: string; root: string }) => void, before: (home: string) => string = () => '') {
+    const { home, root, read } = usageReaderFixture();
+    for (const [slug, input] of [['kitchen', 40], ['main', 2]] as const) put(join(root, slug, 'sessions', 's1.jsonl'), call(`${slug}-1`, input));
+    build({ home, root });
+    const r = read({ before: before(home) });
+    expect(r.code, r.stderr).toBe(0);
+    return r.out;
+  }
+  const tokens = (out: { models: Record<string, { input: number }> }) => out.models['claude-sonnet-5']?.input;
+
+  it.each([
+    ['a session file', (root: string) => join(root, 'kitchen', 'sessions', 's2.jsonl')],
+    // Which conversation each session is, unknown: scheduled spend would be read as chat.
+    ['the session index', (root: string) => join(root, 'kitchen', 'sessions', 'sessions.json')],
+    // Its calls are missing; the .jsonl files are read as they are without one.
+    ['the agent database', (root: string) => join(root, 'kitchen', 'agent', 'openclaw-agent.sqlite')],
+  ])('a FIFO as %s is skipped at once, the read partial, and the rest is read', (_, at) => {
+    const out = readVolume(({ home, root }) => fifo(home, at(root)));
+    expect([tokens(out), out.bad]).toEqual([42, 1]);
+  });
+
+  it('a FIFO as the settings, the state database, the kept instruction sizes or a workspace state: each skipped, as unreadable, and the rest read', () => {
+    const out = readVolume(({ home, root }) => {
+      fifo(home, join(home, 'openclaw.json'));
+      fifo(home, join(home, 'state', 'openclaw.sqlite'));
+      fifo(home, join(home, 'tmp', 'hatchabot-instruction-sizes-v2.json'));
+      put(join(root, 'kitchen', 'agent', 'AGENTS.md'), '# Agents\nKeep the pantry list.\n');
+      put(join(root, 'kitchen', 'agent', 'BOOTSTRAP.md'), 'Set up.\n');
+      fifo(home, join(root, 'kitchen', 'agent', 'openclaw-workspace-state.json'));
+    });
+    expect([tokens(out), out.bad]).toEqual([42, 0]);
+    expect([out.health.cfg, out.crons, out.health.jobs, out.health.ingress]).toEqual([null, null, null, null]);
+    expect(out.health.files.kitchen['AGENTS.md']).toBe('# Agents\nKeep the pantry list.'.length);
+    // A state it could not read is no setup done.
+    expect(out.health.pending).toEqual(['kitchen']);
+  });
+
+  it('the kept instruction sizes are written to a new file: a FIFO left at its temporary name fails that write at once', () => {
+    // Made at the name the child will write, from inside the child (its pid is in the name).
+    const at = (home: string) => `{ const fs = require("fs"), p = require("path").join(${JSON.stringify(home)}, "tmp", "hatchabot-instruction-sizes-v2.json." + process.pid);
+      fs.mkdirSync(require("path").dirname(p), { recursive: true }); require("child_process").execFileSync(${JSON.stringify(mkfifo)}, [p]); }`;
+    const out = readVolume(({ root }) => put(join(root, 'kitchen', 'agent', 'AGENTS.md'), '# Agents\nKeep the pantry list.\n'), at);
+    expect([tokens(out), out.bad]).toEqual([42, 0]);
+    expect(out.health.files.kitchen).toEqual({ 'AGENTS.md': '# Agents\nKeep the pantry list.'.length });
+  });
+
+  it('a transcript cut short after its size was taken is a partial read, not a smaller total', () => {
+    // Reads of kitchen's s2.jsonl stop part way, as when the file is cut while it is read.
+    const first = call('kitchen-2', 100);
+    const cut = () => `{
+      const fs = require("fs"), open = fs.openSync, read = fs.readSync, left = new Map();
+      fs.openSync = function (p, ...a) { const fd = open.call(this, p, ...a); if (String(p).endsWith("s2.jsonl")) left.set(fd, ${first.length + 10}); else left.delete(fd); return fd; };
+      fs.readSync = function (fd, buf, offset, length, position) {
+        if (!left.has(fd)) return read.apply(this, arguments);
+        const k = left.get(fd) > 0 ? read.call(this, fd, buf, offset, Math.min(length, left.get(fd)), position) : 0;
+        left.set(fd, left.get(fd) - k); return k;
+      };
+    }`;
+    const out = readVolume(({ root }) => put(join(root, 'kitchen', 'sessions', 's2.jsonl'), `${first}\n${call('kitchen-3', 1000)}\n`), cut);
+    // Not 142 tokens of a whole read: the first call of the file, its second lost.
+    expect([tokens(out), out.bad]).toEqual([42, 1]);
+  });
+
+  it.each([
+    ['a FIFO', (home: string, file: string) => fifo(home, file)],
+    ['a folder', (_: string, file: string) => mkdirSync(file)],
+  ])('an instruction file replaced by %s is one that could not be measured: the last measurement, and its Alert, are kept until it is gone', async (_, replace) => {
+    const { home, root, read } = usageReaderFixture();
+    writeFileSync(join(home, 'package.json'), JSON.stringify({ version: '2026.9.8' }));
+    const file = join(root, 'a', 'agent', 'AGENTS.md');
+    put(file, 'x'.repeat(18_400));
+    put(join(root, 'a', 'sessions', 's1.jsonl'), call('a-1', 40));
+    const { store, sample } = await sampledAgent();
+    const pass = async (at: number) => {
+      const r = read({ fixturePackage: true });
+      expect(r.code, r.stderr).toBe(0);
+      await sample(r.out, at);
+      return r.out;
+    };
+    const stored = () => (store.tokenHealths(['a']).get('a')!.health as { files: Record<string, Record<string, number>> }).files.a;
+    await pass(NOW);
+    expect(store.agentHold('a', 'instruction-alert')).toBe('AGENTS.md:near');
+    rmSync(file); replace(home, file);
+    expect((await pass(NOW + 10 * 60_000)).health.ffail).toEqual({ a: ['AGENTS.md'] });
+    expect(store.agentHold('a', 'instruction-alert')).toBe('AGENTS.md:near');
+    expect(stored()).toEqual({ 'AGENTS.md': 18_400 });
+    // Not there at all is an answer: the Alert goes.
+    rmSync(file, { recursive: true });
+    expect((await pass(NOW + 20 * 60_000)).health.ffail).toBeUndefined();
+    expect(store.agentHold('a', 'instruction-alert')).toBeUndefined();
+  });
+});
+
+// Added up before it was checked, a negative count became a negative stored
+// counter, which made the next good reading look like a spike, a numeric
+// string was joined to the other counts as text, and a first reading whose
+// slots held more than its total opened the counter below zero (HB-2016 part 1).
+describe("the reader's output is checked whole before any of it is kept (HB-2016 part 1)", () => {
+  const SINCE = NOW - 30 * DAY, LAST = NOW - 5 * 60_000;
+  const SLOT = new Date(LAST).toISOString(), HOUR_KEY = SLOT.slice(0, 13);
+  const bucket = (o: Partial<Record<HourField, number | string>>, n = 13) => HOUR_FIELDS.slice(0, n).map((f) => o[f] ?? 0);
+  const model = { calls: 2, input: 1_000, output: 10, cacheRead: 0, cacheWrite: 0, maxCtx: 600, sessions: 1 };
+  // A malformed model is one the type would not take: built as it is, then handed on as the reader's JSON.
+  const windowModel = (o: Record<string, unknown> = {}): Record<string, unknown> => ({ ...fakeWindowModel({ calls: 2, input: 1_000, output: 10, turns: 2, first: NOW - HOUR, last: LAST, ctxP50: 400, ctxP90: 600,
+    h: { [HOUR_KEY]: bucket({ calls: 2, input: 1_000, output: 10, turns: 2 }) as number[] } }), ...o });
+  const health = {
+    v: 1, since: SINCE, fv: 2, fover: {}, pending: [], lim: {},
+    conv: { calls: 2, p50: 400, p90: 600, max: 600, over100k: 0 }, main: { a: { ctx: 600, at: LAST } }, top: [{ kind: 'main', ctx: 600, at: LAST, calls: 2 }],
+    cache: { first5: [0, 0, 0], firstCold: [1, 0, 400], inside: [1, 0, 600] }, split: { chat: { 'claude-opus-4-8': [1_000, 10, 0, 0] }, followup: {}, scheduled: {} }, jobTokens: {},
+    thinking: { calls: 0, of: 2 }, cfg: { agentThinking: {}, modelThinking: {}, caps: { 'anthropic/claude-opus-4-8': 200_000 } }, files: { a: { 'AGENTS.md': 120 } },
+    compactions: { n: 0, last: 0, before: 0 }, jobs: [], ingress: [], big: [], guard: [], streaks: [],
+  };
+  /** A whole reading as the reader writes one: a total of 1,010 tokens (or `input` + 10), 300 of them in the last 5-minute slot. */
+  const reading = (input = 1_000) => ({
+    models: { 'claude-opus-4-8': { ...model, input } }, sessions: 1, first: NOW - HOUR, last: LAST, bad: 0, lastCtx: 600,
+    slots: { [SLOT]: 300 }, callSlots: { [SLOT]: 1 }, day: { calls: 2, tokens: input + 10 },
+    window: { since: SINCE, promptErrors: 0, hourly: true, models: { 'claude-opus-4-8': windowModel({ input }) } },
+    health, purposes: { a: 'Plan the week.' }, crons: 1,
+  });
+  type Reading = ReturnType<typeof reading>;
+  /** The next reading, 1,000 tokens on, with `change` made to it. */
+  const next = (change: (r: Reading) => unknown) => { const r = reading(2_000); change(r); return r; };
+  const opus = (r: Reading) => r.models['claude-opus-4-8'] as Record<string, unknown>;
+  const win = (r: Reading) => r.window.models as Record<string, unknown>;
+
+  it.each([
+    ['a negative count', (r: Reading) => { opus(r).input = -500; }, 'models'],
+    ['a numeric string', (r: Reading) => { opus(r).input = '2000'; }, 'models'],
+    ['a null call count', (r: Reading) => { opus(r).calls = null; }, 'models'],
+    ['two counts that add up past what a double holds', (r: Reading) => { opus(r).input = 1e308; (r.models as Record<string, unknown>)['claude-sonnet-5'] = { ...model, input: 1e308 }; }, 'models'],
+    ["a negative part of its long calls'", (r: Reading) => { opus(r).long = { input: -1, output: 0, cacheRead: 0, cacheWrite: 0 }; }, 'models'],
+    ["a long calls' part more than the model's whole", (r: Reading) => { opus(r).long = { input: 5_000, output: 0, cacheRead: 0, cacheWrite: 0 }; }, 'models'],
+    ['one-hour writes more than the writes they are part of', (r: Reading) => { opus(r).cacheWrite = 10; opus(r).cacheWrite1h = 20; }, 'models'],
+    ['a 5-minute slot of negative tokens', (r: Reading) => { r.slots[SLOT] = -5; }, 'slots'],
+    ['more tokens in the 5-minute slots than in the total', (r: Reading) => { r.slots[SLOT] = 2_011; }, 'slots'],
+    ['more calls in the 5-minute slots than calls', (r: Reading) => { r.callSlots[SLOT] = 3; }, 'callSlots'],
+    ['a 5-minute slot dated before the 30 days', (r: Reading) => { delete r.slots[SLOT]; r.slots['1970-01-01T00:05:00.000Z'] = 300; }, 'slots'],
+    ['a 5-minute slot that is no time', (r: Reading) => { r.slots.soon = 300; }, 'slots'],
+    ["the last day's tokens as a string", (r: Reading) => { (r.day as Record<string, unknown>).tokens = '9'; }, 'day'],
+    ["more tokens in the last day than in the total", (r: Reading) => { r.day.tokens = 3_000; }, 'day'],
+    ['the conversations as a string', (r: Reading) => { (r as Record<string, unknown>).sessions = '1'; }, 'sessions'],
+    ['the scheduled tasks as a negative', (r: Reading) => { r.crons = -1; }, 'crons'],
+    ["a second model of the 30 days without its calls, beside a whole first", (r: Reading) => { const { calls: _, ...rest } = windowModel(); win(r).second = rest; }, 'window.models'],
+    ["a second model of the 30 days with an hour's tokens as a string", (r: Reading) => { win(r).second = windowModel({ h: { [HOUR_KEY]: bucket({ calls: 1, input: '500' }) } }); }, 'window.models.h'],
+    ["a second model of the 30 days with an hour of 12 counts", (r: Reading) => { win(r).second = windowModel({ h: { [HOUR_KEY]: bucket({ calls: 1 }, 12) } }); }, 'window.models.h'],
+    ["a second model of the 30 days with an hour's long part more than the hour", (r: Reading) => { win(r).second = windowModel({ h: { [HOUR_KEY]: bucket({ calls: 1, input: 10, longInput: 500 }, 17) } }); }, 'window.models.h'],
+    ["a second model of the 30 days with an hour before them", (r: Reading) => { win(r).second = windowModel({ h: { [new Date(SINCE - 2 * HOUR).toISOString().slice(0, 13)]: bucket({ calls: 1 }) } }); }, 'window.models.h'],
+    ["a second model of the 30 days with its one-hour writes more than its writes", (r: Reading) => { win(r).second = windowModel({ cacheWrite: 10, cacheWrite1h: 20 }); }, 'window.models'],
+    ['token health whose conversations are null', (r: Reading) => { r.health = { ...health, conv: null as never }; }, 'health.conv'],
+    ["token health's largest conversation with its size as a string", (r: Reading) => { r.health = { ...health, top: [{ kind: 'main', ctx: '600' as never, at: LAST, calls: 2 }] }; }, 'health.top'],
+    ["token health's scheduled tasks' runs as no list", (r: Reading) => { r.health = { ...health, jobs: {} as never }; }, 'health.jobs'],
+    ["token health's mix of a model as a string", (r: Reading) => { r.health = { ...health, split: { ...health.split, chat: { 'claude-opus-4-8': 'lots' as never } } }; }, 'health.split'],
+    ['a Purpose that is no text', (r: Reading) => { r.purposes = { a: 5 as never }; }, 'purposes'],
+  ])('%s: none of it is kept, and the counter, the profile and token health stay as the last good one left them; the pass logs the field', async (_, change, field) => {
+    const { store, provider, runtimeRef, sample, logs } = await sampledAgent();
+    await sample(reading(), NOW);
+    const kept = { total: store.latestTokenTotal('a'), profile: store.modelProfiles(['a']).get('a'), health: store.tokenHealths(['a']).get('a') };
+    expect(kept.total).toBe(1_010);
+    expect(kept.profile?.at).toBe(new Date(NOW).toISOString());
+    expect(kept.health?.at).toBe(new Date(NOW).toISOString());
+    // As a check that the change is the only thing wrong: the next reading as it is, kept.
+    expect(usageFromReader(next(() => {}) as never).totalTokens).toBe(2_010);
+    await sample(next(change), NOW + 10 * 60_000);
+    expect({ total: store.latestTokenTotal('a'), profile: store.modelProfiles(['a']).get('a'), health: store.tokenHealths(['a']).get('a') }).toEqual(kept);
+    // Said in the service log, by the field that failed (none of what the reading held).
+    expect(logs.filter(([event]) => event === 'usage.sample_refused')).toEqual([['usage.sample_refused', { agentId: 'a', field }]]);
+    // As the Usage page and the fleet's reading read it: an error, not a reading (and none where an empty one is the answer).
+    await expect(agentUsage(provider, runtimeRef, 'a', { strict: true })).rejects.toThrow(/does not hold together/);
+    expect(await agentUsage(provider, runtimeRef, 'a')).toMatchObject({ totalTokens: 0, calls: 0, byModel: [] });
+  });
+
+  it("the reader's own nulls are a reading: settings, scheduled tasks' runs, retried messages and scheduled tasks it could not read", async () => {
+    const { store, sample, logs } = await sampledAgent();
+    await sample(reading(), NOW);
+    await sample(next((r) => { r.health = { ...health, cfg: null as never, jobs: null as never, ingress: null as never }; (r as Record<string, unknown>).crons = null; }), NOW + 10 * 60_000);
+    expect(store.latestTokenTotal('a')).toBe(2_010);
+    expect(logs.filter(([event]) => event === 'usage.sample_refused')).toEqual([]);
+    expect(store.modelProfiles(['a']).get('a')?.at).toBe(new Date(NOW + 10 * 60_000).toISOString());
+    expect(store.tokenHealths(['a']).get('a')?.at).toBe(new Date(NOW + 10 * 60_000).toISOString());
+  });
+
+  it('a first reading whose slots hold more than its total writes no row at all; a whole one writes none below zero, rising to its total', async () => {
+    const first = (slots: Record<string, number>) => ({ ...reading(), slots, callSlots: Object.fromEntries(Object.keys(slots).map((k) => [k, 1])) });
+    const earlier = new Date(LAST - 60 * 60_000).toISOString();
+    const bad = await sampledAgent();
+    await bad.sample(first({ [earlier]: 600, [SLOT]: 411 }), NOW);
+    expect(bad.rows()).toEqual([]);
+    expect(bad.store.modelProfiles(['a']).get('a')).toBeUndefined();
+    expect(bad.store.tokenHealths(['a']).get('a')).toBeUndefined();
+    const whole = await sampledAgent();
+    await whole.sample(first({ [earlier]: 600, [SLOT]: 410 }), NOW);
+    const rows = whole.rows();
+    expect(rows.length).toBeGreaterThan(2);
+    expect(rows[0]!.total).toBe(0);
+    rows.forEach((r, i) => expect(r.total).toBeGreaterThanOrEqual(i ? rows[i - 1]!.total : 0));
+    expect(rows.at(-1)).toEqual({ at: new Date(NOW).toISOString(), total: 1_010 });
   });
 });

@@ -7,7 +7,7 @@ import Database from 'better-sqlite3';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { registerDatabaseShutdown } from '../src/api/databaseShutdown.js';
 import { AppShutdown } from '../src/util/appShutdown.js';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 
 let dir: string;
@@ -17,7 +17,7 @@ beforeEach(() => {
   mkdirSync(bin);
   symlinkSync(process.execPath, join(bin, 'node'));
   const original = process.env;
-  process.env = scriptEnv(dir, bin);
+  process.env = scriptEnv(dir, pathEntry(bin));
   return () => {
     process.env = original;
     vi.useRealTimers();

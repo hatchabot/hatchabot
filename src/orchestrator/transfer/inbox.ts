@@ -75,7 +75,7 @@ export interface InboxDeps {
   support: Pick<Store, 'transact' | 'ownerForEmail' | 'getShareFor' | 'getAgent' | 'setAgentParent' | 'listHosts'>;
   beginShareImport: (agent: Agent, shareId: string, claim: string) => OpHandle;
   importTemplate: (manifest: TemplateManifest, opts: {
-    ownerId: string; hostId?: string; aiProfileId?: string; name?: string; values?: Record<string, string>;
+    ownerId: string; hostId?: string; aiProfileId?: string; name?: string; values?: Record<string, string>; share?: boolean;
   }) => Pick<ImportTemplateResult, 'agent' | 'needs' | 'envValues' | 'dataSourceValues'>;
   /** The setup answers' credentials and repo bindings (the copies' `materializeImportEffects`), and its template as sent. */
   copies: Pick<Copies, 'materializeImportEffects' | 'template'>;
@@ -158,8 +158,10 @@ export function createInbox(deps: InboxDeps): Inbox {
         const claim = randomUUID();
         if (!store.setShareStatus(shareId, 'accepted', me.ownerId, me.email, claim)) throw new ShareNoLongerPending();
         const host = body.hostId ?? support.listHosts(me.ownerId).find(h => h.kind === 'local')?.id;
+        // A share: its originals are checked only if the app that sent it
+        // stamped it (HB-1948); one sent before, or while rolled back, is not.
         const draft = deps.importTemplate(manifest, {
-          ownerId: me.ownerId, name: body.name?.trim(), aiProfileId: body.aiProfileId, hostId: host, values: body.values,
+          ownerId: me.ownerId, name: body.name?.trim(), aiProfileId: body.aiProfileId, hostId: host, values: body.values, share: true,
         });
         const parent = share.sourceAgentId && support.getAgent(share.sourceAgentId);
         if (parent && parent.state !== 'DELETED' && parent.state !== 'DELETING') {

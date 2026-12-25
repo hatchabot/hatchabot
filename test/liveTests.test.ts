@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fixtureBin, fixtureToolPath, scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, fixtureBin, fixtureToolPath, scriptEnv } from './helpers/scriptEnv.js';
 // @ts-expect-error — a plain .mjs script, no types
 import { LIVE_TESTS, checkpointEligible, completedCheckpoint, committedRuns, coreSearchWarning, dueFor, endedOn, planRun, readRuns, resultOf, runDueArgs, splitDue, touches } from '../scripts/live.mjs';
 
@@ -497,9 +497,10 @@ describe('a clean install must end on the release under test (HB-0378)', () => {
     }
   });
   it.each([
-    { scenario: 'phase A skipped', skip: 'A', result: 'skip', note: 'phase A skipped' },
-    { scenario: 'phase B skipped', skip: 'B', result: 'skip', note: 'phase B skipped' },
-    { scenario: 'both phases passed', skip: '', result: 'pass', note: '' },
+    { scenario: 'phase A skipped', skip: 'A', result: 'skip', note: 'phase A skipped; copy check from a classic store to a classic store, ids the same (asserted); Install image of hatchabot-runtime:latest (the same image, by id) copied from a classic store to a classic store, ids the same (asserted)' },
+    { scenario: 'phase B skipped', skip: 'B', result: 'skip', note: 'phase B skipped; copy check from a classic store to a classic store, ids the same (asserted); Install image not run (--no-image)' },
+    { scenario: 'both phases passed', skip: '', result: 'pass', note: 'copy check from a classic store to a classic store, ids the same (asserted); Install image of hatchabot-runtime:latest (the runner behind) copied from a classic store to a classic store, ids the same (asserted)' },
+    { scenario: 'no Install image check', skip: '', result: 'fail', note: 'no Install image check reported' },
     { scenario: 'no summary', skip: 'A', result: 'fail', note: 'no confirmation that runner phases A and B passed' },
   ])('records the runner ledger for $scenario', ({ scenario, skip, result, note }) => {
     const root = mkdtempSync(join(tmpdir(), 'hb-runner-skip-')); dirs.push(root);
@@ -528,10 +529,15 @@ case "$*" in
   *"openclaw --version") echo "$version" ;;
   *"memory search"*) read -r note < "$2-note"; echo "$note" ;;
   *"memory status"*) echo 'embeddings: ready' ;;
+  "image inspect --format"*" hatchabot-runtime-check:"*) echo "sha256:0000fixture000000|linux/amd64|2026.9.8|||node" ;;
+  "image inspect --format"*) echo "sha256:0000fixture000000|linux/amd64|$version|||node" ;;
+  "version --format"*) echo linux/amd64 ;;
 esac
 `, { mode: 0o700 });
     writeFileSync(join(bin, 'hbt'), `#!/bin/sh\nexec node -e 'console.log("x".repeat(25_000))'\n`, { mode: 0o700 });
     if (scenario === 'no summary') writeFileSync(join(root, 'scripts/runner-scenarios.mjs'), '// exits successfully without a phase report\n');
+    // Both phases passed, and no word of Install image (a run of a script from before HB-2032's check).
+    if (scenario === 'no Install image check') writeFileSync(join(root, 'scripts/runner-scenarios.mjs'), "console.log('Summary\\n  PASS  B1 rebuilt\\nRunner phases A and B passed');\n");
     const r = spawnSync(process.execPath, ['scripts/live.mjs', 'run', 'runner-scenarios', '--', ...(skip === 'B' ? ['--no-image'] : [])], { cwd: root, env, encoding: 'utf8' });
     const row = readRuns(readFileSync(join(root, 'docs/live-test-runs.md'), 'utf8')).at(-1);
     expect(row, r.stdout.slice(-2000) + r.stderr).toMatchObject({
@@ -539,7 +545,7 @@ esac
     });
     expect(r.error).toBeUndefined();
     expect(r.status, r.stderr).toBe(result === 'fail' ? 1 : 0);
-    if (scenario === 'no summary') return;
+    if (scenario === 'no summary' || scenario === 'no Install image check') return;
     if (skip !== 'A') for (const phase of ['A0', 'A1', 'A2']) expect(r.stdout).toContain('PASS  ' + phase);
     if (skip !== 'B') {
       expect(r.stdout).toMatch(/x{20001}/);
@@ -845,21 +851,33 @@ type Area = Array<string | { path: string; near: RegExp }>;
 describe('runner-scenarios.mjs in a sandbox (review, 2026-10-09)', () => {
   const dirs: string[] = [];
   afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
-  async function world(ping: (n: number) => object, onCreate?: (child: ReturnType<typeof spawn>) => void) {
+  async function world(ping: (n: number) => object, onCreate?: (child: ReturnType<typeof spawn>) => void, defaultName = 'hatchabot-runtime:latest') {
     const root = mkdtempSync(join(tmpdir(), 'hb-runner-')); dirs.push(root);
     mkdirSync(join(root, 'bin'));
     const dockerLog = join(root, 'docker.log');
+    // The runner's image names an Install left (one per line), as `docker image ls` lists them.
+    const stagesThere = join(root, 'stages-there');
+    // What the runner's default is, when it is not this machine's image (docker image inspect's line).
+    const runnerDefault = join(root, 'runner-default');
     writeFileSync(join(root, 'bin', 'docker'), `#!/bin/sh
 echo "$*" >> '${dockerLog}'
 case "$*" in
   *"image inspect hatchabot-runtime:latest"*) echo sha256:0000current00000000 ;;
   *"image inspect old-image:test"*) echo sha256:0000old000000000000 ;;
+  "-H ssh://runner.test image inspect --format"*" ${defaultName}")
+    if [ -f '${runnerDefault}' ]; then cat '${runnerDefault}'; else echo 'sha256:0000current00000000|linux/amd64|2026.9.8|jq||node'; fi ;;
+  *"image inspect --format"*) echo 'sha256:0000current00000000|linux/amd64|2026.9.8|jq||node' ;;
+  "-H ssh://runner.test info --format"*) echo '[["driver-type","io.containerd.snapshotter.v1"]]' ;;
+  "-H ssh://runner.test version --format"*) echo linux/amd64 ;;
+  "image ls"*) echo 'hatchabot-runtime:latest' ;;
+  "-H ssh://runner.test image ls"*) cat '${stagesThere}' 2>/dev/null ;;
 esac
 exit 0
 `, { mode: 0o755 });
     writeFileSync(join(root, 'bin', 'hbt'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     let pings = 0;
     let child: ReturnType<typeof spawn> | undefined;
+    const install = { leaves: '', posted: 0 };
     const server = createServer((req, res) => {
       const send = (body: unknown) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(body)); };
       const url = req.url ?? '';
@@ -867,6 +885,11 @@ exit 0
       if (url === '/v1/agents' && req.method === 'GET') return send([]);
       if (url === '/v1/security/posture') return send({ report: { limits: { agentCap: 10, liveAgents: 7, remainingAgents: 3 } } });
       if (url === '/v1/hosts/r1/ping') return send(ping(pings++));
+      if (url === '/v1/runtime/images') return send({ default: defaultName });
+      if (url === '/v1/hosts/r1/install-image') {
+        if (req.method === 'POST') { install.posted++; res.statusCode = 202; writeFileSync(stagesThere, install.leaves); }
+        return send({ done: true, ok: true, bytes: 2e9, startedAt: '2026-12-24T09:00:00Z', finishedAt: '2026-12-24T09:04:00Z' });
+      }
       if (url === '/v1/ai-profiles') return send([{ id: 'p1', defaultSource: true }]);
       if (url === '/v1/agents' && req.method === 'POST') { onCreate?.(child!); return; } // never answers
       res.statusCode = 404; send({ error: 'not here' });
@@ -875,15 +898,72 @@ exit 0
     const port = (server.address() as AddressInfo).port;
     const run = (args: string[]) => new Promise<{ code: number | null; out: string }>((resolve) => {
       child = spawn(process.execPath, ['scripts/runner-scenarios.mjs', '--runner', 'Test runner', ...args], {
-        env: { HOME: root, PATH: `${join(root, 'bin')}:/usr/bin:/bin`, HATCHABOT_URL: `http://127.0.0.1:${port}`, HATCHABOT_TOKEN: 'x' },
+        env: { HOME: root, PATH: `${pathEntry(join(root, 'bin'))}:/usr/bin:/bin`, HATCHABOT_URL: `http://127.0.0.1:${port}`, HATCHABOT_TOKEN: 'x' },
       });
       let out = '';
       child.stdout!.on('data', (c) => { out += String(c); });
       child.stderr!.on('data', (c) => { out += String(c); });
       child.on('close', (code) => { server.close(); resolve({ code, out }); });
     });
-    return { run, dockerLog: () => (existsSync(dockerLog) ? readFileSync(dockerLog, 'utf8') : '') };
+    return { run, install, runnerDefault: (line: string) => writeFileSync(runnerDefault, `${line}\n`), dockerLog: () => (existsSync(dockerLog) ? readFileSync(dockerLog, 'utf8') : '') };
   }
+
+  it('every run copies the image Install publishes under a scratch name and checks it; Install runs on a current runner only when the runner\'s image under that name is this machine\'s, by id or as the same build by its labels, and says which (HB-2032)', async () => {
+    const current = () => ({ reachable: true, hasImage: true, imageVersion: '2026.9.8', currentVersion: '2026.9.8' });
+    // Phase B's first agent is never made: the run is stopped there.
+    const w = await world(current, (child) => child.kill('SIGINT'));
+    const r = await w.run([]);
+    expect(r.out).toMatch(/SKIP phase A/);
+    // I0: tagged by id under a scratch name, saved, loaded there, read, removed from both; no name an agent uses written.
+    const log = w.dockerLog();
+    const scratch = /^tag sha256:0000current00000000 (hatchabot-runtime-check:[0-9a-f-]{36})$/m.exec(log)?.[1];
+    expect(scratch, log).toBeDefined();
+    expect(log).toContain(`save ${scratch}\n`);
+    expect(log).toContain('-H ssh://runner.test load\n');
+    expect(log).toContain(`rmi ${scratch}\n`);
+    expect(log).toContain(`-H ssh://runner.test rmi ${scratch}\n`);
+    expect(log).not.toMatch(/^-H ssh:\/\/runner\.test tag .* hatchabot-runtime:latest$/m);
+    expect(r.out).toContain('✓ the copy is the image read here: OpenClaw 2026.9.8, extra packages "jq", user node, built from the same inputs, for linux/amd64');
+    expect(r.out).toContain('✓ image ids the same: 0000current0 here, 0000current0 on Test runner (this machine classic, Test runner containerd: a containerd store may give a copy its own id, so not asserted)');
+    expect(r.out).toContain('✓ the scratch name is gone from both machines');
+    // I: the runner's image under the published name is this machine's by id, so Install changes nothing, and runs.
+    expect(r.out).toContain("Test runner's hatchabot-runtime:latest is this machine's image (the same image, by id)");
+    expect(w.install.posted).toBe(1);
+    expect(r.out).toContain("✓ Test runner's hatchabot-runtime:latest is the image read here: OpenClaw 2026.9.8, extra packages \"jq\", user node, built from the same inputs");
+    expect(r.out).toContain("✓ Test runner's hatchabot-runtime:latest is built for linux/amd64, and its Docker runs linux/amd64");
+    expect(r.out).toContain('✓ no stage left on this machine');
+    expect(r.out).toContain('✓ no stage left on Test runner');
+    // The same build by its labels, under another id: installed, and said so.
+    const build = await world(current, (child) => child.kill('SIGINT'));
+    build.runnerDefault('sha256:0000build000000000|linux/amd64|2026.9.8|jq||node');
+    expect((await build.run([])).out).toContain("Test runner's hatchabot-runtime:latest is this machine's image (the same build, by its labels)");
+    expect(build.install.posted).toBe(1);
+    // A stage left on the runner fails the scenario, by name.
+    const left = await world(current, (child) => child.kill('SIGINT'));
+    left.install.leaves = 'hatchabot-runtime-check:0b7e2c4a-1d3f-4a5b-8c6d-9e0f1a2b3c4d\n';
+    expect((await left.run([])).out).toContain('✗ no stage left on Test runner — hatchabot-runtime-check:0b7e2c4a-1d3f-4a5b-8c6d-9e0f1a2b3c4d');
+    // The runner's image another build (no extra packages): nothing is installed, and it says why.
+    const other = await world(current, (child) => child.kill('SIGINT'));
+    other.runnerDefault('sha256:0000other0000000000|linux/amd64|2026.9.8|||node');
+    const o = await other.run([]);
+    expect(other.install.posted).toBe(0);
+    expect(o.out).toContain('SKIP I: Test runner\'s hatchabot-runtime:latest (0000other000: OpenClaw 2026.9.8, extra packages "", linux/amd64) is not this machine\'s image (0000current0: OpenClaw 2026.9.8, extra packages "jq", linux/amd64), by id or as the same build by its labels, and installing it would change what the agents there that follow their default are rebuilt onto. Nothing was installed.');
+    // HATCHABOT_IMAGE pinned to a version tag: that name is the one compared, copied and installed, not :latest
+    // (both machines' :latest the same image; the runner's pinned tag another build): nothing is installed over it.
+    const pinned = await world(current, (child) => child.kill('SIGINT'), 'hatchabot-runtime:2026.9.8');
+    pinned.runnerDefault('sha256:0000older000000000|linux/amd64|2026.9.8|||node');
+    const pr = await pinned.run([]);
+    expect(pinned.install.posted).toBe(0);
+    expect(pr.out).toContain("SKIP I: Test runner's hatchabot-runtime:2026.9.8 (0000older000: OpenClaw 2026.9.8, extra packages \"\", linux/amd64) is not this machine's image");
+    expect(pinned.dockerLog()).toMatch(/^image inspect --format .* hatchabot-runtime:2026\.9\.8$/m);
+    expect(pinned.dockerLog()).toMatch(/^-H ssh:\/\/runner\.test image inspect --format .* hatchabot-runtime:2026\.9\.8$/m);
+    // --no-image: the copy check still runs (it changes no name); Install does not.
+    const plain = await world(current, (child) => child.kill('SIGINT'));
+    const p = await plain.run(['--no-image']);
+    expect(p.out).not.toContain('gets this machine\'s image');
+    expect(plain.install.posted).toBe(0);
+    expect(plain.dockerLog()).toMatch(/^save hatchabot-runtime-check:/m);
+  }, 90_000);
 
   it('--old-image: Ctrl-C points the runner\'s default image back before stopping', async () => {
     const w = await world(
@@ -897,7 +977,7 @@ exit 0
     expect(r.out).toMatch(/if this run is killed outright: docker -H ssh:\/\/runner\.test tag sha256:0000current00000000 hatchabot-runtime:latest/);
   }, 30_000);
 
-  it('nothing to test (both phases skipped) is not a pass: it says SKIP and fails', async () => {
+  it('nothing to test (both phases skipped) is not a pass, the copy check alone neither: it says SKIP and fails', async () => {
     const w = await world(() => ({ reachable: true, hasImage: true, imageVersion: '2026.9.6', currentVersion: '2026.9.8' }));
     const r = await w.run(['--no-image']);
     expect(r.out).toMatch(/SKIP phase A/);

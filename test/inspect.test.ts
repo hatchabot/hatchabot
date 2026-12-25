@@ -7,6 +7,7 @@ import zlib from 'node:zlib';
 import Database from 'better-sqlite3';
 import { InspectReadError, listInspectableFiles, readInspectableFile, readTranscript, utf8Prefix } from '../src/orchestrator/diagnostics/inspect.js';
 import type { RuntimeProvider } from '../src/providers/provider.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 /**
  * Read-only volume inspection for archived agents. A script-aware fake
@@ -105,6 +106,7 @@ describe('readTranscript', () => {
     mkdirSync(bin);
     symlinkSync(process.execPath, join(bin, 'node'));
     for (const c of ['base64', 'rm', 'ls', 'head', 'tail', 'wc']) symlinkSync(['/usr/bin', '/bin'].map((d) => join(d, c)).find((f) => existsSync(f))!, join(bin, c));
+    const binEntry = pathEntry(bin);
     const agents = join(root, 'agents');
     const base = join(agents, 'kitchen');
     mkdirSync(join(base, 'sessions'), { recursive: true });
@@ -113,7 +115,7 @@ describe('readTranscript', () => {
     const provider = {
       async execShellOnVolume(_ref: string, script: string) {
         scripts.push(script);
-        const r = spawnSync('/bin/bash', ['-c', script.replace(/T=\/tmp\//, `T=${root}/`)], { env: { HOME: root, PATH: bin, AGENTS_DIR: agents, TMPDIR: root }, encoding: 'utf8' });
+        const r = spawnSync('/bin/bash', ['-c', script.replace(/T=\/tmp\//, `T=${root}/`)], { env: { HOME: root, PATH: binEntry, AGENTS_DIR: agents, TMPDIR: root }, encoding: 'utf8' });
         return { code: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
       },
     } as unknown as RuntimeProvider;

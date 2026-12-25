@@ -297,6 +297,27 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.173.0`
 - **Code:** `web/app/join.js` — `joinWebAccount`, `postJoin`; `src/api/chat/memberRoutes.ts` — `joinForWebChat`, `joiningAccount`; `src/api/publicAccess.ts` — `factorRefusal`, `refuseSession`
 
+### A web-chat invite on a shared browser asks for someone else's second factor, with no way to use your own account
+- **Check:** the invite is opened at the public address in a browser where another account is signed in here without its second factor given; the page says the address asks for a second factor, shows only **Join**, and has no "Not you?" link or username and password form.
+- **Cause:** a session short of its second factor is not named to the page, so the page did not offer the switch it offers beside a named one ("Not you? Sign in with your own account"), and hid the form.
+- **Fix:** upgrade: the page offers **Sign in with another account** beside the missing factor. It signs the session here out first, as Hatchabot's own **Sign out** does (if that cannot be saved, the page says "Not signed out" and nothing changes: press it again in a moment), then shows an empty form; the sign-in joins as whoever signs in. Their own second factor is still asked for, as for anyone at the public address. Without upgrading: open Hatchabot and sign out there (**Cancel** on its second-factor prompt does it too), then open the invite again.
+- **Fixed in:** `v2.211.0` (HB-0457)
+- **Code:** `web/app/join.js` — `initWebChat`, `setWebMode`, `signOutForAnother`, `joinWebAccount`
+
+### The invite page says another account is signed in in this browser now, and does not join
+- **Check:** the page shows "Another account is signed in in this browser now, not the one this page was joining as." Someone signed in to Hatchabot in another tab or window of the same browser while the invite page was open.
+- **Cause:** the page joins as the account it signed in (or the one the invite named when it opened). The browser now carries another account's sign-in, so the join is refused rather than made for the wrong person. The invite is not used.
+- **Fix:** open the invite again: it says who you would join as, and offers **Sign in with another account** if that is not you.
+- **Fixed in:** `v2.211.0` (HB-0457)
+- **Code:** `web/app/join.js` — `postJoin`, `joinWebAccount`, `join`; `src/api/chat/memberRoutes.ts` — `joinForWebChat`, `ANOTHER_ACCOUNT_NOW`
+
+### After signing in with Google on an invite page, it asks for your second factor
+- **Check:** the invite is opened at the public address, you sign in with Google on it, and the page says the address also asks for your second factor; you have a second factor on your Hatchabot account, or owner rights.
+- **Cause:** at the public address every account gives its own second factor before it is let in anywhere, and the join page's own Google sign-in is held to that too. The invite is not used.
+- **Fix:** open Hatchabot (the button under the message), sign in with Google there and give your second factor, then come back to the invite and sign in with Google again. At the private address no second factor is asked.
+- **Fixed in:** `v2.211.0` (HB-0457)
+- **Code:** `src/api/chat/memberRoutes.ts` — `googleFactorRefusal`, `joiningAccount`; `web/app/join.js` — `joinWeb`
+
 ### A web-chat invite only offers "Sign in with Google", and someone with a username and password cannot join
 - **Check:** this Hatchabot uses Google sign-in with password accounts as well (`HATCHABOT_AUTH=identity` and `HATCHABOT_LOCAL_ACCOUNTS=1`), and the person signs in with a username and password; or they are signed in here already and the page still asks for Google.
 - **Cause:** before v2.179.0 the join page chose its sign-in by the install's mode alone: on a Google install it offered only Google, though Hatchabot would have taken their password account or the session they already had.

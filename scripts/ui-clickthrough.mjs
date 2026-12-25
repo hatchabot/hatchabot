@@ -359,8 +359,16 @@ try {
         ...(cacheTest && suite === 'T' ? ['--network', 'none', '--entrypoint', '/bin/sh', CHROME_IMAGE, '-ec',
           'busybox nc -ll -p 18765 -e /w/console-cache/serve.sh & exec "$(command -v chromium-browser || command -v chromium)" "$@"', 'sh'] : [CHROME_IMAGE]),
         '--no-sandbox', '--headless', '--disable-gpu', '--disable-dev-shm-usage', '--hide-scrollbars', '--enable-logging=stderr',
+        // A profile folder of its own, inside the container (a new container each run, so a new folder): with
+        // none, headless Chrome runs off the record, and Chromium logs no console message of an off-the-record
+        // page, so the page's data-ui-running markers never reached the stall timer and each window's limit
+        // timed its whole suite, which the desktop's outgrew on a loaded runner (HB-2088). runChrome now
+        // refuses a finished page that reported scenarios and sent none. A profile may start its own
+        // background services: the server flows' flags keep them off.
+        '--user-data-dir=/tmp/hb-ui-profile', '--no-first-run', '--disable-background-networking',
+        '--disable-component-update', '--disable-sync', '--disable-extensions',
         `--window-size=${size}`, '--virtual-time-budget=7200000', '--dump-dom', 'file:///w/page.html?ui=classic',
-      ], { label, timeoutMs: seconds * 1000, signal: interrupted.signal });
+      ], { label, timeoutMs: seconds * 1000, signal: interrupted.signal, requireMarkers: true });
     }
     if (keep) writeFileSync(join(work, `dom-${label.replace(' ', '-')}.html`), dom);
     const m = /data-ui-results="([^"]*)"/.exec(dom);

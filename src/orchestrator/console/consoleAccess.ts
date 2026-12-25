@@ -289,6 +289,8 @@ export class ConsoleAccess {
   /** What each guest's open consoles hold together, kept by their changes (addGuestHeld). */
   readonly #held = new Map<string, number>();
   #sweep?: NodeJS.Timeout;
+  /** Set by `stop`: readiness under way ends at its next step, writing nothing more and opening no connection (HB-1698). */
+  #stopped = false;
 
   constructor(deps: ConsoleAccessDeps) {
     this.#deps = deps;
@@ -355,9 +357,12 @@ export class ConsoleAccess {
    * sleeping agent could not reach its gateway). Only the state read when
    * nothing changed — no connection, no CLI — so a fleet start stays cheap.
    */
-  async syncWhenUp(agentId: string, opts: { attempts?: number; sleep?: (ms: number) => Promise<void> } = {}): Promise<ConsoleReady | undefined> {
+  async syncWhenUp(agentId: string, opts: { attempts?: number; sleep?: (ms: number) => Promise<void>; stopped?: AbortSignal } = {}): Promise<ConsoleReady | undefined> {
     const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-    for (let i = 0; i < (opts.attempts ?? 24); i++) {
+    // `stopped`: the service stopping ends the wait (its `sleep` should end
+    // with it): a gateway that stayed unhealthy held the stop's drain to its
+    // deadline (HB-1698 review).
+    for (let i = 0; i < (opts.attempts ?? 24) && !opts.stopped?.aborted; i++) {
       const a = this.#deps.store.getAgent(agentId);
       if (!a || a.state === 'DELETED' || !a.runtimeRef || !a.gatewayToken || a.ops) return undefined;
       if (a.state === 'RUNNING') {
@@ -384,7 +389,10 @@ export class ConsoleAccess {
     // Access can be revoked while a Docker probe or gateway call is pending.
     // Additions may finish this safe older pass and queue their own sync; a
     // removal or lifecycle change must stop any subsequent privileged writes.
+    // So must a stop (HB-1698): a probe that returns after it writes nothing
+    // and opens no connection to the gateway.
     const current = () => {
+      if (this.#stopped) return false;
       const fresh = this.#deps.store.getAgent(agent.id);
       if (!fresh || fresh.state !== 'RUNNING' || fresh.ownerId !== agent.ownerId || fresh.hostId !== agent.hostId ||
           fresh.runtimeRef !== agent.runtimeRef || fresh.gatewayToken !== agent.gatewayToken || fresh.updatedAt !== agent.updatedAt) return false;
@@ -392,7 +400,9 @@ export class ConsoleAccess {
       const allowed = new Set(consoleAllowUsers(this.#deps.store, fresh, fresh.gatewayToken!));
       return want.every((identity) => allowed.has(identity));
     };
-    const changed = (): ConsoleReady => ({ mode: 'unavailable', reason: 'its console access changed while preparing it; try again', identity: true });
+    const changed = (): ConsoleReady => (this.#stopped
+      ? { mode: 'unavailable', reason: 'Hatchabot is stopping; try again in a moment' }
+      : { mode: 'unavailable', reason: 'its console access changed while preparing it; try again', identity: true });
     if (!current()) return changed();
     const readyKey = `${agent.hostId}|${agent.runtimeRef}|${agent.updatedAt}|${createHash('sha256').update(want.join(',')).digest('hex')}`;
     const r = this.#ready.get(agent.id);
@@ -766,6 +776,7 @@ export class ConsoleAccess {
   }
 
   stop(): void {
+    this.#stopped = true;
     if (this.#sweep) clearInterval(this.#sweep);
     this.#sweep = undefined;
     for (const id of this.#sockets.keys()) this.dropGuests(id);

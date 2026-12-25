@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { scriptEnv, systemPathWithout } from './helpers/scriptEnv.js';
+import { fixtureBin, scriptEnv, systemPathWithout } from './helpers/scriptEnv.js';
 
 /**
  * scripts/enable-compressed-swap.sh, the whole script, on a made-up machine.
@@ -63,7 +63,7 @@ interface Fixture {
 function machine(f: Fixture = {}) {
   const root = mkdtempSync(join(tmpdir(), 'hb-cswap-')); dirs.push(root);
   const home = join(root, 'home'); mkdirSync(home);
-  const bin = join(root, 'bin'); mkdirSync(bin);
+  const bin = fixtureBin(root, dirs);
   const calls = join(root, 'calls.log'); writeFileSync(calls, '');
   const labelFile = join(root, 'zram0.label');
   const p = {

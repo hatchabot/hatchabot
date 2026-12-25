@@ -56,8 +56,9 @@ class FakeApi implements ApiClient {
   async stopAgent(id: string) {
     this.calls.push(`stop:${id}`);
   }
-  async rebuildAgent(id: string) {
+  async rebuildAgent(id: string, _opts?: { stoppedWaits?: boolean }): Promise<unknown> {
     this.calls.push(`rebuild:${id}`);
+    return undefined;
   }
   async setModel(id: string, model: string) {
     this.calls.push(`model:${id}:${model}`);
@@ -139,8 +140,10 @@ class FakeApi implements ApiClient {
   async rebuildImage(name: string, base?: string) {
     this.calls.push(`imgrebuild:${name}:${base ?? 'same'}`);
   }
+  removeNote: string | undefined;
   async removeImage(name: string) {
     this.calls.push(`imgrm:${name}`);
+    return this.removeNote;
   }
 
   // ---- base-image candidates ----
@@ -706,6 +709,78 @@ describe('base-image candidates from chat — candidate first, promote stays in 
     expect(api.calls).toEqual(['image:a1:default', 'rebuild:a1']);
   });
 
+  /** A broker on a fleet of its own, whose agents' states a test may change between a card and its confirm. */
+  const fleetOfItsOwn = () => {
+    const agents = AGENTS.map((a) => ({ ...a }));
+    const api = new FakeApi(agents);
+    let seq = 0;
+    const broker = new Broker(api, new PendingStore({ genId: () => `c_${++seq}` }), { pollIntervalMs: 1, pollTimeoutMs: 2000 });
+    broker.setMode(true);
+    const state = (id: string, to: string) => { agents.find((a) => a.id === id)!.state = to; };
+    return { api, broker, state };
+  };
+  const BY = { fromUserId: 555, chatId: 100 };
+
+  it("the try and end-trial cards hold whatever the agent's state when confirmed, and the answer says what its rebuild did (HB-0515)", async () => {
+    const { api, broker, state } = fleetOfItsOwn();
+    // As the server answers a rebuild asked with stoppedWaits: a running agent rebuilds, a stopped one waits for its next start.
+    const rebuild = vi.spyOn(api, 'rebuildAgent').mockImplementation(async (id) =>
+      (await api.listAgents()).find((a) => a.id === id)?.state === 'RUNNING' ? { rebuilding: true } : { atNextStart: true });
+    const tag = 'hatchabot-runtime:2026.9.0';
+    // Another agent is already trying it: every other agent keeps its current image, which is not the default for that one.
+    api.baseTags[1]!.pinned.push({ id: 'a3', name: 'Advisor' });
+    const tried = await broker.handleTool('try_base_candidate', { agent: 'a2', tag }, WHO);
+    const tryCard = (tried as any).pending.summary as string;
+    expect(tryCard).toBe(`🧪 Try ${tag} (OpenClaw 2026.9.0) on "Market advisor"\nPins this one agent to the candidate. If it is running when you confirm, it rebuilds then (memory kept; briefly offline); if it is stopped or asleep, it stays that way and moves onto it when it next starts. Every other agent keeps its current image. Undo with end_base_trial.`);
+    // Filed while it was stopped, confirmed after it was started.
+    state('a2', 'RUNNING');
+    const triedDone = await broker.confirm((tried as any).pending.confirmId, 'confirm', BY);
+    expect(rebuild).toHaveBeenLastCalledWith('a2', { stoppedWaits: true });
+    expect(triedDone).toMatchObject({ ok: true, done: true, text: `✅ ${tryCard}` });
+
+    api.baseTags[1]!.pinned.push({ id: 'a1', name: 'Garden Advisor' });
+    const ended = await broker.handleTool('end_base_trial', { agent: 'a1' }, WHO);
+    const endCard = (ended as any).pending.summary as string;
+    expect(endCard).toBe(`↩ End the trial on "Garden Advisor": unpin it from ${tag}. If it is running when you confirm, it rebuilds onto the fleet default then (memory kept; briefly offline); if it is stopped or asleep, it stays that way and moves onto the fleet default when it next starts.`);
+    // Filed while it ran, confirmed after it was stopped: the answer is the rebuild's, not a promise of the card's.
+    state('a1', 'STOPPED');
+    const endedDone = await broker.confirm((ended as any).pending.confirmId, 'confirm', BY);
+    expect(rebuild).toHaveBeenLastCalledWith('a1', { stoppedWaits: true });
+    expect(endedDone).toMatchObject({ ok: true, done: true, text: `✅ ${endCard}\nIt is not running, so it stays that way: this applies when it next starts.` });
+    expect(api.calls).toEqual([`image:a2:${tag}`, 'image:a1:default']);
+  });
+
+  it('neither is offered for an agent whose rebuild would be refused: failed, provisioning or rebuilding (HB-0515 review)', async () => {
+    const { api, broker, state } = fleetOfItsOwn();
+    const tag = 'hatchabot-runtime:2026.9.0';
+    state('a1', 'FAILED');
+    state('a3', 'REBUILDING');
+    api.baseTags[1]!.pinned.push({ id: 'a3', name: 'Advisor' });
+    expect(await broker.handleTool('try_base_candidate', { agent: 'a1', tag }, WHO)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT',
+      message: '"Garden Advisor" is failed: only a running or stopped agent can try a candidate, since it is rebuilt or takes the image at its next start. Once it is running or stopped, ask again.' } });
+    expect(await broker.handleTool('end_base_trial', { agent: 'a3' }, WHO)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', message: expect.stringContaining('"Advisor" is rebuilding: only a running or stopped agent can end its trial here') } });
+    state('a1', 'PROVISIONING');
+    expect(await broker.handleTool('try_base_candidate', { agent: 'a1', tag }, WHO)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+    expect(api.calls).toEqual([]);
+  });
+
+  it('a card filed while the agent ran or was stopped, confirmed after it failed or began a rebuild, changes nothing (release review of wave 4)', async () => {
+    const { api, broker, state } = fleetOfItsOwn();
+    const rebuild = vi.spyOn(api, 'rebuildAgent');
+    const tag = 'hatchabot-runtime:2026.9.0';
+    const tried = await broker.handleTool('try_base_candidate', { agent: 'a2', tag }, WHO);
+    state('a2', 'FAILED');
+    expect(await broker.confirm((tried as any).pending.confirmId, 'confirm', BY)).toMatchObject({ ok: true, done: true,
+      text: expect.stringContaining('"Market advisor" is failed now, so nothing was changed: only a running or stopped agent can try a candidate.') });
+    api.baseTags[1]!.pinned.push({ id: 'a1', name: 'Garden Advisor' });
+    const ended = await broker.handleTool('end_base_trial', { agent: 'a1' }, WHO);
+    state('a1', 'REBUILDING');
+    expect(await broker.confirm((ended as any).pending.confirmId, 'confirm', BY)).toMatchObject({ ok: true, done: true,
+      text: expect.stringContaining('"Garden Advisor" is rebuilding now, so nothing was changed') });
+    expect(api.calls).toEqual([]);
+    expect(rebuild).not.toHaveBeenCalled();
+  });
+
   it('end_base_trial refuses the Hatchabot agent through the real HTTP client, which keeps `ops` (B006)', async () => {
     const { HttpApiClient } = await import('../src/mgmt/apiClient.js');
     const asked: string[] = [];
@@ -950,6 +1025,48 @@ describe('night review, 2026-09-27: what a card shows is what runs', () => {
     const r = await broker.handleTool('delete_base_image', { tag: 'hatchabot-runtime:derived-ml-tools' }, WHO);
     expect(r).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
     expect(JSON.stringify(r)).toMatch(/remove_image/);
+  });
+
+  it("delete_base_image of a runner's derived image is refused before the card while a Rebuild of it runs here, or with no copy here (HB-1572 review 1)", async () => {
+    const tag = 'hatchabot-runtime:derived-ml-tools';
+    const building = make({ rw: true });
+    Object.assign(building.api.images[0]!, { machine: { name: 'Shed' }, rebuildingHere: true });
+    expect(await building.broker.handleTool('delete_base_image', { tag }, WHO)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT', message: expect.stringContaining('is being built on this machine') } });
+    const none = make({ rw: true });
+    Object.assign(none.api.images[0]!, { machine: { name: 'Shed' } });
+    none.api.baseTags = none.api.baseTags.filter((t) => t.tag !== tag);
+    expect(await none.broker.handleTool('delete_base_image', { tag }, WHO)).toMatchObject({ ok: false, error: { code: 'NOT_FOUND', message: `Nothing to delete on this machine: "ml-tools"'s image is on Shed, and this machine has no copy of it.` } });
+    for (const w of [building, none]) expect(w.api.calls).toEqual([]);
+  });
+
+  it("delete_base_image of this machine's copy of a runner's derived image is a card, as the route deletes it as a tag (HB-1572)", async () => {
+    for (const [machine, refused] of [[{ name: 'Shed' }, false], [{ here: true }, true], [{ unknown: true, onThisMachine: true }, true], [{ removed: true }, true], [undefined, true]] as const) {
+      const { broker, api } = make({ rw: true });
+      (api.images[0] as Record<string, unknown>).machine = machine;
+      const r = await broker.handleTool('delete_base_image', { tag: 'hatchabot-runtime:derived-ml-tools' }, WHO);
+      if (refused) expect(r, JSON.stringify(machine)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+      else expect(r).toMatchObject({ pending: { summary: expect.stringContaining('hatchabot-runtime:derived-ml-tools') } });
+    }
+  });
+
+  it("the real HTTP client gives remove_image the note the server's Delete answers, and nothing from an answer with none (HB-1572)", async () => {
+    const { HttpApiClient } = await import('../src/mgmt/apiClient.js');
+    for (const [answer, note] of [[{ deleted: true, note: 'Its image stays on Shed.' }, 'Its image stays on Shed.'], [{ deleted: true }, undefined], [{ deleted: true, note: 3 }, undefined], [null, undefined]] as const) {
+      const api = new HttpApiClient(async (method, path) => {
+        if (method === 'DELETE' && path === '/v1/images/ml-tools') return answer;
+        throw new Error(`not expected: ${method} ${path}`);
+      });
+      expect(await api.removeImage('ml-tools')).toBe(note);
+    }
+  });
+
+  it("remove_image's answer says what the server says the Delete left behind (a runner's image stays there, HB-1572)", async () => {
+    const { broker, api } = make({ rw: true });
+    api.images[0]!.pinnedBy = 0;
+    api.removeNote = 'Its image stays on Shed: docker rmi hatchabot-runtime:derived-ml-tools there frees the space, once no container there uses it.';
+    await broker.handleTool('remove_image', { name: 'ml-tools' }, WHO);
+    const done = await broker.confirm('c_1', 'confirm', { fromUserId: 555, chatId: 100 });
+    expect((done as { text: string }).text).toContain('\nIts image stays on Shed: docker rmi hatchabot-runtime:derived-ml-tools there frees the space');
   });
 
   it('approve_member names who it admits, and refuses a code nobody is waiting with', async () => {

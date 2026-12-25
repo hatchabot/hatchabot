@@ -12,6 +12,7 @@ import { BROWSER_PROFILE_WARN_BYTES, browserImage, browserSweep } from '../src/o
 import { BROWSER_CLOSE_SOURCE, BROWSER_FENCE_VERSION, BROWSER_LOGINS_RE, BROWSER_PROFILE_PREP, BROWSER_PROFILE_UNLOCK, BROWSER_UID, browserLoginsVolume, newBrowserLogins } from '../src/providers/browserContainer.js';
 import { browserSteerers, siteOf } from '../src/orchestrator/console/browserLogins.js';
 import { makeWorld, seedRunningAgent, as, type World } from './support/world.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 /**
  * Keep its logins (HB-0680 part 2, docs/browser-logins-design.md): an agent's
@@ -60,7 +61,7 @@ describe('the container (docker argv)', () => {
   function stub(o: { browser?: { with: string; logins: string; memory?: number; fence?: string }; volume?: string; prep?: string; unlock?: string; closes?: boolean; first?: string } = {}) {
     const dir = mkdtempSync(join(tmpdir(), 'hb-logins-'));
     stubDirs.push(dir);
-    vi.stubEnv('HOME', dir); vi.stubEnv('PATH', dir);
+    vi.stubEnv('HOME', dir); vi.stubEnv('PATH', pathEntry(dir));
     vi.stubEnv('GIT_CONFIG_COUNT', '1'); vi.stubEnv('GIT_CONFIG_KEY_0', 'core.hooksPath'); vi.stubEnv('GIT_CONFIG_VALUE_0', '/dev/null');
     const log = join(dir, 'argv.log');
     const bin = join(dir, 'docker');

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { testWorld } from './helpers/testWorld.js';
 import { probeGitSource, type GitProbeRunner } from '../src/orchestrator/apps/gitSource.js';
 import { until } from './helpers/until.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 /**
  * The Test button on a data source (Settings → Data, 2026-10-23): a folder is
@@ -145,7 +146,7 @@ describe('probeGitSource', () => {
     mkdirSync(bin);
     writeFileSync(join(bin, 'git'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
     const was = { PATH: process.env.PATH, HOME: process.env.HOME };
-    process.env.PATH = bin;
+    process.env.PATH = pathEntry(bin);
     process.env.HOME = home;
     try { return await fn(home); } finally { process.env.PATH = was.PATH; process.env.HOME = was.HOME; }
   }

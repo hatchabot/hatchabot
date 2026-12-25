@@ -15,7 +15,7 @@ import { dirname, join, resolve } from 'node:path';
 import Database from 'better-sqlite3';
 import { listDrills } from '../src/orchestrator/backups/drills.js';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
-import { readerHome, scriptEnv, shellWord, systemPathWithout } from './helpers/scriptEnv.js';
+import { pathEntry, fixtureBin, readerHome, scriptEnv, shellWord, systemPathWithout } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 
 // These run the restore drill on real sets: 1-2 s alone, past vitest's 5 s
@@ -36,7 +36,7 @@ function drillWorld() {
   symlinkSync(join(repo, 'src'), join(install, 'src'));
   const home = join(root, 'home'); mkdirSync(home);
   const backups = join(root, 'backups'); mkdirSync(backups);
-  const bin = join(root, 'bin'); mkdirSync(bin);
+  const bin = fixtureBin(root, dirs);
   const log = join(root, 'docker.log');
   // docker: logs every call; `run` extracts the one archive it was given into
   // a temp dir and counts the files under agents/, as the real command does.
@@ -196,7 +196,7 @@ describe('the drill writes a record of every run', () => {
     w.set('2026-10-08', { 'hatchabot-kitchen-1-vol': LAYOUT, 'hatchabot-notes-2-vol': LAYOUT }, { state: 'complete' });
     const started = join(w.root, 'restoring');
     const c = spawn('bash', [join(w.install, 'scripts', 'restore-drill.sh')], {
-      env: { HOME: join(w.root, 'home'), PATH: `${join(w.root, 'bin')}:${dirname(process.execPath)}:/usr/bin:/bin`, HATCHABOT_BACKUP_DIR: w.backups, DRILL_SLOW: started },
+      env: { HOME: join(w.root, 'home'), PATH: `${pathEntry(join(w.root, 'bin'))}:${dirname(process.execPath)}:/usr/bin:/bin`, HATCHABOT_BACKUP_DIR: w.backups, DRILL_SLOW: started },
       stdio: 'ignore',
     });
     await until('the drill to begin its restore', () => existsSync(started));
@@ -219,7 +219,7 @@ exec ${shellWord(realTimeout)} "\${o[@]}" "\${k[@]}" "$d" "$@"
 `, { mode: 0o755 });
     const started = join(w.root, 'restoring');
     const c = spawn('bash', [join(w.install, 'scripts', 'restore-drill.sh')], {
-      env: { HOME: join(w.root, 'home'), PATH: `${join(w.root, 'bin')}:${dirname(process.execPath)}:/usr/bin:/bin`, HATCHABOT_BACKUP_DIR: w.backups, DRILL_SLOW: started, DRILL_RM_HANG: started },
+      env: { HOME: join(w.root, 'home'), PATH: `${pathEntry(join(w.root, 'bin'))}:${dirname(process.execPath)}:/usr/bin:/bin`, HATCHABOT_BACKUP_DIR: w.backups, DRILL_SLOW: started, DRILL_RM_HANG: started },
       stdio: 'ignore',
     });
     await until('the drill to begin its restore', () => existsSync(started));
@@ -239,7 +239,7 @@ exec ${shellWord(realTimeout)} "\${o[@]}" "\${k[@]}" "$d" "$@"
     const started = join(w.root, 'restoring');
     // In a process group of its own, as the app starts it (startDrill).
     const c = spawn('bash', [join(w.install, 'scripts', 'restore-drill.sh')], {
-      env: { HOME: join(w.root, 'home'), PATH: `${join(w.root, 'bin')}:${dirname(process.execPath)}:/usr/bin:/bin`, HATCHABOT_BACKUP_DIR: w.backups, DRILL_RUN_HANG: started },
+      env: { HOME: join(w.root, 'home'), PATH: `${pathEntry(join(w.root, 'bin'))}:${dirname(process.execPath)}:/usr/bin:/bin`, HATCHABOT_BACKUP_DIR: w.backups, DRILL_RUN_HANG: started },
       stdio: 'ignore', detached: true,
     });
     await until('the drill to begin its restore', () => existsSync(started));
@@ -285,7 +285,7 @@ d="$1"; shift; [ "$d" != 900 ] || d=1
 exec ${shellWord(realTimeout)} "\${o[@]}" "\${k[@]}" "$d" "$@"
 `, { mode: 0o755 });
     symlinkSync(process.execPath, join(bin, 'node'));
-    const r = w.run({ DRILL_RUN_HANG: join(w.root, 'restoring'), PATH: `${bin}:${systemPathWithout(join(w.root, 'system'), ['timeout', 'gtimeout'])}` });
+    const r = w.run({ DRILL_RUN_HANG: join(w.root, 'restoring'), PATH: `${pathEntry(bin)}:${systemPathWithout(join(w.root, 'system'), ['timeout', 'gtimeout'])}` });
     expect(r.status, r.stdout + r.stderr).toBe(1);
     expect(r.stderr).toContain('restoring it took longer than 15 minutes — stopped');
     expect(w.lastRecord().result).toBe('failed');
@@ -663,7 +663,7 @@ echo "$to" >> ${shellWord(to)}
 exec ${shellWord(join(w.root, 'bin', 'docker'))} "$@"
 `, { mode: 0o755 });
     mkdirSync(join(w.install, 'data'));
-    const run = (env: Record<string, string> = {}) => w.run({ PATH: `${front}:${join(w.root, 'bin')}:${dirname(process.execPath)}:/usr/bin:/bin`, ...env });
+    const run = (env: Record<string, string> = {}) => w.run({ PATH: `${pathEntry(front)}:${pathEntry(join(w.root, 'bin'))}:${dirname(process.execPath)}:/usr/bin:/bin`, ...env });
     const daemons = () => new Set(readFileSync(to, 'utf8').split('\n').filter(Boolean));
     return { ...w, run, daemons };
   }
@@ -726,7 +726,7 @@ printf '%s\\n' "$text"
       // 0.3 s let a slow runner's second drill find it gone, a stale lock it rightly took.
       const hold = `for _ in $(seq 1 3000); do [ -e ${shellWord(join(root, 'release'))} ] && break; sleep 0.01; done`;
       const c = spawn('bash', ['-c', `set -euo pipefail\nLOCK=""\n${funcs}\ntake_lock\necho entered\n${hold}`], {
-        env: { PATH: `${bin}:/usr/bin:/bin`, RECORD_DIR: dir, HOME: root, DRILL: String(n) },
+        env: { PATH: `${pathEntry(bin)}:/usr/bin:/bin`, RECORD_DIR: dir, HOME: root, DRILL: String(n) },
       });
       let out = '';
       c.stdout.on('data', (d) => (out += d)); c.stderr.on('data', (d) => (out += d));
@@ -839,7 +839,7 @@ exec ${shellWord(join(w.root, 'bin', 'docker'))} "$@"
       const r = spawnSync('bash', [join(w.install, 'scripts', 'restore-drill.sh')], {
         encoding: 'utf8', timeout: 60_000,
         env: {
-          HOME: join(w.root, 'home'), PATH: `${front}:${join(w.root, 'bin')}:${dirname(process.execPath)}:/usr/bin:/bin`, HATCHABOT_BACKUP_DIR: w.backups,
+          HOME: join(w.root, 'home'), PATH: `${pathEntry(front)}:${pathEntry(join(w.root, 'bin'))}:${dirname(process.execPath)}:/usr/bin:/bin`, HATCHABOT_BACKUP_DIR: w.backups,
           GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null',
           ...(hang ? { DRILL_HANG: hang } : {}), ...(stubborn ? { DRILL_STUBBORN: '1' } : {}),
         },

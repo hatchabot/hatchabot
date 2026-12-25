@@ -21,7 +21,7 @@
  */
 import { readFile } from 'node:fs/promises';
 import { CONFIG_ID_FORM, configIdKnown, ProviderError, type ImageTagInfo, type RuntimeProvider } from '../../providers/provider.js';
-import type { DerivedImage } from '../../domain/types.js';
+import { DERIVED_HERE, type DerivedImage, type Host } from '../../domain/types.js';
 import { APT_PACKAGE_NAME, baseProblem, builtOnProblem, checkTag, dockerfileProblem, DERIVED_TAG_PREFIX, aptInstallLine, RECIPE_LABEL, recipeStamp, useBuiltImage } from './derivedImage.js';
 import { derivedNameProblem } from '../../domain/derivedImageName.js';
 import { needsSharedEmbedder } from './buildFailure.js';
@@ -98,6 +98,22 @@ export function derivedByTag(get: (name: string) => DerivedImage | undefined) {
   };
 }
 
+/** A machine as a derived image's record names it (HB-1572): DERIVED_HERE for this machine, by its row's kind; a runner, by its row. */
+export function recordMachine(host: Pick<Host, 'kind' | 'id'>): string {
+  return host.kind === 'local' ? DERIVED_HERE : host.id;
+}
+
+/**
+ * Whether `on` (recordMachine) is the machine of the record's own build:
+ * the one it names, or, when it names none (a record from before v2.211.0,
+ * or one an older release wrote since), this machine, as every record was
+ * taken for this machine's before (HB-1572). On any other machine an image
+ * of its name is a copy, judged as one (copyOfRecord, ensureImageOn).
+ */
+export function recordIsOn(rec: DerivedImage, on: string): boolean {
+  return rec.machine ? rec.machine === on : on === DERIVED_HERE;
+}
+
 /** How to rebuild `tag` — read from the SOURCE machine, where the image exists. */
 export async function recipeFor(
   source: RuntimeProvider,
@@ -106,6 +122,12 @@ export async function recipeFor(
 ): Promise<ImageRecipe | { problem: string }> {
   const repo = tag.replace(/:[^:]*$/, '');
   const d = derived(tag);
+  // A derived image's lines are in its record alone: with none, its labels
+  // gave a recipe without them, and an import built another image under
+  // its name, saying nothing (HB-1572).
+  if (!d && tag.slice(repo.length + 1).startsWith(DERIVED_TAG_PREFIX)) {
+    return { problem: `${tag}'s record is gone, so its lines are not known` };
+  }
   // Unread is not "no packages": a recipe from a listing that failed rebuilt
   // the image without the tools its labels record (A32, 2026-10-22).
   let tags: Awaited<ReturnType<RuntimeProvider['listImageTags']>>;
@@ -201,10 +223,15 @@ export function recipeDockerfile(r: ImageRecipe): string {
  * built there again over the old one; one with no stamp (built before it) is
  * taken by name, as before (HB-1325 review: rebuilt on every move, a move
  * to a runner offline, or whose apt failed, was refused though the image
- * was there). On the machine whose records they are (`recordsThere`), its
- * image of a derived name is the record's, whatever another machine's copy
- * is: taken. With no recipe to judge it by, or nothing that says, it is
- * taken by name, as before.
+ * was there). On the machine of the record's own build (`recordsThere`:
+ * recordIsOn, HB-1572), its image of a derived name is the record's,
+ * whatever another machine's copy is: taken. On any other, this machine
+ * too, it is a copy, judged by its stamp. With no recipe to judge it by, or
+ * nothing that says, it is taken by name, as before; but a derived image's
+ * name with no record here says nothing of an image of it on another
+ * machine, which is not taken (HB-1572). `here`: the target is this machine,
+ * for the words (buildRecipeOn's `here`). `held`: the caller holds the
+ * target's turn of the tag (imageTagTurn), so a build runs in it.
  */
 export async function ensureImageOn(
   target: RuntimeProvider,
@@ -213,7 +240,10 @@ export async function ensureImageOn(
   derived: (tag: string) => DerivedImage | undefined,
   where = 'that machine',
   recordsThere = false,
+  here = recordsThere,
+  held = false,
 ): Promise<{ ok: true; built: boolean } | { ok: false; problem: string; differs?: true }> {
+  const build = (r: ImageRecipe) => (held ? buildRecipeInTurn(target, r, { where, here }) : buildRecipeOn(target, r, { where, here }));
   const listed = await target.listImageTags().catch(() => undefined);
   const there = listed?.find((x) => x.tag === tag);
   if (there) {
@@ -223,7 +253,9 @@ export async function ensureImageOn(
     const files = chainId(there.layers);
     if (files && files === chainId(mine?.layers)) return { ok: true, built: false };
     const r = await recipeFor(source, tag, derived);
-    if ('problem' in r) return { ok: true, built: false };
+    // A derived name with no record (recipeFor's problem): on another machine
+    // only a leftover can be there, never pinned by its name (HB-1572).
+    if ('problem' in r) return isDerived && !here && !derived(tag) ? { ok: false, problem: r.problem } : { ok: true, built: false };
     if (!isDerived) {
       const how = imageDiffers(there, r);
       return how ? { ok: false, differs: true, problem: how } : { ok: true, built: false };
@@ -235,7 +267,7 @@ export async function ensureImageOn(
     // engine under the same base name (HB-1325 review: `:latest` moves).
     if (there.recipe === recipeStamp(r.base, r.lines ?? '', r.packages) && !derivedOn(there, r)) return { ok: true, built: false };
     if (!target.images) return { ok: false, problem: 'this machine cannot build images on that one' };
-    const built = await buildRecipeOn(target, r, { where, here: recordsThere });
+    const built = await build(r);
     // One from before the stamp is built again once, which stamps it; when
     // that cannot run just now (offline, apt failing) it is taken by name, as
     // before, so the move still goes ahead. Never one whose lines, or the
@@ -246,9 +278,9 @@ export async function ensureImageOn(
   if (!target.images) return { ok: false, problem: 'this machine cannot build images on that one' };
   const r = await recipeFor(source, tag, derived);
   if ('problem' in r) return { ok: false, problem: r.problem };
-  // This machine is the one whose records they are (a move back here): its
-  // words are this machine's, whatever its host's name (HB-1515 review).
-  return buildRecipeOn(target, r, { where, here: recordsThere });
+  // This machine (a move back here): its words are this machine's, whatever
+  // its host's name (HB-1515 review).
+  return build(r);
 }
 
 /**
@@ -373,12 +405,15 @@ export function standInAmong(tags: readonly ImageTagInfo[], r: ImageRecipe, pref
  * target is this machine, by its host's kind (`where` is a name: the local
  * host's is "This machine (<hostname>)"), so its words say to build here, not
  * to install it here from here (HB-1515 review); without it, another machine.
+ * `stampBase`: a copy of a derived image whose record is another machine's
+ * build, stamped with that record's base, as a move's copy of it is, so a
+ * later move or import takes it as the record's (HB-1572).
  * Answers which image it was built on and what was laid on it.
  */
 export async function buildRecipeOn(
   target: RuntimeProvider,
   r: ImageRecipe,
-  o: { where?: string; here?: boolean; prefer?: string; expect?: string | null; named?: string; room?: number; asRecord?: boolean } = {},
+  o: { where?: string; here?: boolean; prefer?: string; expect?: string | null; named?: string; room?: number; asRecord?: boolean; stampBase?: string } = {},
 ): Promise<RecipeBuilt> {
   return imageTagTurn(target, r.tag).run(() => buildRecipeInTurn(target, r, o));
 }
@@ -441,16 +476,66 @@ function runsOtherwise(
  * itself. A build of the tag on another machine goes on meanwhile: its
  * docker has names of its own.
  */
-const recipeBuilds = keyedLock({ name: 'recipeBuilds' });
+const recipeBuilds = keyedLock({ name: 'recipeBuilds',
+  refusal: () => new TagTurnTooLate(),
+  // Nested only as an import onto a runner takes them (lockOrder.ts): this
+  // machine's turn of a tag, then the runner's, never the other way round.
+  nests: (outer, inner) => turnIsHere(outer) && !turnIsHere(inner),
+});
 
-/** A tag belongs to its Docker provider. Local Delete and derived builds take the same turn as a recipe. */
-export function imageTagTurn(target: RuntimeProvider | undefined, tag: string) {
-  const key = `${target ? machineOf(target) : 'local'} ${tag}`;
+/** What `recipeBuilds` refuses a waiter with at its bound: imageTagTurn's `within` says it in the caller's words. */
+class TagTurnTooLate extends Error {
+  constructor() { super("It waited too long for the image tag's turn."); }
+}
+
+/**
+ * How long an import pinned to an image waits for the tag's turn (HB-1962),
+ * which another import of the tag, its Delete or a build of it may hold:
+ * the publish turn's bound (imageTagTurns.ts), one number for both.
+ */
+export { IMAGE_TURN_WAIT_MS } from './imageTagTurns.js';
+
+/**
+ * A tag belongs to its Docker provider. Local Delete and derived builds take
+ * the same turn as a recipe. `here`: the caller asks for this machine's turn
+ * of the tag (the local Delete and builds, an import's turn here before a
+ * runner's), which tells the lock-order check of the tests which machine is
+ * which (`machinesHere`); the turn is the provider's either way.
+ */
+export function imageTagTurn(target: RuntimeProvider | undefined, tag: string, o: { here?: boolean } = {}) {
+  const machine = target ? machineOf(target) : undefined;
+  if (o.here && machine !== undefined) machinesHere.add(machine);
+  const key = `${machine ?? 'local'} ${tag}`;
   return {
     busy: () => recipeBuilds.has(key),
+    /** How many wait for the turn (tests: a request refused at once never waited). */
+    waiting: () => recipeBuilds.waiting(key),
     run: <T>(work: () => Promise<T>) => recipeBuilds.run(key, work),
+    /**
+     * `work` in the tag's turn, once it comes before `deadline`, a time on
+     * the monotonic clock (`performance.now()`): one deadline can be shared
+     * by the turns of two machines (HB-1962). Past it, `refused()` is
+     * thrown, `work` never runs, and those behind still wait for the ones
+     * before (keyedLock). A turn that is free is taken even with no time
+     * left.
+     */
+    within: <T>(deadline: number, refused: () => Error, work: () => Promise<T>): Promise<T> =>
+      recipeBuilds.run(key, work, deadline - performance.now()).catch((err: unknown) => { throw err instanceof TagTurnTooLate ? refused() : err; }),
   };
 }
+
+/**
+ * The numbers of the machines whose tag turns were asked for as this
+ * machine's (imageTagTurn's `here`). Only `recipeBuilds`' `nests` reads it,
+ * for the lock-order check of the tests: a machine's number is given at its
+ * first use, so the order of two keys says nothing of which is this
+ * machine's and which a runner's (HB-1962 review).
+ */
+const machinesHere = new Set<number>();
+const turnIsHere = (key: string): boolean => {
+  const machine = key.slice(0, key.indexOf(' '));
+  return machine === 'local' || machinesHere.has(Number(machine));
+};
 
 /**
  * Each machine's number for `recipeBuilds`, by its provider: one docker,
@@ -469,7 +554,7 @@ const machineOf = (target: RuntimeProvider): number => {
 async function buildRecipeNow(
   target: RuntimeProvider,
   r: ImageRecipe,
-  o: { where?: string; here?: boolean; prefer?: string; expect?: string | null; named?: string; room?: number; asRecord?: boolean },
+  o: { where?: string; here?: boolean; prefer?: string; expect?: string | null; named?: string; room?: number; asRecord?: boolean; stampBase?: string },
 ): Promise<RecipeBuilt> {
   const images = target.images;
   if (!images) return { ok: false, problem: 'this machine cannot build images on that one' };
@@ -590,9 +675,10 @@ async function buildRecipeNow(
   const building = checkTag(tag);
   const under = [...new Set([...has, ...laid])];
   // Stamped as its record names its base: the record a move's build follows
-  // (the source's, whose base is r.base), or the one an import makes here,
-  // whose base is the image it is built on (HB-1516).
-  const stamp = o.asRecord ? recipeStamp(base.tag, r.lines ?? '', under) : recipeStamp(r.base, r.lines ?? '', r.packages);
+  // (the source's, whose base is r.base), the one an import makes here,
+  // whose base is the image it is built on (HB-1516), or the record another
+  // machine's build is, whose copy this is (stampBase, HB-1572).
+  const stamp = o.asRecord ? recipeStamp(base.tag, r.lines ?? '', under) : recipeStamp(o.stampBase ?? r.base, r.lines ?? '', r.packages);
   const set: Record<string, string> = {
     // Every package it has beyond the standard list: what it stands for, as a base.
     'org.hatchabot.extra-packages': under.join(' '),
@@ -674,6 +760,26 @@ export function sameImageHere(t: ImageTagInfo, r: ImageRecipe, rec: DerivedImage
   if ('problem' in want || !standsFor(t, want).ok) return false;
   const has = new Set(packagesOf(t));
   return has.size === new Set(r.packages).size && r.packages.every((p) => has.has(p));
+}
+
+/**
+ * Whether derived image `t`, on a machine that is not the one of its
+ * record's own build (recordIsOn), is a copy of that record that builds what
+ * the recipe builds (HB-1572). A READY record there says nothing of a copy:
+ * it was taken as proof of a runner's image whatever that was built from
+ * (HB-2000 part 1). So the record READY, and the copy either has no stamp
+ * (built before it: judged as sameImageHere judges it, as before and as a
+ * move takes one), or its stamp shows it was built from the record and it
+ * stands for the recipe's base (builtAsRecord). One stamped from another
+ * build of the name (other lines, another base) is not taken: it is built
+ * again over the old one, as a move builds it.
+ */
+export function copyOfRecord(t: ImageTagInfo, r: ImageRecipe, rec: DerivedImage, tags: readonly ImageTagInfo[]): boolean {
+  if (rec.status !== 'READY') return false;
+  if (!t.recipe) return sameImageHere(t, r, rec, tags) === true;
+  const want = wanted(r);
+  if (want && 'problem' in want) return false;
+  return builtAsRecord(t, rec, r, want);
 }
 
 /**

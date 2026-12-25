@@ -95,7 +95,7 @@ describe('every source change in the rewritten hour keeps its own calls (audit #
     const deps = { store: w.store, providerFor: () => w.provider };
     const callSlots: Record<string, number> = { '2026-10-24T11:25:00.000Z': 3 };
     const sample = async (when: string) => {
-      w.provider.usage.set('*', { ...totalOf(1000), callSlots: { ...callSlots } });
+      w.provider.usage.set('*', { ...totalOf(1000, 0, 6), callSlots: { ...callSlots } });
       await sampleAgentUsage(deps, w.store.getAgent(id)!, Date.parse(when));
     };
     const counts = () => ['p1', 'p2', 'p3'].map((p) => w.store.modelCallSlotsFor(p, '2026-10-24T11').reduce((n, r) => n + r.ok, 0));

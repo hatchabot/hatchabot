@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fixtureBin, fixtureToolPath, readerHome, readerOptions, scriptEnv, shellWord, systemTool } from './helpers/scriptEnv.js';
+import { pathEntry, fixtureBin, fixtureToolPath, readerHome, readerOptions, scriptEnv, shellWord, systemTool } from './helpers/scriptEnv.js';
 import { runInNewContext } from 'node:vm';
 import {
   batchConfigCommands,
@@ -204,7 +204,7 @@ describe('the initial Talk owner', () => {
   it('delivers the narrow patch through stdin without replacing the Talk object', () => {
     const home = readerHome('hb-talk-seed-');
     try {
-      const bin = join(home, 'bin'); mkdirSync(bin);
+      const bin = fixtureBin(home);
       symlinkSync(process.execPath, join(bin, 'node'));
       const capture = join(home, 'capture.json');
       writeFileSync(join(bin, 'openclaw'), '#!/usr/bin/env node\n' +
@@ -691,7 +691,7 @@ describe('channel plugins on an npm-install image (2026.8+ trust model)', () => 
       const line = buildConfigCommands({ ...base, channelPlugins: ['discord'], pluginInstall: 'npm', discord: { token: 't', applicationId: 'a', allowFrom: [], rooms: { mode: 'off' } } })
         .find((c) => c.rawShell?.includes('@openclaw/discord@$V'))!.rawShell!
         .replaceAll('/opt/hatchabot', () => './opt').replaceAll('/home/node', () => '.');
-      const run = () => spawnSync('bash', ['-c', `set -euo pipefail\n${line}\necho seed-continues`], { ...readerOptions(home), env: scriptEnv(home, `${join(home, 'bin')}:${dirname(process.execPath)}:/usr/bin:/bin`) });
+      const run = () => spawnSync('bash', ['-c', `set -euo pipefail\n${line}\necho seed-continues`], { ...readerOptions(home), env: scriptEnv(home, `${pathEntry(join(home, 'bin'))}:${dirname(process.execPath)}:/usr/bin:/bin`) });
       // Never installed: the seed goes on, and the install ran.
       let r = run();
       expect(r.status).toBe(0); expect(r.stdout).toContain('seed-continues');
@@ -740,7 +740,7 @@ describe('channel plugins on an npm-install image (2026.8+ trust model)', () => 
       const opt = join(home, 'opt'); mkdirSync(join(opt, 'plugins/brave/node_modules/@openclaw/brave-plugin'), { recursive: true });
       writeFileSync(join(opt, 'plugins/brave/node_modules/@openclaw/brave-plugin/package.json'), JSON.stringify({ version: '2026.9.6' }));
       // A confined PATH: the stub openclaw plus only the tools the line uses.
-      const bin = join(home, 'bin'); mkdirSync(bin); const calls = join(home, 'calls'); writeFileSync(calls, '');
+      const bin = fixtureBin(home); const calls = join(home, 'calls'); writeFileSync(calls, '');
       writeFileSync(join(bin, 'openclaw'), `#!/bin/sh\necho "$*" >> ${shellWord(calls)}\necho "Installed plugin: brave"\n`, { mode: 0o755 });
       const startup = join(home, 'bash-startup'), marker = join(home, 'discovery-started-bash');
       writeFileSync(startup, `: > ${shellWord(marker)}\n`);
@@ -776,7 +776,7 @@ describe('channel plugins on an npm-install image (2026.8+ trust model)', () => 
     try {
       const opt = join(home, 'opt'); mkdirSync(join(opt, 'plugins/brave/node_modules/@openclaw/brave-plugin'), { recursive: true });
       writeFileSync(join(opt, 'plugins/brave/node_modules/@openclaw/brave-plugin/package.json'), JSON.stringify({ version: '2026.9.8' }));
-      const bin = join(home, 'bin'); mkdirSync(bin); const calls = join(home, 'calls'); writeFileSync(calls, '');
+      const bin = fixtureBin(home); const calls = join(home, 'calls'); writeFileSync(calls, '');
       const proj = join(home, '.openclaw/npm/projects/openclaw-brave-plugin-ab12__openclaw-generation__g-1/node_modules/@openclaw/brave-plugin');
       // A stand-in openclaw: it says what it was asked, and installs the version asked for unless told to fail.
       writeFileSync(join(bin, 'openclaw'), `#!/bin/sh

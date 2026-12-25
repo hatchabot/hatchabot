@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fixtureBin, fixtureToolPath, scriptEnv, shellWord } from './helpers/scriptEnv.js';
+import { pathEntry, fixtureBin, fixtureToolPath, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 import { manifestRequired, parseReleaseManifest, publishedRuntimeImage, releaseManifest } from '../src/providers/releaseManifest.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
@@ -166,7 +166,7 @@ function installWorld() {
     const cmd = [resolve('install.sh'), tag];
     return spawnSync(hasSetsid ? 'setsid' : 'bash', hasSetsid ? ['bash', ...cmd] : cmd, {
       encoding: 'utf8', timeout: 60_000, input: '',
-      env: scriptEnv(home, `${bin}:/usr/bin:/bin`, { HATCHABOT_DIR: dir, TMPDIR: root, ...extra }),
+      env: scriptEnv(home, `${pathEntry(bin)}:/usr/bin:/bin`, { HATCHABOT_DIR: dir, TMPDIR: root, ...extra }),
     });
   };
   return { ...w, run };
@@ -224,7 +224,7 @@ exec ${JSON.stringify(REAL_MV)} "$@"`);
     // Its own process group, so the TERM reaches the copy as well, as a Ctrl-C or a service stop does.
     const p = spawn('bash', [resolve('install.sh'), TAG], {
       detached: true, stdio: 'ignore',
-      env: scriptEnv(w.home, `${w.bin}:/usr/bin:/bin`, { HATCHABOT_DIR: w.dir, TMPDIR: w.root }),
+      env: scriptEnv(w.home, `${pathEntry(w.bin)}:/usr/bin:/bin`, { HATCHABOT_DIR: w.dir, TMPDIR: w.root }),
     });
     const ended = new Promise<[number | null, NodeJS.Signals | null]>((r) => p.on('close', (code, signal) => r([code, signal])));
     await until('the copy beside the install to begin', () => existsSync(started)).catch((e: unknown) => { process.kill(-p.pid!, 'SIGKILL'); throw e; });
@@ -551,7 +551,7 @@ case "$1" in
 esac
 exit 0`);
   const w = { root, home, bin, releases, log, app };
-  const run = () => spawnSync('bash', [join(app, 'scripts', 'build-runtime-image.sh')], { encoding: 'utf8', timeout: 60_000, env: scriptEnv(home, `${bin}:/usr/bin:/bin`) });
+  const run = () => spawnSync('bash', [join(app, 'scripts', 'build-runtime-image.sh')], { encoding: 'utf8', timeout: 60_000, env: scriptEnv(home, `${pathEntry(bin)}:/usr/bin:/bin`) });
   const release = (m: unknown) => { mkdirSync(join(releases, TAG), { recursive: true }); writeFileSync(join(releases, TAG, 'release-manifest.json'), typeof m === 'string' ? m : JSON.stringify(m)); };
   return { ...w, run, release };
 }
@@ -815,24 +815,26 @@ exit 0
     return bin;
   };
   const ref = `registry.example.org/runtime@${INDEX}`;
+  /** The private name the copy lands under there (imageInstalls.ts installStage): never the runtime image's own. */
+  const STAGE = 'hatchabot-runtime-check:3c5e7a9b-2d4f-4b6a-8e1c-5f7a9b2d4e6f';
 
-  it('pulls the digest there and tags it', async () => {
+  it('pulls the digest there and names it the stage', async () => {
     const dir = temp('hb-mf-runner-');
-    const res = await installRuntimeImage('ssh://r@x', { docker: stub(dir, '2026.9.6'), published: { ref, openclawVersion: '2026.9.6' } });
+    const res = await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: stub(dir, '2026.9.6'), published: { ref, openclawVersion: '2026.9.6' } });
     expect(res).toEqual({ ok: true, pulled: ref });
-    expect(read(join(dir, 'calls'))).toContain(`tag ${ref} hatchabot-runtime:latest`);
+    expect(read(join(dir, 'calls'))).toContain(`tag ${ref} ${STAGE}`);
   });
 
   it('refuses the digest when its label disagrees', async () => {
     const dir = temp('hb-mf-runner-');
-    const res = await installRuntimeImage('ssh://r@x', { docker: stub(dir, '1999.1.1'), published: { ref, openclawVersion: '2026.9.6' } });
+    const res = await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: stub(dir, '1999.1.1'), published: { ref, openclawVersion: '2026.9.6' } });
     expect(res.ok).toBe(false);
     expect(read(join(dir, 'calls'))).not.toMatch(/ tag /);
   });
 
   it('says why there is no published image to pull', async () => {
     const dir = temp('hb-mf-runner-');
-    const res = await installRuntimeImage('ssh://r@x', { docker: stub(dir, '2026.9.6'), unpublished: 'Release v2.0.1 publishes the runtime image for OpenClaw 2026.9.8 only, not 2026.9.6.' });
+    const res = await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: stub(dir, '2026.9.6'), unpublished: 'Release v2.0.1 publishes the runtime image for OpenClaw 2026.9.8 only, not 2026.9.6.' });
     expect(res.ok).toBe(false);
     expect(res.error).toContain('(Release v2.0.1 publishes the runtime image for OpenClaw 2026.9.8 only, not 2026.9.6).');
   });

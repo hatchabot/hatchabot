@@ -137,6 +137,14 @@ export interface SeedOpts {
   ownerChannelUserId?: string;
 }
 
+/**
+ * The agent's files read for a snapshot (the soul, the agents file, memory), so taking one works:
+ * by the checked read every core-file read makes since HB-2051 (readOwnCoreFile; `head` before).
+ */
+export function answerSnapshotRead(provider: MockProvider) {
+  provider.shellAnswers.set('readOwnCoreFile', { code: 0, stdout: 'soul text', stderr: '' });
+}
+
 /** Insert a RUNNING agent with a real MockProvider runtime + channel + members,
  *  the state a Download/Rehost/Clone would act on. Returns its id. */
 export async function seedRunningAgent(w: World, opts: SeedOpts = {}): Promise<string> {

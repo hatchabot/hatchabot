@@ -1,19 +1,26 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runUsageReader } from './helpers/usageReader.js';
-import { putPath, readerHome, scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, readerHome, scriptEnv, putPath } from './helpers/scriptEnv.js';
 import { CURATED_SKILLS } from '../src/openclaw/skills.js';
 import { describeSkillTrial, PRACTICE_OPENCLAW, practiceReleaseWords, runSkillTrial, skillTrialScript } from '../src/orchestrator/skills/skillTrials.js';
 import type { ExecResult } from '../src/providers/provider.js';
 import Database from 'better-sqlite3';
+import { Store } from '../src/store/store.js';
+import { foldPractice, practiceMixes, practiceSummary, recordPracticeUsage } from '../src/orchestrator/usage/practiceUsage.js';
+import { priceMix } from '../src/domain/modelOptions.js';
+import { estimateCost } from '../src/orchestrator/usage/pricing.js';
 
 const dirs: string[] = [];
 afterEach(() => { vi.useRealTimers(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 const target = { runtimeRef: 'fixture://runtime', slug: 'garden-notes' };
 const skill = { id: 'hatchabot-writing', content: '---\nname: hatchabot-writing\ndescription: Write short notes.\n---\n\nPreserve the author’s local style.' };
 const response = (value: unknown, extra: Partial<ExecResult> = {}): ExecResult => ({ code: 0, stdout: JSON.stringify(value), stderr: '', ...extra });
+/** runSkillTrial on a host that answers its script with `value` as its output. */
+const trial = (value: unknown, extra: Partial<ExecResult> = {}) => runSkillTrial({ execShell: async () => response(value, extra) }, target, skill);
 
 function sandbox({ mode = 'ok', native = false, providerNative = false, runtimeModelId = 'anthropic/fixture', codeMode = true, version = '2026.9.8', expiresAt, own }: { mode?: string; native?: boolean; providerNative?: boolean; runtimeModelId?: string; codeMode?: boolean; version?: string; expiresAt?: number; own?: 'db' | 'jsonl' } = {}) {
   const home = readerHome('hb-skill-trial-test-'); dirs.push(home);
@@ -72,6 +79,30 @@ if(mode==='spend-unnamed'){
   db.exec('CREATE TABLE transcript_events (session_id TEXT, seq INTEGER, created_at INTEGER, event_json TEXT, event_zstd BLOB)');
   db.prepare('INSERT INTO transcript_events VALUES (?, ?, ?, ?, ?)').run('s1',1,1,JSON.stringify({type:'message',id:'u1',message:{role:'assistant',usage:{input:20,output:5}}}),null);db.close();
 }
+if(mode==='spend-long'){
+  // Two calls the same but for one cache-written token: exactly 100,000 prompt tokens (not long) and 100,001 (long; HB-1922).
+  const dir=path.join(argv[argv.indexOf('--state-dir')+1],'agents',${JSON.stringify(target.slug)},'agent');fs.mkdirSync(dir,{recursive:true});
+  const db=new sq.DatabaseSync(path.join(dir,'openclaw-agent.sqlite'));
+  db.exec('CREATE TABLE transcript_events (session_id TEXT, seq INTEGER, created_at INTEGER, event_json TEXT, event_zstd BLOB)');
+  const put=db.prepare('INSERT INTO transcript_events VALUES (?, ?, ?, ?, ?)');
+  put.run('s1',1,1,call('l1','claude-haiku-5-5',{input:60000,output:500,cacheRead:39999,cacheWrite:1}),null);
+  put.run('s1',2,2,call('l2','claude-haiku-5-5',{input:60000,output:500,cacheRead:39999,cacheWrite:2}),null);
+  db.close();
+}
+if(mode==='spend-1h'){
+  // Calls whose transcript says which cache writes went to the one-hour cache (OpenClaw's cacheWrite1h, HB-1984):
+  // a short call, a long one (HB-1922), and one whose figure is no count (a string), taken as none.
+  const dir=path.join(argv[argv.indexOf('--state-dir')+1],'agents',${JSON.stringify(target.slug)},'agent');fs.mkdirSync(dir,{recursive:true});
+  const db=new sq.DatabaseSync(path.join(dir,'openclaw-agent.sqlite'));
+  db.exec('CREATE TABLE transcript_events (session_id TEXT, seq INTEGER, created_at INTEGER, event_json TEXT, event_zstd BLOB)');
+  const put=db.prepare('INSERT INTO transcript_events VALUES (?, ?, ?, ?, ?)');
+  put.run('s1',1,1,call('h1','claude-haiku-5-5',{input:2000,output:300,cacheRead:10000,cacheWrite:4000,cacheWrite1h:3000}),null);
+  put.run('s1',2,2,call('h2','claude-haiku-5-5',{input:60000,output:500,cacheRead:30000,cacheWrite:20000,cacheWrite1h:15000}),null);
+  put.run('s1',3,3,call('h3','claude-haiku-5-5',{input:100,output:10,cacheRead:0,cacheWrite:50,cacheWrite1h:'50'}),null);
+  db.close();
+  process.stdout.write(JSON.stringify({ok:false,status:'timeout',usage:{input:1,output:1,total:2}}));process.exit(2);
+}
+if(mode==='runtime-timeout-1h'){process.stdout.write(JSON.stringify({ok:false,status:'timeout',usage:{input:30,output:4,cacheRead:0,cacheWrite:900,cacheWrite1h:600,total:934}}));process.exit(2);}
 if(mode==='prompt-then-timeout'){
   // Cut off before a call finished: its folder holds only its prompt (review P1).
   const dir=path.join(argv[argv.indexOf('--state-dir')+1],'agents',${JSON.stringify(target.slug)},'agent');fs.mkdirSync(dir,{recursive:true});
@@ -149,7 +180,7 @@ if(mode==='unicode-chunks'){
   expect(generated.split(literal)).toHaveLength(2);
   const script = putPath(generated, literal, inShell(JSON.stringify(state)));
   const run = () => {
-    const result = spawnSync('/bin/sh', ['-c', script], { cwd: home, env: scriptEnv(home, bin, { TMPDIR: temporary }),
+    const result = spawnSync('/bin/sh', ['-c', script], { cwd: home, env: scriptEnv(home, pathEntry(bin), { TMPDIR: temporary }),
       encoding: 'utf8', timeout: 12000, maxBuffer: 1024 * 1024 });
     expect(result.status, result.stderr).toBe(0);
     expect(readFileSync(join(state, 'openclaw.json'), 'utf8')).toBe(original);
@@ -299,6 +330,227 @@ describe('what a practice run spent, read before its folder goes, counted once (
     expect(asked.startsWith(describeSkillTrial(skill.id).prompt + ' So that I can see which files you read:')).toBe(true);
     expect(asked).not.toMatch(/[a-f0-9]{16}/);
   });
+  it('a call over 100,000 prompt tokens (cache writes and reads included) is counted apart, through the provider boundary into the store; one at exactly 100,000 not (HB-1922)', async () => {
+    const r = sandbox({ mode: 'spend-long' }).run();
+    expect(r.spentFrom).toBe('state');
+    // The second call is long by its last token, a cache write; the first, at exactly 100,000, is not.
+    const LONG_CALL = { input: 60_000, output: 500, cacheRead: 39_999, cacheWrite: 2 };
+    expect(r.spent).toEqual([{ model: 'claude-haiku-5-5', calls: 2, input: 120_000, output: 1_000, cacheRead: 79_998, cacheWrite: 3, long: LONG_CALL }]);
+    // As Practice has it: through the provider boundary (spentOf), then written.
+    const passed = await trial(r);
+    expect(passed.spent).toEqual(r.spent);
+    const store = new Store(new Database(':memory:'));
+    store.insertHost({ id: 'h1', ownerId: 'owner-1', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+    store.insertAIProfile({ id: 'p1', ownerId: 'owner-1', name: 'Small key', vendor: 'anthropic', kind: 'api_key', model: 'claude-haiku-5-5', secretRef: 'ai/p1', createdAt: 'now' });
+    store.insertAgent({ id: 'a1', ownerId: 'owner-1', name: 'Garden Notes', slug: target.slug, state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef: target.runtimeRef,
+      persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' } as never);
+    recordPracticeUsage(store, store.getAgent('a1')!, skill.id, passed.status, passed.spent, Date.now());
+    const [row] = store.practiceUsageFor(['a1'], new Date(Date.now() - 60_000).toISOString());
+    expect(row!.long).toEqual(LONG_CALL);
+    // Worked by hand: the short call at $0.10/$0.50, the long one at $0.50/$2.50, cache reads a tenth, writes 1.25×.
+    const short = ((60_000 + 1.25 * 1 + 0.1 * 39_999) * 0.1 + 500 * 0.5) / 1e6, long = ((60_000 + 1.25 * 2 + 0.1 * 39_999) * 0.5 + 500 * 2.5) / 1e6;
+    expect(row!.usd).toBeCloseTo(short + long, 12);
+  });
+  it('a run that only reported its total is no proof of either tier: a long part it claims is dropped, and it is priced at the base rate, the stated estimate (review of HB-1922)', async () => {
+    const reported = [{ model: 'claude-haiku-5-5', calls: 0, input: 200_000, output: 0, cacheRead: 0, cacheWrite: 0, long: { input: 200_000, output: 0, cacheRead: 0, cacheWrite: 0 } }];
+    const r = await trial({ status: 'timeout', spent: reported, spentFrom: 'reported' });
+    expect(r.spent).toEqual([{ model: 'claude-haiku-5-5', calls: 0, input: 200_000, output: 0, cacheRead: 0, cacheWrite: 0 }]);
+    // The same from its transcript is counted, its long part kept.
+    expect((await trial({ status: 'timeout', spent: reported, spentFrom: 'state' })).spent).toEqual(reported);
+    const store = new Store(new Database(':memory:'));
+    store.insertHost({ id: 'h1', ownerId: 'owner-1', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+    store.insertAIProfile({ id: 'p1', ownerId: 'owner-1', name: 'Small key', vendor: 'anthropic', kind: 'api_key', model: 'claude-haiku-5-5', secretRef: 'ai/p1', createdAt: 'now' });
+    store.insertAgent({ id: 'a1', ownerId: 'owner-1', name: 'Garden Notes', slug: target.slug, state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef: target.runtimeRef,
+      persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' } as never);
+    recordPracticeUsage(store, store.getAgent('a1')!, skill.id, r.status, r.spent, Date.now());
+    const [row] = store.practiceUsageFor(['a1'], new Date(Date.now() - 60_000).toISOString());
+    expect(row!.long).toBeUndefined();
+    expect(row!.usd).toBeCloseTo(0.02, 12);
+  });
+  /** A store with one Haiku 5.5 agent, as Practice writes to. */
+  const smallStore = () => {
+    const store = new Store(new Database(':memory:'));
+    store.insertHost({ id: 'h1', ownerId: 'owner-1', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+    store.insertAIProfile({ id: 'p1', ownerId: 'owner-1', name: 'Small key', vendor: 'anthropic', kind: 'api_key', model: 'claude-haiku-5-5', secretRef: 'ai/p1', createdAt: 'now' });
+    store.insertAgent({ id: 'a1', ownerId: 'owner-1', name: 'Garden Notes', slug: target.slug, state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef: target.runtimeRef,
+      persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' } as never);
+    const record = (r: Awaited<ReturnType<typeof trial>>) => recordPracticeUsage(store, store.getAgent('a1')!, skill.id, r.status, r.spent, Date.now());
+    const rows = () => store.practiceUsageFor(['a1'], new Date(Date.now() - 60_000).toISOString());
+    return { store, record, rows };
+  };
+  it('a run that only reported its total says no call count: a count of one it claims is not kept, so its total is not priced as one long call (HB-2015, test D5)', async () => {
+    const told = [{ model: 'claude-haiku-5-5', calls: 1, input: 150_000, output: 100, cacheRead: 0, cacheWrite: 0 }];
+    const r = await trial({ status: 'timeout', spent: told, spentFrom: 'reported' });
+    expect(r.spent).toEqual([{ ...told[0], calls: 0 }]);
+    const reported = smallStore();
+    expect(reported.record(r)).toBe(150_100);
+    const [row] = reported.rows();
+    // The base rate, $0.10/$0.50 a million: no long-call price for a count the run's word alone gave.
+    expect(row).toMatchObject({ calls: 0, input: 150_000, output: 100 });
+    expect(row!.long).toBeUndefined();
+    expect(row!.usd).toBeCloseTo(0.01505, 12);
+    // The same from its transcript is one call over 100,000 prompt tokens: kept, and priced long ($0.50/$2.50), as before.
+    const seen = await trial({ status: 'timeout', spent: told, spentFrom: 'state' });
+    expect(seen.spent).toEqual(told);
+    const state = smallStore();
+    state.record(seen);
+    expect(state.rows()[0]).toMatchObject({ calls: 1 });
+    expect(state.rows()[0]!.usd).toBeCloseTo(0.07525, 12);
+  });
+  it('a run whose transcript has a call past the 512 tokens it asks for is booked whole, its input too: no figure past a limit drops the rest (control against S80, test D6)', async () => {
+    const seen = [{ model: 'claude-haiku-5-5', calls: 1, input: 2_000, output: 513, cacheRead: 0, cacheWrite: 0 }];
+    const r = await trial({ status: 'timeout', spent: seen, spentFrom: 'state' });
+    expect(r.spent).toEqual(seen);
+    const s = smallStore();
+    expect(s.record(r)).toBe(2_513);
+    expect(s.rows()[0]!.usd).toBeCloseTo((2_000 * 0.1 + 513 * 0.5) / 1e6, 12);
+  });
+  it('two rows for one model are one row, their parts added, so the tokens Practice counts and the rows it stores agree (HB-2027)', async () => {
+    const a = { model: 'claude-haiku-5-5', calls: 2, input: 100, output: 20, cacheRead: 1_000, cacheWrite: 50, cacheWrite1h: 10 };
+    const other = { model: 'claude-opus-4-8', calls: 1, input: 7, output: 3, cacheRead: 0, cacheWrite: 0 };
+    const b = { model: 'claude-haiku-5-5', calls: 1, input: 30, output: 5, cacheRead: 0, cacheWrite: 0, refused: 2 };
+    // One call over 100,000 prompt tokens with no long part said: priced long alone, and so together.
+    const c = { model: 'claude-haiku-5-5', calls: 1, input: 150_000, output: 100, cacheRead: 0, cacheWrite: 0 };
+    const r = await trial({ status: 'timeout', spent: [a, other, b, c], spentFrom: 'state' });
+    expect(r.spent).toEqual([
+      { model: 'claude-haiku-5-5', calls: 4, input: 150_130, output: 125, cacheRead: 1_000, cacheWrite: 50, cacheWrite1h: 10, refused: 2,
+        long: { input: 150_000, output: 100, cacheRead: 0, cacheWrite: 0 } },
+      other,
+    ]);
+    const s = smallStore();
+    const tokens = s.record(r);
+    const rows = s.rows();
+    expect(rows).toHaveLength(2);
+    expect(rows.reduce((t, x) => t + x.input + x.output + x.cacheRead + x.cacheWrite, 0)).toBe(tokens);
+    expect(tokens).toBe([a, other, b, c].reduce((t, x) => t + x.input + x.output + x.cacheRead + x.cacheWrite, 0));
+    // Priced as its rows were, each alone.
+    expect(rows.reduce((t, x) => t + x.usd, 0)).toBeCloseTo([a, other, b, c].reduce((t, x) => t + priceMix(x.model, x)!, 0), 12);
+    expect(rows.find((x) => x.model === 'claude-haiku-5-5')).toMatchObject({ calls: 4, refused: 2 });
+    // What a run only reported, twice for one model: one row, no call count and no long part.
+    const told = await trial({ status: 'timeout', spent: [{ ...c, long: { input: 150_000, output: 100, cacheRead: 0, cacheWrite: 0 } }, b], spentFrom: 'reported' });
+    expect(told.spent).toEqual([{ model: 'claude-haiku-5-5', calls: 0, input: 150_030, output: 105, cacheRead: 0, cacheWrite: 0, refused: 2 }]);
+  });
+  it('any answer from its transcript, its rows for a model mixed with long parts, long single calls and one-hour writes: one row a model, its tokens and price the rows\' own (HB-2027)', async () => {
+    let seed = 7;
+    const rand = (n: number) => { seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648; return seed % (n + 1); };
+    const rowOf = () => {
+      const cacheWrite = rand(40_000), longWrites = rand(1) ? rand(cacheWrite) : 0, longHour = rand(longWrites), hour = longHour + rand(cacheWrite - longWrites);
+      const input = rand(1) ? rand(160_000) : rand(500), output = rand(2_000), cacheRead = rand(60_000), calls = rand(3);
+      const long = longWrites || rand(2) === 0 ? { input: rand(input), output: rand(output), cacheRead: rand(cacheRead), cacheWrite: longWrites, ...(longHour ? { cacheWrite1h: longHour } : {}) } : undefined;
+      return { model: rand(1) ? 'claude-haiku-5-5' : 'claude-opus-4-8', calls, input, output, cacheRead, cacheWrite, ...(hour ? { cacheWrite1h: hour } : {}), ...(long ? { long } : {}) };
+    };
+    const tokens = (x: { input: number; output: number; cacheRead: number; cacheWrite: number }) => x.input + x.output + x.cacheRead + x.cacheWrite;
+    for (let i = 0; i < 300; i++) {
+      const rows = Array.from({ length: 1 + rand(5) }, rowOf);
+      const r = await trial({ status: 'timeout', spent: rows, spentFrom: 'state' });
+      expect(r.spent, JSON.stringify(rows)).toBeDefined();
+      expect(new Set(r.spent!.map((x) => x.model)).size).toBe(r.spent!.length);
+      expect(r.spent!.reduce((t, x) => t + tokens(x), 0)).toBe(rows.reduce((t, x) => t + tokens(x), 0));
+      expect(r.spent!.reduce((t, x) => t + x.calls, 0)).toBe(rows.reduce((t, x) => t + x.calls, 0));
+      const alone = rows.reduce((t, x) => t + priceMix(x.model, x)!, 0), together = r.spent!.reduce((t, x) => t + priceMix(x.model, x)!, 0);
+      // Never more than the rows priced alone, and in fact the same.
+      expect(together, JSON.stringify(rows)).toBeLessThanOrEqual(alone * (1 + 1e-9));
+      expect(Math.abs(together - alone), JSON.stringify(rows)).toBeLessThan(1e-9 * Math.max(1, alone));
+    }
+  });
+  it('merged rows that come to one call over the long-prompt line, none of them long alone, are priced as their rows were, also when read back from the store (release review B)', async () => {
+    // Haiku 5.5: each row alone is short ($0.10/$0.50); added, one call of 120,000 prompt tokens would read as long ($0.50/$2.50).
+    const rows = [{ model: 'claude-haiku-5-5', calls: 1, input: 60_000, output: 100, cacheRead: 0, cacheWrite: 0 }, { model: 'claude-haiku-5-5', calls: 0, input: 60_000, output: 100, cacheRead: 0, cacheWrite: 0 }];
+    const r = await trial({ status: 'timeout', spent: rows, spentFrom: 'state' });
+    expect(r.spent).toEqual([{ model: 'claude-haiku-5-5', calls: 1, input: 120_000, output: 200, cacheRead: 0, cacheWrite: 0, long: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }]);
+    const base = (120_000 * 0.1 + 200 * 0.5) / 1e6;
+    expect(priceMix('claude-haiku-5-5', r.spent![0]!)).toBeCloseTo(base, 12);
+    const s = smallStore();
+    s.record(r);
+    const [row] = s.rows();
+    expect(row!.usd).toBeCloseTo(base, 12);
+    // Read back, its long part of none stays one, so the charts and badges that price it again agree with what was booked.
+    expect(row!.long).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+    const [mix] = practiceMixes(s.store, ['a1'], Date.now() - 60_000, Date.now() + 1).get('a1')!;
+    expect(priceMix(mix!.model, { ...mix!.mix, calls: mix!.calls })).toBeCloseTo(base, 12);
+    // Rows of one or no calls each and no long part, merged: never more than alone (300 seeded answers).
+    let seed = 11;
+    const rand = (n: number) => { seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648; return seed % (n + 1); };
+    for (let i = 0; i < 300; i++) {
+      const many = Array.from({ length: 2 + rand(3) }, () => ({ model: 'claude-haiku-5-5', calls: rand(1), input: rand(110_000), output: rand(500), cacheRead: rand(1) ? rand(20_000) : 0, cacheWrite: 0 }));
+      const got = await trial({ status: 'timeout', spent: many, spentFrom: 'state' });
+      const alone = many.reduce((t, x) => t + priceMix(x.model, x)!, 0), together = priceMix('claude-haiku-5-5', got.spent![0]!)!;
+      expect(together, JSON.stringify(many)).toBeLessThanOrEqual(alone * (1 + 1e-9));
+      expect(Math.abs(together - alone), JSON.stringify(many)).toBeLessThan(1e-9 * Math.max(1, alone));
+    }
+  });
+  it('one-hour cache writes are kept apart, through the provider boundary into the store, and priced as an agent\'s own calls are, after the store is opened again (HB-1984)', async () => {
+    const r = sandbox({ mode: 'spend-1h' }).run();
+    expect(r.spentFrom).toBe('state');
+    // The string is no count: those 50 writes are the 5-minute cache's, as the usage reader takes them.
+    const SPENT = { model: 'claude-haiku-5-5', calls: 3, input: 62_100, output: 810, cacheRead: 40_000, cacheWrite: 24_050, cacheWrite1h: 18_000,
+      long: { input: 60_000, output: 500, cacheRead: 30_000, cacheWrite: 20_000, cacheWrite1h: 15_000 } };
+    expect(r.spent).toEqual([SPENT]);
+    const passed = await trial(r);
+    expect(passed.spent).toEqual([SPENT]);
+    // Written, then read by another start of the store from the same file.
+    const dir = mkdtempSync(join(tmpdir(), 'hb-practice-1h-')); dirs.push(dir);
+    const file = join(dir, 'store.sqlite');
+    const first = new Store(new Database(file));
+    first.insertHost({ id: 'h1', ownerId: 'owner-1', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+    first.insertAIProfile({ id: 'p1', ownerId: 'owner-1', name: 'Small key', vendor: 'anthropic', kind: 'api_key', model: 'claude-haiku-5-5', secretRef: 'ai/p1', createdAt: 'now' });
+    first.insertAgent({ id: 'a1', ownerId: 'owner-1', name: 'Garden Notes', slug: target.slug, state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef: target.runtimeRef,
+      persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' } as never);
+    const now = Date.now();
+    recordPracticeUsage(first, first.getAgent('a1')!, skill.id, passed.status, passed.spent, now - 60_000);
+    first.rawDb().close();
+    const store = new Store(new Database(file));
+    try {
+      const [row] = store.practiceUsageFor(['a1']);
+      expect(row).toMatchObject({ cacheWrite: 24_050, cacheWrite1h: 18_000, long: SPENT.long });
+      // Worked by hand: the short calls at $0.10/$0.50, the long one at $0.50/$2.50; cache reads a tenth of input,
+      // writes to the 5-minute cache 1.25× and to the one-hour cache 2×. Every write at 1.25×, the old price, was less.
+      const short = ((2_100 + 1.25 * (1_000 + 50) + 2 * 3_000 + 0.1 * 10_000) * 0.1 + 310 * 0.5) / 1e6;
+      const long = ((60_000 + 1.25 * 5_000 + 2 * 15_000 + 0.1 * 30_000) * 0.5 + 500 * 2.5) / 1e6;
+      expect(row!.usd).toBeCloseTo(short + long, 12);
+      expect(priceMix('claude-haiku-5-5', { ...SPENT, cacheWrite1h: undefined, long: { ...SPENT.long, cacheWrite1h: undefined } })!).toBeLessThan(short + long - 1e-6);
+      // The same calls in an agent's own reading are priced so (pricing.ts estimateCost, the Usage page's), and its budget counts that.
+      expect(estimateCost([{ ...SPENT, tokens: 62_100 + 810 + 40_000 + 24_050 }]).high).toBeCloseTo(short + long, 12);
+      const day = row!.day;
+      expect(store.costBetween(day, day, ['a1']).get('a1')).toBeCloseTo(short + long, 12);
+      // Priced again from what was kept, as the cost badges and the "At API prices" chart price it.
+      expect(practiceMixes(store, ['a1'], now - 3_600_000, now).get('a1')!.map((m) => priceMix(m.model, m.mix))).toEqual([expect.closeTo(short + long, 12)]);
+      // Its Usage page adds them to the agent's own writes, the one-hour part with them.
+      const folded = foldPractice({ totalTokens: 0, calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 100, cacheWrite1h: 60 }, practiceSummary(store, 'a1', now));
+      expect([folded.cacheWrite, folded.cacheWrite1h]).toEqual([24_150, 18_060]);
+      // A row an older release wrote, with no one-hour column, reads as none of its writes there: the 5-minute rate, as it was priced.
+      store.rawDb().prepare(`INSERT INTO practice_usage (agent_id, run, model, at, day, skill, status, calls, input, output, cache_read, cache_write, usd, unpriced_tokens)
+        VALUES ('a1', 'older', 'claude-haiku-5-5', ?, ?, 'hatchabot-writing', 'completed', 1, 10, 0, 0, 40, 0.000006, 0)`).run(new Date(now - 30_000).toISOString(), day);
+      const older = store.practiceUsageFor(['a1']).find((x) => x.run === 'older')!;
+      expect(older.cacheWrite1h).toBeUndefined();
+      expect(older.long).toBeUndefined();
+    } finally { store.rawDb().close(); }
+  });
+  it('a run that only reported its total keeps the one-hour writes it reported, no more than its writes (HB-1984)', async () => {
+    const r = sandbox({ mode: 'runtime-timeout-1h' }).run();
+    expect([r.spentFrom, r.spent]).toEqual(['reported', [{ model: 'fixture', calls: 0, input: 30, output: 4, cacheRead: 0, cacheWrite: 900, cacheWrite1h: 600 }]]);
+    expect((await trial(r)).spent).toEqual(r.spent);
+  });
+  // A run of 100 cache writes, 50 of them its long calls'; `h` its one-hour writes, `lh` its long calls' (HB-1984).
+  const split = (h: number, lh?: number, longWrites = 50) => ({ model: 'claude-haiku-5-5', calls: 2, input: 10, output: 10, cacheRead: 0, cacheWrite: 100, cacheWrite1h: h,
+    long: { input: 5, output: 5, cacheRead: 0, cacheWrite: longWrites, ...(lh === undefined ? {} : { cacheWrite1h: lh }) } });
+  it.each([
+    ['every one-hour write, half of them the long calls\'', split(100, 50)],
+    ['the rest\'s writes all one-hour, the long calls\' some', split(60, 10)],
+    ['the long calls\' writes all one-hour, the rest\'s none', split(50, 50)],
+  ])('a split of one-hour writes the calls could have made is kept as it is: %s (HB-1984)', async (_, s) => {
+    expect((await trial({ status: 'timeout', spent: [s], spentFrom: 'state' })).spent).toEqual([s]);
+  });
+  it.each([
+    ['the run\'s one-hour writes are a whole count', split(10.5, 0)],
+    ['the long calls\' one-hour writes are a whole count', split(20, 5.5)],
+    ['the long calls\' one-hour writes are no more than their writes', split(50, 40, 10)],
+    ['the long calls\' one-hour writes are no more than the run\'s', split(10, 20)],
+    ['the rest\'s one-hour writes are no more than the rest\'s writes (all 100 one-hour, the long calls\' none)', split(100, 0, 100)],
+    ['the same with no long calls: the run\'s one-hour writes are no more than its writes', { ...split(101), long: undefined }],
+  ])('one bound broken alone makes the spend none: %s (HB-1984)', async (_, s) => {
+    expect((await trial({ status: 'timeout', spent: [s], spentFrom: 'state' })).spent).toBeUndefined();
+  });
   it.each(['db', 'jsonl'] as const)('the agent’s own transcripts (%s) are never taken as the practice’s: a conversation of its own that quotes its codes stays its own (review P2)', (own) => {
     const s = sandbox({ mode: 'spend-own-quotes', own });
     const r = s.run();
@@ -360,19 +612,20 @@ describe('what a practice run spent, read before its folder goes, counted once (
   });
   it('the provider boundary passes it on whatever the run came to, with where it came from, and drops a malformed one', async () => {
     const spent = [{ model: 'anthropic/claude-opus-4-8', calls: 1, input: 5, output: 2, cacheRead: 0, cacheWrite: 0 }];
-    const timeout = await runSkillTrial({ execShell: async () => response({ status: 'timeout', spent, spentFrom: 'reported' }) }, target, skill);
-    expect(timeout).toMatchObject({ status: 'timeout', spent, spentFrom: 'reported' });
-    const lost = await runSkillTrial({ execShell: async () => response({ status: 'completed', spent, spentFrom: 'state' }) }, target, skill);
+    const timeout = await trial({ status: 'timeout', spent, spentFrom: 'reported' });
+    // What a run only reported says no call count: one it claims is not kept (HB-2015).
+    expect(timeout).toMatchObject({ status: 'timeout', spent: [{ ...spent[0], calls: 0 }], spentFrom: 'reported' });
+    const lost = await trial({ status: 'completed', spent, spentFrom: 'state' });
     expect(lost).toMatchObject({ status: 'unavailable', spent, spentFrom: 'state' });
     // Its refused calls pass on as counted (HB-1497).
-    expect((await runSkillTrial({ execShell: async () => response({ status: 'timeout', spent: [{ ...spent[0], refused: 4 }], spentFrom: 'state' }) }, target, skill)).spent).toEqual([{ ...spent[0], refused: 4 }]);
+    expect((await trial({ status: 'timeout', spent: [{ ...spent[0], refused: 4 }], spentFrom: 'state' })).spent).toEqual([{ ...spent[0], refused: 4 }]);
     for (const bad of [[{ ...spent[0], input: -1 }], [{ ...spent[0], model: 'a b' }], [{ ...spent[0], calls: 1.5 }], [{ ...spent[0], refused: -1 }], [{ ...spent[0], refused: 0.5 }], Array(21).fill(spent[0]), 'many'])
-      expect((await runSkillTrial({ execShell: async () => response({ status: 'timeout', spent: bad, spentFrom: 'state' }) }, target, skill)).spent).toBeUndefined();
+      expect((await trial({ status: 'timeout', spent: bad, spentFrom: 'state' })).spent).toBeUndefined();
     // Not saying where it came from, it is not known whether the sampler counts it: none.
-    expect((await runSkillTrial({ execShell: async () => response({ status: 'timeout', spent }) }, target, skill)).spent).toBeUndefined();
-    expect((await runSkillTrial({ execShell: async () => response({ status: 'timeout', spent, spentFrom: 'elsewhere' }) }, target, skill)).spent).toBeUndefined();
+    expect((await trial({ status: 'timeout', spent })).spent).toBeUndefined();
+    expect((await trial({ status: 'timeout', spent, spentFrom: 'elsewhere' })).spent).toBeUndefined();
     // The agent's own transcripts are no place it comes from any more.
-    expect((await runSkillTrial({ execShell: async () => response({ status: 'timeout', spent, spentFrom: 'store' }) }, target, skill)).spent).toBeUndefined();
+    expect((await trial({ status: 'timeout', spent, spentFrom: 'store' })).spent).toBeUndefined();
   });
 });
 
@@ -389,7 +642,7 @@ describe('provider boundary and safe result projection', () => {
   });
 
   it("says Practice was refused for the agent's OpenClaw release, by name, and only a release's shape is put in words (HB-1253)", async () => {
-    const said = async (value: unknown) => (await runSkillTrial({ execShell: async () => response(value) }, target, skill)).message;
+    const said = async (value: unknown) => (await trial(value)).message;
     const plain = 'This runtime or model harness does not support the isolated practice check.';
     expect(await said({ status: 'unsupported', openclaw: '2026.10.1' })).toBe(practiceReleaseWords('2026.10.1'));
     expect(practiceReleaseWords('2026.10.1')).toBe(`Practice runs only on OpenClaw ${PRACTICE_OPENCLAW} so far, and this agent runs OpenClaw 2026.10.1: nothing was run or spent. A later Hatchabot release adds that version once it has been checked.`);
@@ -401,7 +654,7 @@ describe('provider boundary and safe result projection', () => {
   // onto an image that has the release: the Fleet default may not, after a rollback, and the place
   // to pick one is named as the agent's sheet names it (its Advanced tab, the Runtime row, Image).
   it('an older OpenClaw release is told to rebuild onto an image with the one Practice runs on, and where to pick it; only a newer one waits for a later Hatchabot release', async () => {
-    const said = async (openclaw: string) => (await runSkillTrial({ execShell: async () => response({ status: 'unsupported', openclaw }) }, target, skill)).message;
+    const said = async (openclaw: string) => (await trial({ status: 'unsupported', openclaw })).message;
     const older = (v: string) => `Practice runs only on OpenClaw ${PRACTICE_OPENCLAW} so far, and this agent runs OpenClaw ${v}, an older one: nothing was run or spent. `
       + `Rebuild it onto an image with OpenClaw ${PRACTICE_OPENCLAW} (its memory, files and members are kept), then try again: in its Advanced tab, under Runtime, `
       + `pick an Image with ${PRACTICE_OPENCLAW} (the list names each image's OpenClaw; Fleet default has ${PRACTICE_OPENCLAW} unless the fleet was moved to another) `
@@ -428,13 +681,13 @@ describe('provider boundary and safe result projection', () => {
     { status: 'completed', output: 'draft', evidence: { skillRead: true, fixtureRead: true, toolCalls: 0, codeMode: true } },
     { status: 'completed', output: 'draft', evidence: { skillRead: true, fixtureRead: true, toolCalls: 1, codeMode: 'yes' } },
   ])('treats malformed or contradictory output as unknown: %j', async (value) => {
-    const r = await runSkillTrial({ execShell: async () => response(value) }, target, skill);
+    const r = await trial(value);
     expect(r.status).toBe('unavailable'); expect(r.output).toBeUndefined();
     expect(r.reason).toBe('answer_unreadable');
   });
   // HB-1596: the step that failed reaches the answer as one of the fixed words only.
   it('passes on the step that failed, drops a reason that is not one of its words, and says a model the run does not know in its own words', async () => {
-    const said = async (value: unknown) => runSkillTrial({ execShell: async () => response(value) }, target, skill);
+    const said = async (value: unknown) => trial(value);
     expect(await said({ status: 'unavailable', reason: 'run_failed' })).toMatchObject({ status: 'unavailable', reason: 'run_failed', message: 'Practice could not finish. Check the running agent and its AI source, then try again.' });
     const unknown = await said({ status: 'unavailable', reason: 'model_unknown' });
     expect(unknown.reason).toBe('model_unknown');
@@ -444,7 +697,7 @@ describe('provider boundary and safe result projection', () => {
   });
   it('reports a transport timeout separately without returning partial output', async () => {
     vi.useFakeTimers();
-    const run = runSkillTrial({ execShell: async () => response({}, { timedOut: true, stdout: 'private' }) }, target, skill);
+    const run = trial({}, { timedOut: true, stdout: 'private' });
     await vi.advanceTimersByTimeAsync(77_000);
     expect((await run).status).toBe('timeout');
   });
@@ -456,7 +709,7 @@ describe('provider boundary and safe result projection', () => {
   });
   it.each([1, 125, 255])('holds exec transport exit %s through the remote deadline even without failure flags', async (code) => {
     vi.useFakeTimers(); let settled = false;
-    const run = runSkillTrial({ execShell: async () => response({}, { code, stdout: '', stderr: 'exec transport closed' }) }, target, skill)
+    const run = trial({}, { code, stdout: '', stderr: 'exec transport closed' })
       .then((result) => { settled = true; return result; });
     await vi.advanceTimersByTimeAsync(76_999); expect(settled).toBe(false);
     await vi.advanceTimersByTimeAsync(1); expect(await run).toMatchObject({ status: 'unavailable', reason: 'exec_failed' });
@@ -471,6 +724,6 @@ describe('provider boundary and safe result projection', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
   it('sanitizes oversized output', async () => {
-    expect((await runSkillTrial({ execShell: async () => response({}, { stdout: 'x'.repeat(129 * 1024) }) }, target, skill)).status).toBe('unavailable');
+    expect((await trial({}, { stdout: 'x'.repeat(129 * 1024) })).status).toBe('unavailable');
   });
 });

@@ -9,6 +9,8 @@ import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { ConnectorError, type ChannelConnector } from '../src/channels/connector.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import { OWNER, as, seedRunningAgent, type World } from './support/world.js';
+import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
+import type { ImageFacts } from '../src/providers/provider.js';
 
 /**
  * The routes the 2026-09-25 use-case review found with no test at all
@@ -144,6 +146,40 @@ describe('the runner key', () => {
 });
 
 describe('copying the runtime image to a runner', () => {
+  /**
+   * The runner's Docker: a row with an address gets a real docker client, so
+   * what Install asks of it (which daemon it is, its image names) is answered
+   * here and never run. `copied(stage)` puts the stage there, as a copy does
+   * (HB-2032): this machine's mock image, as its facts say.
+   */
+  const runnerDocker = (w: World) => {
+    const names = new Map<string, ImageFacts>();
+    const runs = new Map<string, string | undefined>();
+    const noSuch = (ref: string) => Object.assign(new Error(`image inspect failed: Error response from daemon: No such image: ${ref}`), { userMessage: 'No such image' });
+    const spies = [
+      vi.spyOn(LocalDockerProvider.prototype, 'daemonId').mockResolvedValue('made-up-runner-daemon'),
+      vi.spyOn(LocalDockerProvider.prototype, 'images', 'get').mockReturnValue({
+        inspectImage: async (ref: string) => { const f = names.get(ref) ?? [...names.values()].find((x) => x.id === ref); if (!f) throw noSuch(ref); return f; },
+      } as never),
+      vi.spyOn(LocalDockerProvider.prototype, 'tagImage').mockImplementation(async (from: string, to: string) => {
+        const f = names.get(from) ?? [...names.values()].find((x) => x.id === from);
+        if (!f) throw noSuch(from);
+        names.set(to, f);
+      }),
+      vi.spyOn(LocalDockerProvider.prototype, 'removeImageTag').mockImplementation(async (ref: string) => { if (!names.delete(ref)) throw noSuch(ref); }),
+      vi.spyOn(LocalDockerProvider.prototype, 'currentImageInfo').mockImplementation(async (ref?: string) => ({ imageId: ref, platform: 'linux/amd64', openclawVersion: runs.get(ref ?? '') })),
+      vi.spyOn(LocalDockerProvider.prototype, 'daemonPlatform').mockResolvedValue('linux/amd64'),
+    ];
+    return {
+      names,
+      copied: async (stage: string) => {
+        const facts = await w.provider.inspectImage(stage);
+        names.set(stage, facts);
+        runs.set(facts.id, (await w.provider.currentImageInfo(stage)).openclawVersion);
+      },
+      restore: () => { for (const s of spies) s.mockRestore(); },
+    };
+  };
   it('owner-only, a real host, and never the local one', async () => {
     const w = await world();
     expect((await w.f.inject({ method: 'POST', url: '/v1/hosts/h1/install-image', headers: as(OTHER) })).statusCode).toBe(403);
@@ -153,20 +189,23 @@ describe('copying the runtime image to a runner', () => {
     expect(local.json().error).toMatch(/already has the image/);
   });
 
-  it('drains a copy accepted with 202 through its final operation write', async () => {
+  it('drains a copy accepted with 202 through its final operation write: one done while Hatchabot stops is not named there, and says so (HB-2032)', async () => {
     const w = await world();
     w.store.insertHost({ id: 'h2', ownerId: OWNER, kind: 'cloud', provider: 'mock', name: 'Runner', settings: { dockerHost: 'ssh://runner.example' }, createdAt: 'now' });
+    const runner = runnerDocker(w);
     const copy = gate();
-    const install = vi.spyOn(runnerSetup, 'installRuntimeImage').mockImplementation(async () => { copy.reach(); await copy.held; return { ok: true }; });
+    const install = vi.spyOn(runnerSetup, 'installRuntimeImage').mockImplementation(async (_h, o) => { copy.reach(); await copy.held; await runner.copied(o.stage); return { ok: true }; });
     try {
       const r = await w.f.inject({ method: 'POST', url: '/v1/hosts/h2/install-image', headers: as(), payload: {} });
       expect(r.statusCode).toBe(202);
       await copy.reached;
-      const recorded = w.routes!.stop().then(() => w.store.listMachineOperations(['h2'], 1)[0]?.status);
+      const recorded = w.routes!.stop().then(() => w.store.listMachineOperations(['h2'], 1)[0]);
       await new Promise<void>((resolve) => setImmediate(resolve));
       copy.open();
-      expect(await recorded).toBe('succeeded');
-    } finally { copy.open(); install.mockRestore(); }
+      // The stop waited for it, through its last write: the runner's name is not written once Hatchabot is stopping.
+      expect(await recorded).toMatchObject({ status: 'failed', outcome: 'Hatchabot was stopping when the copy to Runner was done, so it was not installed there: Runner keeps its image. Install it again once Hatchabot is back.' });
+      expect([...runner.names.keys()]).toEqual([]);
+    } finally { copy.open(); install.mockRestore(); runner.restore(); }
   });
 
   it('two requests at once start one copy, not two (a double click; audit, 2026-10-22)', async () => {
@@ -175,27 +214,32 @@ describe('copying the runtime image to a runner', () => {
     let unblock!: () => void;
     const held = new Promise<void>((r) => { unblock = r; });
     const tags = vi.spyOn(w.provider, 'listImageTags').mockImplementation(async () => { await held; return []; });
-    const install = vi.spyOn(runnerSetup, 'installRuntimeImage').mockResolvedValue({ ok: true });
+    const runner = runnerDocker(w);
+    const install = vi.spyOn(runnerSetup, 'installRuntimeImage').mockImplementation(async (_h, o) => { await runner.copied(o.stage); return { ok: true }; });
     try {
       const both = await Promise.all([1, 2].map(() => w.f.inject({ method: 'POST', url: '/v1/hosts/h2/install-image', headers: as(), payload: {} })));
       expect(both.map((r) => r.statusCode)).toEqual([202, 202]);
       unblock();
       await vi.waitFor(() => expect(install).toHaveBeenCalled());
       const after = (await w.f.inject({ method: 'GET', url: '/v1/hosts/h2/install-image', headers: as() })).json();
-      expect(after).toMatchObject({ done: true, ok: true });
+      expect(after, after.error).toMatchObject({ done: true, ok: true });
       expect(install).toHaveBeenCalledTimes(1);
-    } finally { tags.mockRestore(); install.mockRestore(); }
+    } finally { tags.mockRestore(); install.mockRestore(); runner.restore(); }
   });
 
   it('a script that waits is told how the published image a runner on another CPU got differs (HB-1189)', async () => {
     const w = await world();
     w.store.insertHost({ id: 'h2', ownerId: OWNER, kind: 'remote', provider: 'mock', name: 'Runner', settings: { dockerHost: 'ssh://runner.example' }, createdAt: 'now' } as never);
-    const install = vi.spyOn(runnerSetup, 'installRuntimeImage').mockResolvedValue({ ok: true, pulled: 'registry.example.org/runtime:2026.9.8', differs: "the published image is built on node:24-slim, not node:22-bookworm" });
+    const runner = runnerDocker(w);
+    const install = vi.spyOn(runnerSetup, 'installRuntimeImage').mockImplementation(async (_h, o) => {
+      await runner.copied(o.stage);
+      return { ok: true, pulled: 'registry.example.org/runtime:2026.9.8', differs: "the published image is built on node:24-slim, not node:22-bookworm" };
+    });
     try {
       const r = await w.f.inject({ method: 'POST', url: '/v1/hosts/h2/install-image', headers: as(), payload: { wait: true } });
       expect(r.statusCode).toBe(200);
       expect(r.json()).toEqual({ installed: true, differs: "It is not built quite as this machine's image is: the published image is built on node:24-slim, not node:22-bookworm. Only extra packages can be built again on a runner of another CPU; agents there run it as it is." });
-    } finally { install.mockRestore(); }
+    } finally { install.mockRestore(); runner.restore(); }
   });
 });
 
@@ -229,7 +273,9 @@ describe('derived images: rebuild and build log', () => {
     w.store.setDerivedImageStatus(rec.name, 'READY', null);
     const r = await w.f.inject({ method: 'POST', url: '/v1/images/tcpdump/rebuild', headers: as(), payload: { base: 'hatchabot-runtime:2026.9.7' } });
     expect(r.statusCode).toBe(202);
-    expect(r.json()).toEqual({ building: true, build: expect.any(String), tag: rec.tag });
+    // A record that names no machine (from before HB-1572's upgrade) is rebuilt here and written only as that
+    // build succeeds: the answer says it builds here (rebuildingHere), which the CLI and the page say.
+    expect(r.json()).toEqual({ building: true, build: expect.any(String), tag: rec.tag, rebuildingHere: true });
     expect(w.builds).toEqual(['tcpdump']);
     expect(w.store.getDerivedImage('tcpdump')?.base).toBe('hatchabot-runtime:2026.9.7');
     const bad = await w.f.inject({ method: 'POST', url: '/v1/images/tcpdump/rebuild', headers: as(), payload: { base: 'ubuntu:latest' } });

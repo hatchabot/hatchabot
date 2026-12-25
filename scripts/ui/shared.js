@@ -255,6 +255,7 @@
         sfDrop();
         if (backupResolve) closeBackupCodes();
         pageSecretsBack(''); // Drop every queued presentation and settle its caller.
+        pageCodesTurns.backup = pageCodesTurns.recovery = Promise.resolve(); // a scenario's codes request still out is not the next one's turn (HB-0523), as after a reload
         confirmPick(false);
         choicePick(null);
         if ($('v2AgentDlg').open) v2Close();

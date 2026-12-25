@@ -997,4 +997,545 @@
         await refresh(true);
       }
     },
+    codesForAnotherAccountAreSaid: async () => {
+      loginReply();
+      // HB-0523: one-time codes that answer, or wait, for an account other than the one this page is for now are not shown,
+      // and are kept nowhere: not on the page, in the browser's storage, the console or a presentation put off for later.
+      // Whoever is here is told which codes, and how to make new ones, and the page loads again only once that is closed.
+      // Codes whose request was cut short by Settings closing go to their own person once a read made then says they are
+      // still the one signed in: not when another tab signed out meanwhile, before this page's next read.
+      const account = await (await fetch('/v1/account')).json();
+      const realFetch = window.__reply, realCreate = navigator.credentials.create;
+      const readAs = async (ownerId) => { window.__override['/v1/account'] = { ...account, ownerId }; await loadMyAccount(); };
+      const slowly = (key, body) => window.__intercept(key, async () => {
+        await sleep(300);
+        return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+      });
+      const said = () => window.__confirms.at(-1) || '';
+      const button = () => document.createElement('button');
+      // Every place a code could be kept: the page, the browser's storage, what was written to the console.
+      const logged = [], consoleWas = {};
+      for (const k of ['log', 'info', 'warn', 'error', 'debug']) { consoleWas[k] = console[k]; console[k] = (...args) => { logged.push(args.map(String).join(' ')); consoleWas[k](...args); }; }
+      // The page as it is (its markup and every field's value), not the scripts that carry this scenario's own text.
+      const onPage = (code) => {
+        const copy = document.documentElement.cloneNode(true);
+        copy.querySelectorAll('script').forEach((el) => el.remove());
+        return copy.outerHTML.includes(code) || [...document.querySelectorAll('input, textarea')].some((el) => el.value.includes(code));
+      };
+      const stored = () => [localStorage, sessionStorage].flatMap((st) => Object.keys(st).map((k) => k + '=' + st.getItem(k))).join('\n');
+      const nowhere = (what, code) => ok(what + ': ' + code + ' is nowhere: ' + JSON.stringify([onPage(code), stored().includes(code), logged.filter((l) => l.includes(code)).map((l) => l.slice(0, 160)), pageSecretsAway.length]),
+        !onPage(code) && !stored().includes(code) && !logged.some((l) => l.includes(code)) && pageSecretsAway.length === 0);
+      let n = 0;
+      const reloaded = async (what) => { await until(() => window.__reloads === n + 1, 3000).catch(() => {}); eq(what, window.__reloads, n + 1); n = window.__reloads; };
+      try {
+        // New backup codes, answering after another tab signed in as someone else. The notice is held open by hand: the
+        // reload waits for it, and goes once it is closed.
+        await readAs(account.ownerId); n = window.__reloads; pageReloadWanted = false;
+        slowly('POST /v1/second-factor/backup-codes', { backupCodes: ['QQQQ-RRRR-SSSS'], ownerId: account.ownerId });
+        window.__confirms = [];
+        const making = sfNewBackupCodes(button());
+        await sleep(50);
+        window.__confirmByHand = true;
+        await readAs('switched-person');
+        await making;
+        await until(() => $('confirmDlg').open);
+        eq('backup codes: which, and how to make new ones', $('confirmText').textContent,
+          'Backup codes were made for the account signed in here before, not this one, so they are not shown here. If they were not saved, sign in as that account and make new ones: Settings → You → Second factor → New backup codes. The new ones replace them.');
+        ok('a notice: one button, no other', $('confirmNo').hidden && $('confirmYes').textContent === 'OK');
+        await sleep(300);
+        eq('the page does not load again while it is open', window.__reloads, n);
+        ok('backup codes: not shown to the next account', !backupDlg.open);
+        nowhere('backup codes', 'QQQQ-RRRR-SSSS');
+        $('confirmYes').click();
+        window.__confirmByHand = false;
+        await reloaded('closed: the page loads again');
+        // A passkey whose registration answers after another tab signed in as someone else: the same.
+        await readAs(account.ownerId); n = window.__reloads; pageReloadWanted = false;
+        window.__override['/v1/second-factor'] = { factors: [{ id: 'f1', kind: 'totp', createdAt: new Date().toISOString() }], backupCodes: 3, need: 'yes', ownerRights: false, methods: ['totp'], publicAddress: false, localAccount: true, passkeyAddress: 'https://box.example.com', passkeyHere: false };
+        await openAiDlg('access');
+        await until(() => !$('sfBox').hidden);
+        navigator.credentials.create = async () => ({ response: { clientDataJSON: new Uint8Array([1]).buffer, attestationObject: new Uint8Array([2]).buffer } });
+        window.__answer = { 'POST /v1/second-factor/passkey/options': [{ body: { challenge: 'AAAA', rp: { id: 'x', name: 'x' }, user: { id: 'AAAA', name: 'u', displayName: 'u' }, pubKeyCredParams: [], timeout: 1000, attestation: 'none', authenticatorSelection: {}, excludeCredentials: [] } }] };
+        slowly('POST /v1/second-factor/passkey', { ok: true, label: 'L', backupCodes: ['PPPP-KKKK-LLLL'], ownerId: account.ownerId });
+        window.__confirms = [];
+        const registering = sfAddPasskey($('sfAddPasskeyBtn'));
+        await sleep(100);
+        await readAs('switched-person');
+        await registering;
+        ok('a passkey\'s codes: not shown to the next account', !backupDlg.open);
+        await until(() => said(), 3000).catch(() => {});
+        ok('a passkey\'s codes: said: ' + said(), said().startsWith('Backup codes were made for the account signed in here before'));
+        nowhere('a passkey\'s codes', 'PPPP-KKKK-LLLL');
+        window.__answer = {};
+        await reloaded('then the page loads again');
+        // A new recovery code, the same way.
+        await readAs(account.ownerId); n = window.__reloads; pageReloadWanted = false;
+        await openAiDlg('access');
+        slowly('POST /v1/local-accounts/me/recovery-code', { recoveryCode: 'MADE-UP-RECOVERY-ONE', ownerId: account.ownerId });
+        window.__confirms = [];
+        const recovering = newRecoveryCode(button());
+        await sleep(50);
+        await readAs('switched-person');
+        await recovering;
+        await until(() => said(), 3000).catch(() => {});
+        ok('a recovery code: not shown to the next account', !recoveryDlg.open);
+        eq('a recovery code: said, and how to make a new one', said(),
+          'A recovery code was made for the account signed in here before, not this one, so it is not shown here. If it was not saved, sign in as that account and make a new one: Settings → You → Recovery code. The new one replaces it.');
+        nowhere('a recovery code', 'MADE-UP-RECOVERY-ONE');
+        await reloaded('then the page loads again');
+        // Codes on the screen when the session ended, and the next sign-in is someone else's.
+        await readAs(account.ownerId); n = window.__reloads; pageReloadWanted = false;
+        const shown = showBackupCodes(['AAAA-BBBB-CCCC'], account.ownerId);
+        window.__answer = { 'GET /v1/agents': [{ status: 401, body: { error: 'auth required' } }] };
+        await refresh(false);
+        await until(() => loginDlg.open);
+        window.__answer = {};
+        window.__confirms = [];
+        window.__override['/v1/account'] = { ...account, ownerId: 'next-person' };
+        $('loginUser').value = 'made-up-user'; $('loginAcctPw').value = 'made-up';
+        await acctSignIn();
+        await shown;
+        await until(() => said(), 3000).catch(() => {});
+        ok('put away at the end of a session: not shown to the next account', !backupDlg.open);
+        ok('put away at the end of a session: said: ' + said(), said().startsWith('Backup codes were made for the account signed in here before'));
+        nowhere('put away at the end of a session', 'AAAA-BBBB-CCCC');
+        await reloaded('then the page loads again');
+        // Settings closed while a recovery code was made, and another tab signed out before this page read again: the code
+        // is not shown on the page's old idea of who is here. The read made for it finds the session gone: it waits behind
+        // the sign-in, and is its person's when they sign in again.
+        await readAs(account.ownerId); n = window.__reloads; pageReloadWanted = false;
+        await openAiDlg('access');
+        slowly('POST /v1/local-accounts/me/recovery-code', { recoveryCode: 'MADE-UP-RECOVERY-TWO', ownerId: account.ownerId });
+        const signedOutMeanwhile = newRecoveryCode(button());
+        await sleep(50);
+        aiDlg.close();
+        window.__answer = { 'GET /v1/account': [{ status: 401, body: { error: 'auth required' } }] };
+        await until(() => loginDlg.open, 3000).catch(() => {});
+        ok('signed out in another tab meanwhile: the sign-in, not the code', loginDlg.open && !recoveryDlg.open);
+        ok('the code is not on the page meanwhile', !onPage('MADE-UP-RECOVERY-TWO'));
+        window.__answer = {};
+        window.__override['/v1/account'] = account;
+        $('loginUser').value = 'made-up-user'; $('loginAcctPw').value = 'made-up';
+        await acctSignIn();
+        await until(() => recoveryDlg.open, 3000).catch(() => {});
+        ok('signed in again as its person: shown to them', recoveryDlg.open && $('recoveryCode').textContent === 'MADE-UP-RECOVERY-TWO');
+        closeRecoveryCode(); await signedOutMeanwhile;
+        // The same person, who closed Settings while the request was out: theirs, shown, after a read says they are here.
+        await readAs(account.ownerId); n = window.__reloads; pageReloadWanted = false;
+        await openAiDlg('access');
+        slowly('POST /v1/local-accounts/me/recovery-code', { recoveryCode: 'MADE-UP-RECOVERY', ownerId: account.ownerId });
+        const reads = calls('GET', '/v1/account').length;
+        const own = newRecoveryCode(button());
+        await sleep(50);
+        aiDlg.close();
+        await until(() => recoveryDlg.open, 3000).catch(() => {});
+        ok('Settings closed by its own person: the code is shown to them', recoveryDlg.open && $('recoveryCode').textContent === 'MADE-UP-RECOVERY');
+        ok('after a read made for it', calls('GET', '/v1/account').length > reads);
+        closeRecoveryCode(); await own;
+        // An authenticator app confirmed as Settings closed, and another tab signed out before this page read again: its
+        // backup codes wait behind the sign-in in the same way, and are its person's when they sign in again.
+        window.__override['/v1/second-factor'] = { factors: [], backupCodes: 0, need: 'missing', ownerRights: false, methods: [], publicAddress: false, localAccount: true, passkeyAddress: 'https://box.example.com', passkeyHere: false };
+        const madeUpKey = ['GEZDGNBV', 'GY3TQOJQ'].join('').repeat(2); // RFC 6238's seed in base32, split for secret scanners
+        const startApp = async () => {
+          await openAiDlg('access');
+          await until(() => !$('sfBox').hidden);
+          window.__answer = { 'POST /v1/second-factor/totp': [{ body: { id: 'sf-8', secret: madeUpKey, uri: 'otpauth://totp/x', qr: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M0 0h10v10H0z"/></svg>' } }] };
+          $('sfCurPw').value = 'made-up';
+          $('sfAddTotpBtn').click();
+          await until(() => !$('sfTotpBox').hidden);
+          window.__answer = {};
+          $('sfTotpCode').value = '123456';
+        };
+        await startApp();
+        slowly('POST /v1/second-factor/totp/confirm', { ok: true, backupCodes: ['WWWW-XXXX-YYYY'], ownerId: account.ownerId });
+        const appSignedOut = sfConfirmTotp();
+        await sleep(50);
+        aiDlg.close();
+        window.__answer = { 'GET /v1/account': [{ status: 401, body: { error: 'auth required' } }] };
+        await until(() => loginDlg.open, 3000).catch(() => {});
+        ok('an app\'s codes, signed out in another tab meanwhile: the sign-in, not the codes', loginDlg.open && !backupDlg.open && !onPage('WWWW-XXXX-YYYY'));
+        window.__answer = {};
+        $('loginUser').value = 'made-up-user'; $('loginAcctPw').value = 'made-up';
+        await acctSignIn();
+        await until(() => backupDlg.open, 3000).catch(() => {});
+        ok('signed in again as its person: its codes shown to them', backupDlg.open && /WWWW-XXXX-YYYY/.test($('backupCodes').textContent));
+        closeBackupCodes(); await appSignedOut;
+        // An authenticator app confirmed, the same way, by its person still here: its backup codes are shown to them.
+        await readAs(account.ownerId); n = window.__reloads; pageReloadWanted = false;
+        await startApp();
+        slowly('POST /v1/second-factor/totp/confirm', { ok: true, backupCodes: ['TTTT-UUUU-VVVV'], ownerId: account.ownerId });
+        const confirming = sfConfirmTotp();
+        await sleep(50);
+        aiDlg.close();
+        await until(() => backupDlg.open, 3000).catch(() => {});
+        ok('an app confirmed as Settings closed: its codes are shown to its person', backupDlg.open && /TTTT-UUUU-VVVV/.test($('backupCodes').textContent));
+        closeBackupCodes(); await confirming;
+        eq('and the page stays', window.__reloads, n);
+      } finally {
+        for (const k of Object.keys(consoleWas)) console[k] = consoleWas[k];
+        navigator.credentials.create = realCreate;
+        window.__confirmByHand = false;
+        if ($('confirmDlg').open) $('confirmYes').click();
+        window.__reply = realFetch;
+        window.__answer = {};
+        window.__override['/v1/account'] = account;
+        delete window.__override['/v1/second-factor'];
+        if (backupDlg.open) closeBackupCodes();
+        if (recoveryDlg.open) closeRecoveryCode();
+        if (aiDlg.open) aiDlg.close();
+        if (loginDlg.open) loginDlg.close();
+        sfCloseTotp();
+        await loadMyAccount();
+        pageReloadWanted = false;
+        await refresh(true);
+      }
+    },
+    codesShownNewestOnly: async () => {
+      loginReply();
+      // HB-1971: of one person's one-time codes of a kind kept for later, only the newest is shown when they are back,
+      // whatever order they were kept in; each made since replaced the one before, so an older one no longer works. What
+      // waited on an older one (a request's turn, a step that goes on once its codes are read) goes on with the newest,
+      // once that is closed, and never waits for ever.
+      const account = await (await fetch('/v1/account')).json(), me = account.ownerId;
+      const readAs = async (ownerId) => { window.__override['/v1/account'] = { ...account, ownerId }; await loadMyAccount(); };
+      const button = () => document.createElement('button');
+      const settled = (p) => { let done = false; p.then(() => { done = true; }); return () => done; };
+      const signOutAtNextRead = () => { window.__answer = { 'GET /v1/account': [{ status: 401, body: { error: 'auth required' } }] }; };
+      const signInAgain = async () => {
+        window.__answer = {}; window.__override['/v1/account'] = account;
+        $('loginUser').value = 'made-up-user'; $('loginAcctPw').value = 'made-up';
+        await acctSignIn();
+      };
+      // One answer held until the scenario lets it go: the request is out, and its answer comes when told.
+      const holdOnce = (key, body) => {
+        const real = window.__reply;
+        let armed = true, release, asked;
+        const came = new Promise((r) => { asked = r; });
+        window.__intercept(key, (input, init) => {
+          if (!armed) return real(input, init);
+          armed = false;
+          return window.__heldReply((resolve) => {
+            release = () => resolve(new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } }));
+            asked();
+          });
+        });
+        return { came, answer: () => release() };
+      };
+      // A real answer held until the scenario lets it go.
+      const holdRealOnce = (key) => {
+        const real = window.__reply;
+        let armed = true, release, asked;
+        const came = new Promise((r) => { asked = r; });
+        window.__intercept(key, (input, init) => {
+          if (!armed) return real(input, init);
+          armed = false;
+          return window.__heldReply((resolve, reject) => { release = () => real(input, init).then(resolve, reject); asked(); });
+        });
+        return { came, release: () => release() };
+      };
+      const realFetch = window.__reply;
+      try {
+        // Two sets of backup codes kept while signed out: the newer are shown at the next sign-in, the older never.
+        await readAs(me); pageReloadWanted = false;
+        signOutAtNextRead();
+        const older = settled(sfKeepIssuedCodes({ backupCodes: ['OLDA-OLDB-OLDC'], ownerId: me }));
+        await until(() => loginDlg.open);
+        const newer = settled(sfKeepIssuedCodes({ backupCodes: ['NEWA-NEWB-NEWC'], ownerId: me }));
+        eq('one set kept, not two', pageSecretsAway.length, 1);
+        await signInAgain();
+        await until(() => backupDlg.open);
+        eq('the newer codes are shown', $('backupCodes').textContent, 'NEWA-NEWB-NEWC');
+        ok('the older wait with them until they are read', !older() && !newer());
+        closeBackupCodes();
+        await until(() => older() && newer());
+        ok('both settled, nothing left waiting', !backupDlg.open && pageSecretsAway.length === 0);
+        // Reversed: a recovery code on the screen when the session ended is kept after a newer one, whose answer came
+        // after Settings closed and was kept first. The newer is shown, and the request that made it is done with.
+        await readAs(me); pageReloadWanted = false;
+        await openAiDlg('access');
+        const onScreen = settled(showRecoveryCode('MADE-UP-OLDER-CODE', '', me));
+        await until(() => recoveryDlg.open);
+        const held = holdOnce('POST /v1/local-accounts/me/recovery-code', { recoveryCode: 'MADE-UP-NEWER-CODE', ownerId: me });
+        const made = settled(newRecoveryCode(button()));
+        await held.came;
+        aiDlg.close();
+        signOutAtNextRead();
+        held.answer();
+        await until(() => loginDlg.open);
+        ok('signed out: the sign-in, and no code on the screen', !recoveryDlg.open && $('recoveryCode').textContent === '');
+        eq('one code kept, not two', pageSecretsAway.length, 1);
+        await signInAgain();
+        await until(() => recoveryDlg.open);
+        eq('the newer code is the one shown', $('recoveryCode').textContent, 'MADE-UP-NEWER-CODE');
+        closeRecoveryCode();
+        await until(() => onScreen() && made());
+        ok('the older presentation and the request both settled', !recoveryDlg.open && pageSecretsAway.length === 0);
+        // A sign-in with a recovery code brings a new one while an older one waits. The new one is the newest from its
+        // answer on: while the sign-in reads the fleet, the older is not on the screen, and what waited on it goes on.
+        await readAs(me); pageReloadWanted = false;
+        const waiting = settled(showRecoveryCode('MADE-UP-WAITING-CODE', '', me));
+        window.__answer = { 'GET /v1/agents': [{ status: 401, body: { error: 'auth required' } }] };
+        await refresh(false);
+        await until(() => loginDlg.open);
+        window.__answer = { 'POST /v1/local-accounts/recover-with-code': [{ body: { ok: true, username: 'made-up-user', recoveryCode: 'MADE-UP-FRESH-CODE', ownerId: me } }] };
+        window.__override['/v1/account'] = account;
+        const fleet = holdRealOnce('GET /v1/agents');
+        $('recUser').value = 'made-up-user'; $('recCode').value = 'MADE-UP-WAITING-CODE'; $('recPw').value = 'made-up-new';
+        const recovering = acctRecoverSubmit();
+        await fleet.came;
+        ok('while the sign-in reads the fleet, the used-up code is not on the screen: ' + $('recoveryCode').textContent,
+          !(recoveryDlg.open && $('recoveryCode').textContent === 'MADE-UP-WAITING-CODE'));
+        await until(() => waiting());
+        ok('and what waited on it went on', !pageSecretsAway.some((x) => x.issued.key === `codes recovery ${me}` && !x.issued.ok()));
+        fleet.release();
+        await recovering;
+        window.__answer = {};
+        await until(() => recoveryDlg.open);
+        eq('the code the sign-in brought is shown', $('recoveryCode').textContent, 'MADE-UP-FRESH-CODE');
+        closeRecoveryCode();
+        ok('settled, nothing left waiting', !recoveryDlg.open && pageSecretsAway.length === 0);
+      } finally {
+        window.__reply = realFetch;
+        window.__answer = {};
+        window.__override['/v1/account'] = account;
+        if (backupDlg.open) closeBackupCodes();
+        if (recoveryDlg.open) closeRecoveryCode();
+        if (aiDlg.open) aiDlg.close();
+        if (loginDlg.open) loginDlg.close();
+        hideRecoverForm();
+        await loadMyAccount();
+        pageReloadWanted = false;
+        await refresh(true);
+      }
+    },
+    lateCodeServedByTheNextPoll: async () => {
+      loginReply();
+      // HB-1971 review: a recovery code that answered after Settings closed waits for a read that names its person. When
+      // the one read made for it fails, the next ordinary poll that reads them gives it back, and the next request for a
+      // code, which waits for this one to be shown, is sent.
+      const account = await (await fetch('/v1/account')).json(), me = account.ownerId;
+      const settled = (p) => { let done = false; p.then(() => { done = true; }); return () => done; };
+      const button = () => document.createElement('button');
+      const realFetch = window.__reply;
+      try {
+        window.__override['/v1/account'] = account; await loadMyAccount(); pageReloadWanted = false;
+        await openAiDlg('access');
+        let release, asked;
+        const came = new Promise((r) => { asked = r; });
+        window.__intercept('POST /v1/local-accounts/me/recovery-code', () => window.__heldReply((resolve) => {
+          release = () => resolve(new Response(JSON.stringify({ recoveryCode: 'MADE-UP-LATE-CODE', ownerId: me }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          asked();
+        }));
+        const first = settled(newRecoveryCode(button()));
+        await came;
+        aiDlg.close();
+        window.__reply = realFetch;
+        // The read made for the late code fails once.
+        const failing = [{ status: 500, body: { error: 'made-up failure' } }];
+        window.__answer = { 'GET /v1/account': failing };
+        release();
+        await until(() => failing.length === 0);
+        await until(() => pageSecretsAway.length === 1);
+        ok('kept, not shown, after the failed read', !recoveryDlg.open && !first());
+        window.__answer = {};
+        // The fleet's ordinary poll reads the same person: the code is theirs.
+        await refresh(false);
+        await until(() => recoveryDlg.open);
+        eq('the next poll shows it', $('recoveryCode').textContent, 'MADE-UP-LATE-CODE');
+        closeRecoveryCode();
+        await until(() => first());
+        // The next request for a code goes out.
+        window.__answer = { 'POST /v1/local-accounts/me/recovery-code': [{ body: { recoveryCode: 'MADE-UP-NEXT-CODE', ownerId: me } }] };
+        await openAiDlg('access');
+        const second = settled(newRecoveryCode(button()));
+        await until(() => calls('POST', '/v1/local-accounts/me/recovery-code').length === 2);
+        await until(() => recoveryDlg.open);
+        eq('and its code is shown', $('recoveryCode').textContent, 'MADE-UP-NEXT-CODE');
+        closeRecoveryCode();
+        await until(() => second());
+      } finally {
+        window.__reply = realFetch;
+        window.__answer = {};
+        window.__override['/v1/account'] = account;
+        if (recoveryDlg.open) closeRecoveryCode();
+        if (aiDlg.open) aiDlg.close();
+        await loadMyAccount();
+        pageReloadWanted = false;
+        await refresh(true);
+      }
+    },
+    familyCodeAfterSettingsClosed: async () => {
+      loginReply();
+      // HB-1972: Settings closed while family accounts were being turned on. The switch went through, and the recovery
+      // code it brought is the new account's only one: it is kept for that account's own id, and shown once it signs in.
+      // The shared password's owner who asked is "dev-owner" on every install with a shared password, so a read naming it
+      // (this install, or another one answering at the same address) shows nothing and lets nothing go (review of S67).
+      // A read naming anyone else gets a notice, without the code, of where to make a new one. The answer is held for
+      // from the request's sending, so a reload for the new account waits for it; and the code is in no browser storage
+      // and no console line.
+      const account = await (await fetch('/v1/account')).json();
+      const readAs = async (ownerId) => { window.__override['/v1/account'] = { ...account, ownerId }; await loadMyAccount(); };
+      const settled = (p) => { let done = false; p.then(() => { done = true; }); return () => done; };
+      const tasks = async (k = 3) => { for (let i = 0; i < k; i++) await new Promise((r) => setTimeout(r, 0)); };
+      // Every console line the page writes meanwhile.
+      const logged = [], methods = ['log', 'info', 'warn', 'error', 'debug'];
+      const realConsole = Object.fromEntries(methods.map((m) => [m, console[m]]));
+      const text = (a) => { if (typeof a === 'string') return a; try { return JSON.stringify(a) ?? String(a); } catch { return String(a); } };
+      for (const m of methods) console[m] = (...args) => { logged.push(args.map(text).join(' ')); realConsole[m].apply(console, args); };
+      const stored = (st) => Array.from({ length: st.length }, (_, i) => `${st.key(i)}=${st.getItem(st.key(i))}`).join('\n');
+      // The page as it is (its markup and every field's value), not the scripts that carry this scenario's own text.
+      const onPage = (code) => {
+        const copy = document.documentElement.cloneNode(true);
+        copy.querySelectorAll('script').forEach((el) => el.remove());
+        return copy.outerHTML.includes(code) || [...document.querySelectorAll('input, textarea')].some((el) => el.value.includes(code));
+      };
+      const keptElsewhere = (code) => stored(localStorage).includes(code) || stored(sessionStorage).includes(code) || logged.some((l) => l.includes(code));
+      const noticeSaid = () => window.__confirms.some((t) => /recovery code/i.test(t));
+      const answer = (code, restarting = true) => ({ ok: true, username: 'made-up-owner', adopted: 0, revokedCliTokens: 0, adoptionNotice: '', restarting, recoveryCode: code, ownerId: 'acct-made-up' });
+      const holdOnce = (key, body) => {
+        const real = window.__reply;
+        let armed = true, release, asked;
+        const came = new Promise((r) => { asked = r; });
+        window.__intercept(key, (input, init) => {
+          if (!armed) return real(input, init);
+          armed = false;
+          return window.__heldReply((resolve) => {
+            release = () => resolve(new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } }));
+            asked();
+          });
+        });
+        return { came, answer: () => release() };
+      };
+      // Turned on with Settings open, then Settings closed before the answer came.
+      const switchWithSettingsClosed = async (code) => {
+        await openAiDlg('access');
+        $('famUser').value = 'made-up-owner'; $('famPw').value = 'made-up-password-1';
+        const held = holdOnce('POST /v1/auth/family-accounts', answer(code));
+        const switching = settled(turnOnFamilyAccounts(document.createElement('button')));
+        await held.came;
+        aiDlg.close();
+        window.__confirms = [];
+        return { held, switching };
+      };
+      // Hatchabot restarts into family accounts: the next read is refused, and the sign-in opens.
+      const restarted = async () => {
+        window.__answer = { 'GET /v1/account': [{ status: 401, body: { error: 'auth required' } }] };
+        await refresh(false);
+        await until(() => loginDlg.open);
+        window.__answer = {};
+      };
+      const signInAs = async (ownerId, username) => {
+        window.__override['/v1/account'] = { ...account, ownerId };
+        $('loginUser').value = username; $('loginAcctPw').value = 'made-up-password-1';
+        await acctSignIn();
+      };
+      const realFetch = window.__reply, lede = $('recoveryLede').innerHTML;
+      let n = window.__reloads;
+      try {
+        // The answer comes while this page still reads the shared owner: not shown to that id, and kept.
+        await readAs('dev-owner'); pageReloadWanted = false; n = window.__reloads;
+        let { held, switching } = await switchWithSettingsClosed('RCVR-CODE-MADE-UP2');
+        const reads = calls('GET', '/v1/account').length;
+        held.answer();
+        await until(() => calls('GET', '/v1/account').length > reads);
+        await tasks();
+        ok('a read naming the shared owner does not show it', !recoveryDlg.open && !onPage('RCVR-CODE-MADE-UP2'));
+        ok('nor lets it go: it waits for the new account', pageSecretsAway.length === 1 && pageSecretsAway[0].whose === 'acct-made-up' && !noticeSaid());
+        // Another install at this address answers the same shared owner, at the fleet's next poll: still nothing.
+        await refresh(false);
+        await tasks();
+        ok('another install\'s shared owner is not shown it either', !recoveryDlg.open && pageSecretsAway.length === 1 && !noticeSaid());
+        // Restarted, and signed in with the new username: the code is theirs, and the page loads again once it is closed.
+        await restarted();
+        await signInAs('acct-made-up', 'made-up-owner');
+        await until(() => recoveryDlg.open);
+        eq('signed in as the new account: its code is shown', $('recoveryCode').textContent, 'RCVR-CODE-MADE-UP2');
+        ok('its words say whom to sign in as: ' + $('recoveryLede').textContent, $('recoveryLede').textContent.includes('you sign in as "made-up-owner"'));
+        eq('the page waits for it to be closed', window.__reloads, n);
+        ok('the code is in no browser storage and no console line', !keptElsewhere('RCVR-CODE-MADE-UP2'));
+        $('recoverySaved').click(); $('recoveryDone').click();
+        await until(() => switching() && window.__reloads === n + 1);
+        ok('nothing left waiting', pageSecretsAway.length === 0);
+
+        // The page reads the new account before the answer comes: the reload for it waits for the answer, and its code.
+        window.__override['/v1/account'] = account; await loadMyAccount();
+        await readAs('dev-owner'); pageReloadWanted = false; n = window.__reloads;
+        ({ held, switching } = await switchWithSettingsClosed('RCVR-CODE-MADE-UP3'));
+        await restarted();
+        await signInAs('acct-made-up', 'made-up-owner');
+        await until(() => pageReloadWanted);
+        await tasks();
+        eq('the reload waits for the switch\'s answer', window.__reloads, n);
+        held.answer();
+        await until(() => recoveryDlg.open);
+        eq('which brings the code, shown to the new account', $('recoveryCode').textContent, 'RCVR-CODE-MADE-UP3');
+        eq('and the reload waits for it to be closed', window.__reloads, n);
+        ok('the code is in no browser storage and no console line', !keptElsewhere('RCVR-CODE-MADE-UP3'));
+        $('recoverySaved').click(); $('recoveryDone').click();
+        await until(() => switching() && window.__reloads === n + 1);
+
+        // Someone else signs in first: a notice of where to make a new one, never the code.
+        window.__override['/v1/account'] = account; await loadMyAccount();
+        await readAs('dev-owner'); pageReloadWanted = false; n = window.__reloads;
+        ({ held, switching } = await switchWithSettingsClosed('RCVR-CODE-MADE-UP4'));
+        window.__answer = { 'GET /v1/account': [{ status: 401, body: { error: 'auth required' } }] };
+        held.answer();
+        await until(() => loginDlg.open);
+        window.__answer = {};
+        window.__confirmByHand = true; // the notice is held open by hand: the reload waits for it
+        await signInAs('someone-else', 'made-up-other');
+        await until(() => $('confirmDlg').open);
+        eq('a notice of where to make a new one', $('confirmText').textContent,
+          'Family accounts are on. The new account\'s recovery code was not saved on this page, and it is not shown to the account signed in here now. If it was not saved, sign in with the username chosen when family accounts were turned on, and make a new one: Settings → You → Recovery code. The new one replaces it.');
+        ok('and not the code, anywhere on the page, in storage or in the console', !recoveryDlg.open && !onPage('RCVR-CODE-MADE-UP4') && !keptElsewhere('RCVR-CODE-MADE-UP4'));
+        await until(() => switching());
+        $('confirmYes').click();
+        window.__confirmByHand = false;
+        await until(() => window.__reloads === n + 1);
+
+        // Not supervised (restarting: false), Settings open: the code is shown to the owner who asked. The session ends
+        // before it is saved, and the owner signs in again with the shared password, before the restart: the code is
+        // neither shown to that id nor let go with words that cannot be followed yet. After the restart, it is the new
+        // account's.
+        window.__override['/v1/account'] = account; await loadMyAccount();
+        await readAs('dev-owner'); pageReloadWanted = false; n = window.__reloads;
+        await openAiDlg('access');
+        $('famUser').value = 'made-up-owner'; $('famPw').value = 'made-up-password-1';
+        window.__answer = { 'POST /v1/auth/family-accounts': [{ body: answer('RCVR-CODE-MADE-UP5', false) }] };
+        switching = settled(turnOnFamilyAccounts(document.createElement('button')));
+        await until(() => recoveryDlg.open);
+        eq('shown in Settings to the owner who asked', $('recoveryCode').textContent, 'RCVR-CODE-MADE-UP5');
+        window.__confirms = [];
+        window.__answer = { 'GET /v1/agents': [{ status: 401, body: { error: 'auth required' } }] };
+        await refresh(false);
+        await until(() => loginDlg.open);
+        window.__answer = {};
+        ok('the session ended: the code left the screen, kept', !recoveryDlg.open && pageSecretsAway.length === 1);
+        await signInAs('dev-owner', 'made-up-shared');
+        await tasks();
+        ok('signed in again as the shared owner: not shown, not let go, nothing said', !recoveryDlg.open && pageSecretsAway.length === 1 && !noticeSaid());
+        await restarted();
+        await signInAs('acct-made-up', 'made-up-owner');
+        await until(() => recoveryDlg.open);
+        eq('after the restart, the new account is shown it', $('recoveryCode').textContent, 'RCVR-CODE-MADE-UP5');
+        ok('the code is in no browser storage and no console line', !keptElsewhere('RCVR-CODE-MADE-UP5'));
+        $('recoverySaved').click(); $('recoveryDone').click();
+        await until(() => switching() && window.__reloads === n + 1);
+        ok('nothing left waiting', pageSecretsAway.length === 0);
+      } finally {
+        for (const m of methods) console[m] = realConsole[m];
+        window.__reply = realFetch;
+        window.__confirmByHand = false;
+        if ($('confirmDlg').open) $('confirmYes').click();
+        window.__answer = {};
+        window.__override['/v1/account'] = account;
+        $('recoveryLede').innerHTML = lede; $('famErr').textContent = ''; $('famPw').value = ''; $('famUser').value = '';
+        if (recoveryDlg.open) closeRecoveryCode();
+        if (aiDlg.open) aiDlg.close();
+        if (loginDlg.open) loginDlg.close();
+        await loadMyAccount();
+        pageReloadWanted = false;
+        await refresh(true);
+      }
+    },
   });

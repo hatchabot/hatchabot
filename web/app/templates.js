@@ -199,7 +199,7 @@ async function importAgentFile(file) {
     if (res.status === 409 && data.code === 'image_decision') {
       const choice = await imageDecision(data, session, signal);
       if (!choice || !session.ok()) return;
-      if (choice === 'build') toast(`Building ${data.image}… this takes a few minutes`, 20000);
+      if (choice === 'build') toast(`Building ${data.image}${typeof data.where === 'string' && data.where && data.where !== 'this machine' ? ` on ${data.where}` : ''}… this takes a few minutes`, 20000);
       [res, data] = await send(`image=${choice}`);
       if (!session.ok()) return;
     }
@@ -219,19 +219,34 @@ async function importAgentFile(file) {
       v2FollowOp(data.operation);
       toast(`Importing “${data.agent?.name || file.name}” — its tile shows each step; this page can close.${envLeft}`, envLeft ? 45000 : 8000);
     } else {
-      toast(`${data.name} restored — booting${envLeft && `.${envLeft}`}`, envLeft ? 45000 : undefined);
+      // The folders of this machine its copy asked for, which an import never gives it (HB-1999); one that went on in
+      // the background says so in its outcome, the toast at its end.
+      const asked = data.foldersAsked || [];
+      // The paths named up to 320 characters, as the server's outcome names them (foldersAskedWords).
+      const named = [];
+      for (let i = 0, used = 0; i < asked.length && used + String(asked[i].path).length <= 320; used += String(asked[i].path).length + 2, i++) named.push(asked[i].path);
+      const more = asked.length - named.length;
+      const which = named.length ? ` (${named.join(', ')}${more ? `, and ${more} more` : ''})` : '';
+      const askedNote = asked.length
+        ? ` Its copy asked for ${asked.length === 1 ? 'a folder' : `${asked.length} folders`} of this machine${which}, given to it only once you add ${asked.length === 1 ? 'it' : 'them'}: its Data tab lists ${asked.length === 1 ? 'it' : 'them'}.`
+        : '';
+      toast(`${data.name} restored — booting${envLeft || askedNote ? '.' : ''}${envLeft}${askedNote}`, envLeft || askedNote ? 45000 : undefined);
     }
     await refresh(true);
   } catch (e) { if (session.ok()) toast(e.message, 30000); }
   finally { if (session.ok()) $('importFile').value = ''; }
 }
 
-// A file pinned to an image this machine lacks: show what building it would
+// A file pinned to an image its target lacks: show what building it would
 // run, BEFORE anyone agrees to it. 'build' | 'drop' | null (cancelled).
+// Asked of the machine the server names (`where`: "this machine", or a
+// runner's name, when this machine has no host row); an older server names
+// none, and is asked as before (HB-1572).
 async function imageDecision(d, session, signal) {
   const r = d.recipe;
   const what = r ? `\n\nFROM ${r.base}${r.packages?.length ? `\napt packages: ${r.packages.join(' ')}` : ''}${r.lines ? `\n${r.lines}` : ''}` : '';
-  if (d.mayBuild && await askConfirm(`${d.error}${what}\n\nBuild this image here? These lines run as root while it builds (a few minutes).`, { signal })) return 'build';
+  const at = typeof d.where === 'string' && d.where ? `on ${d.where}` : 'here';
+  if (d.mayBuild && await askConfirm(`${d.error}${what}\n\nBuild this image ${at}? These lines run as root while it builds (a few minutes).`, { signal })) return 'build';
   if (!session.ok()) return null;
   return await askConfirm(`Run it on the default image instead? Whatever the pinned image adds will be missing.${d.mayBuild ? '' : what}`, { signal }) ? 'drop' : null;
 }

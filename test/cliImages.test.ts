@@ -11,7 +11,7 @@ import { execFile } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 
 /** `stall`: the fake takes the request and never answers it. */
 type Handler = (req: IncomingMessage, body: string) => { status?: number; json?: unknown; stall?: true } | undefined;
@@ -219,6 +219,8 @@ describe('upgrade-image builds into the fleet\'s repository and names what it bu
     symlinkSync(join(__dirname, '..', 'node_modules'), join(app, 'node_modules'));
     mkdirSync(join(app, 'docker')); cpSync(join(__dirname, '..', 'docker', 'Dockerfile.runtime'), join(app, 'docker', 'Dockerfile.runtime'));
     mkdirSync(join(app, 'scripts'));
+    // The service's reader of .env, which the CLI reads its daemon settings by (HB-1973 review).
+    cpSync(join(__dirname, '..', 'scripts', 'service-env.sh'), join(app, 'scripts', 'service-env.sh'));
     const seenBy = join(app, 'script.env');
     writeFileSync(join(app, 'scripts', 'build-runtime-image.sh'), `#!/usr/bin/env bash
 printf 'HATCHABOT_IMAGE=%s\\nNO_LATEST=%s\\nEMBED_ENGINE=%s\\nOPENCLAW_VERSION=%s\\n' "\${HATCHABOT_IMAGE-}" "\${NO_LATEST-}" "\${EMBED_ENGINE-}" "\${OPENCLAW_VERSION-}" > ${JSON.stringify(seenBy)}
@@ -245,7 +247,7 @@ exit 0
     execFile(process.execPath, ['--import', 'tsx', join(app, 'src', 'cli.ts'), ...args], {
       cwd: app,
       // The shell names another image: the .env's is the fleet's.
-      env: scriptEnv(home, `${join(app, 'bin')}:${dirname(process.execPath)}:/usr/bin:/bin`, { HATCHABOT_URL: url, HATCHABOT_TOKEN: 'made-up-cli-credential', NO_COLOR: '1', HATCHABOT_IMAGE: 'shell-runtime:latest', ...shell }),
+      env: scriptEnv(home, `${pathEntry(join(app, 'bin'))}:${dirname(process.execPath)}:/usr/bin:/bin`, { HATCHABOT_URL: url, HATCHABOT_TOKEN: 'made-up-cli-credential', NO_COLOR: '1', HATCHABOT_IMAGE: 'shell-runtime:latest', ...shell }),
       timeout: 60_000,
     }, (err, stdout, stderr) => resolve({ code: err ? ((err as { code?: number }).code ?? 1) : 0, out: String(stdout), err: String(stderr) }));
   });
@@ -455,6 +457,32 @@ echo "host=\${DOCKER_HOST:-default} context=\${DOCKER_CONTEXT:-none} tls=\${DOCK
       } finally { w.done(); }
     }
   }, 90_000);
+
+  it('DOCKER_TLS as the rest, read as the service reads .env: this shell\'s is dropped, the .env\'s used for the build and for the docker tag that moves :latest, and a DOCKER_TLS=1 line inside another setting\'s quoted value is that value\'s text (HB-1973)', async () => {
+    handler = (req) => (req.url?.startsWith('/v1/runtime/build/check?') ? { json: answered(req.url) } : undefined);
+    const host = 'DOCKER_HOST=tcp://192.0.2.20:2376';
+    for (const [dotenv, shell, want] of [
+      [`HATCHABOT_IMAGE=example-runtime:latest\n${host}\n`, { DOCKER_TLS: '1' }, 'host=tcp://192.0.2.20:2376 tls=unset'],
+      [`HATCHABOT_IMAGE=example-runtime:latest\n${host}\nDOCKER_TLS=1\n`, {}, 'host=tcp://192.0.2.20:2376 tls=1'],
+      [`HATCHABOT_IMAGE=example-runtime:latest\n${host}\nHATCHABOT_MADE_UP_NOTE="first line\nDOCKER_TLS=1\nlast line"\n`, {}, 'host=tcp://192.0.2.20:2376 tls=unset'],
+    ] as const) {
+      for (const candidate of [true, false]) {
+        const w = install(dotenv);
+        const said = join(w.app, 'docker.env');
+        writeFileSync(join(w.app, 'scripts', 'build-runtime-image.sh'), `#!/usr/bin/env bash
+echo "build host=\${DOCKER_HOST:-default} tls=\${DOCKER_TLS-unset}" >> ${shellWord(said)}
+`, { mode: 0o755 });
+        writeFileSync(join(w.app, 'bin', 'docker'), `#!/usr/bin/env bash
+echo "docker $1 host=\${DOCKER_HOST:-default} tls=\${DOCKER_TLS-unset}" >> ${shellWord(said)}
+`, { mode: 0o755 });
+        try {
+          const r = await runWith(shell, base, w.app, 'upgrade-image', '--version', '2026.9.8', ...(candidate ? ['--candidate'] : []));
+          expect(r.code, r.err).toBe(0);
+          expect(readFileSync(said, 'utf8').trim().split('\n'), `${dotenv} ${candidate}`).toEqual(candidate ? [`build ${want}`] : [`build ${want}`, `docker tag ${want}`]);
+        } finally { w.done(); }
+      }
+    }
+  }, 180_000);
 
   it('the build and its tag go to the Docker the service runs its agents on, as its start wrote it down, unless .env names one; a record naming a context the client no longer has leaves them on the current one, said (HB-1728)', async () => {
     handler = (req) => (req.url?.startsWith('/v1/runtime/build/check?') ? { json: answered(req.url) } : undefined);

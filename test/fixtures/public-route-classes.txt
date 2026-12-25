@@ -311,6 +311,7 @@ step-up GET /v1/agents/:id/fs
 step-up GET /v1/agents/:id/fs/archive
 step-up GET /v1/agents/:id/fs/file
 step-up GET /v1/agents/:id/gateway
+step-up GET /v1/agents/:id/params/originals
 step-up GET /v1/agents/:id/skills/:skill/file
 step-up GET /v1/ai-profiles/:id/credential
 step-up GET /v1/bots/:username/token
@@ -344,6 +345,7 @@ step-up POST /v1/agents/:id/env
 step-up POST /v1/agents/:id/invites
 step-up POST /v1/agents/:id/members/known
 step-up POST /v1/agents/:id/move-host
+step-up POST /v1/agents/:id/params/originals
 step-up POST /v1/agents/:id/push-definition
 step-up POST /v1/agents/:id/rehost
 step-up POST /v1/agents/:id/restore

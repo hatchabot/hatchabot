@@ -47,6 +47,32 @@ describe('shell scripts run on a Mac (bash 3.2)', () => {
     for (const ok of ["# it's (fine) here\nx=$(\n  # plain words\n  echo a\n)\n", "( # a subshell's (own) note\n  echo a\n)\n"]) expect(commentInSubstitution(ok), ok).toEqual([]);
   });
 
+  // bash sets $! for a process substitution only from 4.4: read after `exec 3< <(…)` on a Mac's
+  // bash 3.2 it is unset, and under set -u the script stops there. candidate-gate.sh did, before it
+  // had read the agent's ID, so the agent it made was never deleted (HB-2029). The rule is narrower
+  // than bash: $! is read on the job's own line or the next code line (a job inside an if, or a
+  // statement between the two, is flagged though bash 3.2 runs it; write `pid=$!` just after).
+  it('$! is read only just after a background job, never after a process substitution (HB-2029)', () => {
+    const bad: string[] = [];
+    for (const f of files) for (const line of bangWithoutJob(readFileSync(f, 'utf8'))) bad.push(`${f}:${line}`);
+    expect(bad).toEqual([]);
+    for (const [sample, line] of [
+      ['exec 3< <(make it)\npid=$!\n', 2],
+      ['exec 3< <(make it \\\n  --flag)\n\npid=$!\n', 4], // the shape candidate-gate.sh had
+      ['diff <(a) <(b) >/dev/null 2>&1; x=$!\n', 1],
+      ['a && b\nx=$!\n', 2],
+      ['x=$!\n', 1],
+    ] as const) expect(bangWithoutJob(sample), sample).toEqual([line]);
+    for (const ok of [
+      'sleep 5 &\npid=$!\n',
+      'sleep 5 & wait $!\n',
+      'sleep 5 & s=$!; wait "$s"\n',
+      '"$@" >/dev/null 2>&1 &\n# a note\n\npid=$!\n',
+      '( exec >/dev/null\n  sleep 1 ) &\nw=$!\n',
+      "sed -e '/./,$!d' f\n", // in single quotes: text
+    ]) expect(bangWithoutJob(ok), ok).toEqual([]);
+  });
+
   it('the check finds a case run inside one, however it is written, and nothing else', () => {
     const cut = 'x="$(printf a | while read -r f; do\n  case "$f" in *-wal|*-shm) continue ;; esac\n  echo "$f"\ndone)"\necho "$x"\n';
     for (const [sample, line] of [
@@ -79,6 +105,31 @@ describe('shell scripts run on a Mac (bash 3.2)', () => {
     ]) expect(caseInSubstitution(ok), ok).toEqual([]);
   });
 });
+
+/**
+ * The line of each $! that does not come just after a background job: a lone
+ * & before it on its line, or at the end of the code line before it (blank
+ * lines and comments passed over, a line continued with \\ read with the next).
+ * Single-quoted text and comments are not read for it.
+ */
+function bangWithoutJob(src: string): number[] {
+  const bad: number[] = [];
+  const job = /(?<![&>|<])&(?![&>])/;
+  const code = (line: string) => line.replace(/'[^']*'/g, "''").replace(/(^|\s)#.*$/, '$1');
+  let previous = '';
+  let joined = '', first = 0;
+  src.split('\n').forEach((raw, i) => {
+    if (!joined) first = i + 1;
+    joined += raw;
+    if (/\\$/.test(raw)) { joined = joined.slice(0, -1); return; }
+    const line = code(joined);
+    joined = '';
+    const at = line.indexOf('$!');
+    if (at >= 0 && !job.test(line.slice(0, at)) && !/(?<![&>|<])&\s*$/.test(previous)) bad.push(first);
+    if (line.trim()) previous = line;
+  });
+  return bad;
+}
 
 /** The line of each comment inside a $( … ), <( … ) or >( … ) with a quote, a backtick or a parenthesis in it. */
 function commentInSubstitution(src: string): number[] {

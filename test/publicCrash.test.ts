@@ -193,7 +193,10 @@ exec '${w.shim.bin}' "$@"
       expect(w.h.sessions.publicAccess.config().on).toBe(false);
       expect(w.h.sessions.publicAccess.status()).toMatchObject({ on: false, serving: false, listening: false });
       expect(existsSync(publicIntentPath(envFile))).toBe(false);
-      expect(w.h.store.listSecurityLog().find((e) => e.kind === 'public.recovered')).toMatchObject({ detail: { when: 'startup', funnelRemoved: true } });
+      // "Removed" is on the record only when something was (HB-1862).
+      const recovered = w.h.store.listSecurityLog().find((e) => e.kind === 'public.recovered');
+      expect(recovered).toMatchObject({ detail: { when: 'startup' } });
+      expect((recovered?.detail as { funnelRemoved?: boolean } | undefined)?.funnelRemoved).toBe(left.funnel ? true : undefined);
       // A second start finds nothing to do, and it can be turned on properly (on another port if something took this one).
       expect(await w.h.routes!.recoverPublicAccess('startup')).toEqual({});
       expect((await turnOn(w)).statusCode).toBe(200);

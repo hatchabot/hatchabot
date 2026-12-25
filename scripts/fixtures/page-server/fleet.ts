@@ -10,7 +10,7 @@ export async function seedPageFleet(store: Store, mock: MockProvider) {
   const contents: Record<string, string> = { 'SOUL.md': 'Garden notebook for this household.', 'MEMORY.md': 'The seedlings need water.' };
   mock.execShell = async (ref, script, options) => {
     const result = await shell(ref, script, options);
-    const name = /^head -c [0-9]+ "\/home\/node\/\.openclaw\/agents\/garden-notes\/agent\/([^"/]+)"/.exec(script)?.[1];
+    const name = /^(?:head -c [0-9]+|node -) "\/home\/node\/\.openclaw\/agents\/garden-notes\/agent\/([^"/]+)"/.exec(script)?.[1];
     return ref === runtimeRef && result.code === 0 && name && Object.hasOwn(contents, name)
       ? { ...result, stdout: contents[name]! } : result;
   };

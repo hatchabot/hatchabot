@@ -78,8 +78,10 @@ async function saveSetupFields() {
 // keep the raw placeholder layer, so values stay editable/resettable forever.
 
 function renderSetupValues(a) {
-  const row = $('setupValuesRow');
-  sheetFill([row], () => {
+  const row = $('setupValuesRow'), originalsRow = $('savedOriginalsRow');
+  sheetFill([row, originalsRow], () => {
+    // What setup saved (HB-1948): looked at from here, whether or not the values can be edited now.
+    if (originalsRow) originalsRow.hidden = !a?.hasParamFiles;
     // Any RUNNING agent with declared fields is editable: imported copies carry
     // their raw layer already, and on a master the server seeds the layer from
     // the live files on the first Apply (so authors never need Send→Import).
@@ -169,6 +171,48 @@ async function resetSetupValues() {
   } catch (e) { f.fail(e); }
 }
 
+// --- Saved instructions (HB-1948): the originals setup saved, and their owner's look -------
+// An original saved before links were checked (v2.209.0) may be the text of whatever its link
+// led to: Download and Send leave it out until its owner reads it here and confirms it. The text
+// is the agent's, so it goes in as text (untrustedTexts), never as markup. Both requests are
+// step-up at the public address: api() asks for the second factor and sends them again.
+
+/** What each state means for a Download or Send; the server's own words for the two a look cannot change. */
+const ORIGINAL_STATES = {
+  checked: 'Looked at, or known to be its own: a Download or Send carries it.',
+  'not-checked': "Not looked at since it was saved, and it may hold another file's contents. Confirm only if this is the agent's own instructions. If it is not, don't confirm: make a new agent from the right text.",
+};
+
+function drawSavedOriginals(el, originals) {
+  const texts = untrustedTexts('originals');
+  el.innerHTML = originals.length ? html`${originals.map(o => html`<div>
+      <div class="pair"><span class="grow"><b>${o.name}</b> — ${ORIGINAL_STATES[o.state] ?? `${(o.reason ?? o.state).replace(/^./, c => c.toUpperCase())}.`}</span>
+        ${o.state === 'not-checked' ? html`<button ${onAction('click', 'confirmSavedOriginal', [`${o.key}`, `${o.name}`, `${o.sha256}`])}>Confirm</button>` : ''}</div>
+      <pre ${texts.slot(o.text)} style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto;font-size:12px;margin:4px 0 0"></pre>
+    </div>`)}` : '<div class="sub">Nothing saved yet: setup saves SOUL.md and AGENTS.md at its first Apply values.</div>';
+  texts.fill(el);
+}
+
+async function lookAtSavedOriginals() {
+  const el = $('savedOriginals');
+  const r = sheetRead('savedOriginals'); // an older look, or one for the agent opened before, must not land here
+  try {
+    const { originals } = await r.request(`/v1/agents/${r.id}/params/originals`);
+    r.draw(() => drawSavedOriginals(el, originals));
+  } catch (e) { r.draw(() => { el.innerHTML = html`<div class="sub">${e.message}</div>`; }); }
+}
+
+async function confirmSavedOriginal(key, name, sha256) {
+  const f = sheetSave(); // at the press: its question is answered later
+  if (!await f.confirm(`Is ${name}, as shown, this agent's own instructions?\n\nA Download or Send carries it once you confirm. If it holds another file's contents, leave it unconfirmed and make a new agent from the right text.`, { yes: 'Confirm' })) return;
+  try {
+    // Bound to the text shown (its sha256): changed since, it is refused and nothing is marked.
+    const r = await f.request(`/v1/agents/${f.id}/params/originals`, { method: 'POST', body: { confirm: { [key]: sha256 } } });
+    f.say(`${name} confirmed: a Download or Send carries it now.`);
+    f.draw(() => drawSavedOriginals($('savedOriginals'), r.originals));
+  } catch (e) { f.fail(e); }
+}
+
 registerActions({
-  addSetupField, onParamTypeChange, removeSetupField, resetSetupValues, saveSetupFields, saveSetupValues,
+  addSetupField, confirmSavedOriginal, lookAtSavedOriginals, onParamTypeChange, removeSetupField, resetSetupValues, saveSetupFields, saveSetupValues,
 });

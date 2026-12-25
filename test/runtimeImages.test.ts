@@ -196,6 +196,18 @@ describe('"Used by" and the delete agree (HB-0380)', () => {
     expect(provider.tags).toContainEqual({ tag, imageId: 'published-default' });
   });
 
+  it('an Install\'s stage on this machine is never a check-only row, nor deleted as one, whatever its image\'s labels (HB-2032)', async () => {
+    const { f, provider } = await world();
+    // The default carries a recipe build's label, and Install named it by a stage, as one under way does.
+    const tag = 'hatchabot-runtime:0b7e2c4a-1d3f-4a5b-8c6d-9e0f1a2b3c4d';
+    await provider.buildImage('hatchabot-runtime-check:0b7e2c4a-1d3f-4a5b-8c6d-9e0f1a2b3c4d', 'FROM ' + X, { 'org.hatchabot.rebuilt-from-recipe': '1' });
+    expect(await row(f, tag)).toBeUndefined();
+    const cleanup = await f.inject({ method: 'DELETE', url: '/v1/runtime/images/' + encodeURIComponent(tag) + '?checkOnly=1', headers: as });
+    expect(cleanup.statusCode).toBe(409);
+    expect(provider.removed).toEqual([]);
+    expect(provider.tags.some((t) => t.tag === 'hatchabot-runtime-check:0b7e2c4a-1d3f-4a5b-8c6d-9e0f1a2b3c4d')).toBe(true);
+  });
+
   it('a cleanup requested from a stale row preserves the published image (HB-1945)', async () => {
     const { f, provider } = await world();
     const published = provider.tags.find(t => t.tag === X);
@@ -676,6 +688,35 @@ describe('POST /v1/runtime/build', () => {
     expect(seen.map((o) => o.candidate)).toEqual([true]);
   });
 
+  // Its follower check awaits each follower's OpenClaw: what pins or takes
+  // the output tag meanwhile is asked about again in the tick the build would
+  // start, and refuses it before Docker starts (HB-1966 review, 22).
+  it.each(['pinned', 'claimed'] as const)('an output tag %s while the follower check waits refuses the build as the check ends, before Docker starts (HB-1966)', async (how) => {
+    const buildBase = vi.fn(async () => ({ ok: true }));
+    const { f, store, provider } = await world(buildBase);
+    const tag = 'hatchabot-runtime:2026.7.1-2';
+    for (const id of ['a1', 'a2']) provider.infoOverride.set(store.getAgent(id)!.runtimeRef!, { openclawVersion: '2026.7.1-2' });
+    let resume!: () => void;
+    const paused = new Promise<void>((r) => { resume = r; });
+    const asked = vi.fn();
+    const info = provider.info.bind(provider);
+    vi.spyOn(provider, 'info').mockImplementation(async (ref) => { asked(ref); await paused; return info(ref); });
+    let letGo = () => {};
+    let claim: Promise<void> | undefined;
+    try {
+      const building = f.inject({ method: 'POST', url: '/v1/runtime/build', headers: as, payload: { version: '2026.7.1-2', candidate: false } });
+      await until('the follower check to read a follower', () => asked.mock.calls.length);
+      if (how === 'pinned') store.setAgentImage('a1', tag);
+      else claim = imageTagTurn(provider, tag, { here: true }).run(() => new Promise<void>((r) => { letGo = r; }));
+      resume();
+      const res = await building;
+      expect(res.statusCode, res.body).toBe(409);
+      expect(res.json().error).toMatch(how === 'pinned' ? /is pinned by Kitchen/ : /is in use here just now/);
+      expect((await f.inject({ method: 'GET', url: '/v1/runtime/build', headers: as })).json().running).toBeFalsy();
+      expect(buildBase).not.toHaveBeenCalled();
+    } finally { resume(); letGo(); await claim; await f.close(); }
+  });
+
   it('a build onto a tag an agent or class pins is refused for every kind of build, not only the plain version (HB-1074)', async () => {
     let builds = 0;
     const { f, store } = await world(async () => { builds++; return { ok: true }; });
@@ -730,6 +771,8 @@ describe('POST /v1/runtime/build', () => {
   it('GET /v1/runtime/build/check?built=1 asks what a default build is asked as it ends: an engine-free image with the shared service off, agents it would strand, not the pins (HB-1450 review)', async () => {
     const { f, store, provider } = await world(async () => ({ ok: true }));
     const check = async (q: string) => (await f.inject({ method: 'GET', url: `/v1/runtime/build/check?${q}`, headers: as })).json();
+    // Both on 2026.7 data, as read (one unread keeps the default: HB-2031).
+    for (const id of ['a1', 'a2']) provider.infoOverride.set(store.getAgent(id)!.runtimeRef!, { openclawVersion: '2026.7.1-2' });
     // Kitchen pinned to the tag it built: its tag names the new image by now, so no refusal.
     store.setAgentImage('a1', 'hatchabot-runtime:2026.7.1-2');
     expect(await check('tag=hatchabot-runtime%3A2026.7.1-2&version=2026.7.1-2')).toEqual({ refused: expect.stringMatching(/is pinned by Kitchen/) });
@@ -748,6 +791,36 @@ describe('POST /v1/runtime/build', () => {
     // A candidate moves nothing: there is nothing to ask once it is built.
     expect((await f.inject({ method: 'GET', url: '/v1/runtime/build/check?tag=hatchabot-runtime%3A2026.9.4&candidate=1&built=1', headers: as })).statusCode).toBe(400);
     expect(provider.tagged).toEqual([]);
+  });
+
+  it('a default build older than 2026.8 keeps the default while a follower\'s OpenClaw version cannot be read, and GET /v1/runtime/build and the CLI\'s check say which agent (HB-2031)', async () => {
+    let finish!: (r: { ok: boolean }) => void;
+    const { f, store, provider } = await world(() => new Promise((r) => { finish = r; }));
+    const kitchen = store.getAgent('a1')!.runtimeRef!;
+    provider.infoOverride.set(kitchen, { openclawVersion: '2026.9.6' });   // already migrated past 2026.8
+    provider.infoOverride.set(store.getAgent('a2')!.runtimeRef!, { openclawVersion: '2026.7.1-2' });
+    // Kitchen's inspect fails while `unread` is set, as a busy Docker's does (whoever else asks meanwhile):
+    // it answers nothing, as the Docker provider's inspect does for any failure.
+    let unread = false;
+    const inspect = provider.info.bind(provider);
+    provider.info = async (ref) => (ref === kitchen && unread ? {} : inspect(ref));
+    const now = async () => (await f.inject({ method: 'GET', url: '/v1/runtime/build', headers: as })).json();
+    // Read as it starts (Kitchen still on 2026.7 then), unread as it ends.
+    provider.infoOverride.set(kitchen, { openclawVersion: '2026.7.1-2' });
+    expect((await f.inject({ method: 'POST', url: '/v1/runtime/build', headers: as, payload: { version: '2026.7.1-2', candidate: false } })).statusCode).toBe(202);
+    provider.infoOverride.set(kitchen, { openclawVersion: '2026.9.6' });
+    unread = true;
+    finish({ ok: true });
+    await until('the build to end', async () => !(await now()).running);
+    const words = "the OpenClaw version of Kitchen could not be read, and OpenClaw 2026.7.1-2 cannot read the data of agents already on 2026.8 or newer. It is kept as hatchabot-runtime:2026.7.1-2: check that Kitchen's container answers, or pin it to its current image, then promote it.";
+    expect(await now()).toMatchObject({ running: false, ok: false, error: `Built, but not made the default: ${words}` });
+    expect(provider.tagged.filter(([, to]) => to === 'hatchabot-runtime:latest')).toEqual([]);
+    // The CLI's check once built (hatchabot upgrade-image) asks the same, and is answered the same.
+    const check = async () => (await f.inject({ method: 'GET', url: '/v1/runtime/build/check?tag=hatchabot-runtime%3A2026.7.1-2&version=2026.7.1-2&built=1', headers: as })).json();
+    expect(await check()).toEqual({ refused: words, built: true });
+    // Read, Kitchen is one it would strand.
+    unread = false;
+    expect((await check()).refused).toMatch(/reached 2026\.8 or newer while it built \(Kitchen\)/);
   });
 
   it('a default build is held to that check again as it ends: a follower that reached 2026.8 meanwhile keeps the default where it is (HB-1187)', async () => {
@@ -966,7 +1039,9 @@ printf '%s' "$tag" > "$HOME/built-tag"
         const engine = version ? 'baked' : 'none';
         const expected = version ?? dockerfileRelease;
         const tag = 'hatchabot-runtime:' + expected;
-        const { f, provider } = await world(APP_DEFAULT);
+        const { f, provider, store } = await world(APP_DEFAULT);
+        // The followers on 2026.7 data, as read (one unread keeps the default: HB-2031).
+        for (const id of ['a1', 'a2']) provider.infoOverride.set(store.getAgent(id)!.runtimeRef!, { openclawVersion: '2026.7.1-2' });
         const promote = provider.tagImage.bind(provider);
         provider.tagImage = async (from, to) => {
           const built = readFileSync(join(root, 'built-tag'), 'utf8');

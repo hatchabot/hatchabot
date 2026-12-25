@@ -129,6 +129,8 @@ export interface PublicAccessApi {
   holdAdmission(): () => void;
   readyToServe(): boolean;
   privatePorts(): { main: number; ops: number; embed: number; proxy: number };
+  /** The public listener's address and port while this process holds it open; undefined otherwise (HB-1862). */
+  publicBinding(): { port: number; address: string } | undefined;
   stopListener(answering?: import('node:net').Socket): Promise<void>;
   /** A session was handed out (sessionCookie.ts): at the public address, hand out the pass with it. */
   sessionMinted(req: FastifyRequest, reply: FastifyReply, sessionValue: string): void;
@@ -1038,6 +1040,10 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
     config: publicConfig, status, evaluate, subscribeConsoles: opts.consoleEvents.subscribe,
     setProbes: (p) => { probes = { ...probes, ...p }; },
     privatePorts, readyToServe,
+    publicBinding: () => {
+      const bound = server?.listening ? server.address() : undefined;
+      return bound && typeof bound === 'object' ? { port: bound.port, address: bound.address } : undefined;
+    },
     holdAdmission: () => { admissionHeld = true; dropUpgraded(); return () => { admissionHeld = false; }; },
     syncListener, suspendAdmission, stopListener: answering => stopListener(false, answering), sessionMinted, sessionCleared, secondFactorPassed, secondFactorsChanged, secondFactorNeed, secondFactorGiven, hasOwnerRights,
     refuseSession, factorRefusal, refuseOpenSocket, stepUpRefusal, rpId, origins, afterSignIn, throttle: opts.throttle, secret,

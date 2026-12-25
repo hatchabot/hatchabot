@@ -5,6 +5,7 @@ import { Store } from '../src/store/store.js';
 import type { RuntimeProvider } from '../src/providers/provider.js';
 import { createProblemReports, type ProblemReports, type ReportCaller } from '../src/orchestrator/diagnostics/problemReports.js';
 import { MemSecrets } from './support/world.js';
+import { cpuMs } from './helpers/cpuTime.js';
 
 /**
  * The Report a problem service (HB-0808, docs/field-reports.md), driven as
@@ -100,6 +101,130 @@ describe('a draft', () => {
       expect(text).not.toContain(NEW);
       expect(text).not.toContain(OLD);
     }
+  });
+
+  it("a credential's path in the agent's log or a failure's details goes whole, in the kept draft, as it leaves and in its link (HB-0497)", async () => {
+    const w = world();
+    agent(w, 'a1', OWNER, 'Bramblewick');
+    // The first masking (the facts) ran redactSecrets alone, and left "token: *** Fernsby/x.pdf" with no path's start.
+    w.logs = 'mount failed: token: /srv/Fernsby Family/x.pdf could not be read';
+    w.store.recordEvent('a1', 'tool.failed', { error: 'password: /srv/Ottoline Fernsby/taxes 2026/y.pdf' });
+    const me = caller(OWNER, true, w.store);
+    const view = await w.svc.create(me, { title: 'A mount failed', whatHappened: 'It failed.', by: 'person' }, 'a1');
+    const kept = w.store.getProblemReport(OWNER, view.id)!;
+    const again = (await w.svc.get(me, view.id))!;
+    expect(kept.body).toContain('token: *** could not be read');
+    for (const text of [kept.body, view.body, decodeURIComponent(view.issueUrl), again.body, decodeURIComponent(again.issueUrl)]) {
+      expect(text).not.toMatch(/Family|Fernsby|Ottoline|taxes|x\.pdf|y\.pdf/);
+    }
+  });
+
+  it("a draft kept before the fix, with the rest of a credential's path after its mask, loses it as it leaves (HB-0497)", async () => {
+    const w = world();
+    const me = caller(OWNER, true, w.store);
+    w.store.addProblemReport({ id: 'old1', ownerId: OWNER, createdAt: new Date().toISOString(), by: 'person', title: 'A mount failed',
+      body: 'The log said token: *** Family/x.pdf and stopped.' });
+    const view = (await w.svc.get(me, 'old1'))!;
+    for (const text of [view.body, decodeURIComponent(view.issueUrl)]) expect(text).not.toContain('Family/x.pdf');
+    expect(view.body).toContain('token: *** and stopped.');
+  });
+
+  it("a credential in the layouts the rules read one way goes, from what was written, a failure's details and the log, as it leaves, in its link and in the list (HB-1996)", async () => {
+    const w = world();
+    agent(w, 'a1', OWNER, 'Bramblewick');
+    w.logs = 'start failed: PASSWORD= tartlet MODE=dev';
+    w.store.recordEvent('a1', 'provision.failed', { error: 'config read:\npassword: |\n  pebble-orchard\nMODE=dev' });
+    const me = caller(OWNER, true, w.store);
+    const view = await w.svc.create(me, { title: 'PASSWORD= tartlet', whatHappened: "I ran it with --password 'quince''medlar' and then {\"cmd\":\"--password \\\"sloe damson\\\"\"}", by: 'person' }, 'a1');
+    const again = (await w.svc.get(me, view.id))!;
+    for (const text of [view.title, view.body, decodeURIComponent(view.issueUrl), again.title, again.body, decodeURIComponent(again.issueUrl), w.svc.list(OWNER)[0]!.title]) {
+      expect(text).not.toMatch(/tartlet|pebble|orchard|quince|medlar|sloe|damson/);
+    }
+    expect(again.body).toContain('MODE=dev');
+    // Kept as the rules give it: the last pass runs only as it leaves, so their passes never read what it wrote.
+    const kept = w.store.getProblemReport(OWNER, view.id)!;
+    expect(kept.title).toBe('PASSWORD= tartlet');
+    expect(kept.body).toContain('PASSWORD= tartlet MODE=dev');
+  });
+
+  it('a run of stars before a letter in a title or a log takes no longer for twice the stars, as it leaves and in the list (release review C of wave 11)', async () => {
+    const stars = (k: number) => '*'.repeat(k);
+    for (const title of [(k: number) => `PASSWORD="${stars(k)}x`, (k: number) => `PASSWORD= ${stars(k)}x`]) {
+      const time = async (k: number) => {
+        const w = world();
+        agent(w, 'a1', OWNER, 'Bramblewick');
+        w.logs = `fetched page: token: '${stars(k)}x`;
+        const me = caller(OWNER, true, w.store);
+        const view = await w.svc.create(me, { title: title(k), whatHappened: `run;--password ${stars(k)}x`, by: 'agent' }, 'a1');
+        // get reads the draft out after an await: its CPU time is taken around the whole call, the best of three.
+        let get = Infinity;
+        for (let i = 0; i < 3; i++) { const t = process.cpuUsage(); await w.svc.get(me, view.id); const d = process.cpuUsage(t); get = Math.min(get, (d.user + d.system) / 1000); }
+        return { get, list: cpuMs(() => w.svc.list(OWNER)) };
+      };
+      const a = await time(12), b = await time(24);
+      expect(b.get, `get: ${title(3)}`).toBeLessThan(4 * Math.max(a.get, 1) + 20);
+      expect(b.list, `list: ${title(3)}`).toBeLessThan(4 * Math.max(a.list, 1) + 20);
+    }
+  });
+
+  it('a credential learned after the draft was kept is masked whole as it leaves, as the rules read the kept text then (HB-1996)', async () => {
+    const w = world();
+    agent(w, 'a1', OWNER, 'Bramblewick');
+    const me = caller(OWNER, true, w.store);
+    const view = await w.svc.create(me, { title: 'The wifi', whatHappened: 'I set WIFI_PASS= plum pie garden and it cannot join', by: 'person' }, 'a1');
+    expect(view.body).toContain('WIFI_PASS= *** *** garden and it cannot join');
+    // Set since as the agent's own setting: the rules now know the whole value.
+    w.store.insertAgentEnv({ id: 'e1', agentId: 'a1', name: 'WIFI_PASS', secretRef: 'agent-env/e1', createdAt: 'now' });
+    await w.secrets.put('agent-env/e1', 'plum pie garden');
+    const again = (await w.svc.get(me, view.id))!;
+    for (const text of [again.body, decodeURIComponent(again.issueUrl)]) expect(text).not.toMatch(/plum|pie|garden/);
+    expect(again.body).toContain('WIFI_PASS= *** and it cannot join');
+  });
+
+  it('a draft kept before the fix, in the forms the rules left, loses the rest of each value as it leaves (HB-1996)', async () => {
+    const w = world();
+    const me = caller(OWNER, true, w.store);
+    w.store.addProblemReport({ id: 'old2', ownerId: OWNER, createdAt: new Date().toISOString(), by: 'person', title: 'PASSWORD= tartlet',
+      body: "--password ***'medlar' MODE=dev\n{\"cmd\":\"--password ***\"sloe damson\\\"\"}\npassword: ***\n  pebble\nMODE=dev\n--password *** orchard" });
+    const view = (await w.svc.get(me, 'old2'))!;
+    for (const text of [view.title, view.body, decodeURIComponent(view.issueUrl)]) expect(text).not.toMatch(/tartlet|pebble|orchard|medlar|sloe|damson/);
+    expect(view.body).toContain('MODE=dev');
+  });
+
+  it("a second path joined to a first, a lead inside a kept path and an escaped address go, from what was written, a failure's details and the log, as it leaves, in its link, after an edit and in the list (HB-2036, HB-2037, HB-2059)", async () => {
+    const w = world();
+    agent(w, 'a1', OWNER, 'Bramblewick');
+    const FOLDERS = /Rivergate|rivergate|tax returns|Family/;
+    w.logs = 'mount failed: /srv/quillon (C:/Rivergate Family) and ~/.npm/x(c:/rivergate)';
+    w.store.recordEvent('a1', 'provision.failed', { error: 'copy to /v1/x(smb://nas/Rivergate) failed; token = /srv/x(C:/Rivergate Family)' });
+    const me = caller(OWNER, true, w.store);
+    const view = await w.svc.create(me, { title: 'It broke at /srv/quillon (C:/Rivergate Family)', by: 'person',
+      whatHappened: "see sftp:\\/\\/[fe80::1]:22\\/Rivergate\\/x and path='file:\\/\\/\\/C:\\/Users\\/jane\\/tax returns' and \"/srv/x'C:/Rivergate family\"\nconfig:\npath: >-\n  /srv/quillon\n  Rivergate Family/x.pdf\nnext: 1" }, 'a1');
+    const again = (await w.svc.get(me, view.id))!;
+    // Kept as the rules give it (redactForPublic, through buildReport): the last pass runs only as it leaves.
+    const kept = w.store.getProblemReport(OWNER, view.id)!;
+    expect(kept.title).toBe('It broke at {path}:/Rivergate Family)');
+    expect(kept.body).toContain('{path}:/Rivergate Family)');
+    expect(again.title).toBe('It broke at {path}:{path})');
+    expect(again.body).toContain('sftp:\\/\\/{path}');
+    expect(kept.body).toContain('path: >-\n  {path}\n  Rivergate Family/x.pdf\nnext: 1');
+    expect(again.body).toContain('path: >-\n  {path}\n  {path}\nnext: 1');
+    // An edit keeps what the person saw, {path} included, and is shown the same way.
+    const edited = (await w.svc.edit(me, view.id, { body: `${again.body}\nAlso /tmp/x(smb://nas/Rivergate).` }))!;
+    expect(w.store.getProblemReport(OWNER, view.id)!.body).toContain('{path}:{path})');
+    for (const text of [view.title, view.body, decodeURIComponent(view.issueUrl), again.title, again.body, decodeURIComponent(again.issueUrl),
+      edited.title, edited.body, decodeURIComponent(edited.issueUrl), w.svc.list(OWNER)[0]!.title]) expect(text).not.toMatch(FOLDERS);
+  });
+
+  it('a draft the last release kept, with what its rules left of these paths, loses them as it leaves (HB-2036, HB-2037, HB-2059)', async () => {
+    const w = world();
+    const me = caller(OWNER, true, w.store);
+    // What v2.210.0's redactForPublic (git show 60f254169) kept for these lines, written out.
+    w.store.addProblemReport({ id: 'old3', ownerId: OWNER, createdAt: new Date().toISOString(), by: 'person', title: 'It broke at {path}:/Rivergate Family) today',
+      body: "see /v1/x(C:/Rivergate Family) and ~/.npm/x(c:/rivergate)\nopen file:\\/\\/\\/C:\\/Rivergate Family\\/x.pdf failed\npath='file:\\/\\/\\/C:\\/Users\\/jane\\/tax returns'\nsee sftp:\\/\\/[{private-ip}]:22\\/Rivergate\\/x ok\ntoken = ***}://nas/Rivergate)\npath: >-\n  {path}\n  Rivergate Family/x.pdf\nnext: 1\ndest: \"/tmp/rivergate\n  Family Photos/x.jpg\"\nmount:\n  smb://{path}\n  Rivergate\nnext: 1" });
+    const view = (await w.svc.get(me, 'old3'))!;
+    for (const text of [view.title, view.body, decodeURIComponent(view.issueUrl), w.svc.list(OWNER)[0]!.title]) expect(text).not.toMatch(/Rivergate|rivergate|tax returns/);
+    expect(view.body).toContain('token = ***}:{path})');
   });
 
   it('an edit is masked like the rest before it is kept; a field left out is kept', async () => {

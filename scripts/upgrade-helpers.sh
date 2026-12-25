@@ -577,8 +577,20 @@ kept_record() { grep -qx back "$1" 2>/dev/null || grep -q '^tries ' "$1" 2>/dev/
 # Not with a lock already there: this checkout cannot take it and makes no lock
 # of its own, and a line written now left the record newer than the lock of the
 # git that was killed alone, so that lock never read as this run's (below).
+# The release (the last ARG) is checked out by its tag's full name when this
+# checkout has that tag (release_ref): `git checkout NAME` takes a local
+# branch of that name first, and a branch named like a release put its
+# commit in place of the tag's, which every check had read (HB-1958).
 checkout_recorded() {
-  sh -c '[ -e .git/index.lock ] || printf "git %s %s\n" "$$" "$(LC_ALL=C ps -o lstart= -p $$ 2>/dev/null | tr -s " " | sed "s/^ //;s/ $//")" >> "$1"; shift; exec git checkout "$@"' _ "$FROM_FILE" "$@"
+  local args=("$@") last="$#"
+  last=$((last - 1))
+  args[$last]="$(release_ref "${args[$last]}")"
+  sh -c '[ -e .git/index.lock ] || printf "git %s %s\n" "$$" "$(LC_ALL=C ps -o lstart= -p $$ 2>/dev/null | tr -s " " | sed "s/^ //;s/ $//")" >> "$1"; shift; exec git checkout "$@"' _ "$FROM_FILE" "${args[@]}"
+}
+# release_ref NAME: refs/tags/NAME when this checkout has that tag, else NAME
+# (a commit, as a run that started off any tag names it).
+release_ref() {
+  if git rev-parse -q --verify "refs/tags/$1" >/dev/null 2>&1; then echo "refs/tags/$1"; else echo "$1"; fi
 }
 
 # ---- A run cut off part-way, in a git checkout ----
@@ -674,7 +686,7 @@ save_other_edits() {
 repair_tree() {
   [ -n "$FROM" ] || return 1
   save_other_edits || return 1
-  if [ -n "$TO" ] && [ "$(git rev-parse HEAD)" != "$(git rev-parse "$TO^{commit}" 2>/dev/null)" ] && [ -n "$(git status --porcelain)" ]; then
+  if [ -n "$TO" ] && [ "$(git rev-parse HEAD)" != "$(git rev-parse "$(release_ref "$TO")^{commit}" 2>/dev/null)" ] && [ -n "$(git status --porcelain)" ]; then
     checkout_recorded --quiet --force "$TO" || return 1
   fi
   checkout_recorded --quiet --force "$FROM"

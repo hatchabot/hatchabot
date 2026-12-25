@@ -823,7 +823,7 @@ function prepareEdit(id, name, tab) {
       $('editCheckpoint').checked = true;
     } else if (tab === 'knowledge') {
       onRepoPublic();
-      renderDataList(cur?.dataSources);
+      renderDataList(cur?.dataSources, cur?.foldersAsked);
       void renderConnections();
     } else if (tab === 'sharing') {
       if ($('tgMembersBlock')) void renderEditMembers();
@@ -1110,8 +1110,12 @@ async function switchProfile() {
 
 // The unified data list: legacy read-only folders + richer data sources, each
 // with a kind icon and an access badge, so it's obvious what the agent can see.
-function renderDataList(sources) {
+// `asked`: the folders of this machine its imported copy asked for and was not
+// given (foldersAsked, HB-1999), each with an Add that goes through the add
+// route: read-only first, writable only where the copy asked to write.
+function renderDataList(sources, asked) {
   sheetSession.editData = sources ?? [];
+  sheetSession.editAsked = asked ?? [];
   const badge = d => d.access === 'rw'
     ? html`<span style="color:var(--accent);font-weight:600">writable</span>`
     : html`<span style="color:var(--dim)">read-only</span>`;
@@ -1140,8 +1144,15 @@ function renderDataList(sources) {
   // together made one section that answered neither question (2026-09-20).
   const folders = sheetSession.editData.filter(d => d.kind !== 'git');
   const repos = sheetSession.editData.filter(d => d.kind === 'git');
-  $('dataList').innerHTML = folders.length ? html`${folders.map(line)}`
-    : '<div class="sub">No folders — it sees only its own workspace.</div>';
+  const askedLine = (d, i) => html`<div class="pair" data-asked="${i}"><span class="grow">📁 <code>${d.path}</code>
+        <span class="sub">asked for ${d.access === 'rw' ? 'read and write' : 'read-only'}${d.atHostPath ? ' · at its own path' : ''}</span></span>
+        <button ${onAction('click', 'addAskedFolder', [i, 'ro', { $: 'el' }])} title="Give it this folder, read-only — applies on the next rebuild">Add read-only</button>
+        ${d.access === 'rw' ? html`<button ${onAction('click', 'addAskedFolder', [i, 'rw', { $: 'el' }])} title="Give it this folder to change too — applies on the next rebuild">Add writable</button>` : ''}</div>`;
+  const askedBlock = sheetSession.editAsked.length
+    ? html`<div id="dataAsked" style="margin:8px 0"><div class="sub">Its copy asked for ${sheetSession.editAsked.length === 1 ? 'this folder' : 'these folders'} of this machine. An import gives it none: add each one it should have.</div>${sheetSession.editAsked.map(askedLine)}</div>`
+    : '';
+  $('dataList').innerHTML = folders.length ? html`${folders.map(line)}${askedBlock}`
+    : html`<div class="sub">No folders — it sees only its own workspace.</div>${askedBlock}`;
   if ($('repoList')) $('repoList').innerHTML = repos.length ? html`${repos.map(line)}` : '<div class="sub">None yet.</div>';
 }
 
@@ -1164,7 +1175,7 @@ async function addGitSource() {
     const updated = await f.request(`/v1/agents/${f.id}/data-sources`, { method: 'POST', body: { kind: 'git', access, repoUrl, public: isPublic } });
     f.draw(() => {
       sheetFill(['repoUrl'], () => { $('repoUrl').value = ''; }); f.saved(); // the box is empty again, and that is as filled; the access stays as chosen
-      renderDataList(updated.dataSources);
+      renderDataList(updated.dataSources, updated.foldersAsked);
       if (isPublic) sheetFill(['repoPublic', 'repoAccess'], () => { $('repoPublic').checked = false; onRepoPublic(); });
       // A private repo's deploy key, straight away: it must be added to the repo before a clone can work.
       else showDeployKeyForSource(updated.dataSources.filter(d => d.kind === 'git').slice(-1)[0]);
@@ -1231,9 +1242,31 @@ async function addDataSource() {
     const updated = await f.request(`/v1/agents/${f.id}/data-sources`, { method: 'POST', body: { kind: 'folder', access, path: p } });
     f.draw(() => {
       sheetFill(['pathNew'], () => { $('pathNew').value = ''; }); f.saved(); // the box is empty again, and that is as filled; the access stays as chosen
-      renderDataList(updated.dataSources);
+      renderDataList(updated.dataSources, updated.foldersAsked);
     });
     f.say('Folder added — Rebuild to apply it.', 9000);
+    await refresh(false);
+  } catch (e) { f.fail(e); }
+  finally { f.done(); }
+}
+
+/**
+ * Add a folder its imported copy asked for (HB-1999), as the box above adds one: the add route
+ * and its checks (the machine's owner, a folder here that is safe to share), at its own path when
+ * the copy had it there. Writable only when asked to, and asked again first.
+ */
+async function addAskedFolder(i, access, btn) {
+  const d = sheetSession.editAsked?.[i];
+  if (!d) return;
+  const f = sheetSave();
+  if (access === 'rw' && !await f.confirm(`Give the agent WRITE access to ${d.path}?\n\nIt can change or delete files there, and anyone who can message it can trigger that. Only do this for data you're comfortable it editing.`)) return;
+  f.redraws('data');
+  try {
+    await withBusy(btn, async () => {
+      const updated = await f.request(`/v1/agents/${f.id}/data-sources`, { method: 'POST', body: { kind: 'folder', access, path: d.path, ...(d.atHostPath ? { atHostPath: true } : {}) } });
+      f.draw(() => renderDataList(updated.dataSources, updated.foldersAsked));
+    }, { current: () => !!btn?.isConnected });
+    f.say(`${d.path} added${access === 'rw' ? ', writable' : ', read-only'} — Rebuild to apply it.`, 9000);
     await refresh(false);
   } catch (e) { f.fail(e); }
   finally { f.done(); }
@@ -1252,7 +1285,7 @@ async function setDataAccess(id, access) {
   f.redraws('data');
   try {
     const updated = await f.request(`/v1/agents/${f.id}/data-sources/${id}`, { method: 'PATCH', body: { access } });
-    f.draw(() => renderDataList(updated.dataSources));
+    f.draw(() => renderDataList(updated.dataSources, updated.foldersAsked));
     f.say(`${src.mountName} is now ${access === 'rw' ? 'writable' : 'read-only'} — Rebuild to apply it.`, 9000);
     await refresh(false);
   } catch (e) { f.fail(e); }
@@ -1280,7 +1313,7 @@ async function removeDataSource(id) {
     } else {
       updated = await f.request(`/v1/agents/${f.id}/data-sources/${id}`, { method: 'DELETE' });
     }
-    f.draw(() => renderDataList(updated.dataSources));
+    f.draw(() => renderDataList(updated.dataSources, updated.foldersAsked));
     // Hatchabot deletes its copies of a deploy key, but the repo's host still
     // trusts the key until it is deleted there too.
     const rk = updated.removedKey, rr = updated.removedRepo;
@@ -1336,7 +1369,7 @@ async function removeEnvVar(id, name) {
 }
 
 registerActions({
-  act, addDataSource, addEnvVar, addGitSource, attachConnection, checkDataSource, deleteSnapshot,
+  act, addAskedFolder, addDataSource, addEnvVar, addGitSource, attachConnection, checkDataSource, deleteSnapshot,
   disconnectAccount, dismissConnEnding, editPeer, goSetupValues, loadConnections, loadLogs, loadSetupLog,
   onEditProfileChange, onRepoPublic, openEdit, openLogs, openSetupLog, pickEditFile, pickPeer,
   rebuildEmptyHere, removeConnection, removeDataSource, removeEnvVar, removeOAuthClient, removePeer,

@@ -190,7 +190,7 @@ otherwise, and remembers the channel so an upgrade stays on it:
 |---|---|
 | `stable` (default) | what new users get; moved deliberately, after a release has been in use for a while |
 | `beta` | the next stable, for people willing to try it first |
-| `latest` | the newest tagged release, whatever it is |
+| `latest` | the newest release GitHub has published (a tag whose public CI failed is never one) |
 | `v2.30.3` | exactly that release, and stay there |
 
 ```sh

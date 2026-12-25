@@ -58,7 +58,7 @@ Prefer to see every step? The same thing by hand (this way needs git and Node.js
 ```sh
 git clone https://github.com/hatchabot/hatchabot.git hatchabot
 cd hatchabot
-git checkout "$(git describe --tags "$(git rev-list --tags --max-count=1)")"   # the newest tag (`latest`); the installer takes `stable`
+git checkout "$(scripts/release-target.sh stable)"   # the release `stable` names, as the installer takes; `latest` is the newest published one
 ./scripts/setup-host.sh
 ```
 

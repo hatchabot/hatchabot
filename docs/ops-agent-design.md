@@ -162,7 +162,11 @@ management agent (`src/providers/doorman.ts`):
   reachable from any container (checked live: an ordinary agent could reach the
   old jail-gateway door too), so the door now refuses every peer that is not a
   current doorman, before it looks at a key. Addresses are re-read when a
-  doorman is replaced.
+  doorman is replaced. Only a read that has ended, and is recent (15 s),
+  names a doorman: an address no such read named is answered "try again"
+  (503, `Retry-After: 1`) while the read under way has not ended or a
+  manager's doormen could not be read, and refused otherwise; its key is
+  read only after it is let in (HB-1641).
 - The console comes back the same way: the doorman publishes the agent's usual
   gateway port on `127.0.0.1` and forwards it in, so no special case remains
   for reaching a jailed agent.

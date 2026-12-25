@@ -35,6 +35,11 @@ interface World {
   store: Store; m: AgentMemory; consults: Consults;
   /** Each agent's files, by their path in the container. */
   files: Map<string, string>;
+  /**
+   * Core files that are links, by their path: what `head` reads through them. The checked read
+   * (`node - `, HB-2041) refuses them (exit 4).
+   */
+  links: Map<string, string>;
   turns: string[]; shells: string[]; fileTurns: string[]; told: string[];
   /** What the conversations service says was unread before an ask (undefined: it could not be read). */
   unread?: boolean;
@@ -66,7 +71,7 @@ function world(from?: { db: Database.Database; files: Map<string, string> }): Wo
     store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
     store.insertAIProfile({ id: 'local', ownerId: OWNER, name: 'Local', vendor: 'local', kind: 'api_key', model: 'small', secretRef: 'ai/local', createdAt: 'now' } as never);
   }
-  const w = { store, files: from?.files ?? new Map(), turns: [], shells: [], fileTurns: [], told: [], traced: [], rebuilding: new Map(), unread: false } as unknown as World;
+  const w = { store, files: from?.files ?? new Map(), links: new Map(), turns: [], shells: [], fileTurns: [], told: [], traced: [], rebuilding: new Map(), unread: false } as unknown as World;
   w.restart = () => world({ db, files: w.files });
   w.answer = async () => ({ code: 0, stdout: 'DONE', stderr: '' });
   w.staged = { conversations: 2, messages: 12 };
@@ -77,8 +82,10 @@ function world(from?: { db: Database.Database; files: Map<string, string> }): Wo
   const provider = {
     exec: async (_ref: string, argv: string[]) => { w.turns.push(argv[2]!); return w.answer(argv[2]!, argv); },
     execShell: async (_ref: string, script: string): Promise<ExecResult> => {
-      if (script.startsWith('head -c ')) {
-        const path = JSON.parse(/^head -c \d+ ("[^"]*")/.exec(script)![1]!) as string;
+      const read = /^(head -c \d+|node -) ("[^"]*")/.exec(script);
+      if (read) {
+        const path = JSON.parse(read[2]!) as string;
+        if (w.links.has(path)) return read[1] === 'node -' ? { code: 4, stdout: 'link', stderr: '' } : { code: 0, stdout: w.links.get(path)!, stderr: '' };
         const text = w.files.get(path);
         return { code: 0, stdout: text ?? '', stderr: text === '' ? 'EMPTY' : '' };
       }
@@ -1099,6 +1106,25 @@ describe('a child\'s distillation and its merge', () => {
     expect(w.store.listProposals('m')).toEqual([]);
     // The loser of a race (or a second click) finds it claimed.
     expect(await w.m.proposals.merge(w.store.getAgent('m')!, proposal!)).toEqual({ ok: false, status: 404, error: 'No such pending proposal.' });
+  });
+
+  it("refuses to merge into a master's AGENTS.md that is a link, writing nothing through it (HB-2041)", async () => {
+    const w = world();
+    w.agent('m');
+    const c = w.agent('c', { parent: 'm' });
+    // The master's AGENTS.md leads to another file of its home: `head` reads that file's text.
+    w.links.set(AGENTS, '{ "gateway": "settings of the Rivergate kitchen agent (made up)" }\n');
+    const lesson = '## Check the boiler\nAsk for the meter reading before booking a visit.';
+    w.answer = async () => ({ code: 0, stdout: lesson, stderr: '' });
+    const d = await w.m.proposals.distill(c, 'heating');
+    if (!d.ok) throw new Error(d.error);
+    const [proposal] = w.store.listProposals('m');
+    const merged = await w.m.proposals.merge(w.store.getAgent('m')!, proposal!);
+    expect(merged).toEqual({ ok: false, status: 400, error: "The master's AGENTS.md is a link, which a merge does not write into — " +
+      "upload a file named AGENTS.md into the agent's workspace from its Files tab to put one in its place, then merge again. Nothing was merged; the proposal is still waiting." });
+    expect(w.shells.filter((x) => x.startsWith('write '))).toEqual([]);
+    expect(w.files.has(AGENTS)).toBe(false);
+    expect(w.store.listProposals('m')).toEqual([expect.objectContaining({ id: proposal!.id })]);
   });
 
   it('a merge a restart cut off before its write is waiting again at the next start, and merges once (HB-0888)', async () => {

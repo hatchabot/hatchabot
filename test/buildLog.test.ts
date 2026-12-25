@@ -11,7 +11,7 @@ import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { appendBuildLogLine, buildDerivedImage, openBuildLog, readLogTail } from '../src/orchestrator/machines/derivedImage.js';
 import { createRuntimeImages } from '../src/orchestrator/machines/runtimeImages.js';
-import { readerHome, shellWord } from './helpers/scriptEnv.js';
+import { pathEntry, readerHome, shellWord } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 import { quietOperations, withQuietOperations } from './helpers/quietOperations.js';
 
@@ -172,7 +172,7 @@ describe("a build's log let go after its grace (review of HB-1026)", () => {
     // Once the held write has its file: an earlier test's log may close late, under a number this one takes after.
     fsHooks.close = (real, args) => { if (heldFd >= 0) closed.push(args[0] as number); return real(...args); };
     const was = process.env.PATH;
-    process.env.PATH = join(dir, 'bin');
+    process.env.PATH = pathEntry(join(dir, 'bin'));
     // The time limit and the log's grace are timers the test moves (setTimeout faked), once docker's first line is
     // held at the log: the answer comes at the grace's end, 300 ms after the limit, and not a moment before. A wait
     // on the wall clock alone also passed a grace of the default 10 s, the one asked for ignored (HB-1631 review).
@@ -292,7 +292,7 @@ describe("the base build's log end is waited for a while, not for ever (HB-1290)
       baseLogGraceMs: 300,
     });
     const was = process.env.PATH;
-    process.env.PATH = join(dir, 'bin');
+    process.env.PATH = pathEntry(join(dir, 'bin'));
     // The log's grace is a timer the test moves (setTimeout faked): the build is still running at 299 ms of its
     // 300, and has ended at 300. A wait on the wall clock alone also passed the default grace of 10 s, the one
     // asked for ignored (HB-1631 review). The build sets two timers: its time limit as its script starts, and the
@@ -339,7 +339,7 @@ describe("the base build's log end is waited for a while, not for ever (HB-1290)
       baseLogGraceMs: 300,
     });
     const was = process.env.PATH;
-    process.env.PATH = join(dir, 'bin');
+    process.env.PATH = pathEntry(join(dir, 'bin'));
     // The read's while is a timer the test moves (setTimeout faked), set just before the read begins: the build is
     // still running at 299 ms of its 300, and has ended at 300, by its exit code. A wait on the wall clock alone also
     // passed the default while of 10 s, the one asked for ignored (HB-1631 review).
@@ -386,7 +386,7 @@ describe("a derived build's stop and log leftovers (HB-1292)", () => {
     const images = start();
     store.upsertDerivedImage({ name: 'media', tag: 'hatchabot-runtime:derived-media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', createdBy: 'owner-a' });
     const was = process.env.PATH;
-    process.env.PATH = join(dir, 'bin');
+    process.env.PATH = pathEntry(join(dir, 'bin'));
     try {
       // One deadline for both waits, inside the test's own 30 s: a wait that never ends fails here, naming what
       // it waited for, and the finally puts PATH back before the next test starts (HB-1631).

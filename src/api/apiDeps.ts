@@ -84,6 +84,12 @@ export interface ApiDeps {
   verifyImportedToken?: (token: string) => Promise<string>;
   dbPath?: string;
   mainPort?: () => number;
+  /**
+   * Who answers a connect at an address this process does not hold (the
+   * public-access switch's ownership rule, src/ops/tailnet.ts probeListener
+   * unless given). Tests hand in one limited to the ports they opened.
+   */
+  listenerProbe?: import('../ops/tailnet.js').ListenerProbe;
   restart?: ReturnType<typeof serviceRestart>;
   loopbackIsRemote?: () => boolean;
   /**

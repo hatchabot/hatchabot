@@ -20,7 +20,7 @@ import { testGmail } from '../src/orchestrator/google/googleConnections.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { ProviderError, VolumeGoneError, type RuntimeProvider, type ProvisionSpec } from '../src/providers/provider.js';
 import { writeDockerStandIn } from './helpers/dockerStandIn.js';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv } from './helpers/scriptEnv.js';
 
 const spec: ProvisionSpec = {
   renderSeedScript,
@@ -73,7 +73,7 @@ function docker() {
   const volumes = join(dir, 'volumes');
   mkdirSync(volumes);
   const callerEnv = process.env;
-  process.env = scriptEnv(dir, dir + ':/usr/bin:/bin');
+  process.env = scriptEnv(dir, pathEntry(dir) + ':/usr/bin:/bin');
   onTestFinished(() => { process.env = callerEnv; rmSync(dir, { recursive: true, force: true }); });
   // As in localDockerProvider.test.ts's importer, run the adapter's restore
   // script against a real directory. Translate its container paths into this

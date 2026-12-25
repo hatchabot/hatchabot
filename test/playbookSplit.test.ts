@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { knownProblems, matchKnownProblems, searchSource } from '../src/orchestrator/diagnostics/problemReport.js';
@@ -45,12 +45,16 @@ function placed<T>(dir: string, answer: T): T {
  * of its index and area files, or, before the split, splitPlaybook's cut of
  * its one file) and as one file of the same head and entries.
  */
-function layouts(): { one: string; split: string; repoIsSplit: boolean } {
+function layouts(budget = Infinity): { one: string; split: string; repoIsSplit: boolean } {
   const index = readFileSync(PLAYBOOK, 'utf8');
   const areas = playbookAreas(process.cwd());
-  const cut = areas.length
+  const whole = areas.length
     ? { index, files: areas.map((rel) => ({ name: rel.replace('docs/troubleshooting/', ''), text: readFileSync(rel, 'utf8') })) }
     : splitPlaybook(index);
+  // With a budget: the area files, in order, while their one file stays within it (the source search skips a file
+  // over its MAX_FILE, 2 MiB, which the whole playbook as one file passed in wave 13; the area files are far smaller).
+  let room = budget;
+  const cut = { index: whole.index, files: whole.files.filter((f) => (room -= Buffer.byteLength(f.text)) >= 0) };
   const split = tmp();
   write(split, PLAYBOOK, cut.index);
   for (const f of cut.files) write(split, `docs/troubleshooting/${f.name}`, f.text);
@@ -107,6 +111,9 @@ describe('the playbook in area files reads as the one file', () => {
 
   it('the source search gives the same playbook lines with their entries, the room shared by its files, from the area files', async () => {
     const pick = (r: Awaited<ReturnType<typeof searchSource>>) => r.matches.map((m) => [m.text, m.entry ?? null]);
+    // Both layouts of the area files whose one file the search still reads (within 1.5 of MAX_FILE's 2 MiB).
+    const { one, split } = layouts(1.5 * 1024 * 1024);
+    expect(readdirSync(join(split, 'docs', 'troubleshooting')).length).toBeGreaterThan(3);
     for (const q of ['400', 'upgrade', 'rebuild', 'token', 'Fixed in', 'hatchabot doctor', 'docs/troubleshooting']) {
       const a = await searchSource(one, q);
       const b = await searchSource(split, q);

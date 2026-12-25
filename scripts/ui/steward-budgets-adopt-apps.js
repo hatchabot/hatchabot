@@ -189,6 +189,29 @@
         aiDlg.close();
       } finally { if (typeof aiDlg !== 'undefined' && aiDlg.open) aiDlg.close(); delete window.__override['/v1/budgets']; await agentsCleanup(); }
     },
+    // HB-0460: Budgets' help says what each does since v2.158.0: a step passed is a message and the tile's tooltip, not a
+    // line under Alerts; a limit's 80% is a Usage → Recommended item before mid-month, and only 100% is under Alerts.
+    budgetsHelpSaysWhatAStepDoes: async () => {
+      const month = new Date().toISOString().slice(0, 7);
+      try {
+        window.__override['/v1/budgets'] = { month, tz: 'UTC', agents: [
+          { id: 'zz', name: 'Errand Runner', state: 'RUNNING', billing: 'api', spent: 3, lastMonth: 4, monthlyNow: 4, suggested: 5 },
+        ], machine: { spent: 3, lastMonth: 4 } };
+        openBudgets();
+        const note = (await until(() => document.querySelector('#budgetsBody .mp-note'))).textContent.replace(/\s+/g, ' ');
+        const step = note.slice(note.indexOf('Tell me every $…:'), note.indexOf('A model with no known price'));
+        const limit = note.slice(note.indexOf('Monthly limit:'), note.indexOf('Cheaper model'));
+        ok('a step promises no line under Alerts: ' + step, step && !/Alerts/.test(step));
+        ok('a step is a message, and the tile\'s tooltip: ' + step, /a message/.test(step) && /tooltip/.test(step));
+        ok('a limit: 80% under Usage → Recommended, 100% under Alerts: ' + limit,
+          /80%/.test(limit) && /Usage → Recommended/.test(limit) && /100%[^.]*under Alerts/.test(limit) && !/80%[^.;]*under Alerts/.test(limit));
+        // The worker's own rules (src/orchestrator/usage/budgets.ts): 80% is Recommended only before the month's middle; a
+        // pass that finds both 80% and 100% passed tells the 100% alone; steps passed within the hour are one message.
+        ok('80% is Recommended only until mid-month: ' + limit, /past 80%, it is under Usage → Recommended until mid-month/.test(limit));
+        ok('passing 80% and 100% between two checks: the 100% message alone: ' + limit, /passes both between two checks gets the 100% message alone/.test(limit));
+        ok('steps passed within the hour: one message, with the latest total: ' + step, /at most one an hour per agent, so steps passed within the hour come as one message with the latest total/.test(step));
+      } finally { if (typeof aiDlg !== 'undefined' && aiDlg.open) aiDlg.close(); delete window.__override['/v1/budgets']; }
+    },
     // A budget pause of a month that is over, whose start on the 1st failed: still paused on its tile and in Alerts, with no Recommended item to raise (HB-1011).
     budgetPauseOwed: async () => {
       const month = new Date().toISOString().slice(0, 7);
@@ -1299,7 +1322,8 @@
         eq('create, its model, its account, then the install when ready', posts, ['/v1/agents', '/v1/agents/newapp1/model', '/v1/agents/newapp1/connections/attach', '/v1/agents/newapp1/app/pending']);
         eq('the account attached', window.__calls.slice(mark).find((c) => c.path === '/v1/agents/newapp1/connections/attach').body, { connectionId: 'c1' });
         const pend = window.__calls.slice(mark).find((c) => c.path === '/v1/agents/newapp1/app/pending');
-        eq('with the source, the values and the confirmation', pend.body, { fromCreation: true, source: '~/demoapp', values: { mailbox: 'demo@example.org', mode: 'shadow' }, allowShared: true });
+        // The commit it read goes with it: the install takes that one, not where the branch is by then (HB-1939).
+        eq('with the source, the commit read, the values and the confirmation', pend.body, { fromCreation: true, source: '~/demoapp', commit: 'c0ffee0123456789c0ffee0123456789c0ffee01', values: { mailbox: 'demo@example.org', mode: 'shadow' }, allowShared: true });
         ok('and the dialog closed', !appDlg.open);
         // A later step fails: the half-made agent is removed, so Create again
         // does not meet "name taken"; the tests' output shows (review, 2026-10-09).
@@ -1566,7 +1590,8 @@
         await appGo();
         let sent = window.__calls.slice(mark);
         const look = sent.find((c) => c.path === '/v1/apps/inspect');
-        eq('its chat is asked for, for this name', look && look.body, { source: '~/demoapp', name: 'Garden Helper' });
+        // At the commit the dialog read, so SOUL.md and the install are one release (HB-1939).
+        eq('its chat is asked for, for this name, at the commit read', look && look.body, { source: '~/demoapp', ref: 'c0ffee0123456789c0ffee0123456789c0ffee01', name: 'Garden Helper' });
         const made = sent.find((c) => c.method === 'POST' && c.path === '/v1/agents');
         eq('the new agent gets the default source', made && made.body.aiProfileId, 'plan');
         eq('and the chat filled in (HB-0259)', made && made.body.persona, FILLED);

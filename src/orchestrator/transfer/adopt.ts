@@ -185,7 +185,10 @@ export function inspectWorkspace(dir: string): WorkspacePreview {
  */
 export async function packWorkspace(preview: Pick<WorkspacePreview, 'path' | 'files'>): Promise<Buffer> {
   // --no-recursion: a listed name that became a folder since the preview
-  // does not pull in what is under it.
+  // does not pull in what is under it. Two names of one file (AGENTS.md and
+  // CLAUDE.md, say) may go in as a file and a hard link, whatever this
+  // machine's tar is: the extract gives each a copy of its own
+  // (workspaceExtractScript in localDockerProvider.ts, HB-2062).
   const args = ['cz', '-C', preview.path, '--no-recursion', '--null', '-T', '-'];
   // Each listed name must still be a plain file reached through no link,
   // before tar reads it and after: a file swapped for a link went in as the

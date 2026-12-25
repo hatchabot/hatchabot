@@ -50,10 +50,11 @@ function page(names: string[], extra: Record<string, unknown> = {}) {
   // A dialog the test gives as a global is the one $() finds: in a browser an element's id is a property of window too.
   const $ = (id: string): El => { if (/Dlg$/.test(id) && Object.hasOwn(c, id)) return c[id]; if (!nodes.has(id)) nodes.set(id, element()); return nodes.get(id)!; };
   const calls: Call[] = [];
-  const toasts: string[] = [];
+  const toasts: string[] = [], notices: string[] = [];
   const c: any = vm.createContext({
     registerActions() {}, registerPageHooks() {}, AbortController, AbortSignal, queueMicrotask,
-    pendingQuestions: new WeakMap(), ownerLifetimes: new Map(), displayedSecrets: new WeakMap(), pageSecretOwner: new Map(),
+    pendingQuestions: new WeakMap(), ownerLifetimes: new Map(), displayedSecrets: new WeakMap(), pageSecretOwner: new Map(), pageSecretShownAs: new Map(),
+    backupResolve: null, recoveryResolve: null, // what waits on the codes a dialog shows (HB-1971)
     displayedOwner: extra.pagePerson ?? 'first', listVerification: null,
     $, console, Intl, Date, Math, JSON, String, Number, Promise, Set, Map, encodeURIComponent, setTimeout: () => 0, clearTimeout() {},
     ...markup, esc: (v: unknown) => String(v ?? ''), jsq: (v: unknown) => String(v ?? ''), onAction,
@@ -61,14 +62,16 @@ function page(names: string[], extra: Record<string, unknown> = {}) {
     toast: (m: string) => toasts.push(m), confirm: () => true, prompt: () => '', refresh: async () => {},
     // The page's own dialog (askConfirm, askText: HB-1626), answered as the browser's box was, by this page's confirm and prompt.
     askConfirm: async (text: string) => c.confirm(text), askText: async (text: string, o?: { value?: string }) => c.prompt(text, o?.value ?? ''),
+    askNotice: async (text: string) => { notices.push(text); }, pageHold: (fn: () => unknown) => fn(),
+    pageCodesTurns: { backup: Promise.resolve(), recovery: Promise.resolve() }, // one request for codes of a kind at a time (HB-0523 review)
     hosts: [{ id: 'h1', kind: 'local' }], profiles: [{ id: 'p1', name: 'Household plan' }],
     agents: [{ id: 'a1', name: 'Homework Helper' }, { id: 'a2', name: 'Soccer Schedule' }],
     document: { querySelectorAll: () => [] },
     latest: pageLatest(), // the page's newest-answer turns (web/app/core.js, HB-1624)
     ...extra,
   });
-  for (const n of ['withBusy', 'trackQuestion', 'pageRequest', 'setRequestOwner', 'ownerSignal', 'openingRequest', 'dialogOpening', 'renewDialogOpening', 'verifyListIdentity', 'acceptedListRows', 'sfKeepIssuedCodes', ...names]) vm.runInContext(source(n), c); // a button kept busy as the page keeps it (HB-1626)
-  return { c, $, calls, toasts };
+  for (const n of ['withBusy', 'trackQuestion', 'pageRequest', 'setRequestOwner', 'ownerSignal', 'openingRequest', 'dialogOpening', 'renewDialogOpening', 'verifyListIdentity', 'acceptedListRows', 'sfKeepIssuedCodes', 'pageCodesTurn', 'pageSecretLost', 'pageCodesIssued', 'pageCodesDisplaced', 'pageSecretWaiter', 'pageSecretOver', 'pageSecretAway', ...names]) vm.runInContext(source(n), c); // a button kept busy as the page keeps it (HB-1626); only a person's newest codes of a kind are shown (HB-1971)
+  return { c, $, calls, toasts, notices };
 }
 
 /** Reopen through the shipped Settings entry point. Only the unrelated pane loaders are idle. */
@@ -1126,7 +1129,6 @@ describe('reviewed account actions', () => {
     ['newCliToken', [], 'cliTokenOut', { token: 'sample text' }],
     ['addAccount', [element()], 'acctInviteOut', { claimPath: '/sample' }],
     ['sendResetLink', ['member', 'Member'], 'acctInviteOut', { claimPath: '/sample' }],
-    ['newRecoveryCode', [element()], 'recoveryCode', { ownerId: 'first', recoveryCode: 'sample text' }],
     ['sfStartTotp', [element()], 'sfTotpSecret', { id: 'entry', qr: 'sample', secret: 'sample' }],
     ['revealSourceCredential', ['source', element()], 'cred-source', { credential: 'sample' }],
     ['revealFleetKey', ['media', element()], 'fleetkey-media', { key: 'sample' }],
@@ -1174,12 +1176,45 @@ describe('reviewed account actions', () => {
     timers.shift()!();
     expect([selections, $('paneAccess').hidden, c.window.__sfEnrolShown]).toEqual([[['security', false], ['access', false]], false, true]);
   });
-  it('keeps the returned recovery code away from a different established identity', () => {
-    const { c, $ } = page(['showRecoveryCode', 'pageSecretNotHere'], {
+  // A recovery code is not an output an opening draws: the old one no longer works, so one that answers after its Settings
+  // opening closed is still its person's to see, once a read says they are still the one here (pageSecretLater, HB-0523).
+  // One is asked for at a time, across openings (review): a second press waits for the first's code, then fails or makes
+  // the next; either way the code that works is the last one shown.
+  it.each([['fails', ['code one']], ['makes one', ['code one', 'code two']]] as const)('a second recovery-code press while one from a closed Settings is out: it %s', async (second, expected) => {
+    const replies = [gate(), gate()], bodies: unknown[] = [], shown: string[] = [], read: string[] = [];
+    const { c, $, toasts } = page(['newRecoveryCode'], {
+      renderRecoveryStatus() {}, showRecoveryCode: async (code: string) => { shown.push(code); },
+      pageSecretLater: (whose: string, show: () => Promise<void>) => { read.push(whose); return show(); },
+      api: (_url: string, o: { body?: unknown }) => { bodies.push(o.body); return replies[bodies.length - 1]!.p; },
+    });
+    settingsOpening(c); await c.openAiDlg('security');
+    $('recCurPw').value = 'first made-up passphrase';
+    const first = c.newRecoveryCode(element());
+    await until('the first press sent', () => bodies.length === 1);
+    $('aiDlg').close();
+    await c.openAiDlg('security');
+    $('recCurPw').value = 'second made-up passphrase';
+    const again = c.newRecoveryCode(element());
+    await new Promise(resolve => setImmediate(resolve));
+    expect(bodies).toHaveLength(1); // not sent while the first is out
+    replies[0]!.open({ ownerId: 'first', recoveryCode: 'code one' });
+    await first;
+    expect([shown, read]).toEqual([['code one'], ['first']]);
+    await until('the second press sent', () => bodies.length === 2);
+    expect(bodies[1]).toEqual({ current: 'second made-up passphrase' }); // what was typed at its press
+    if (second === 'fails') replies[1]!.fail(Object.assign(Error('Current password is wrong.'), { status: 401 }));
+    else replies[1]!.open({ ownerId: 'first', recoveryCode: 'code two' });
+    await again;
+    expect(shown).toEqual(expected);
+    if (second === 'fails') expect(toasts.at(-1)).toBe('Current password is wrong.');
+  });
+  it('keeps the returned recovery code away from a different established identity, and says so', () => {
+    const { c, $, notices } = page(['showRecoveryCode', 'pageSecretNotHere'], {
       pageSignedOut: false, pagePerson: 'second', pagePersonAway: false, pageSecretShown() {},
     });
     c.showRecoveryCode('sample words', 'Recovered', 'first', { here: true });
     expect([$('recoveryDlg').open, $('recoveryCode').textContent]).toEqual([false, '']);
+    expect(notices).toEqual(['A recovery code was made for the account signed in here before, not this one, so it is not shown here. If it was not saved, sign in as that account and make a new one: Settings → You → Recovery code. The new one replaces it.']);
   });
 });
 
@@ -1690,6 +1725,38 @@ describe('one-time outputs across presses and session expiry', () => {
     expect([$('sfTotpBox').hidden, $('sfTotpBox').dataset.id, $('sfBoxErr').textContent]).toEqual([false, 'setup2', '']);
   });
 
+  // HB-0523: an app confirmed as its person closed Settings brought the only codes they have, shown once a read says they
+  // are still the one here. New backup codes pressed meanwhile waits for them (review), then fails or makes the next.
+  it.each([['fails', ['code one']], ['makes new ones', ['code one', 'code two']]] as const)('New backup codes pressed while an app confirmed in a closed Settings is out: it %s', async (second, expected) => {
+    const replies = [gate(), gate()], bodies: unknown[] = [], shown: string[] = [], read: string[] = [], failed: string[] = [];
+    const { c, $ } = page(['sfConfirmTotp', 'sfNewBackupCodes'], {
+      sfProof: () => ({ current: $('sfCurPw').value }), sfFail: (e: Error) => failed.push(e.message), sfCloseTotp() {},
+      sfAfterChange: async (r: { backupCodes?: string[] }) => { if (r?.backupCodes) shown.push(...r.backupCodes); },
+      showBackupCodes: async (codes: string[]) => { shown.push(...codes); },
+      pageSecretLater: (whose: string, show: () => Promise<void>) => { read.push(whose); return show(); },
+      api: (_url: string, o: { body?: unknown }) => { bodies.push(o.body); return replies[bodies.length - 1]!.p; },
+    });
+    settingsOpening(c); await c.openAiDlg('security');
+    $('sfTotpBox').dataset.id = 'fixture'; $('sfTotpCode').value = '123456';
+    const confirming = c.sfConfirmTotp();
+    await until('the first press sent', () => bodies.length === 1);
+    $('aiDlg').close();
+    await c.openAiDlg('security');
+    $('sfCurPw').value = 'second made-up passphrase';
+    const making = c.sfNewBackupCodes(element());
+    await new Promise(resolve => setImmediate(resolve));
+    expect(bodies).toHaveLength(1); // not sent while the app's answer is out
+    replies[0]!.open({ ok: true, ownerId: 'first', backupCodes: ['code one'] });
+    await confirming;
+    expect([shown, read]).toEqual([['code one'], ['first']]);
+    await until('the second press sent', () => bodies.length === 2);
+    expect(bodies[1]).toEqual({ current: 'second made-up passphrase' });
+    if (second === 'fails') replies[1]!.fail(Object.assign(Error('Current password is wrong.'), { status: 401 }));
+    else replies[1]!.open({ ownerId: 'first', backupCodes: ['code two'] });
+    await making;
+    expect([shown, failed]).toEqual([expected, second === 'fails' ? ['Current password is wrong.'] : []]);
+  });
+
   it.each(['totp', 'passkey'])('restores issued %s backup codes to their owner after expiry during the final POST', async method => {
     const reply = gate(), sent = gate();
     const { c, $ } = page(['sfConfirmTotp', 'sfAddPasskey', 'pageSessionEnded', 'pageSecretLater', 'pageSecretsBack',
@@ -1726,5 +1793,152 @@ describe('one-time outputs across presses and session expiry', () => {
     expect([$('recoveryDlg').open, $('recoveryCode').textContent, c.pageSecretsAway.length]).toEqual([false, '', 1]);
     $('loginDlg').close(); c.pageSignedOut = c.pagePersonAway = false; c.pagePerson = 'first'; c.setRequestOwner('first'); c.pageSecretsBack('first');
     expect([$('recoveryDlg').open, $('recoveryCode').textContent]).toEqual([true, 'fixture code']);
+  });
+
+  // HB-1971: each set of codes made replaced the one before, so of a person's codes of a kind only the newest is shown, in
+  // whatever order they come or are kept; what waited on an older one goes on with the newest, never left waiting.
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  let closeRecovery = () => {}; // Done on the recovery code, as closeRecoveryCode does it
+  it('of a person\'s backup codes kept while signed out, only the newest comes back, and the older settle with it (HB-1971)', async () => {
+    const { c, $ } = page(['pageSecretLater', 'pageSecretsBack', 'showBackupCodes', 'closeBackupCodes', 'pageSecretShown', 'pageSecretNotHere'], {
+      pagePerson: 'first', pagePersonAway: false, pageSignedOut: true, pageSignIns: 1, pageSecretsAway: [], window: {}, pageReloadWhenQuiet() {},
+    });
+    const settled: string[] = [];
+    c.sfKeepIssuedCodes({ ownerId: 'first', backupCodes: ['older code'] }).then(() => settled.push('older'));
+    c.sfKeepIssuedCodes({ ownerId: 'first', backupCodes: ['newer code'] }).then(() => settled.push('newer'));
+    expect(c.pageSecretsAway).toHaveLength(1);
+    c.pageSignedOut = false; c.pageSecretsBack('first');
+    expect([$('backupDlg').open, $('backupCodes').textContent]).toEqual([true, 'newer code']);
+    await flush();
+    expect(settled).toEqual([]);
+    c.closeBackupCodes(); await flush();
+    expect([settled.sort(), c.pageSecretsAway]).toEqual([['newer', 'older'], []]);
+  });
+  it('a recovery code older than the one on the screen is not drawn over it, and a newer one takes the screen; one Done settles both (HB-1971)', async () => {
+    const { c, $ } = page(['showRecoveryCode', 'recoveryCodeClosed', 'pageSecretShown', 'pageSecretNotHere', 'pageSecretLater'], {
+      pagePerson: 'first', pagePersonAway: false, pageSignedOut: false, pageSignIns: 1, pageSecretsAway: [], window: {}, pageReloadWhenQuiet() {},
+    });
+    closeRecovery = () => { $('recoveryDlg').close(); c.recoveryCodeClosed(); };
+    const settled: string[] = [];
+    const older = c.pageCodesIssued('recovery', 'first'), newer = c.pageCodesIssued('recovery', 'first');
+    c.showRecoveryCode('newer code', 'Fixture words.', 'first', { issued: newer }).then(() => settled.push('newer'));
+    c.showRecoveryCode('older code', 'Fixture words.', 'first', { issued: older }).then(() => settled.push('older'));
+    expect([$('recoveryDlg').open, $('recoveryCode').textContent]).toEqual([true, 'newer code']);
+    closeRecovery(); await flush();
+    expect(settled.sort()).toEqual(['newer', 'older']);
+    settled.length = 0;
+    c.showRecoveryCode('first code', 'Fixture words.', 'first').then(() => settled.push('first'));
+    c.showRecoveryCode('second code', 'Fixture words.', 'first').then(() => settled.push('second'));
+    expect([$('recoveryDlg').open, $('recoveryCode').textContent]).toEqual([true, 'second code']);
+    await flush();
+    expect(settled).toEqual([]);
+    closeRecovery(); await flush();
+    expect(settled.sort()).toEqual(['first', 'second']);
+  });
+
+  // Both dimensions of "newest" (HB-1971 review): a person's backup codes do not displace their recovery code, and one
+  // person's codes do not displace another's.
+  it('keeps one person\'s backup codes and recovery code side by side, and gives back each kind (HB-1971)', async () => {
+    const { c, $ } = page(['pageSecretLater', 'pageSecretsBack', 'showBackupCodes', 'closeBackupCodes', 'showRecoveryCode', 'recoveryCodeClosed', 'pageSecretShown', 'pageSecretNotHere'], {
+      pagePerson: 'first', pagePersonAway: false, pageSignedOut: true, pageSignIns: 1, pageSecretsAway: [], window: {}, pageReloadWhenQuiet() {},
+    });
+    const settled: string[] = [];
+    c.sfKeepIssuedCodes({ ownerId: 'first', backupCodes: ['backup fixture'] }).then(() => settled.push('backup'));
+    c.showRecoveryCode('recovery fixture', 'Fixture words.', 'first').then(() => settled.push('recovery'));
+    expect(c.pageSecretsAway).toHaveLength(2);
+    c.pageSignedOut = false; c.pageSecretsBack('first');
+    expect([$('backupCodes').textContent, $('recoveryCode').textContent, $('backupDlg').open, $('recoveryDlg').open]).toEqual(['backup fixture', 'recovery fixture', true, true]);
+    c.closeBackupCodes(); $('recoveryDlg').close(); c.recoveryCodeClosed(); await flush();
+    expect(settled.sort()).toEqual(['backup', 'recovery']);
+  });
+  it('keeps two people\'s recovery codes apart: each is its own person\'s newest (HB-1971)', async () => {
+    const { c, $, notices } = page(['pageSecretLater', 'pageSecretsBack', 'showRecoveryCode', 'recoveryCodeClosed', 'pageSecretShown', 'pageSecretNotHere'], {
+      pagePerson: 'first', pagePersonAway: false, pageSignedOut: true, pageSignIns: 1, pageSecretsAway: [], window: {}, pageReloadWhenQuiet() {},
+    });
+    const settled: string[] = [];
+    c.showRecoveryCode('code for first', 'Fixture words.', 'first').then(() => settled.push('first'));
+    c.showRecoveryCode('code for second', 'Fixture words.', 'second').then(() => settled.push('second'));
+    expect(c.pageSecretsAway).toHaveLength(2);
+    c.pageSignedOut = false; c.pageSecretsBack('first');
+    expect([$('recoveryDlg').open, $('recoveryCode').textContent]).toEqual([true, 'code for first']);
+    expect(notices).toEqual(['A recovery code was made for the account signed in here before, not this one, so it is not shown here. If it was not saved, sign in as that account and make a new one: Settings → You → Recovery code. The new one replaces it.']);
+    await flush();
+    expect(settled).toEqual(['second']);
+    $('recoveryDlg').close(); c.recoveryCodeClosed(); await flush();
+    expect(settled).toEqual(['second', 'first']);
+  });
+
+  // HB-1972: Settings closed while family accounts were being turned on. The switch went through, and the recovery code it
+  // brought is the new account's only one: kept for that account's own id. The shared password's owner who asked is the
+  // same id on every install with a shared password ("dev-owner"), so a read naming it shows nothing and lets nothing go:
+  // the code waits on (review of S67). A read naming anyone else gets a notice of where to make a new one, never the code.
+  const FAMILY_LOST = 'Family accounts are on. The new account\'s recovery code was not saved on this page, and it is not shown to the account signed in here now. If it was not saved, sign in with the username chosen when family accounts were turned on, and make a new one: Settings → You → Recovery code. The new one replaces it.';
+  const familyPage = (restarting: boolean) => {
+    const reply = gate(), sent = gate();
+    const made = page(['turnOnFamilyAccounts', 'familyCodeLater', 'familyCodeAway', 'pageSecretLater', 'pageSecretsBack', 'showRecoveryCode',
+      'recoveryCodeClosed', 'pageSecretShown', 'pageSecretNotHere', 'pageSecretsPutAway'], {
+      pagePerson: 'dev-owner', pagePersonAway: false, pageSignedOut: false, pageSignIns: 1, pageSecretsAway: [], window: {}, pageReloadWhenQuiet() {},
+      api: async () => { sent.open(null); return reply.p; },
+    });
+    const { c, $ } = made;
+    closeRecovery = () => { $('recoveryDlg').close(); c.recoveryCodeClosed(); };
+    c.setRequestOwner('dev-owner');
+    $('aiDlg').showModal(); $('famUser').value = 'fixture-owner'; $('famPw').value = 'made-up passphrase';
+    let done = false;
+    void c.turnOnFamilyAccounts(element()).then(() => { done = true; });
+    const answer = () => reply.open({ ok: true, username: 'fixture-owner', restarting, recoveryCode: 'fixture code', ownerId: 'acct-fixture', adoptionNotice: '' });
+    return { ...made, sent: sent.p, answer, done: () => done };
+  };
+  it.each([
+    ['the new account, signed in after the restart', 'acct-fixture', true],
+    ['another account', 'someone-else', false],
+  ] as const)('keeps the family-accounts recovery code when Settings closed before the answer, past reads of the shared owner on two installs, for a read naming %s', async (_name, reader, shown) => {
+    const { c, $, notices, sent, answer, done } = familyPage(true);
+    await sent;
+    $('aiDlg').close();
+    answer();
+    await flush();
+    expect([$('recoveryDlg').open, c.pageSecretsAway.length, done()]).toEqual([false, 1, false]);
+    // This install's shared owner, then another install's at the same address: the same id, which says neither.
+    for (const install of ['this install', 'another install']) {
+      c.pageSecretsBack('dev-owner');
+      expect([install, $('recoveryDlg').open, $('recoveryCode').textContent, c.pageSecretsAway.length, notices]).toEqual([install, false, '', 1, []]);
+    }
+    c.pagePerson = reader; c.setRequestOwner(reader); c.pageSecretsBack(reader);
+    if (shown) {
+      expect([$('recoveryDlg').open, $('recoveryCode').textContent, notices]).toEqual([true, 'fixture code', []]);
+      expect($('recoveryLede').innerHTML).toContain('you sign in as "fixture-owner" from now on');
+      closeRecovery();
+    } else {
+      expect([$('recoveryDlg').open, $('recoveryCode').textContent]).toEqual([false, '']);
+      expect(notices).toEqual([FAMILY_LOST]);
+    }
+    await until('the switch is done with', () => done());
+    expect(c.pageSecretsAway).toEqual([]);
+  });
+  it('keeps the family code it showed, put away when the session ended, through a sign-in of the shared owner before the restart (restarting: false)', async () => {
+    const { c, $, notices, sent, answer, done } = familyPage(false);
+    await sent;
+    answer();
+    await until('the code is shown in Settings', () => $('recoveryDlg').open);
+    expect($('recoveryCode').textContent).toBe('fixture code');
+    // The session ends before it is saved: Settings closes, and the code waits for its person.
+    $('aiDlg').close(); c.pageSignedOut = c.pagePersonAway = true; c.pageSecretsPutAway();
+    expect([$('recoveryDlg').open, c.pageSecretsAway.length]).toEqual([false, 1]);
+    // The shared owner signs in again, still in shared-password mode: the code is neither shown nor let go.
+    c.pageSignedOut = c.pagePersonAway = false; c.pageSecretsBack('dev-owner');
+    expect([$('recoveryDlg').open, c.pageSecretsAway.length, notices]).toEqual([false, 1, []]);
+    // Restarted, and signed in with the new username: it is theirs.
+    c.pagePerson = 'acct-fixture'; c.setRequestOwner('acct-fixture'); c.pageSecretsBack('acct-fixture');
+    expect([$('recoveryDlg').open, $('recoveryCode').textContent]).toEqual([true, 'fixture code']);
+    closeRecovery();
+    await until('the switch is done with', () => done());
+    // Someone else first, instead: the family's own words, not "sign in as that account".
+    const other = familyPage(false);
+    await other.sent; other.answer();
+    await until('the code is shown in Settings', () => other.$('recoveryDlg').open);
+    other.$('aiDlg').close(); other.c.pageSignedOut = other.c.pagePersonAway = true; other.c.pageSecretsPutAway();
+    other.c.pageSignedOut = other.c.pagePersonAway = false; other.c.pageSecretsBack('someone-else');
+    expect([other.$('recoveryDlg').open, other.c.pageSecretsAway.length, other.notices]).toEqual([false, 0, [FAMILY_LOST]]);
   });
 });

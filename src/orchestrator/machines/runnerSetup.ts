@@ -278,32 +278,152 @@ export function sshConfigPath(path: string): string {
  * block is per hostname, and docker and the console tunnel pass both from
  * the address on every call; a port written here was used by a later runner
  * on the same machine at the default port (HB-0300).
+ *
+ * A block already there is left as it is, in whatever layout: when it is not
+ * in this one (a release before v2.171.0 appended it, perhaps below a
+ * `Host *`, with User and Port), what to move by hand is returned (HB-0371).
+ * Moving it for the owner was taken out after review: a Port line could be
+ * theirs, or reached through another Host of theirs.
  */
-export async function ensureSshConfigBlock(endpoint: string, p: RunnerPaths = {}): Promise<void> {
+export async function ensureSshConfigBlock(endpoint: string, p: RunnerPaths = {}): Promise<string | undefined> {
   const parsed = parseSshEndpoint(endpoint);
-  if (!parsed) return; // tcp:// endpoints have no ssh side
+  if (!parsed) return undefined; // tcp:// endpoints have no ssh side
   // One rewrite at a time: two runners added at once each wrote the file from the same read.
   return configWrites.run('config', () => writeSshConfigBlock(parsed.host, sshDir(p)));
 }
 const configWrites = keyedLock();
 
-async function writeSshConfigBlock(host: string, dir: string): Promise<void> {
+/**
+ * Check's look at the runner's block in ~/.ssh/config (HB-0371): read only.
+ * What to move by hand when the block is not in this release's layout, and a
+ * config that cannot be read is said as such; nothing for no config, no
+ * block for the host, or one in this layout.
+ */
+export async function checkSshConfigBlock(endpoint: string, p: RunnerPaths = {}): Promise<string | undefined> {
+  const parsed = parseSshEndpoint(endpoint);
+  if (!parsed) return undefined;
+  const cfg = join(sshDir(p), 'config');
+  let text: string;
+  try {
+    text = (await readFile(cfg)).toString('latin1');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    return `Could not read ${cfg} to check the ssh block for ${parsed.host}: ${String(err instanceof Error ? err.message : err).slice(0, 200)}`;
+  }
+  return sshBlockAdvice(text.split('\n'), parsed.host, cfg);
+}
+
+/** The line after a block this release writes, before the `Host *` that ends its section. */
+const END_OF_BLOCK = '# (end of that block: what follows applies to every host)';
+/** A Host or Match line as ssh reads it: the keyword in any case, then a space, a tab or "=". */
+const SECTION = /^[ \t]*(host|match)(?:[ \t]*=[ \t]*|[ \t]+)(.*?)[ \t\r]*$/i;
+
+/**
+ * What is wrong with the host's marked block in `lines` (~/.ssh/config, a
+ * byte a character), and what to do about it by hand; undefined when it is
+ * in this release's layout, or put there by hand as the advice says: marked
+ * once, `Host <host>` right under the mark, its section ended by a `Host *`
+ * (setup writes its end comment before it; by hand it may not be there) or
+ * by another runner's block, and above it only blank lines, comments, other
+ * runners' blocks so ended, or Host lines of the owner's that do not match
+ * it. A User or Port line in it is not said: the owner may rely on it, and
+ * the advice says to keep it then (release review A1).
+ */
+function sshBlockAdvice(lines: string[], host: string, cfg: string): string | undefined {
+  const mark = `${CONFIG_MARK} ${host}`;
+  const marked = lines.flatMap((l, i) => (l.trim() === mark ? [i] : []));
+  if (!marked.length) return undefined;
+  const at = marked[0]!;
+  const why: string[] = [];
+  if (marked.length > 1) why.push(`it is marked ${marked.length} times, and ssh reads the first: keep one`);
+  else if (lines[at] !== mark || lines[at + 1] !== `Host ${host}`) why.push('its lines are not as setup writes them');
+  else {
+    let end = at + 2;
+    while (end < lines.length && !SECTION.test(lines[end]!)) end++;
+    if (!endsBlock(lines, end)) why.push('no "Host *" line ends it, so lines below it may be read for that runner only');
+    why.push(...readFirst(lines, at, host));
+  }
+  if (!why.length) return undefined;
+  return `${cfg}: the ssh block Hatchabot wrote for ${host} is not in the layout setup writes now (${why.join('; ')}). Nothing was changed. `
+    + `Hatchabot's lines are the marked block: "${mark}", "Host ${host}" and, under it, the IdentityFile, IdentitiesOnly and StrictHostKeyChecking lines, with any User or Port line. `
+    + 'To fix it by hand, move those lines together to the top of the file, above the first Host or Match line and any setting of yours, and put a line "Host *" right after them, so what follows still applies to every host. '
+    + 'A User or Port line in the block was written for the address the runner was first added with (Hatchabot passes both from the address each time): if you rely on it, keep it. '
+    + `If lines of yours are under "Host ${host}" too, leave them where they are, with a "Host ${host}" line of their own above them, so they are still read for that machine only. `
+    + `Then look at what ssh reads with "ssh -G ${host}".`;
+}
+
+/**
+ * What of the owner's above line `at` ssh reads first for `host`: settings
+ * at the top level (or under the `Host *` that ends a block of setup's),
+ * which apply to every host, and each Host line that matches it or Match
+ * line (which this does not evaluate).
+ */
+function readFirst(lines: string[], at: number, host: string): string[] {
+  const found: string[] = [];
+  let section: 'top' | 'block' | 'reset' | 'other' = 'top';
+  for (let i = 0; i < at; i++) {
+    const l = lines[i]!;
+    const s = SECTION.exec(l);
+    if (s) {
+      if (isRunnerBlock(lines, i)) section = 'block';
+      else if (section === 'block' && endsBlock(lines, i)) section = 'reset';
+      else if (/^match$/i.test(s[1]!) || hostLineMatches(s[2]!, host)) { found.push(`a "${l.trim()}" of yours above it is read first`); section = 'other'; }
+      else section = 'other';
+    } else if (!/^[ \t\r\f]*(#|$)/.test(l) && (section === 'top' || section === 'reset') && !found.includes(EVERY_HOST)) found.push(EVERY_HOST);
+  }
+  return found;
+}
+const EVERY_HOST = 'settings of yours above it are read first, for every host';
+
+/** Whether line `i` is the `Host <host>` line of a runner's block: right under its mark. */
+function isRunnerBlock(lines: string[], i: number): boolean {
+  const s = SECTION.exec(lines[i] ?? '');
+  return !!s && /^host$/i.test(s[1]!) && lines[i] === `Host ${s[2]}` && lines[i - 1] === `${CONFIG_MARK} ${s[2]}`;
+}
+/**
+ * Whether line `i`, the first Host or Match line after a runner's block, ends
+ * it as setup means: a `Host *` (what setup writes, after its end comment, or
+ * what the advice says to put there, with no comment), or the next runner's
+ * block, which two blocks moved up together give.
+ */
+function endsBlock(lines: string[], i: number): boolean {
+  const s = SECTION.exec(lines[i] ?? '');
+  return !!s && ((/^host$/i.test(s[1]!) && s[2] === '*') || isRunnerBlock(lines, i));
+}
+
+/** Whether a Host line's patterns take in `host`, as ssh matches them: `*` and `?`, and a match of a pattern starting with `!` takes the line back. */
+function hostLineMatches(patterns: string, host: string): boolean {
+  let hit = false;
+  for (const word of patterns.split(/[ \t]+/).filter(Boolean)) {
+    const negated = word.startsWith('!');
+    const glob = (negated ? word.slice(1) : word).replace(/^"(.*)"$/, '$1').toLowerCase();
+    const re = new RegExp(`^${[...glob].map((c) => (c === '*' ? '.*' : c === '?' ? '.' : c.replace(/[.+^${}()|[\]\\]/g, '\\$&'))).join('')}$`);
+    if (!re.test(host.toLowerCase())) continue;
+    if (negated) return false;
+    hit = true;
+  }
+  return hit;
+}
+
+async function writeSshConfigBlock(host: string, dir: string): Promise<string | undefined> {
   const cfg = join(dir, 'config');
   const mark = `${CONFIG_MARK} ${host}`;
   await mkdir(dir, { recursive: true, mode: 0o700 });
-  const existing = existsSync(cfg) ? await readFile(cfg, 'utf8') : '';
+  // Byte for byte (latin1 is one character a byte): read as UTF-8, a byte of the owner's that is not UTF-8 was written back as U+FFFD.
+  const existing = existsSync(cfg) ? (await readFile(cfg)).toString('latin1') : '';
   // Whole-line match: `.includes(mark)` treats `# agentclaw-runner: vm` as
   // present inside `# agentclaw-runner: vm2`, so registering `vm` after `vm2`
   // would silently skip writing its block (and the runner then authenticates
   // with the wrong key).
-  if (existing.split('\n').some((l) => l.trim() === mark)) return;
-  const lines = [
+  const lines = existing.split('\n');
+  if (lines.some((l) => l.trim() === mark)) return sshBlockAdvice(lines, host, cfg);
+  const block = [
     mark,
     `Host ${host}`,
     `    IdentityFile ${sshConfigPath(join(dir, KEY_NAME))}`,
     '    IdentitiesOnly yes',
     '    StrictHostKeyChecking accept-new',
-    '# (end of that block: what follows applies to every host)',
+    END_OF_BLOCK,
     'Host *',
     '',
   ];
@@ -311,7 +431,7 @@ async function writeSshConfigBlock(host: string, dir: string): Promise<void> {
   const target = existsSync(cfg) ? await realpath(cfg) : cfg;
   const tmp = `${target}.hatchabot-${process.pid}`;
   try {
-    await writeFile(tmp, lines.join('\n') + existing, { mode: 0o600 });
+    await writeFile(tmp, Buffer.concat([Buffer.from(block.join('\n'), 'utf8'), Buffer.from(existing, 'latin1')]), { mode: 0o600 });
     await chmod(tmp, 0o600);
     await rename(tmp, target);
   } catch (err) {
@@ -380,10 +500,21 @@ export function runnerSetupSnippet(pubKey: string): string {
     // mode), then over it with mv: a failed write never leaves it cut short.
     // A symlink (dotfiles) is written through instead, so it stays one; if
     // that fails, the whole text is kept and said. Works under noclobber.
+    // A ~/.bashrc that has the line already is never rewritten: below its
+    // start (a paste before v2.171.0 appended it there), or not the one pair
+    // at the top, what to move by hand is said, read with the shell's own
+    // read (HB-0371). Moving it was taken out after review: the lines could be
+    // in an if, a function or a here-document of the owner's.
+    `m='# agentclaw: docker on PATH for non-interactive ssh'; x='export PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"'`,
     `for f in ~/.zshenv ~/.bashrc; do`,
-    `  grep -qs 'agentclaw: docker on PATH' "$f" && continue; t="$f.agentclaw-new"`,
+    `  if grep -qs 'agentclaw: docker on PATH' "$f"; then`,
+    `    case "$f" in *bashrc) l1=; l2=; { IFS= read -r l1; IFS= read -r l2; } < "$f"`,
+    `      [ "$l1" = "$m" ] && [ "$l2" = "$x" ] && [ "$(grep -c 'agentclaw: docker on PATH' "$f")" = 1 ] ||`,
+    `        echo "NOTE: docker's PATH line is in $f, but not at its start, where a shell ssh starts reads it (one that is not interactive may stop early in the file). Nothing was changed. By hand: move the two lines \\"$m\\" and \\"$x\\" to the very top of $f, outside any if or function, and keep one pair of them; if they were inside one, check that block still makes sense without them." ;;`,
+    `    esac; continue`,
+    `  fi; t="$f.agentclaw-new"`,
     `  if [ -e "$t" ]; then echo "WARNING: $t is left from an earlier try: compare it with $f, then delete it and paste this again"; continue; fi`,
-    `  if { [ -L "$f" ] || [ ! -f "$f" ] || cp -p "$f" "$t"; } && { printf '# agentclaw: docker on PATH for non-interactive ssh\\nexport PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"\\n\\n'; [ ! -e "$f" ] || cat "$f"; } >| "$t"; then`,
+    `  if { [ -L "$f" ] || [ ! -f "$f" ] || cp -p "$f" "$t"; } && { printf '%s\\n%s\\n\\n' "$m" "$x"; [ ! -e "$f" ] || cat "$f"; } >| "$t"; then`,
     `    if [ ! -L "$f" ]; then mv -f "$t" "$f" || { rm -f "$t"; echo "WARNING: could not add docker's PATH line to $f"; }`,
     `    elif [ ! -w "$f" ]; then rm -f "$t"; echo "WARNING: could not add docker's PATH line to $f: it is read-only"`,
     `    elif cat "$t" >| "$f"; then rm -f "$t"`,
@@ -410,9 +541,16 @@ export interface ImageCopyProgress { bytes: number; total?: number }
 export const PULL_CEILING_MS = 3600_000;
 
 /**
- * Copy the control plane's runtime image to a runner:
- * `docker save … | gzip | docker -H <endpoint> load` (load reads gzip as
- * is). Big (2 GB or more before compression) and slow: over a tailnet that
+ * Put the control plane's runtime image on a runner under a private name, the
+ * stage (design S91, HB-2032): `docker save <stage> | gzip | docker -H
+ * <endpoint> load` (load reads gzip as is), one name and so one image, never
+ * every tag of a repository; on a runner of another CPU the published image,
+ * pulled by digest, tagged as the stage there, or the stage built on it with
+ * this machine's extra packages. It never writes the name the image is
+ * installed as (`image`, used here only in what it says): imageInstalls.ts
+ * checks the stage there and publishes it, in that name's turn.
+ *
+ * Big (2 GB or more before compression) and slow: over a tailnet that
  * relays instead of connecting directly it took longer than the old fixed
  * 15-minute ceiling (a laptop runner, 2026-10-08), and the copy was killed
  * while still moving. Now a copy is stopped only when nothing has moved for
@@ -424,6 +562,12 @@ export const PULL_CEILING_MS = 3600_000;
 export async function installRuntimeImage(
   endpoint: string,
   opts: {
+    /**
+     * The stage: a tag here that names, by its id, the image checked (taken
+     * by imageInstalls.ts), and the name it lands under on the runner.
+     */
+    stage: string;
+    /** The name the image is installed as on the runner (HATCHABOT_IMAGE), for what is said; never written here. */
     image?: string; docker?: string; timeoutMs?: number; stallMs?: number; total?: number; onProgress?: (p: ImageCopyProgress) => void;
     /**
      * The published multi-arch image of the same OpenClaw, pulled there when
@@ -436,19 +580,13 @@ export async function installRuntimeImage(
     unpublished?: string;
     /**
      * The extra apt packages this machine's image was built with (its
-     * `org.hatchabot.extra-packages` label). A runner on another CPU gets
-     * them built onto the published image there, under the image's name; the
-     * stock image tagged as this one lacked them, and the copy still said it
-     * had installed this machine's image (HB-1062).
+     * `org.hatchabot.extra-packages` label, read with its id by Install, so
+     * never "not read": HB-2032). A runner on another CPU gets them built onto
+     * the published image there, as the stage; the stock image tagged as this
+     * one lacked them, and the copy still said it had installed this
+     * machine's image (HB-1062).
      */
     extraPackages?: string[];
-    /**
-     * Why this machine's extra packages are not known (its image listing
-     * failed). Not "none": a runner on another CPU would get the stock image
-     * under this one's name and the install report success, so it pulls
-     * nothing then. The same CPU's copy carries everything, and goes ahead.
-     */
-    extrasUnread?: string;
     /**
      * What this machine's image was built from (its `org.hatchabot.build-inputs`
      * label). On another CPU only its extra packages can be built again onto
@@ -458,11 +596,11 @@ export async function installRuntimeImage(
      */
     buildInputs?: string;
     signal?: AbortSignal;
-  } = {},
+  },
 ): Promise<{ ok: boolean; error?: string; pulled?: string; differs?: string; stopped?: true }> {
   const docker = opts.docker ?? 'docker';
   const image = opts.image ?? 'hatchabot-runtime:latest';
-  const { signal } = opts;
+  const { signal, stage } = opts;
   // Its docker calls, here and on the runner (src/providers/imageCopy.ts, HB-1629).
   const d = runnerImageDocker(docker, endpoint);
   // Asked after each step: a stop ends the install there, whatever came back.
@@ -476,7 +614,7 @@ export async function installRuntimeImage(
   // OpenClaw (multi-arch) instead. This machine's daemon was asked, and an
   // image built for another CPU here (under emulation) was copied to a
   // runner of this machine's kind as matching (HB-1188).
-  const [built, there] = await Promise.all([d.imageCpu(image, signal), d.thereCpu(signal)]);
+  const [built, there] = await Promise.all([d.imageCpu(stage, signal), d.thereCpu(signal)]);
   if (signal?.aborted) return stopped();
   // No such image here is no passing glitch: said by its name, as the copy
   // (docker save) said it before (review of HB-1188).
@@ -500,9 +638,6 @@ export async function installRuntimeImage(
       return { ok: false, error: `This machine's image is built for ${here}, and that runner is ${there}: a copy would not run there, and there is no published image of this version to pull instead${opts.unpublished ? ` (${opts.unpublished.replace(/\.$/, '')})` : ''}.` };
     }
     const { ref, openclawVersion } = opts.published;
-    if (opts.extrasUnread) {
-      return { ok: false, error: `That runner is ${there} and this machine's image ${here}, so it gets the published image with this machine's extra packages built onto it, and which extra packages this machine's image has could not be read just now (${opts.extrasUnread}). Nothing was installed: try again in a moment.` };
-    }
     const extras = opts.extraPackages ?? [];
     // Names only (they go into a RUN line), checked as a recipe checks them.
     const bad = extras.find((p) => p.length > 64 || !APT_PACKAGE_NAME.test(p));
@@ -529,8 +664,8 @@ export async function installRuntimeImage(
     const differs = mine?.ok && published?.ok ? inputsDiffer('the published image', { ...published.inputs, packages: [] }, mine.inputs, "this machine's image") : undefined;
     const said = differs ? { differs } : {};
     if (extras.length) {
-      // Built straight under the image's name: until it has built, the runner keeps the image it had.
-      const built = await d.build(image, recipeDockerfile({ tag: image, base: ref, packages: extras, channels: [] }), {
+      // Built as the stage: the runner's image stays as it was until the stage is checked and published.
+      const built = await d.build(stage, recipeDockerfile({ tag: stage, base: ref, packages: extras, channels: [] }), {
         'org.hatchabot.extra-packages': extras.join(' '),
         'org.hatchabot.rebuilt-from-recipe': '1',
       }, opts.timeoutMs ?? 3 * 3600_000, signal);
@@ -538,11 +673,11 @@ export async function installRuntimeImage(
       if (built.code !== 0) return { ok: false, error: `That runner is ${there} and this machine's image ${here}, so it pulled the published image ${ref}; adding this machine's extra packages (${extras.join(', ')}) to it there failed, and the runner keeps the image it had: ${(built.stderr || built.stdout).slice(-300) || `exit ${built.code}`}` };
       return { ok: true, pulled: ref, ...said };
     }
-    const tagged = await d.tag(ref, image, signal);
+    const tagged = await d.tag(ref, stage, signal);
     if (signal?.aborted) return stopped();
-    if (tagged.code !== 0) return { ok: false, error: `Tagging ${ref} as ${image} on the runner failed: ${tagged.stderr.slice(-300)}` };
+    if (tagged.code !== 0) return { ok: false, error: `Naming the published image ${ref} on the runner, to be installed as ${image}, failed: ${tagged.stderr.slice(-300)}` };
     return { ok: true, pulled: ref, ...said };
   }
-  const copied = await d.copy(image, { stallMs: opts.stallMs, timeoutMs: opts.timeoutMs, total: opts.total, onProgress: opts.onProgress, signal });
+  const copied = await d.copy(stage, { stallMs: opts.stallMs, timeoutMs: opts.timeoutMs, total: opts.total, onProgress: opts.onProgress, signal });
   return copied.stopped ? stopped() : copied;
 }

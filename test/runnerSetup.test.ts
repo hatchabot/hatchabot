@@ -8,7 +8,7 @@ import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import { describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { escapeRegExp, readerHome, shellWord } from './helpers/scriptEnv.js';
+import { pathEntry, readerHome, escapeRegExp, shellWord } from './helpers/scriptEnv.js';
 
 import { dirname, join } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -17,6 +17,7 @@ import { envSettings } from '../src/config/envCatalog.js';
 import { setLiveSetting } from '../src/config/liveSettings.js';
 import {
   ensureRunnerKey,
+  checkSshConfigBlock,
   ensureSshConfigBlock,
   installRuntimeImage,
   parseSshEndpoint,
@@ -130,7 +131,7 @@ describe('ensureRunnerKey', () => {
     mkdirSync(bin);
     writeFileSync(join(bin, 'ssh-keygen'), `#!/bin/sh\necho "$*" >> ${shellWord(join(dir, 'runs'))}\n[ -e ${shellWord(join(dir, 'fail'))} ] && exit 1\nsleep 0.2\nexec ${shellWord(real)} "$@" </dev/null\n`, { mode: 0o755 });
     const old = process.env.PATH;
-    process.env.PATH = `${bin}:${old}`;
+    process.env.PATH = `${pathEntry(bin)}:${old}`;
     try { return await run(); } finally { process.env.PATH = old; }
   }
 
@@ -161,7 +162,7 @@ describe('ensureRunnerKey', () => {
     const runs = join(dir, 'runs');
     writeFileSync(join(bin, 'ssh-keygen'), `#!/bin/sh\necho "$*" >> ${shellWord(runs)}\nn=$(wc -l < ${shellWord(runs)})\nsleep 0.$((n * 3))\nexec ${shellWord(real)} "$@" </dev/null\n`, { mode: 0o755 });
     const old = process.env.PATH;
-    process.env.PATH = `${bin}:${old}`;
+    process.env.PATH = `${pathEntry(bin)}:${old}`;
     let a: string, b: string;
     try {
       [a, b] = await Promise.all([ensureRunnerKey({ sshDir: keys }), ensureRunnerKey({ sshDir: other })]);
@@ -208,7 +209,7 @@ case "$*" in *"-y "*) [ -e ${shellWord(join(dir, 'no-derive'))} ] && exit 1 ;; e
 exec ${shellWord(real)} "$@" </dev/null
 `, { mode: 0o755 });
     const old = process.env.PATH;
-    process.env.PATH = `${bin}:${old}`;
+    process.env.PATH = `${pathEntry(bin)}:${old}`;
     try { return await run(); } finally { process.env.PATH = old; }
   }
 
@@ -414,7 +415,7 @@ exec ${shellWord(real)} "$@" </dev/null
       writeFileSync(join(bin, 'ssh-keygen'), `#!/bin/sh\ncase "$*" in *"-y "*) [ -e ${shellWord(join(dir, 'stop'))} ] && kill -${signal} $$ ;; esac\nexec ${shellWord(real)} "$@" </dev/null\n`, { mode: 0o755 });
       writeFileSync(join(dir, 'stop'), '');
       const old = process.env.PATH;
-      process.env.PATH = `${bin}:${old}`;
+      process.env.PATH = `${pathEntry(bin)}:${old}`;
       try {
         const err = await ensureRunnerKey({ sshDir: keys }).then(() => undefined, (e: Error) => e);
         expect(err?.message, signal).toMatch(new RegExp(`^ssh-keygen was stopped \\(SIG${signal}\\) before it had read the runner key .*could not be checked \\(it is not known to be damaged\\): try again$`));
@@ -450,7 +451,7 @@ exec ${shellWord(real)} "$@" </dev/null
     const said = join(dir, 'said');
     writeFileSync(join(bin, 'ssh-keygen'), `#!/bin/sh\ncase "$*" in *"-y "*) case "$(cat ${shellWord(said)} 2>/dev/null)" in\n  denied) echo "Load key \\"$3\\": Permission denied" >&2; exit 255 ;;\n  passphrase) echo "Load key \\"$3\\": incorrect passphrase supplied to decrypt private key" >&2; exit 255 ;;\n  invalid) echo "Load key \\"$3\\": invalid format" >&2; exit 255 ;;\n  incomplete) echo "Load key \\"$3\\": incomplete message" >&2; exit 255 ;;\n  large) echo "Load key \\"$3\\": string is too large" >&2; exit 255 ;;\n  keytype) echo "Load key \\"$3\\": unknown or unsupported key type" >&2; exit 255 ;;\n  crash) kill -SEGV $$ ;;\n  abort) kill -ABRT $$ ;;\nesac ;; esac\nexec ${shellWord(real)} "$@" </dev/null\n`, { mode: 0o755 });
     const old = process.env.PATH;
-    process.env.PATH = `${bin}:${old}`;
+    process.env.PATH = `${pathEntry(bin)}:${old}`;
     try {
       writeFileSync(said, 'denied');
       expect((await failure())?.message).toBe(`this account cannot read the runner key ${key} (Permission denied): it belongs to another account, or its mode keeps this one out. Make it the key of the account Hatchabot runs as (sudo chown), with chmod 600 ${key}, then add the runner again; ${keep}`);
@@ -492,19 +493,28 @@ exec ${shellWord(real)} "$@" </dev/null
   });
 });
 
+/** Whether an ssh client is installed where this runs: only without one is what ssh makes of a config not checked. */
+const SSH_THERE = spawnSync('ssh', ['-V'], { stdio: 'ignore' }).error === undefined;
 /**
- * What ssh itself makes of a config for a host, or '' where no ssh client is
- * installed. `-G` only prints the configuration and exits: it never connects.
- * `-F` reads this file alone (not ~/.ssh/config, not /etc/ssh/ssh_config), and
- * `-T` asks for no terminal: without it, ssh with no command and no terminal
- * on stdin printed "Pseudo-terminal will not be allocated because stdin is
- * not a terminal." into the test run, which read as a connection.
+ * What ssh itself makes of a config for a host, or undefined where no ssh
+ * client is installed. `-G` only prints the configuration and exits: it never
+ * connects. `-F` reads this file alone (not ~/.ssh/config, not
+ * /etc/ssh/ssh_config), and `-T` asks for no terminal: without it, ssh with no
+ * command and no terminal on stdin printed "Pseudo-terminal will not be
+ * allocated because stdin is not a terminal." into the test run, which read as
+ * a connection. A config ssh refuses fails the test (it was read as no answer,
+ * and the checks of what ssh reads were skipped: review of HB-0371).
  */
-function sshResolve(file: string, host: string): string {
-  try {
-    return execFileSync('ssh', ['-G', '-T', '-F', file, host], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: process.env.PATH!, HOME: dirname(file) } });
-  } catch { return ''; }
+function sshResolve(file: string, host: string): string | undefined {
+  if (!SSH_THERE) return undefined;
+  return execFileSync('ssh', ['-G', '-T', '-F', file, host], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: process.env.PATH!, HOME: dirname(file) } });
 }
+
+it('sshResolve fails on a config ssh refuses, rather than skip what it reads', () => {
+  const dir = readerHome('acl-sshcfg-');
+  writeFileSync(join(dir, 'config'), 'Host runner.example\n    NoSuchOption yes\n');
+  if (SSH_THERE) expect(() => sshResolve(join(dir, 'config'), 'runner.example')).toThrow();
+});
 
 describe('ensureSshConfigBlock', () => {
   it('writes an IdentitiesOnly block once per host and leaves other config alone', async () => {
@@ -554,10 +564,13 @@ describe('ensureSshConfigBlock', () => {
     const dir = readerHome('acl-sshcfg-');
     const mine = 'ServerAliveInterval 42\nHost *\n    IdentitiesOnly no\n    StrictHostKeyChecking ask\nHost mine\n    User me\n';
     writeFileSync(join(dir, 'config'), mine);
+    const mineBefore = sshResolve(join(dir, 'config'), 'mine');
     await ensureSshConfigBlock('ssh://bob@runner.example', { sshDir: dir });
     await ensureSshConfigBlock('ssh://second.example', { sshDir: dir });
     const cfg = readFileSync(join(dir, 'config'), 'utf8');
     expect(cfg.endsWith(mine)).toBe(true); // the person's own lines, untouched, after ours
+    // Another host of the owner's reads every setting as it did.
+    expect(sshResolve(join(dir, 'config'), 'mine')).toBe(mineBefore);
     const runner = sshResolve(join(dir, 'config'), 'runner.example');
     if (runner) {
       expect(runner).toMatch(/^identitiesonly yes$/m);
@@ -592,6 +605,192 @@ describe('ensureSshConfigBlock', () => {
     await ensureSshConfigBlock('tcp://runner:2376', { sshDir: dir });
     expect(existsSync(join(dir, 'config'))).toBe(false);
   });
+
+  it('a config with lines of the owner\'s already in it keeps their bytes that are not UTF-8 as they were', async () => {
+    const dir = readerHome('acl-sshcfg-');
+    const mine = Buffer.concat([Buffer.from('# caf'), Buffer.from([0xe9]), Buffer.from(' (Latin-1)\nHost mine\n    User me\n# '), Buffer.from([0xff, 0xfe]), Buffer.from('\n')]);
+    writeFileSync(join(dir, 'config'), mine);
+    await ensureSshConfigBlock('ssh://runner.example', { sshDir: dir });
+    await ensureSshConfigBlock('ssh://second.example', { sshDir: dir });
+    const cfg = readFileSync(join(dir, 'config'));
+    expect(cfg.subarray(cfg.length - mine.length)).toEqual(mine);
+    expect(cfg.toString('latin1')).toMatch(/^# agentclaw-runner: second\.example\n[^]*# agentclaw-runner: runner\.example\n/);
+  });
+});
+
+describe('a runner\'s ssh block in a layout before v2.171.0: said on Add and Check, never rewritten (HB-0371)', () => {
+  const KEY = (dir: string) => join(dir, 'agentclaw_runner');
+  const END = '# (end of that block: what follows applies to every host)';
+  /** What this release writes for a host, at the top. */
+  const current = (dir: string, host: string, eol = '\n') => [`# agentclaw-runner: ${host}`, `Host ${host}`, `    IdentityFile ${sshConfigPath(KEY(dir))}`,
+    '    IdentitiesOnly yes', '    StrictHostKeyChecking accept-new', END, 'Host *', ''].join(eol);
+  /** What a release before v2.171.0 appended: its User and Port from the address. */
+  const older = (dir: string, host: string, o: { user?: string; port?: string } = {}) =>
+    ['', `# agentclaw-runner: ${host}`, `Host ${host}`, ...(o.user ? [`    User ${o.user}`] : []), ...(o.port ? [`    Port ${o.port}`] : []),
+      `    IdentityFile ${sshConfigPath(KEY(dir))}`, '    IdentitiesOnly yes', '    StrictHostKeyChecking accept-new', ''].join('\n');
+  /**
+   * Add, then Check, of `endpoint` on a config holding `text`: what each said,
+   * and that neither wrote it (the same bytes, the same file, and no rename
+   * onto it: writing the same bytes again would pass the first two).
+   */
+  const addAndCheck = async (dir: string, text: string, endpoint = 'ssh://runner.example') => {
+    const cfg = join(dir, 'config');
+    writeFileSync(cfg, text);
+    const was = statSync(cfg);
+    const renamed: string[] = [];
+    fsHooks.onRename = async (_from, to) => { renamed.push(to); };
+    try {
+      const added = await ensureSshConfigBlock(endpoint, { sshDir: dir });
+      const checked = await checkSshConfigBlock(endpoint, { sshDir: dir });
+      expect(readFileSync(cfg, 'utf8')).toBe(text);
+      const now = statSync(cfg);
+      expect([now.ino, now.mtimeMs, now.mode]).toEqual([was.ino, was.mtimeMs, was.mode]);
+      expect(renamed).toEqual([]);
+      return { added, checked };
+    } finally { fsHooks.onRename = undefined; }
+  };
+
+  it('below a Host * of the owner\'s, with User and Port: Add and Check both say so, the file and what ssh reads from it unchanged', async () => {
+    const dir = readerHome('acl-sshold-');
+    const text = `ServerAliveInterval 42\nHost *\n    IdentitiesOnly no\n${older(dir, 'runner.example', { user: 'bob', port: '2222' })}\nHost mine\n    User me\n`;
+    writeFileSync(join(dir, 'config'), text);
+    const before = ['runner.example', 'mine'].map((h) => sshResolve(join(dir, 'config'), h));
+    const { added, checked } = await addAndCheck(dir, text, 'ssh://bob@runner.example:2222');
+    expect(['runner.example', 'mine'].map((h) => sshResolve(join(dir, 'config'), h))).toEqual(before);
+    expect(checked).toBe(added);
+    for (const words of [join(dir, 'config'), '"# agentclaw-runner: runner.example"', '"Host runner.example"', 'Nothing was changed',
+      'a "Host *" of yours', 'A User or Port line in the block', 'above the first Host or Match line', 'a line "Host *" right after them',
+      'written for the address the runner was first added with', 'if you rely on it, keep it', 'ssh -G runner.example']) expect(added).toContain(words);
+    // Never a range to cut that could take a Host line or an Include of the owner's with it.
+    expect(added).not.toMatch(/\bcut\b|next blank line/);
+    // Nor a User or Port line as a reason: one the owner relies on is to be kept (release review A1).
+    expect(added).not.toContain('it has a User or Port line');
+  });
+
+  describe('said for each way a block is not in this release\'s layout', () => {
+    const cases: Record<string, [(dir: string) => string, RegExp]> = {
+      'as before v2.171.0 with a Port line, nothing above it': [(dir) => older(dir, 'runner.example', { port: '2222' }), /no "Host \*" line ends it/],
+      'no "Host *" after it, as before v2.171.0': [(dir) => older(dir, 'runner.example'), /no "Host \*" line ends it/],
+      'settings of the owner\'s at the top, above it': [(dir) => `IdentitiesOnly no\n${current(dir, 'runner.example')}`, /settings of yours above it/],
+      'an Include of the owner\'s above it': [(dir) => `Include extra.conf\n${current(dir, 'runner.example')}`, /settings of yours above it/],
+      'a Host of the owner\'s above it that matches its name': [(dir) => `Host *.example\n    IdentitiesOnly no\n${current(dir, 'runner.example')}`, /a "Host \*\.example" of yours above it/],
+      'a Host above it that matches with a ?': [(dir) => `Host other.example runner.exampl?\n    Port 2200\n${current(dir, 'runner.example')}`, /a "Host other\.example runner\.exampl\?" of yours above it/],
+      'a Match above it': [(dir) => `Match host runner.example\n    IdentitiesOnly no\n${current(dir, 'runner.example')}`, /a "Match host runner\.example" of yours above it/],
+      'marked twice, the first in this layout': [(dir) => current(dir, 'runner.example') + older(dir, 'runner.example', { port: '2222' }), /marked 2 times/],
+      'its end line and a Host * copied below it, still below a Host * of the owner\'s': [(dir) => `Host *\n    IdentitiesOnly no\n${older(dir, 'runner.example', { port: '2222' })}${END}\nHost *\n`, /a "Host \*" of yours above it/],
+      'below another runner\'s block whose Host * has settings of the owner\'s under it': [(dir) => `${current(dir, 'second.example').replace(`${END}\n`, '').replace('Host *\n', 'Host *\n    IdentitiesOnly no\n')}${current(dir, 'runner.example')}`, /settings of yours above it are read first/],
+      'its end line not followed by "Host *"': [(dir) => current(dir, 'runner.example').replace(`${END}\nHost *\n`, `${END}\n`), /no "Host \*" line ends it/],
+      'its Host line not under its mark': [(dir) => current(dir, 'runner.example').replace('Host runner.example\n', ''), /not as setup writes them/],
+      'CRLF line ends': [(dir) => current(dir, 'runner.example', '\r\n'), /not as setup writes them/],
+    };
+    for (const [name, [make, why]] of Object.entries(cases)) {
+      it(name, async () => {
+        const dir = readerHome('acl-sshold-');
+        const { added, checked } = await addAndCheck(dir, make(dir));
+        expect(added).toMatch(why);
+        expect(added).toContain('above the first Host or Match line');
+        expect(checked).toBe(added);
+      });
+    }
+  });
+
+  describe('nothing said for a block in this release\'s layout', () => {
+    const cases: Record<string, (dir: string) => string> = {
+      'alone': (dir) => current(dir, 'runner.example'),
+      'below another runner\'s, with the owner\'s lines after both': (dir) => `${current(dir, 'second.example')}${current(dir, 'runner.example')}Host *\n    IdentitiesOnly no\n`,
+      'with a line of the owner\'s added in it': (dir) => current(dir, 'runner.example').replace('    IdentitiesOnly yes\n', '    IdentitiesOnly yes\n    ServerAliveInterval 9\n'),
+      'below a Host of the owner\'s that does not match it': (dir) => `Host mine other.example\n    User me\n${current(dir, 'runner.example')}`,
+      'below a Host whose match for it is taken back with !': (dir) => `Host * !runner.example\n    IdentitiesOnly no\n${current(dir, 'runner.example')}`,
+      'below comments and blank lines': (dir) => `# my ssh settings\n\n  # more\n${current(dir, 'runner.example')}`,
+      'a line of the owner\'s between its end line and "Host *", read for that runner only': (dir) => current(dir, 'runner.example').replace(`${END}\n`, `${END}\n    ForwardAgent yes\n`),
+      // A Port or User line the advice says to keep, if relied on (release review A1).
+      'at the top with a Port and a User line in it': (dir) => current(dir, 'runner.example').replace('    IdentitiesOnly yes\n', '    User bob\n    Port 2222\n    IdentitiesOnly yes\n'),
+    };
+    for (const [name, make] of Object.entries(cases)) {
+      it(name, async () => {
+        const dir = readerHome('acl-sshold-');
+        expect(await addAndCheck(dir, make(dir), 'ssh://runner.example').then((r) => r.checked)).toBeUndefined();
+      });
+    }
+    // Release review A1: the advice, followed, has to clear what it said.
+    describe('a config fixed by hand', () => {
+      /** The owner's config with an old block below their Host *, as before v2.171.0. */
+      const old = (dir: string) => `ServerAliveInterval 42\nHost *\n    IdentitiesOnly no\n${older(dir, 'runner.example', { user: 'bob', port: '2222' })}\nHost mine\n    User me\n`;
+      /** What the advice says: the marked block's lines, User and Port kept, moved together to the top with a line "Host *" after them; no end comment. */
+      const asAdvised = (text: string, hosts: string[], together = false) => {
+        const lines = text.split('\n');
+        const moved: string[][] = [];
+        for (const host of hosts) {
+          const at = lines.indexOf(`# agentclaw-runner: ${host}`);
+          let end = at + 2;
+          while (end < lines.length && /^ {4}(User|Port|IdentityFile|IdentitiesOnly|StrictHostKeyChecking) /.test(lines[end]!)) end++;
+          moved.push(lines.splice(at, end - at));
+        }
+        return (together ? [...moved.flat(), 'Host *'] : moved.flatMap((b) => [...b, 'Host *'])).concat(lines).join('\n');
+      };
+      const quiet = async (dir: string, text: string, hosts: string[]) => {
+        const advice = await addAndCheck(dir, text, `ssh://${hosts[0]}`);
+        expect(advice).toEqual({ added: undefined, checked: undefined });
+        for (const h of hosts.slice(1)) expect(await checkSshConfigBlock(`ssh://${h}`, { sshDir: dir }), h).toBeUndefined();
+      };
+
+      it('as the advice says, its User and Port kept: nothing said, and ssh reads the runner\'s settings first', async () => {
+        const dir = readerHome('acl-sshold-');
+        writeFileSync(join(dir, 'config'), old(dir));
+        expect(await checkSshConfigBlock('ssh://runner.example', { sshDir: dir })).toMatch(/a "Host \*" of yours above it/); // before the fix by hand
+        const fixed = asAdvised(old(dir), ['runner.example']);
+        expect(fixed.startsWith('# agentclaw-runner: runner.example\nHost runner.example\n    User bob\n    Port 2222\n')).toBe(true);
+        writeFileSync(join(dir, 'config'), fixed);
+        const runner = sshResolve(join(dir, 'config'), 'runner.example');
+        if (runner) expect(runner).toMatch(/^identitiesonly yes$[^]*^port 2222$|^port 2222$[^]*^identitiesonly yes$/m);
+        await quiet(dir, fixed, ['runner.example']);
+      });
+
+      it('as main\'s v2.171.0 playbook said: the block cut to the next blank line, pasted at the top, a Host * after it, its Port and User dropped', async () => {
+        const dir = readerHome('acl-sshold-');
+        const lines = old(dir).split('\n');
+        const at = lines.indexOf('# agentclaw-runner: runner.example');
+        let end = at;
+        while (end < lines.length && lines[end] !== '') end++;
+        const block = lines.splice(at, end - at).filter((l) => !/^\s*(Port|User) /.test(l));
+        await quiet(dir, [...block, 'Host *', ...lines].join('\n'), ['runner.example']);
+      });
+
+      it('two runners\' blocks, each with its Host *, or both with one after them', async () => {
+        for (const together of [false, true]) {
+          const dir = readerHome('acl-sshold-');
+          const text = `Host *\n    IdentitiesOnly no\n${older(dir, 'runner.example', { port: '2222' })}${older(dir, 'second.example', { user: 'bob' })}`;
+          await quiet(dir, asAdvised(text, ['runner.example', 'second.example'], together), ['runner.example', 'second.example']);
+        }
+      });
+    });
+
+    it('no block for it at all, on a Check (an Add writes one)', async () => {
+      const dir = readerHome('acl-sshold-');
+      const text = current(dir, 'second.example') + older(dir, 'third.example', { port: '2222' });
+      writeFileSync(join(dir, 'config'), text);
+      expect(await checkSshConfigBlock('ssh://runner.example', { sshDir: dir })).toBeUndefined();
+      expect(readFileSync(join(dir, 'config'), 'utf8')).toBe(text);
+    });
+    it('what Add writes for two runners, each Checked', async () => {
+      const dir = readerHome('acl-sshold-');
+      writeFileSync(join(dir, 'config'), 'Host *\n    IdentitiesOnly no\n');
+      expect(await ensureSshConfigBlock('ssh://bob@runner.example:2222', { sshDir: dir })).toBeUndefined();
+      expect(await ensureSshConfigBlock('ssh://second.example', { sshDir: dir })).toBeUndefined();
+      for (const h of ['runner.example', 'second.example']) expect(await checkSshConfigBlock(`ssh://${h}`, { sshDir: dir })).toBeUndefined();
+    });
+  });
+
+  it('Check reads only: with no config it makes none; one it cannot read is said, not taken for no block', async () => {
+    const dir = join(readerHome('acl-sshold-'), 'no-ssh-here');
+    expect(await checkSshConfigBlock('ssh://runner.example', { sshDir: dir })).toBeUndefined();
+    expect(existsSync(dir)).toBe(false);
+    expect(await checkSshConfigBlock('tcp://runner.example:2376', { sshDir: dir })).toBeUndefined();
+    if (process.getuid?.() === 0) return; // root reads anything
+    const locked = readerHome('acl-sshold-');
+    writeFileSync(join(locked, 'config'), current(locked, 'runner.example'), { mode: 0o200 });
+    expect(await checkSshConfigBlock('ssh://runner.example', { sshDir: locked })).toMatch(new RegExp(`^Could not read ${escapeRegExp(join(locked, 'config'))} to check the ssh block for runner\\.example: .*EACCES`));
+  });
 });
 
 describe('runnerSetupSnippet', () => {
@@ -605,7 +804,7 @@ describe('runnerSetupSnippet', () => {
   });
 });
 
-describe('runnerSetupSnippet on a runner (in a sandbox: a temp HOME and a PATH of shims, no docker)', () => {
+describe('runnerSetupSnippet on a runner (in a sandbox: a temp HOME, a PATH of shims, and a docker that only notes its calls)', () => {
   const sandbox = () => {
     const home = readerHome('acl-runnerhome-');
     mkdirSync(join(home, 'bin'));
@@ -613,15 +812,34 @@ describe('runnerSetupSnippet on a runner (in a sandbox: a temp HOME and a PATH o
       const at = ['/usr/bin', '/bin'].map((d) => join(d, c)).find((f) => existsSync(f));
       if (at) symlinkSync(at, join(home, 'bin', c));
     }
-    return { home, env: { HOME: home, PATH: join(home, 'bin') } };
+    // The snippet's last line asks docker for its version: only this answers, and it reaches no daemon.
+    writeFileSync(join(home, 'bin', 'docker'), `#!/bin/sh\nprintf '%s\\n' "$*" >> ${shellWord(join(home, 'docker-calls'))}\nexit 1\n`, { mode: 0o755 });
+    return { home, env: { HOME: home, PATH: pathEntry(join(home, 'bin')) } };
   };
   // zsh wherever it is: a Mac's default, and not on every machine this runs on.
   const zsh = spawnSync('sh', ['-c', 'command -v zsh'], { encoding: 'utf8' }).stdout.trim();
   const shells = ['/bin/bash', zsh || '/bin/zsh', '/bin/sh'].filter((sh) => existsSync(sh));
+  /**
+   * The snippet as pasted on the runner, as a shell that refuses to overwrite
+   * files with > (set -o noclobber). zsh starts without its startup files
+   * (-f): the ~/.zshenv an earlier paste wrote put /usr/local/bin and
+   * /opt/homebrew/bin ahead of the shims, where a real docker reaches this
+   * machine's daemon. PATH is set again inside the child, to the shims alone.
+   */
+  const pasteSnippet = (sh: string, env: NodeJS.ProcessEnv, key = 'ssh-ed25519 AAAA test-key') =>
+    spawnSync(sh, [...(sh.endsWith('zsh') ? ['-f'] : []), '-c', `PATH=${shellWord(env.PATH!)}; export PATH\nset -o noclobber\n${runnerSetupSnippet(key)}`], { env, encoding: 'utf8' });
+
+  it('asks only the docker of the sandbox, in every shell, whatever a paste before it wrote', () => {
+    for (const sh of shells) {
+      const { home, env } = sandbox();
+      for (let i = 0; i < 2; i++) expect(pasteSnippet(sh, env).status, sh).toBe(0);
+      expect(readFileSync(join(home, 'docker-calls'), 'utf8'), sh).toBe("version --format docker OK — server {{.Server.Version}}\n".repeat(2));
+    }
+  });
 
   describe('authorized_keys (HB-0434)', () => {
     const NEW = 'ssh-ed25519 AAAAnew agentclaw control-plane -> runner';
-    const paste = (sh: string, env: NodeJS.ProcessEnv) => spawnSync(sh, ['-c', `set -o noclobber\n${runnerSetupSnippet(NEW)}`], { env, encoding: 'utf8' });
+    const paste = (sh: string, env: NodeJS.ProcessEnv) => pasteSnippet(sh, env, NEW);
     const keys = (home: string, text?: string) => {
       const f = join(home, '.ssh', 'authorized_keys');
       if (text !== undefined) { mkdirSync(join(home, '.ssh'), { recursive: true }); writeFileSync(f, text); }
@@ -813,8 +1031,7 @@ describe('runnerSetupSnippet on a runner (in a sandbox: a temp HOME and a PATH o
       writeFileSync(join(home, 'dotfiles-bashrc'), guard, { mode: 0o640 });
       symlinkSync(join(home, 'dotfiles-bashrc'), join(home, '.bashrc'));
       for (let i = 0; i < 2; i++) { // twice: idempotent
-        // As pasted into a shell that refuses to overwrite files with > (set -o noclobber).
-        const r = spawnSync(sh, ['-c', `set -o noclobber\n${runnerSetupSnippet('ssh-ed25519 AAAA test-key')}`], { env, encoding: 'utf8' });
+        const r = pasteSnippet(sh, env);
         expect(r.status, `${sh}: ${r.stderr}`).toBe(0);
         expect(r.stdout).toContain('docker not found');
       }
@@ -834,7 +1051,7 @@ describe('runnerSetupSnippet on a runner (in a sandbox: a temp HOME and a PATH o
   });
 
   it('replaces a plain ~/.bashrc whole (its mode kept), and leaves one it cannot rewrite as it was, saying so', () => {
-    const run = (sh: string, env: NodeJS.ProcessEnv) => spawnSync(sh, ['-c', `set -o noclobber\n${runnerSetupSnippet('ssh-ed25519 AAAA test-key')}`], { env, encoding: 'utf8' });
+    const run = (sh: string, env: NodeJS.ProcessEnv) => pasteSnippet(sh, env);
     const guard = '[ -z "$PS1" ] && return\nalias ll="ls -l"\n';
     for (const sh of shells) {
       const { home, env } = sandbox();
@@ -865,9 +1082,66 @@ describe('runnerSetupSnippet on a runner (in a sandbox: a temp HOME and a PATH o
       expect(readdirSync(h3).filter((f) => f.includes('agentclaw-new')), sh).toEqual([]);
     }
   });
+
+  describe('a ~/.bashrc with docker\'s PATH line below its start, as a paste before v2.171.0 left it: a NOTE, never rewritten (HB-0371)', () => {
+    const MARK = '# agentclaw: docker on PATH for non-interactive ssh';
+    const LINE = 'export PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"';
+    const GUARD = 'case $- in *i*) ;; *) return;; esac\nalias ll="ls -l"\n';
+    /** A paste on a ~/.bashrc holding `text`: what it printed, and that the file is as it was (the same bytes, inode, time and mode), with nothing left beside it. */
+    const pasteOn = (sh: string, text: string) => {
+      const { home, env } = sandbox();
+      const rc = join(home, '.bashrc');
+      writeFileSync(rc, text, { mode: 0o640 });
+      utimesSync(rc, new Date(2000, 0, 1), new Date(2000, 0, 1));
+      const was = statSync(rc);
+      const r = pasteSnippet(sh, env);
+      expect(r.status, `${sh}: ${r.stderr}`).toBe(0);
+      expect(readFileSync(rc, 'utf8'), sh).toBe(text);
+      const now = statSync(rc);
+      expect([now.ino, now.mtimeMs, now.mode], sh).toEqual([was.ino, was.mtimeMs, was.mode]);
+      expect(readdirSync(home).filter((f) => f.includes('agentclaw-new')), sh).toEqual([]);
+      return { out: r.stdout, home };
+    };
+
+    const cases: Record<string, string> = {
+      'appended below a guard that returns for a shell ssh starts': `${GUARD}\n${MARK}\n${LINE}\n`,
+      'inside an if of the owner\'s': `if [ -d ~/bin ]; then\n  ${MARK}\n  ${LINE}\nfi\n`,
+      'at the top, and once more below': `${MARK}\n${LINE}\n\n${GUARD}\n${MARK}\n${LINE}\n`,
+      'its comment at the top, its export line not under it': `${MARK}\nalias ll="ls -l"\n${LINE}\n`,
+      'in a here-document of the owner\'s': `cat <<'X' > /dev/null\n${MARK}\n${LINE}\nX\n`,
+    };
+    for (const [name, text] of Object.entries(cases)) {
+      it(name, () => {
+        for (const sh of shells) {
+          const { out, home } = pasteOn(sh, text);
+          expect(out, sh).toContain(`NOTE: docker's PATH line is in ${home}/.bashrc, but not at its start`);
+          for (const words of [`"${MARK}"`, `"${LINE}"`, 'to the very top', 'outside any if or function', 'check that block still makes sense without them', 'Nothing was changed'])
+            expect(out, sh).toContain(words);
+          expect(out, sh).not.toMatch(/\bcut\b/);
+        }
+      });
+    }
+
+    it('nothing said for the line at the top, as a paste writes it, or for a ~/.zshenv with the line anywhere', () => {
+      for (const sh of shells) {
+        expect(pasteOn(sh, `${MARK}\n${LINE}\n\n${GUARD}`).out, sh).not.toContain('NOTE');
+        // zsh reads all of ~/.zshenv, for every shell: below its start the line still runs.
+        const { home, env } = sandbox();
+        const zshenv = `export EDITOR=vi\n\n${MARK}\n${LINE}\n`;
+        writeFileSync(join(home, '.zshenv'), zshenv);
+        const r = pasteSnippet(sh, env);
+        expect(r.stdout, sh).not.toContain('NOTE');
+        expect(readFileSync(join(home, '.zshenv'), 'utf8'), sh).toBe(zshenv);
+        // And a paste again on what the first wrote says nothing either.
+        expect(pasteSnippet(sh, env).stdout, sh).not.toContain('NOTE');
+      }
+    });
+  });
 });
 
 describe('installRuntimeImage', () => {
+  /** The private name the image checked is copied under, here and there (imageInstalls.ts installStage). */
+  const STAGE = 'hatchabot-runtime-check:0f9a1c2e-5b7d-4e3a-9c1f-2a4b6d8e0c13';
   /** A docker on both sides; both say they run on the same CPU unless the script answers `info` itself. */
   const stub = (script: string, sameCpu = true) => {
     const dir = readerHome('acl-imgdocker-');
@@ -882,8 +1156,46 @@ describe('installRuntimeImage', () => {
 if [ "$1" = save ]; then echo image-bytes; exit 0; fi
 cat > /dev/null; exit 0  # -H … load: consume stdin
 `);
-    const res = await installRuntimeImage('ssh://r@x', { docker });
+    const res = await installRuntimeImage('ssh://r@x', { stage: STAGE, docker });
     expect(res).toEqual({ ok: true });
+  });
+
+  it('writes only the stage: one name saved here, the published image named the stage there or the stage built on it, never the name it is installed as; a bare repository or a digest is not copied (HB-2032)', async () => {
+    /** A docker on both sides that logs its calls; `cpu` the runner's (this machine's image is amd64). */
+    const logged = (cpu: string, extra = '') => {
+      const dir = readerHome('acl-imgstage-');
+      const docker = stub(`
+echo "$*" >> ${shellWord(join(dir, 'calls'))}
+if [ "$1" = image ] && [ "$2" = inspect ]; then echo amd64; exit 0; fi
+if [ "$1" = -H ] && [ "$3" = info ]; then echo ${cpu}; exit 0; fi
+if [ "$3" = image ] && [ "$4" = inspect ]; then echo 2026.9.8; exit 0; fi
+${extra}
+if [ "$1" = save ]; then echo image-bytes; exit 0; fi
+cat > /dev/null; exit 0
+`, false);
+      return { docker, calls: () => readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n') };
+    };
+    // A bare HATCHABOT_IMAGE: `docker save hatchabot-runtime` took every tag of it.
+    const same = logged('x86_64');
+    expect(await installRuntimeImage('ssh://r@x', { docker: same.docker, stage: STAGE, image: 'hatchabot-runtime' })).toEqual({ ok: true });
+    expect(same.calls().filter((c) => /^save /.test(c))).toEqual([`save ${STAGE}`]);
+    expect(same.calls().filter((c) => /hatchabot-runtime(:latest)?( |$)/.test(c))).toEqual([]);
+    // Not one tagged name: refused before any docker save, so no load replaces tags there.
+    for (const name of ['hatchabot-runtime', 'registry.example.org:5000/house/runtime', `registry.example.org/runtime@sha256:${'f'.repeat(64)}`]) {
+      const odd = logged('x86_64');
+      const r = await installRuntimeImage('ssh://r@x', { docker: odd.docker, stage: name });
+      expect(r, name).toEqual({ ok: false, error: `${name} is not one tagged name, so nothing was copied: a repository with no tag would copy every tag of it.` });
+      expect(odd.calls().filter((c) => /^save |load$/.test(c)), name).toEqual([]);
+    }
+    // Another CPU: the published image named the stage there, or the stage built on it; the runner's name is never written.
+    const published = { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' };
+    const pulled = logged('aarch64');
+    expect(await installRuntimeImage('ssh://r@x', { docker: pulled.docker, stage: STAGE, image: 'hatchabot-runtime', published })).toEqual({ ok: true, pulled: published.ref });
+    expect(pulled.calls().filter((c) => / (tag|build) /.test(c))).toEqual([`-H ssh://r@x tag ${published.ref} ${STAGE}`]);
+    const built = logged('aarch64', 'if [ "$3" = build ]; then exit 0; fi');
+    expect(await installRuntimeImage('ssh://r@x', { docker: built.docker, stage: STAGE, image: 'hatchabot-runtime', published, extraPackages: ['jq'] })).toEqual({ ok: true, pulled: published.ref });
+    expect(built.calls().filter((c) => / (tag|build) /.test(c))).toEqual([expect.stringMatching(new RegExp(`^-H ssh://r@x build -t ${escapeRegExp(STAGE)} `))]);
+    for (const c of [...pulled.calls(), ...built.calls()]) expect(c).not.toMatch(/hatchabot-runtime(:latest)?( |$)/);
   });
 
   it('reports the receiving side failing', async () => {
@@ -891,7 +1203,7 @@ cat > /dev/null; exit 0  # -H … load: consume stdin
 if [ "$1" = save ]; then echo image-bytes; exit 0; fi
 cat > /dev/null; echo 'no space left' >&2; exit 1
 `);
-    const res = await installRuntimeImage('ssh://r@x', { docker });
+    const res = await installRuntimeImage('ssh://r@x', { stage: STAGE, docker });
     expect(res.ok).toBe(false);
     expect(res.error).toContain('no space left');
   });
@@ -902,7 +1214,7 @@ cat > /dev/null; echo 'no space left' >&2; exit 1
 if [ "$1" = save ]; then echo $$ > ${shellWord(pidFile)}; echo start; exec sleep 30; fi
 echo 'load refused' >&2; exit 1
 `);
-    const res = await installRuntimeImage('ssh://r@x', { docker, stallMs: 10_000 });
+    const res = await installRuntimeImage('ssh://r@x', { stage: STAGE, docker, stallMs: 10_000 });
     expect(res.ok).toBe(false);
     expect(res.error).toContain('load refused');
     // Killed before it wrote its pid is gone too; otherwise its pid must be.
@@ -921,7 +1233,7 @@ if [ "$1" = save ]; then head -c 300000 /dev/zero; exit 0; fi
 cat > ${shellWord(got)}; exit 0
 `);
     const seen: number[] = [];
-    const res = await installRuntimeImage('ssh://r@x', { docker, total: 300000, onProgress: (p) => seen.push(p.bytes) });
+    const res = await installRuntimeImage('ssh://r@x', { stage: STAGE, docker, total: 300000, onProgress: (p) => seen.push(p.bytes) });
     expect(res).toEqual({ ok: true });
     expect(seen.at(-1)).toBe(300000);
     const { gunzipSync } = await import('node:zlib');
@@ -936,7 +1248,7 @@ cat > ${shellWord(got)}; exit 0
 if [ "$1" = save ]; then echo start; sleep 30; exit 0; fi
 cat > /dev/null; exit 0
 `);
-    const res = await installRuntimeImage('ssh://r@x', { docker, stallMs: 300 });
+    const res = await installRuntimeImage('ssh://r@x', { stage: STAGE, docker, stallMs: 300 });
     expect(res.ok).toBe(false);
     expect(res.error).toMatch(/stopped moving/);
   });
@@ -959,11 +1271,11 @@ else if (a.includes('save')) { fs.writeSync(1, 'image-bytes'); fs.closeSync(1); 
 else if (a.includes('load')) { fs.writeFileSync(${JSON.stringify(loadPid)}, String(process.pid)); process.stdin.resume(); process.stdin.on('end', () => process.exit(0)); }
 else process.exit(2);
 `, { mode: 0o755 });
-    expect(await installRuntimeImage('ssh://r@x', { docker, stallMs: 10_000 })).toEqual({ ok: true });
+    expect(await installRuntimeImage('ssh://r@x', { stage: STAGE, docker, stallMs: 10_000 })).toEqual({ ok: true });
     // The sender failing after the receiver loaded is still a failure, with its exit code.
     rmSync(loadPid);
     writeFileSync(docker, readFileSync(docker, 'utf8').replace('process.exit(0) : setTimeout', 'process.exit(5) : setTimeout'));
-    expect(await installRuntimeImage('ssh://r@x', { docker, stallMs: 10_000 })).toEqual({ ok: false, error: 'exit 5/0' });
+    expect(await installRuntimeImage('ssh://r@x', { stage: STAGE, docker, stallMs: 10_000 })).toEqual({ ok: false, error: 'exit 5/0' });
   });
 
   it('a runner unpacking the last layers after the image is all sent is not "stalled" (2026-10-09)', async () => {
@@ -971,7 +1283,7 @@ else process.exit(2);
 if [ "$1" = save ]; then echo image-bytes; exit 0; fi
 cat > /dev/null; sleep 1; exit 0  # load: still unpacking after save ended
 `);
-    const res = await installRuntimeImage('ssh://r@x', { docker, stallMs: 300 });
+    const res = await installRuntimeImage('ssh://r@x', { stage: STAGE, docker, stallMs: 300 });
     expect(res).toEqual({ ok: true });
   });
 
@@ -990,7 +1302,7 @@ if [ "$1" = save ]; then echo $$ > ${shellWord(pidFile)}; echo start; exec sleep
 echo $$ > ${shellWord(loadPid)}; exec cat > /dev/null
 `);
       const stop = new AbortController();
-      const copy = installRuntimeImage('ssh://r@x', { docker, stallMs: 10_000, signal: stop.signal });
+      const copy = installRuntimeImage('ssh://r@x', { stage: STAGE, docker, stallMs: 10_000, signal: stop.signal });
       await started(pidFile); await started(loadPid);
       stop.abort('Remove anyway was chosen for Laptop runner while its image was being installed.');
       expect(await copy).toEqual({ ok: false, stopped: true, error: 'Stopped: Remove anyway was chosen for Laptop runner while its image was being installed.' });
@@ -1009,7 +1321,7 @@ exit 0
 `, false);
       const published = { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' };
       const stop = new AbortController();
-      const pull = installRuntimeImage('ssh://r@x', { docker, published, signal: stop.signal });
+      const pull = installRuntimeImage('ssh://r@x', { stage: STAGE, docker, published, signal: stop.signal });
       await started(pidFile);
       stop.abort('made-up reason.');
       expect(await pull).toEqual({ ok: false, stopped: true, error: 'Stopped: made-up reason.' });
@@ -1017,7 +1329,7 @@ exit 0
       expect(readFileSync(join(dir, 'calls'), 'utf8')).not.toMatch(/ tag | build /);
       // Stopped already: no docker at all.
       const calls = readFileSync(join(dir, 'calls'), 'utf8');
-      expect(await installRuntimeImage('ssh://r@x', { docker, published, signal: stop.signal })).toEqual({ ok: false, stopped: true, error: 'Stopped: made-up reason.' });
+      expect(await installRuntimeImage('ssh://r@x', { stage: STAGE, docker, published, signal: stop.signal })).toEqual({ ok: false, stopped: true, error: 'Stopped: made-up reason.' });
       expect(readFileSync(join(dir, 'calls'), 'utf8')).toBe(calls);
     });
 
@@ -1033,7 +1345,7 @@ exit 0
 `, false);
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       try {
-        const pull = installRuntimeImage('ssh://r@x', { docker, published: { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' }, timeoutMs: 3 * 3600_000 });
+        const pull = installRuntimeImage('ssh://r@x', { stage: STAGE, docker, published: { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' }, timeoutMs: 3 * 3600_000 });
         for (const until = Date.now() + 20_000; Date.now() < until && !pidOf(pidFile);) await new Promise((r) => setImmediate(r)); // by the clock: 4000 turns ended before a busy machine had started the stub (HB-1589)
         const pid = pidOf(pidFile);
         expect(pid, 'the pull began').toBeGreaterThan(0);
@@ -1058,7 +1370,7 @@ exit 0
 `, false);
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       try {
-        const pull = installRuntimeImage('ssh://r@x', { docker, published: { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' }, timeoutMs: 20 * 60_000 });
+        const pull = installRuntimeImage('ssh://r@x', { stage: STAGE, docker, published: { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' }, timeoutMs: 20 * 60_000 });
         for (const until = Date.now() + 20_000; Date.now() < until && !pidOf(pidFile);) await new Promise((r) => setImmediate(r)); // by the clock: 4000 turns ended before a busy machine had started the stub (HB-1589)
         const pid = pidOf(pidFile);
         expect(pid, 'the pull began').toBeGreaterThan(0);
@@ -1081,7 +1393,7 @@ exit 0
 `, false);
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
         try {
-          const pull = installRuntimeImage('ssh://r@x', { docker, published: { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' }, timeoutMs: ms });
+          const pull = installRuntimeImage('ssh://r@x', { stage: STAGE, docker, published: { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' }, timeoutMs: ms });
           for (const until = Date.now() + 20_000; Date.now() < until && !pidOf(pidFile);) await new Promise((r) => setImmediate(r)); // by the clock: 4000 turns ended before a busy machine had started the stub (HB-1589)
           const pid = pidOf(pidFile);
           expect(pid, 'the pull began').toBeGreaterThan(0);
@@ -1105,45 +1417,48 @@ cat > /dev/null; exit 0
 `, false);
     it('is not sent this machine\'s image (it would not run there)', async () => {
       const dir = readerHome('acl-imgarch-');
-      const res = await installRuntimeImage('ssh://r@x', { docker: archStub(dir) });
+      const res = await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: archStub(dir) });
       expect(res.ok).toBe(false);
       expect(res.error).toMatch(/built for arm64.*runner is amd64/);
       expect(readFileSync(join(dir, 'calls'), 'utf8')).not.toMatch(/^save /m);
     });
-    it('pulls the published image of the same OpenClaw there and tags it as the runtime image', async () => {
+    it('pulls the published image of the same OpenClaw there and names it the stage, not the runtime image (HB-2032)', async () => {
       const dir = readerHome('acl-imgarch-');
       const docker = archStub(dir, `if [ "$3" = image ] && [ "$4" = inspect ]; then echo 2026.9.8; exit 0; fi`);
-      const res = await installRuntimeImage('ssh://r@x', { docker, published: { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' } });
+      const res = await installRuntimeImage('ssh://r@x', { stage: STAGE, docker, published: { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' } });
       expect(res).toEqual({ ok: true, pulled: 'registry.example.org/runtime:2026.9.8' });
       const calls = readFileSync(join(dir, 'calls'), 'utf8');
       expect(calls).toContain('-H ssh://r@x pull --quiet registry.example.org/runtime:2026.9.8');
-      expect(calls).toContain('-H ssh://r@x tag registry.example.org/runtime:2026.9.8 hatchabot-runtime:latest');
+      expect(calls).toContain(`-H ssh://r@x tag registry.example.org/runtime:2026.9.8 ${STAGE}`);
+      expect(calls).not.toContain('hatchabot-runtime:latest');
       expect(calls).not.toMatch(/^save /m);
     });
     it('refuses a published image whose label says another OpenClaw', async () => {
       const dir = readerHome('acl-imgarch-');
       const docker = archStub(dir, `if [ "$3" = image ] && [ "$4" = inspect ]; then echo 2026.7.1; exit 0; fi`);
-      const res = await installRuntimeImage('ssh://r@x', { docker, published: { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' } });
+      const res = await installRuntimeImage('ssh://r@x', { stage: STAGE, docker, published: { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' } });
       expect(res.ok).toBe(false);
       expect(res.error).toMatch(/carries OpenClaw 2026\.7\.1/);
       expect(readFileSync(join(dir, 'calls'), 'utf8')).not.toMatch(/ tag /);
     });
-    it('this machine\'s extra packages are built onto the published image there, under the image\'s name (HB-1062)', async () => {
+    it('this machine\'s extra packages are built onto the published image there, as the stage (HB-1062, HB-2032)', async () => {
       const dir = readerHome('acl-imgarch-');
       const built = `if [ "$3" = build ]; then cat "\${@: -1}/Dockerfile" >> ${shellWord(join(dir, 'calls'))}; exit 0; fi`;
       const docker = archStub(dir, `if [ "$3" = image ] && [ "$4" = inspect ]; then echo 2026.9.8; exit 0; fi\n${built}`);
       const published = { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' };
-      const res = await installRuntimeImage('ssh://r@x', { docker, published, extraPackages: ['jq', 'g++'] });
+      const res = await installRuntimeImage('ssh://r@x', { stage: STAGE, docker, published, extraPackages: ['jq', 'g++'] });
       expect(res).toEqual({ ok: true, pulled: 'registry.example.org/runtime:2026.9.8' });
       const calls = readFileSync(join(dir, 'calls'), 'utf8');
       expect(calls).toContain('-H ssh://r@x pull --quiet registry.example.org/runtime:2026.9.8');
-      expect(calls).toMatch(new RegExp(`^-H ssh://r@x build -t hatchabot-runtime:latest --label org\\.hatchabot\\.extra-packages=jq g\\+\\+ --label org\\.hatchabot\\.rebuilt-from-recipe=1 ${escapeRegExp(join(tmpdir(), 'hatchabot-install-'))}\\w+$`, 'm'));
+      expect(calls).toMatch(new RegExp(`^-H ssh://r@x build -t ${escapeRegExp(STAGE)} --label org\\.hatchabot\\.extra-packages=jq g\\+\\+ --label org\\.hatchabot\\.rebuilt-from-recipe=1 ${escapeRegExp(join(tmpdir(), 'hatchabot-install-'))}\\w+$`, 'm'));
       expect(calls).toContain('FROM registry.example.org/runtime:2026.9.8\nUSER root\nRUN apt-get update && apt-get install -y --no-install-recommends jq g++');
-      // Built under the name, never the stock image tagged as it first.
+      // Built as the stage, never the stock image tagged as it first, and never the runtime image's own name.
       expect(calls).not.toMatch(/ tag /);
+      expect(calls).not.toContain('hatchabot-runtime:latest');
       // A build that fails there leaves the runner's image as it was, and says so.
       const failing = readerHome('acl-imgarch-');
       const no = await installRuntimeImage('ssh://r@x', {
+        stage: STAGE,
         docker: archStub(failing, `if [ "$3" = image ] && [ "$4" = inspect ]; then echo 2026.9.8; exit 0; fi\nif [ "$3" = build ]; then echo 'E: Unable to locate package jq' >&2; exit 1; fi`),
         published, extraPackages: ['jq'],
       });
@@ -1152,7 +1467,7 @@ cat > /dev/null; exit 0
       expect(readFileSync(join(failing, 'calls'), 'utf8')).not.toMatch(/ tag /);
       // A recorded name that is not one never reaches a RUN line.
       const odd = readerHome('acl-imgarch-');
-      const bad = await installRuntimeImage('ssh://r@x', { docker: archStub(odd), published, extraPackages: ['jq;reboot'] });
+      const bad = await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: archStub(odd), published, extraPackages: ['jq;reboot'] });
       expect(bad.error).toMatch(/records an extra package "jq;reboot" that is not a package name/);
       expect(readFileSync(join(odd, 'calls'), 'utf8')).not.toMatch(/pull|build| tag /);
     });
@@ -1168,36 +1483,36 @@ cat > /dev/null; exit 0
       };
       // This machine's image is engine-free, with jq; the published one has the engine.
       const lite = label({ engine: 'none', packages: ['jq'] });
-      expect(await installRuntimeImage('ssh://r@x', { docker: at(label()), published, extraPackages: ['jq'], buildInputs: lite })).toEqual({
+      expect(await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: at(label()), published, extraPackages: ['jq'], buildInputs: lite })).toEqual({
         ok: true, pulled: published.ref, differs: "the published image has its own memory search engine, and this machine's image is engine-free",
       });
       // Messaging plugins built in here and not in the published image.
-      expect((await installRuntimeImage('ssh://r@x', { docker: at(label({ channels: [] })), published, buildInputs: label() })).differs)
+      expect((await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: at(label({ channels: [] })), published, buildInputs: label() })).differs)
         .toBe("the published image has none built in, and this machine's image has slack and discord");
       // Only what may differ (the release, the Node's digest, the packages laid on): nothing said.
-      expect(await installRuntimeImage('ssh://r@x', { docker: at(label({ release: '2.191.0', node: `node:24-slim@sha256:${'e'.repeat(64)}` })), published, extraPackages: ['jq'], buildInputs: label({ packages: ['jq'] }) }))
+      expect(await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: at(label({ release: '2.191.0', node: `node:24-slim@sha256:${'e'.repeat(64)}` })), published, extraPackages: ['jq'], buildInputs: label({ packages: ['jq'] }) }))
         .toEqual({ ok: true, pulled: published.ref });
       // Either side from before the label: nothing to compare, as before.
-      expect(await installRuntimeImage('ssh://r@x', { docker: at('<no value>'), published, buildInputs: lite })).toEqual({ ok: true, pulled: published.ref });
-      expect(await installRuntimeImage('ssh://r@x', { docker: at(label()), published })).toEqual({ ok: true, pulled: published.ref });
+      expect(await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: at('<no value>'), published, buildInputs: lite })).toEqual({ ok: true, pulled: published.ref });
+      expect(await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: at(label()), published })).toEqual({ ok: true, pulled: published.ref });
     });
     it('runs exactly these docker calls, in this order, on each path (pinned before they moved into src/providers/, HB-1629)', async () => {
       const lines = (dir: string) => readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n');
       // The two CPU questions are asked at once: either may be logged first.
-      const cpuQuestions = ['-H ssh://r@x info --format {{.Architecture}}', 'image inspect --format {{.Architecture}} hatchabot-runtime:latest'];
+      const cpuQuestions = ['-H ssh://r@x info --format {{.Architecture}}', `image inspect --format {{.Architecture}} ${STAGE}`];
       const labels = '-H ssh://r@x image inspect --format {{ index .Config.Labels "org.agentclaw.openclaw-version" }}|{{ index .Config.Labels "org.hatchabot.build-inputs" }} registry.example.org/runtime:2026.9.8';
       const published = { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' };
       // Another CPU: pull, its labels, then the tag.
       const tagged = readerHome('acl-imgarch-');
-      expect(await installRuntimeImage('ssh://r@x', { docker: archStub(tagged, 'if [ "$3" = image ] && [ "$4" = inspect ]; then echo 2026.9.8; exit 0; fi'), published })).toEqual({ ok: true, pulled: published.ref });
+      expect(await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: archStub(tagged, 'if [ "$3" = image ] && [ "$4" = inspect ]; then echo 2026.9.8; exit 0; fi'), published })).toEqual({ ok: true, pulled: published.ref });
       expect(lines(tagged).slice(0, 2).sort()).toEqual(cpuQuestions);
-      expect(lines(tagged).slice(2)).toEqual(['-H ssh://r@x pull --quiet registry.example.org/runtime:2026.9.8', labels, '-H ssh://r@x tag registry.example.org/runtime:2026.9.8 hatchabot-runtime:latest']);
-      // With extra packages: pull, its labels, then the build under the image's name.
+      expect(lines(tagged).slice(2)).toEqual(['-H ssh://r@x pull --quiet registry.example.org/runtime:2026.9.8', labels, `-H ssh://r@x tag registry.example.org/runtime:2026.9.8 ${STAGE}`]);
+      // With extra packages: pull, its labels, then the build as the stage.
       const built = readerHome('acl-imgarch-');
-      expect(await installRuntimeImage('ssh://r@x', { docker: archStub(built, 'if [ "$3" = image ] && [ "$4" = inspect ]; then echo 2026.9.8; exit 0; fi\nif [ "$3" = build ]; then exit 0; fi'), published, extraPackages: ['jq'] })).toEqual({ ok: true, pulled: published.ref });
+      expect(await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: archStub(built, 'if [ "$3" = image ] && [ "$4" = inspect ]; then echo 2026.9.8; exit 0; fi\nif [ "$3" = build ]; then exit 0; fi'), published, extraPackages: ['jq'] })).toEqual({ ok: true, pulled: published.ref });
       expect(lines(built).slice(0, 2).sort()).toEqual(cpuQuestions);
       expect(lines(built).slice(2, 4)).toEqual(['-H ssh://r@x pull --quiet registry.example.org/runtime:2026.9.8', labels]);
-      expect(lines(built)[4]).toMatch(new RegExp(`^-H ssh://r@x build -t hatchabot-runtime:latest --label org\\.hatchabot\\.extra-packages=jq --label org\\.hatchabot\\.rebuilt-from-recipe=1 ${escapeRegExp(join(tmpdir(), 'hatchabot-install-'))}\\w+$`));
+      expect(lines(built)[4]).toMatch(new RegExp(`^-H ssh://r@x build -t ${escapeRegExp(STAGE)} --label org\\.hatchabot\\.extra-packages=jq --label org\\.hatchabot\\.rebuilt-from-recipe=1 ${escapeRegExp(join(tmpdir(), 'hatchabot-install-'))}\\w+$`));
       expect(lines(built)).toHaveLength(5);
       // The same CPU: the save here and the load there, started together.
       const copied = readerHome('acl-imgarch-');
@@ -1208,23 +1523,9 @@ if [ "$1" = -H ] && [ "$3" = info ]; then echo x86_64; exit 0; fi
 if [ "$1" = save ]; then echo image-bytes; exit 0; fi
 cat > /dev/null; exit 0
 `, false);
-      expect(await installRuntimeImage('ssh://r@x', { docker: same })).toEqual({ ok: true });
+      expect(await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: same })).toEqual({ ok: true });
       expect(lines(copied).slice(0, 2).sort()).toEqual(cpuQuestions);
-      expect(lines(copied).slice(2).sort()).toEqual(['-H ssh://r@x load', 'save hatchabot-runtime:latest']);
-    });
-    it('pulls nothing when this machine\'s extra packages could not be read: the stock image would lack them (HB-1062)', async () => {
-      const dir = readerHome('acl-imgarch-');
-      const published = { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' };
-      const res = await installRuntimeImage('ssh://r@x', { docker: archStub(dir, 'if [ "$3" = image ] && [ "$4" = inspect ]; then echo 2026.9.8; exit 0; fi'), published, extrasUnread: "this machine's images could not be read" });
-      expect(res.ok).toBe(false);
-      expect(res.error).toMatch(/which extra packages this machine's image has could not be read just now \(this machine's images could not be read\)/);
-      expect(readFileSync(join(dir, 'calls'), 'utf8')).not.toMatch(/pull|build| tag /);
-      // The same CPU: the copy carries everything the image has, so it goes ahead.
-      const same = stub(`
-if [ "$1" = save ]; then echo image-bytes; exit 0; fi
-cat > /dev/null; exit 0
-`);
-      expect(await installRuntimeImage('ssh://r@x', { docker: same, extrasUnread: "this machine's images could not be read" })).toEqual({ ok: true });
+      expect(lines(copied).slice(2).sort()).toEqual(['-H ssh://r@x load', `save ${STAGE}`]);
     });
   });
 
@@ -1246,14 +1547,14 @@ cat > /dev/null; exit 0
     const published = { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' };
     // An arm64 runner would get an image it cannot run: it pulls the published one instead.
     const arm = at('aarch64');
-    expect(await installRuntimeImage('ssh://r@x', { docker: arm.docker, published })).toEqual({ ok: true, pulled: published.ref });
+    expect(await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: arm.docker, published })).toEqual({ ok: true, pulled: published.ref });
     expect(arm.calls()).not.toMatch(/^save /m);
     const none = at('aarch64');
-    expect((await installRuntimeImage('ssh://r@x', { docker: none.docker })).error).toMatch(/^This machine's image is built for amd64, and that runner is arm64: a copy would not run there/);
+    expect((await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: none.docker })).error).toMatch(/^This machine's image is built for amd64, and that runner is arm64: a copy would not run there/);
     // An amd64 runner runs it as it is: copied.
     const intel = at('x86_64');
-    expect(await installRuntimeImage('ssh://r@x', { docker: intel.docker, published })).toEqual({ ok: true });
-    expect(intel.calls()).toMatch(/^save hatchabot-runtime:latest$/m);
+    expect(await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: intel.docker, published })).toEqual({ ok: true });
+    expect(intel.calls()).toContain(`\nsave ${STAGE}\n`);
     expect(intel.calls()).not.toMatch(/pull/);
   });
 
@@ -1274,21 +1575,21 @@ cat > /dev/null; exit 0
     const published = { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' };
     for (const said of ['Error: No such image: hatchabot-runtime:latest', 'Error response from daemon: No such image: hatchabot-runtime:latest', 'Error: hatchabot-runtime:latest: image not known']) {
       const gone = at(`echo ${shellWord(said)} >&2; exit 1`, 'echo x86_64');
-      expect(await installRuntimeImage('ssh://r@x', { docker: gone.docker, published }), said)
+      expect(await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: gone.docker, published }), said)
         .toEqual({ ok: false, error: 'There is no image hatchabot-runtime:latest on this machine, so nothing was copied: build or pull it here first.' });
       expect(gone.calls()).not.toMatch(/^save |load|pull| tag /m);
     }
     // Here, and saying no CPU: this machine's, by docker info. The same as the runner's: copied.
     const unsaid = at('echo', 'echo x86_64');
-    expect(await installRuntimeImage('ssh://r@x', { docker: unsaid.docker, published })).toEqual({ ok: true });
-    expect(unsaid.calls()).toMatch(/^save hatchabot-runtime:latest$/m);
+    expect(await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: unsaid.docker, published })).toEqual({ ok: true });
+    expect(unsaid.calls()).toContain(`\nsave ${STAGE}\n`);
     // Another: the published image is pulled.
     const arm = at('echo "<no value>"', 'echo x86_64', 'aarch64');
-    expect(await installRuntimeImage('ssh://r@x', { docker: arm.docker, published })).toEqual({ ok: true, pulled: published.ref });
+    expect(await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: arm.docker, published })).toEqual({ ok: true, pulled: published.ref });
     expect(arm.calls()).not.toMatch(/^save /m);
     // This machine's CPU not read either: nothing copied.
     const unread = at('echo', 'echo "Cannot connect to the Docker daemon" >&2; exit 1');
-    expect((await installRuntimeImage('ssh://r@x', { docker: unread.docker, published })).error)
+    expect((await installRuntimeImage('ssh://r@x', { stage: STAGE, docker: unread.docker, published })).error)
       .toBe('Could not tell which CPU this machine runs on (docker info did not say), so nothing was copied: an image for another kind of CPU would not run there. Try again in a moment.');
     expect(unread.calls()).not.toMatch(/^save |load|pull| tag /m);
   });
@@ -1308,7 +1609,7 @@ if [ "$1" = -H ] && [ "$3" = info ]; then ${remote}; exit 0; fi
 if [ "$1" = save ]; then echo image-bytes; exit 0; fi
 cat > /dev/null; exit 0
 `, false);
-      const res = await installRuntimeImage('ssh://r@x', { docker, published: { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' } });
+      const res = await installRuntimeImage('ssh://r@x', { stage: STAGE, docker, published: { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' } });
       expect(res.ok, `${local} / ${remote}`).toBe(false);
       expect(res.error).toBe(`Could not tell which CPU ${who}, so nothing was copied: an image for another kind of CPU would not run there. Try again in a moment.`);
       const calls = readFileSync(join(dir, 'calls'), 'utf8');

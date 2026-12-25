@@ -87,7 +87,16 @@ that closed while it looked, is not believed.
 **Set up before 2.192.0**, with `http://localhost:8080`? At each start
 Hatchabot points serve's entries that land on its own port at 8094 instead,
 on the same address and path. A Funnel entry and a `tailscale serve` running
-in a terminal are left as they are. Where Tailscale refuses (a Linux user who
+in a terminal are left as they are, and so is an entry that does not reach
+Hatchabot's own listener: with `HATCHABOT_BIND` set to an address on your
+network, `127.0.0.1:8080` is another program's. The setup guide and
+`hatchabot doctor` then say so, never offer to turn serve on over it, and give
+the command that serves Hatchabot beside it on another HTTPS port,
+`tailscale serve --bg --https=8444 http://127.0.0.1:8094`; Hatchabot's tailnet
+address is then `https://<its name>:8444`. 8444 is a port Funnel cannot
+publish, so public access (on 8443) never touches it. An entry of the other
+program's on another port or under a path leaves 443 free, and **Turn on
+HTTPS** serves Hatchabot there as before. Where Tailscale refuses (a Linux user who
 is not its operator), the log, `hatchabot doctor` and the setup guide say so
 and give the command, `tailscale serve --bg http://127.0.0.1:8094` (with
 `sudo` if Tailscale says access denied); the setup guide's **Move it to port

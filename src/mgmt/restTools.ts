@@ -546,7 +546,7 @@ export const REST_TOOLS: RestTool[] = [
     description:
       "Monthly budgets: each of the owner's agents with what it spent this calendar month and last (US dollars at API list prices; on a Claude plan an equivalent, not a bill), "
       + 'its monthly rate now (monthlyNow: the last 7 days × 30/7, so a recent cap or model change shows), a suggested budget (about 1.25× that, rounded), and its budget if it has one: usd, atLimit (warn | pause), '
-      + 'spent, pct, onPace (the month at this pace), level (80 = warned, 100 = reached), paused; and alertEvery when the owner hears every $X (every, passed, next). For the machine owner also the whole machine\'s budget and alert. '
+      + 'spent, pct, onPace (the month at this pace), level (80 = warned, 100 = reached), paused; and alertEvery when the owner hears every $X (every, passed, next). For the machine owner also the whole machine\'s budget and alert; once that budget is reached, its mostly names an agent with more than half of the month\'s spend (name, spent, owner when it is another account\'s, gone when deleted or archived): an agent\'s usage is read from its own container, so if that looks wrong, suggest setting the budget to warn (it stays so until set back: nothing does on the 1st, so set it back then to pause, or to cheaper if that was its setting) and asking the agent\'s owner to look at it. '
       + 'Read from what Hatchabot already recorded: cheap to call.',
     input_schema: obj({}),
     call: () => ({ method: 'GET', path: '/v1/budgets' }),

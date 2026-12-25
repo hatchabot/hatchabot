@@ -30,6 +30,7 @@ import { CONTROL_UI_MATH_PREFIX, readControlUiMathAsset } from './controlUiMath.
 import { TALK_PROXY_SCRIPT, TALK_PROXY_SCRIPT_PATH } from './controlUiRebase.js';
 import { GuestConsoleLog } from './guestConsoleLog.js';
 import { ownerIdOf } from '../principal.js';
+import { SshClientTooOldError } from '../../providers/provider.js';
 import { deviceLabel } from '../publicAccess.js';
 import { foreignRequest } from '../requestOrigin.js';
 import { escapeHtml, NO_COMPRESS, takesAFile, type RouteContext } from '../routeContext.js';
@@ -59,15 +60,15 @@ export function createConsoleSessionReaders(sessions: SessionAccess): Pick<Conso
  * there use `watchConsoleHttp` too.
  */
 export function consoleSessionWatch(sessions: SessionAccess, gate: Pick<ConsoleGate, 'pendingSession'>): {
-  watchConsoleSession: (req: FastifyRequest | IncomingMessage, me: string) => { valid: () => boolean; done: () => void };
+  watchConsoleSession: (req: FastifyRequest | IncomingMessage, me: string, end?: () => void) => { valid: () => boolean; done: () => void };
   watchConsoleHttp: (req: FastifyRequest, reply: FastifyReply, me: string) => { valid: () => boolean; done: () => void };
 } {
-  const watchConsoleSession = (req: FastifyRequest | IncomingMessage, me: string) => {
+  const watchConsoleSession = (req: FastifyRequest | IncomingMessage, me: string, end?: () => void) => {
     const https = requestIsHttps(req), cookie = typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined;
     // Bearer/in-process requests retain their existing auth path. Recheck a
     // browser cookie only when it was the authenticated person at entry.
     const browser = sessions.principalFromCookieHeader?.(cookie, https)?.ownerId === me;
-    const pending = gate.pendingSession(readSessionCookie(cookie, https)?.value);
+    const pending = gate.pendingSession(readSessionCookie(cookie, https)?.value, end);
     return {
       valid: () => !pending.revoked() && (!browser || sessions.principalFromCookieHeader?.(cookie, https)?.ownerId === me) &&
         (!isPublic(req) || (!!sessions.publicAccess && !sessions.publicAccess.refuseSession('raw' in req ? req.raw : req, me))),
@@ -113,8 +114,11 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
   const PROXIED = { ...NO_COMPRESS, ...takesAFile(ctx.files.fileMaxBytes) };
   const {
     gatewayAddr, consoleTarget, consoleAccess, consoleCaller, consoleContext, consoleStillCurrent,
-    signedOut, addSocket, revalidateConsoleSockets,
+    signedOut, addSocket, revalidateConsoleSockets, stopped,
   } = ctx.consoles.gateway;
+  /** A console request still being prepared when Hatchabot began stopping (HB-1698): asked again once it is back. */
+  const stoppingNow = (reply: FastifyReply) => reply.code(503).header('retry-after', '2').header('cache-control', 'no-store')
+    .send({ error: 'Hatchabot is stopping. Try again in a moment.' });
   const unsubscribe = sessions.publicAccess?.subscribeConsoles(ctx.consoles.gateway);
   // What a web-chat guest's console visits leave in the timeline (guestConsoleLog.ts).
   const guestConsoleLog = new GuestConsoleLog();
@@ -368,11 +372,11 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
   });
 
   /** The console of an agent whose machine (a runner) isn't answering: a plain page, not JSON in the frame. */
+  const consoleNotice = (reply: FastifyReply, agent: Agent, text: string) => reply.code(503).header('cache-control', 'no-store').type('text/html; charset=utf-8')
+    .send(`<!doctype html><meta charset="utf-8"><title>${escapeHtml(agent.name)}</title><body style="font:15px system-ui,sans-serif;padding:32px;color:#555;max-width:520px">${escapeHtml(text)}</body>`);
   const machineAway = (reply: FastifyReply, agent: Agent, role: ConsoleRole) => {
     const host = (role === 'owner' && store.getHost(agent.hostId)?.name) || 'its machine';
-    const text = `${agent.name} runs on ${host}, which isn't answering — it may be asleep or offline. Its chat opens again once that machine is back.`;
-    return reply.code(503).header('cache-control', 'no-store').type('text/html; charset=utf-8')
-      .send(`<!doctype html><meta charset="utf-8"><title>${escapeHtml(agent.name)}</title><body style="font:15px system-ui,sans-serif;padding:32px;color:#555;max-width:520px">${escapeHtml(text)}</body>`);
+    return consoleNotice(reply, agent, `${agent.name} runs on ${host}, which isn't answering — it may be asleep or offline. Its chat opens again once that machine is back.`);
   };
   app.all<{ Params: { id: string; '*': string } }>('/v1/agents/:id/console-ui/*', PROXIED, async (req, reply) => {
     reply.header('content-security-policy', assetPolicy).header('x-content-type-options', 'nosniff');
@@ -410,7 +414,9 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
     if (hostKnownAway(caller.agent.hostId)) return machineAway(reply, caller.agent, caller.role);
     const host = store.getHost(caller.agent.hostId);
     const hostContext = JSON.stringify(host);
-    const target = await consoleTarget(caller.agent).catch(() => undefined);
+    // This machine's ssh too old to forward a runner's console: said as that, not as the runner away (HB-0525 review).
+    let sshTooOld: string | undefined;
+    const target = await consoleTarget(caller.agent).catch((err: unknown) => { if (err instanceof SshClientTooOldError) sshTooOld = err.userMessage; return undefined; });
     const fresh = consoleCaller(me, caller.agent.id);
     if (!session.valid() || !fresh || fresh.role !== caller.role || fresh.agent.ownerId !== caller.agent.ownerId) return reply.code(404).send({ error: 'Not found' });
     const targetCaller = target && { agent: target.agent, role: caller.role };
@@ -419,12 +425,15 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
       hostContext === JSON.stringify(store.getHost(caller.agent.hostId)) && consoleStillCurrent(me, targetCaller, context);
     if (target && !current()) return reply.code(404).send({ error: 'Not found' });
     if (!target) {
+      if (sshTooOld) return consoleNotice(reply, caller.agent, sshTooOld);
       if (host?.kind !== 'local') return machineAway(reply, caller.agent, caller.role);
       return reply.code(404).send({ error: 'No debug gateway for this agent.' });
     }
     let path = `/${req.params['*'] ?? ''}`;
     const ready = await consoleAccess.ensureReady(target.agent);
     if (!current()) return reply.code(404).send({ error: 'Not found' });
+    // Hatchabot began stopping while this was being prepared: nothing is asked of the gateway (HB-1698).
+    if (stopped()) return stoppingNow(reply);
     const identity = ready.mode === 'identity' || (ready.mode === 'unavailable' && !!ready.identity);
     if (caller.role === 'guest') {
       // A guest only ever reaches an identity gateway, and only its chat's paths.
@@ -481,6 +490,7 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
         const bytes = await copy.read('index.html');
         if (!bytes) throw new Error('Missing console document.');
         if (!current()) throw new Error('Console access changed.');
+        if (stopped()) return { status: 'stopping' as const };
         const state = await readSettings();
         if (!state) return { status: 503 as const };
         const page = buildConsoleDocument(bytes.toString('utf8'), prefix, info.imageId, caller.role === 'guest', state);
@@ -491,6 +501,7 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
       reply.header('cache-control', 'no-store');
       if (!image) return reply.code(503).header('content-security-policy', 'sandbox').type('text/plain; charset=utf-8')
         .send('Hatchabot cannot show this console. Ask the machine owner to check the agent’s runtime image on the machine where it runs and remove any writable agent share covering Hatchabot’s data or console files. Rebuild with a supported image if the console manifest is missing. Then reopen the console.');
+      if (image.status === 'stopping') return stoppingNow(reply);
       if (image.status === 503) return settingsUnavailable();
       if (image.status === 406) return reply.header('vary', 'Accept-Encoding').code(406).send();
       if (!image.body) return reply.code(404).send({ error: 'Console file not found.' });
@@ -577,7 +588,17 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
     // Not a console: nobody else answers upgrades here, and one left alone
     // stayed open until the client gave up (HB-0056). The public listener does the same.
     if (!m) { if (app.server.listenerCount('upgrade') <= 1) socket.destroy(); return; }
-    const deny = () => socket.destroy();
+    // The handshake's one clean-up (HB-1698, HB-1995): the browser's socket
+    // and, once it is asked, the request to the gateway, until the gateway
+    // answers and its answer is spliced or refused. A refusal here, the
+    // gate's stop and the browser leaving all end both, so a gateway that
+    // never answers is not left holding a request. Leaving is the socket's
+    // close, or the end of the browser's half: the socket is half-open.
+    let upReq: ReturnType<typeof httpRequest> | undefined;
+    let answered = false;
+    const deny = () => { socket.destroy(); if (!answered) upReq?.destroy(); };
+    socket.once('end', () => { if (!answered) deny(); });
+    socket.once('close', () => { if (!answered) deny(); });
     // A page on another site — a neighbouring tenant's is the SAME site, so
     // SameSite does not stop it — must not open a console with this
     // browser's cookie (requestOrigin.ts).
@@ -604,7 +625,8 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
     // guest the owner gave web chat.
     const caller = consoleCaller(principal.ownerId, m[1]!);
     if (!caller || caller.agent.state !== 'RUNNING') return deny();
-    const session = watchConsoleSession(rawReq, principal.ownerId);
+    // A stop ends it while it waits (the gate's stop: `deny` closes its socket).
+    const session = watchConsoleSession(rawReq, principal.ownerId, deny);
     socket.once('close', session.done);
     const context = consoleContext(caller.agent);
     const current = () => !socket.destroyed && session.valid() && consoleStillCurrent(principal.ownerId, caller, context) &&
@@ -626,7 +648,6 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
     // the room promised past it, when it was last used and the time to
     // connect are consoleAccess.admitGuest's, in that order.
     let guestUp: Duplex | undefined;
-    let upReq: ReturnType<typeof httpRequest> | undefined;
     let admitted: GuestAdmission | undefined;
     if (guest) {
       const door = consoleAccess.admitGuest(caller.agent.id, principal.ownerId, {
@@ -657,6 +678,8 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
     });
     upReq = up;
     up.on('upgrade', (upRes, upSocket, upHead) => {
+      // The gateway answered: from here this handler owns its socket, splicing or closing it.
+      answered = true;
       if (!current()) { upSocket.destroy(); socket.destroy(); admitted?.closed(); return; }
       if (upRes.statusCode !== 101 || upRes.headers.upgrade?.toLowerCase() !== 'websocket' || !validConsoleHandshake(offer, upRes.headers)) {
         upSocket.destroy(); socket.destroy(); admitted?.closed(); return;

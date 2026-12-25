@@ -245,8 +245,10 @@ export class HttpApiClient implements ApiClient {
   async setAgentImage(id: string, image: string | null): Promise<void> {
     await this.#req('PATCH', `/v1/agents/${id}`, { image });
   }
-  async removeImage(name: string): Promise<void> {
-    await this.#req('DELETE', `/v1/images/${encodeURIComponent(name)}`);
+  /** What the server says the Delete left behind (a runner's image stays on that runner, HB-1572), for the card's answer. */
+  async removeImage(name: string): Promise<string | void> {
+    const res = (await this.#req('DELETE', `/v1/images/${encodeURIComponent(name)}`)) as { note?: unknown } | null;
+    return typeof res?.note === 'string' && res.note ? res.note : undefined;
   }
 
   // 2026-09-30: llmStatus/llmComplete removed — their /v1/mgmt/llm routes

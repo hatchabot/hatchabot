@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { writePublicUrl, type RepointResult, type TailnetInfo } from '../src/ops/tailnet.js';
+import { writePublicUrl, type HeldAddress, type RepointResult, type TailnetInfo } from '../src/ops/tailnet.js';
 import { createReach, type ReachDeps } from '../src/orchestrator/reach/reach.js';
 import { createAppAddress } from '../src/orchestrator/reach/appAddress.js';
 import { publicConfigView } from '../src/orchestrator/reach/appConfig.js';
@@ -20,11 +20,14 @@ function reach(over: Partial<ReachDeps> = {}, tailnet: { info?: TailnetInfo; ser
   const written: Array<[string, string]> = [];
   let info: TailnetInfo = tailnet.info ?? { installed: false };
   const served: number[] = [];
-  const asked: Array<[number, number | undefined]> = [];
-  const repointed: Array<[number, number]> = [];
+  const asked: Array<[number, number | undefined, readonly HeldAddress[] | undefined]> = [];
+  const repointed: Array<[number, number, readonly HeldAddress[]]> = [];
+  // The app's listener as HATCHABOT_BIND=localhost opens it: both loopback addresses.
+  const held: HeldAddress[] = [{ address: '127.0.0.1', port: 8080 }, { address: '::1', port: 8080 }];
   const deps: ReachDeps = {
     publicUrl: () => undefined,
     port: () => 8080,
+    mainAddresses: () => held,
     proxyPort: () => 8094,
     proxyListener: () => ({ listening: true, port: 8094 }),
     envPath: () => '/nowhere/.env',
@@ -38,9 +41,9 @@ function reach(over: Partial<ReachDeps> = {}, tailnet: { info?: TailnetInfo; ser
     loopbackIsRemote: () => false,
     rebuildsAtOnce: () => 2,
     tailnet: {
-      info: async (port, mainPort) => { asked.push([port, mainPort]); return info; },
-      repointServe: async (mainPort, listener) => {
-        repointed.push([mainPort, listener.port]);
+      info: async (port, mainPort, addresses) => { asked.push([port, mainPort, addresses]); return info; },
+      repointServe: async (mainPort, listener, addresses) => {
+        repointed.push([mainPort, listener.port, addresses]);
         const out = tailnet.repoint ?? { moved: ['box.example-tailnet.ts.net:443'], left: [] };
         if (out.moved.length && !out.left.length) info = { ...info, oldPort: undefined };
         return out;
@@ -124,6 +127,21 @@ describe('the app\'s addresses', () => {
     expect(probes).toBe(2);
   });
 
+  // HB-2057 (S109 review 1): the probe is handed the addresses the app's listener holds when it runs, so another
+  // program's serve entry at the app's port is never the address on the QR code or in the links.
+  it('hands the probe the addresses the app\'s listener holds when it looks, not when it was made (HB-2057)', async () => {
+    vi.useFakeTimers();
+    const seen: Array<readonly HeldAddress[] | undefined> = [];
+    let holds: HeldAddress[] = [];
+    const on = createAppAddress({ publicUrl: () => undefined, port: () => 8080, proxyPort: () => 8094, mainAddresses: () => holds, publicStatus: () => undefined, refreshOn: true,
+      tailnetInfo: async (_port, _main, held) => { seen.push(held); return { installed: true, dns: 'box.example-tailnet.ts.net', serving: false, others: [{ target: '127.0.0.1:8080' }] }; } });
+    holds = [{ address: '192.0.2.20', port: 8080 }];
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(seen).toEqual([[{ address: '192.0.2.20', port: 8080 }]]);
+    expect(on.appUrl()).toBeUndefined();
+    on.stop();
+  });
+
   it('a probe never rejects, and a real setting is never probed for', async () => {
     vi.useFakeTimers();
     let probes = 0;
@@ -175,7 +193,8 @@ describe('Tailscale serve', () => {
     const moved = await moving.r.tailscale.serve();
     expect(moved).toEqual({ ok: true, answer: expect.objectContaining({ turnedOn: true, serving: true, moved: ['box.example-tailnet.ts.net:443'] }) });
     expect((moved as { answer: Record<string, unknown> }).answer.oldPort).toBeUndefined();
-    expect(moving.repointed).toEqual([[8080, 8094]]);
+    // It moves only what reaches the addresses the app's listener holds now (HB-2057): those are handed in.
+    expect(moving.repointed).toEqual([[8080, 8094, [{ address: '127.0.0.1', port: 8080 }, { address: '::1', port: 8080 }]]]);
     expect(moving.served).toEqual([]);
 
     const left = reach({}, { info: old, repoint: { moved: [], left: [{ where: 'box.example-tailnet.ts.net:443', command: 'tailscale serve --bg --https=443 http://127.0.0.1:8094' }], error: 'Access denied: serve config denied' } });
@@ -198,6 +217,65 @@ describe('Tailscale serve', () => {
     expect(await funnel.r.tailscale.serve()).toEqual({ ok: false, refusal: { error: 'Tailscale still sends something to port 8080 from an entry Hatchabot does not move (a Funnel entry, say): run tailscale serve status to see it.' } });
     expect(funnel.warned).toEqual(['tailscale.serve_repoint_failed']);
     expect(funnel.traced.some(([e]) => e === 'tailscale.serve_enabled')).toBe(false);
+  });
+
+  // HB-2057 (S109 review 1): with HATCHABOT_BIND a LAN address, serve's entry at 127.0.0.1:8080 is another program's.
+  // The guide says whose it is and gives the command that serves Hatchabot beside it, on another HTTPS port; neither
+  // Turn on nor Move takes that program's address, and neither says the tailnet shares Hatchabot's sign-in limit.
+  describe('another program\'s entry at the app\'s port (HB-2057)', () => {
+    const lan = { mainAddresses: () => [{ address: '192.0.2.20', port: 8080 }] };
+    const others = [{ where: 'box.example-tailnet.ts.net:443', target: '127.0.0.1:8080' }];
+    const words = "Tailscale serve sends box.example-tailnet.ts.net:443 to 127.0.0.1:8080, but Hatchabot listens on 192.0.2.20:8080 only, so that is another program's, and Hatchabot leaves it as it is. To reach Hatchabot on your tailnet too, serve it on another HTTPS port.";
+    const beside = 'tailscale serve --bg --https=8444 http://127.0.0.1:8094';
+
+    it('status says whose it is, with the command beside it, and asks with the addresses the listener holds', async () => {
+      const w = reach(lan, { info: { installed: true, dns: 'box.example-tailnet.ts.net', serving: false, others } });
+      expect(await w.r.tailscale.status()).toMatchObject({ serving: false, othersWhy: words, serveCommand: beside });
+      expect(w.asked).toEqual([[8094, 8080, [{ address: '192.0.2.20', port: 8080 }]]]);
+      expect(w.r.address.appUrl()).toBeUndefined();
+      // Hatchabot served beside it: nothing more to say, and the usual command.
+      const both = reach(lan, { info: { installed: true, dns: 'box.example-tailnet.ts.net', serving: true, url: `${TAILNET}:8443`, others } });
+      const st = await both.r.tailscale.status();
+      expect(st.othersWhy).toBeUndefined();
+      expect(st.serveCommand).toBe('tailscale serve --bg http://127.0.0.1:8094');
+    });
+
+    it('Turn on refuses, naming it, with the command beside it, and runs nothing', async () => {
+      const w = reach(lan, { info: { installed: true, dns: 'box.example-tailnet.ts.net', serving: false, others } });
+      expect(await w.r.tailscale.serve()).toEqual({ ok: false, refusal: { error: words, command: beside } });
+      expect(w.served).toEqual([]);
+      expect(w.repointed).toEqual([]);
+      expect(w.warned).toEqual(['tailscale.serve_other_program']);
+    });
+
+    // S109 release review B, #3: only an entry at the tailnet address itself (443, `/`) is in Turn on's way.
+    it('Turn on goes ahead as before when another program\'s entry leaves 443 free; one whose place is not known counts as there', async () => {
+      const free = reach(lan, { info: { installed: true, dns: 'box.example-tailnet.ts.net', serving: false, others: [{ where: 'box.example-tailnet.ts.net:10000', target: '127.0.0.1:8080' }] } });
+      const st = await free.r.tailscale.status();
+      expect(st.othersWhy).toBeUndefined();
+      expect(st.serveCommand).toBe('tailscale serve --bg http://127.0.0.1:8094');
+      expect(await free.r.tailscale.serve()).toEqual({ ok: true, answer: expect.objectContaining({ turnedOn: true }) });
+      expect(free.served).toEqual([8094]);
+      const unknown = reach(lan, { info: { installed: true, dns: 'box.example-tailnet.ts.net', serving: false, others: [{ target: '127.0.0.1:8080' }] } });
+      expect(await unknown.r.tailscale.serve()).toEqual({ ok: false, refusal: { error: expect.stringContaining('Tailscale serve sends something to 127.0.0.1:8080'), command: beside } });
+      expect(unknown.served).toEqual([]);
+    });
+
+    it('Move refuses with the entries the move left as another program\'s, never "a Funnel entry, say"', async () => {
+      const w = reach(lan, { info: { installed: true, dns: 'box.example-tailnet.ts.net', serving: true, oldPort: true, url: TAILNET }, repoint: { moved: [], left: [], others } });
+      expect(await w.r.tailscale.serve()).toEqual({ ok: false, refusal: { error: words, command: beside } });
+      expect(w.served).toEqual([]);
+      expect(w.warned).toEqual(['tailscale.serve_repoint_failed']);
+    });
+
+    it('reads the listener\'s addresses at each call, never once when it was made (before the listener opened)', async () => {
+      let holds: HeldAddress[] = [];
+      const w = reach({ mainAddresses: () => holds }, { info: { installed: true, dns: 'box.example-tailnet.ts.net', serving: true, oldPort: true, url: TAILNET } });
+      holds = [{ address: '192.0.2.20', port: 8080 }];
+      await w.r.tailscale.serve();
+      expect(w.repointed).toEqual([[8080, 8094, [{ address: '192.0.2.20', port: 8080 }]]]);
+      expect(w.asked.every(([, , addresses]) => addresses === holds)).toBe(true);
+    });
   });
 
   it('never moves serve, or turns it on, onto a listener that did not open: it says why, and changes nothing (the owner\'s call, 2026-11-24)', async () => {

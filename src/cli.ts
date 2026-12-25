@@ -477,25 +477,34 @@ export function writeConfigValues(values: Record<string, string | null>, path = 
 }
 
 /**
- * A request to the Hatchabot server the CLI talks to. At this install's own
- * https address (setup saves one when it serves TLS itself), its own
- * certificate (HATCHABOT_TLS_CERT in the checkout's .env) is trusted and
- * pinned there, as doctor trusts it; anywhere else, a plain fetch
- * (config/installTls.ts, HB-1375). An address with a zone (HATCHABOT_URL=
- * http://[fe80::1%25eth0]:8080), which fetch refuses, is asked by its host
- * and port, as doctor asks it (zonedTarget; HB-1539).
+ * A request to the Hatchabot server the CLI talks to, every one through
+ * installFetch (config/installTls.ts), which reads the address once: at this
+ * install's own https address (setup saves one when it serves TLS itself),
+ * its own certificate (HATCHABOT_TLS_CERT in the checkout's .env) is pinned
+ * there (HB-1375), or nothing is sent (HB-1974); anywhere else, a plain
+ * fetch, its redirects followed by hand. An address with a zone
+ * (HATCHABOT_URL=http://[fe80::1%25eth0]:8080), which fetch refuses, is asked
+ * by its host and port, as doctor asks it (zonedTarget; HB-1539). The CLI
+ * kept a test of its own on the raw address, which a space before it passed
+ * by, to a plain fetch (HB-1974).
  */
 async function installRequest(url: string, init: RequestInit = {}): Promise<Response> {
-  const { installFetch, zonedTarget } = await import('./config/installTls.js');
-  if (!/^https:/i.test(url) && !zonedTarget(url)) return fetch(url, init);
+  const { installFetch } = await import('./config/installTls.js');
   return installFetch(url, init, join(repoDir(), '.env'));
 }
+
+/** The CLI refused its own request: the install's certificate (or its settings) cannot be used, and nothing was sent (HB-1974). */
+const pinRefused = (err: unknown): boolean => (err as { name?: unknown } | undefined)?.name === 'UnusablePinError';
 
 async function serverConfig(url: string): Promise<IdentityConfig> {
   try {
     const res = await installRequest(`${url}/v1/config`);
     if (res.ok) return (await res.json()) as IdentityConfig;
-  } catch { /* older server: password mode */ }
+  } catch (err) {
+    // Said as it is: taken for an older server, `login --email` said to set a shared password (HB-1974).
+    if (pinRefused(err)) throw err;
+    /* older server: password mode */
+  }
   return { authMode: 'password' };
 }
 
@@ -1029,11 +1038,34 @@ async function templateSetupFields(file: string): Promise<any[]> {
 }
 
 /**
- * Upload a .hatchabot file. One pinned to an image this machine lacks stops
+ * Where a derived image's own build is, as `image list` says it, when that
+ * is not this machine (GET /v1/images' `machine`, HB-1572); nothing for this
+ * machine, or from an older server.
+ */
+export function derivedMachineWords(img: { machine?: unknown; rebuildingHere?: unknown }): string | undefined {
+  if (img.rebuildingHere === true) return "building on this machine: it becomes this machine's only if this build succeeds";
+  const m = img.machine as { name?: unknown; removed?: unknown; unknown?: unknown; onThisMachine?: unknown } | null | undefined;
+  if (!m || typeof m !== 'object') return undefined;
+  if (typeof m.name === 'string') return `built on ${m.name} (a Rebuild builds it on this machine, and makes it this machine's once it succeeds)`;
+  if (m.removed === true) return 'built on a runner since removed';
+  if (m.unknown === true && m.onThisMachine === false) return 'not on this machine (built on a runner before this release?)';
+  return undefined;
+}
+
+/**
+ * The question an import's image decision asks before it builds: on the
+ * machine the server names (`where`: "this machine", or a runner's name).
+ * An older server names none, and is asked as before (HB-1572).
+ */
+export const imageBuildQuestion = (d: { where?: unknown }): string =>
+  `Build this image ${typeof d.where === 'string' && d.where ? `on ${d.where}` : 'here'} (it runs as root while building)? [y/N] `;
+
+/**
+ * Upload a .hatchabot file. One pinned to an image its target lacks stops
  * with the recipe: shown here, then built only on a yes (or --build-image),
  * or run on the default image (--drop-pin).
  */
-async function uploadAgentFile(ctx: Ctx, path: string, params: URLSearchParams, file: string, flags: Map<string, string>,
+export async function uploadAgentFile(ctx: Ctx, path: string, params: URLSearchParams, file: string, flags: Map<string, string>,
   askLine: (q: string) => Promise<string>, values?: Record<string, string>): Promise<any> {
   if (flags.has('build-image')) params.set('image', 'build');
   if (flags.has('drop-pin')) params.set('image', 'drop');
@@ -1072,7 +1104,7 @@ async function uploadAgentFile(ctx: Ctx, path: string, params: URLSearchParams, 
     if (!process.stdin.isTTY) {
       throw new Error(`${d.mayBuild ? 'Re-run with --build-image to build it, or ' : 'Re-run with '}--drop-pin to use the default image.`);
     }
-    const build = d.mayBuild && /^y/i.test(await askLine('Build this image here (it runs as root while building)? [y/N] '));
+    const build = d.mayBuild && /^y/i.test(await askLine(imageBuildQuestion(d)));
     if (!build && !/^y/i.test(await askLine('Run the agent on the default image instead? [y/N] '))) throw new Error('nothing imported');
     params.set('image', build ? 'build' : 'drop');
     if (build) console.log('building… (a few minutes)');
@@ -1126,7 +1158,10 @@ async function streamImageBuild(ctx: Ctx, name: string, tag: string, limit: numb
     const r = await readBuild(ctx, `/v1/images/${encodeURIComponent(name)}/log${query}`, deadline, over, !!build);
     const log: string = r.log ?? '';
     if (build) {
-      if (r.build !== build) fail(`A newer build of ${name} started before this one's end was seen. See its outcome with hatchabot image list.`);
+      // READY with an error: this Rebuild here, of a record built elsewhere, was cut off by a restart and changed nothing (HB-1572).
+      if (r.build !== build) fail(r.status === 'READY' && r.error
+        ? `\n✗ This Rebuild of ${name} did not finish: ${r.error}. Nothing changed: the image is as it was.`
+        : `A newer build of ${name} started before this one's end was seen. See its outcome with hatchabot image list.`);
       if (r.missed) console.error(`[${r.missed} bytes of output were not shown. The saved log keeps the start and the end. See hatchabot image log ${name} for its latest output.]`);
       if (log) {
         const output = r.raw ? Buffer.from(r.raw, 'base64') : log;
@@ -1385,6 +1420,30 @@ function envTokenNote(): void {
 }
 
 /**
+ * What `restore` and `import` say of the folders of this machine a full copy
+ * asked for (the agent's `foldersAsked`, HB-1999): an import gives it none,
+ * so each is named with the access asked and how to add it (read-only first;
+ * one at its own path is added on its Data tab, which keeps that path).
+ */
+export function foldersAskedLines(a: { id?: string; name?: string; foldersAsked?: Array<{ path: string; access: string; atHostPath?: boolean }> } | undefined): string[] {
+  const asked = a?.foldersAsked ?? [];
+  if (!asked.length) return [];
+  // The copy wrote the agent's name and its paths: the command names the agent
+  // by its id and quotes the path for a shell, so pasting it runs nothing else,
+  // and a path with a newline or a quote in it is shown written out.
+  const shown = (p: string) => (/[\u0000-\u001f\u007f"]/.test(p) ? JSON.stringify(p) : p);
+  return [
+    `its copy asked for ${asked.length === 1 ? 'a folder' : `${asked.length} folders`} of this machine, given to it only once you add ${asked.length === 1 ? 'it' : 'them'}:`,
+    ...asked.flatMap((f) => f.atHostPath
+      ? [`  ${shown(f.path)} (it asked for ${f.access === 'rw' ? 'read and write' : 'read-only'}): at its own path, so add it on its Data tab in the web app`]
+      : [
+        `  ${shown(f.path)} (it asked for ${f.access === 'rw' ? 'read and write; add --rw to the command to let it write' : 'read-only'}):`,
+        `    hatchabot folders ${shellQuote(a?.id ?? '')} add ${shellQuote(f.path)}`,
+      ]),
+  ];
+}
+
+/**
  * The `folders`/`data` command, extracted from main()'s switch so it can be
  * unit-tested with a fake API — its rm branch (legacy sharedPaths vs a real
  * data source) is real logic that would otherwise fail silently.
@@ -1630,7 +1689,7 @@ export function fmtFleetUsage(f: any): string {
   });
   const totalCost = f.cost ? fmtCostRange(f.cost) : '—';
   lines.push(`  ${'—'.repeat(nw)}  ${fmtTok(f.totalTokens).padStart(6)}  ${totalCost.padStart(cw)}  ${String(f.totalSessions).padStart(3)} sess  (${f.counted} running${f.skipped ? `, ${f.skipped} not counted — live-only` : ''})`);
-  if (f.cost) lines.push(`  est. API cost across ${f.cost.agents} API-keyed agent${f.cost.agents > 1 ? 's' : ''}: ${totalCost} — by the source each agent runs now; range brackets in/out; subscription & local agents cost $0.`);
+  if (f.cost) lines.push(`  est. API cost across ${f.cost.agents} API-keyed agent${f.cost.agents > 1 ? 's' : ''}: ${totalCost} — by the source each agent runs now; a range runs from every token as fresh input (an estimate: cached input costs less) to every token as output; subscription & local agents cost $0.`);
   else lines.push('  billed by the source each agent runs now; subscription & local agents cost $0.');
   if (agents.some((a) => a.earlierSource)) lines.push('  * its total includes time on an earlier AI source, billed here as the one it runs now.');
   return lines.join('\n');
@@ -2026,11 +2085,23 @@ export async function main(argv = process.argv.slice(2)) {
     // When the last post was sent: the bound above is counted from then.
     let sentAt = 0;
     const firstAt = Date.now();
+    // The last post's failure, while it is sent again: it may have been taken.
+    let unanswered: unknown;
     for (let attempt = 0; ; attempt++) {
+      const lastSent = sentAt;
       sentAt = Date.now();
       try {
         return ((await (await jsonPost(`/v1/agents/${id}/channel-token`, body)).json().catch(() => ({}))) ?? {}) as HandOverAnswer;
       } catch (err) {
+        // Sent again after no answer, and this one never left: the CLI
+        // refused it (an install certificate it cannot use, HB-1974). The
+        // earlier post may still have been taken, so the agent is read, as
+        // after the last post with no answer: removed, the bot it may hold
+        // went with it.
+        if (attempt > 0 && pinRefused(err)) {
+          sentAt = lastSent;
+          return takenOrNot(unanswered);
+        }
         // Sent again after no answer, and refused for the agent's state: the
         // first may have been taken. A server that says (handoverSays)
         // answers the same token 202 again, so the agent is read: a step
@@ -2050,6 +2121,7 @@ export async function main(argv = process.argv.slice(2)) {
         // --reuse-bot the old account is off already), HB-1277.
         if (wait === undefined && noAnswer(err)) return takenOrNot(err);
         if (wait === undefined || !noAnswer(err)) throw err;
+        unanswered = err;
         console.error(telegram ? `  Telegram isn't answering, still trying (again in ${wait / 1000} s)…` : `  ${noAnswerWords(err)} Trying again in ${wait / 1000} s…`);
         await new Promise((r) => setTimeout(r, wait));
       }
@@ -2070,6 +2142,7 @@ export async function main(argv = process.argv.slice(2)) {
         for (const m of r.tailscale?.missing ?? []) console.log(`  ✗ Tailscale: ${m.what} ${m.fix}${m.link ? `\n      → ${m.link}` : ''}`);
         if (r.recovered?.rolledBack) console.log('  ! Turning public access on had begun and never finished: it has been turned back off.');
         if (r.recovered?.leftoverRemoved) console.log('  ! Tailscale Funnel pointed at the public port while public access was off: that entry has been removed.');
+        if (r.recovered?.notice) console.log(`  ! ${r.recovered.notice}`);
         if (r.recovered?.warning) console.log(`  ! ${r.recovered.warning}`);
         else if (r.recovered?.funnelError) console.log(`  ! Tailscale kept a Funnel entry for the public port (${r.recovered.funnelError}). Run: ${r.recovered.command}`);
         console.log(r.guestsWithoutSecondFactor
@@ -2085,7 +2158,9 @@ export async function main(argv = process.argv.slice(2)) {
       if (sub === 'status') { await show(await (await api(ctx, '/v1/public-access?preflight=1')).json()); return; }
       if (sub === 'off') {
         const r: any = await (await jsonPost('/v1/public-access/off', {})).json();
-        console.log(r.warning ? `Public access is off here. ${r.warning}` : 'Public access is off: the public address is gone, and Tailscale Funnel no longer points here.');
+        console.log(r.warning ? `Public access is off here. ${r.warning}`
+          : `Public access is off: the public address is gone, and Tailscale Funnel no longer points ${r.notice ? 'at Hatchabot' : 'here'}.`);
+        if (r.notice) console.log(`  ! ${r.notice}`);
         return;
       }
       if (sub === 'on') {
@@ -2104,6 +2179,7 @@ export async function main(argv = process.argv.slice(2)) {
           for (const c of d.failing ?? []) console.error(`  ✗ ${c.letter ?? ''}. ${c.title}: ${c.detail}${c.fix ? `\n      → ${c.fix}` : ''}`);
           for (const m of d.missing ?? []) console.error(`  ✗ Tailscale: ${m.what} ${m.fix}${m.link ? `\n      → ${m.link}` : ''}`);
           if (d.link) console.error(`      → ${d.link}`);
+          if (d.notice) console.error(d.notice);
           if (d.warning) console.error(d.warning);
           else if (d.command) console.error(`      (the command was: ${d.command})`);
           fail((err as Error).message);
@@ -2580,10 +2656,11 @@ export async function main(argv = process.argv.slice(2)) {
           (a.previousSha ? `; previous ${String(a.previousSha).slice(0, 12)}` : '') + `\n  tasks: ${a.tasks.join(', ') || 'none'}` +
           (a.testOk === false ? '\n  its tests failed' : a.testOk ? '\n  its tests passed' : ''));
       };
-      const install = async (agentId: string, source: string, values: Record<string, string>, fromCreation = false) => {
+      /** `commit`: the one an inspection read (create's), installed whatever the ref points to by then; the ref is kept for update (HB-1939). */
+      const install = async (agentId: string, source: string, values: Record<string, string>, fromCreation = false, commit?: string) => {
         console.log('installing (copying, testing, scheduling)…');
         try {
-          const r: any = await (await jsonPost(`/v1/agents/${agentId}/app`, { source, ref: flags.get('ref'), values, ...(fromCreation ? { fromCreation } : {}) })).json();
+          const r: any = await (await jsonPost(`/v1/agents/${agentId}/app`, { source, ref: flags.get('ref'), ...(commit ? { commit } : {}), values, ...(fromCreation ? { fromCreation } : {}) })).json();
           show(r);
         } catch (e: any) {
           if (e?.data?.test?.output) console.log(e.data.test.output);
@@ -2636,7 +2713,8 @@ export async function main(argv = process.argv.slice(2)) {
           try { await jsonPost(`/v1/agents/${a.id}/model`, { model: look.manifest.model }); } catch (e: any) { console.log(`note: model not set (${e.message})`); }
         }
         if (look.connections.length) console.log(look.connections.map((c: any) => `note: attach a ${c.kind} connection for ${c.purpose} (its settings → Connections)`).join('\n'));
-        await install(a.id, source, kv(rest.slice(1)), true);
+        // The commit the persona was read from, though the ref may have moved on while the agent was set up (HB-1939).
+        await install(a.id, source, kv(rest.slice(1)), true, typeof look.sha === 'string' ? look.sha : undefined);
         if (a.deepLink) console.log(`Say hi to claim it: ${a.deepLink}`);
         return;
       }
@@ -2736,10 +2814,21 @@ export async function main(argv = process.argv.slice(2)) {
       // shell's DOCKER_CONTEXT, DOCKER_TLS_VERIFY and DOCKER_CERT_PATH were
       // kept, and its DOCKER_HOST when .env names none, so the build landed
       // on a daemon the service never looks at (HB-1354). DOCKER_CONFIG goes
-      // too: its config.json's currentContext names a daemon as well.
-      const daemon = ['DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_TLS_VERIFY', 'DOCKER_CERT_PATH', 'DOCKER_CONFIG'];
-      for (const k of daemon) delete env[k];
-      for (const k of [...daemon, 'HATCHABOT_IMAGE', 'HATCHABOT_IMAGE_REGISTRY']) {
+      // too: its config.json's currentContext names a daemon as well; and
+      // DOCKER_TLS, which turns TLS on, as upgrade.sh has it (HB-1973). Read
+      // as the service reads .env (serviceEnvNamed: the scripts' reader), not
+      // a line at a time: a DOCKER_TLS=1 line inside another setting's quoted
+      // value is that value's text to systemd (review of HB-1973).
+      const daemon = ['DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_TLS', 'DOCKER_TLS_VERIFY', 'DOCKER_CERT_PATH', 'DOCKER_CONFIG'];
+      const { serviceEnvNamed } = await import('./config/serviceEnvNamed.js');
+      const daemonEnv = serviceEnvNamed(repoDir(), daemon)
+        ?? fail(`Could not read ${join(repoDir(), '.env')} as Hatchabot's service reads it (scripts/service-env.sh), so the Docker it runs its agents on is not known: nothing was built.`);
+      for (const k of daemon) {
+        delete env[k];
+        const v = daemonEnv.get(k);
+        if (v) env[k] = v;
+      }
+      for (const k of ['HATCHABOT_IMAGE', 'HATCHABOT_IMAGE_REGISTRY']) {
         if (k in dotenv) { if (dotenv[k]) env[k] = dotenv[k]; else delete env[k]; }
       }
       // And the context the service's start pinned, unless .env names a
@@ -2897,7 +2986,12 @@ export async function main(argv = process.argv.slice(2)) {
           const mark = img.status === 'READY' ? '✓' : img.status === 'FAILED' ? '✗' : '…';
           const pins = img.pinnedBy ? `  ${img.pinnedBy} agent(s)` : '';
           console.log(`${mark} ${img.name.padEnd(20)} ${img.tag.padEnd(38)} ${img.status}${pins}`);
+          // The machine of its own build, when it is not this one (HB-1572).
+          const built = derivedMachineWords(img);
+          if (built) console.log(`    ${built}`);
           if (img.status === 'FAILED' && img.error) console.log(`    ${img.error.split('\n').pop()}`);
+          // READY with an error: a Rebuild here of a record built elsewhere that failed or was cut off, which changed nothing.
+          if (img.status === 'READY' && img.error) console.log(`    its last Rebuild here did not finish, so nothing changed: ${img.error.split('\n').pop()}`);
         }
         return;
       }
@@ -2938,7 +3032,8 @@ export async function main(argv = process.argv.slice(2)) {
         // Its start and the look for its tag within the --timeout too (review of HB-1229).
         const limit = minutesFlag(60), deadline = Date.now() + limit * 60_000;
         const res: any = (await pollJson(ctx, `/v1/images/${encodeURIComponent(name)}/rebuild`, deadline, jsonInit(body))) ?? imageBuildOver(name, limit, false);
-        console.log(`Rebuilding ${name}…\n`);
+        // One of a record built elsewhere builds here, and makes it this machine's only if it succeeds (HB-1572).
+        console.log(res.rebuildingHere === true ? `Rebuilding ${name} on this machine: it becomes this machine's only if the build succeeds…\n` : `Rebuilding ${name}…\n`);
         if (!res.tag) fleet = readBuild(ctx, '/v1/images', deadline, () => imageBuildOver(name, limit, true), true);
         await streamImageBuild(ctx, name, res.tag || await toTag(name), limit, deadline, res.build);
         return;
@@ -2947,8 +3042,10 @@ export async function main(argv = process.argv.slice(2)) {
       if (sub === 'rm' || sub === 'delete') {
         const name = rest[1] ?? fail('usage: hatchabot image rm <name>');
         await confirmOr(`Delete the derived image "${name}"?`);
-        await api(ctx, `/v1/images/${encodeURIComponent(name)}`, { method: 'DELETE' });
+        const res: any = await (await api(ctx, `/v1/images/${encodeURIComponent(name)}`, { method: 'DELETE' })).json().catch(() => ({}));
         console.log(`Removed derived image "${name}".`);
+        // A runner's image is left there (HB-1572): the server says where, and how to free its space.
+        if (typeof res?.note === 'string' && res.note) console.log(res.note);
         return;
       }
 
@@ -2984,7 +3081,8 @@ export async function main(argv = process.argv.slice(2)) {
         console.log(`default on this machine: ${r.default}${followers}`);
         for (const host of r.runners ?? []) console.log(`  ${host.name}: ${host.status}`);
         for (const t of r.tags) {
-          const kind = t.derived ? `derived ${t.derived.status}` : t.isLatest ? 'same as default' : t.exists ? 'candidate' : 'NOT BUILT';
+          // This machine's copy of a runner's derived image: no status of its own, which is the runner's build's (HB-1572).
+          const kind = t.derived?.copyOf ? `derived, a copy: its own build is on ${t.derived.copyOf}` : t.derived ? `derived ${t.derived.status}` : t.isLatest ? 'same as default' : t.exists ? 'candidate' : 'NOT BUILT';
           const pins = t.pinned.map((a: any) => a.name).join(', ');
           const held = (t.blockers ?? []).filter((b: any) => b.kind === 'derived' || b.kind === 'container').map((b: any) => `${b.name} (${b.label})`);
           console.log(`  ${t.tag}  [${kind}]${pins ? '  pinned: ' + pins : ''}${t.classes.length ? '  classes: ' + t.classes.map((c: any) => c.name).join(', ') : ''}${held.length ? '  held by: ' + held.join(', ') : ''}`);
@@ -3418,9 +3516,11 @@ export async function main(argv = process.argv.slice(2)) {
         if (op.status !== 'succeeded') return;
         const now = op.agentId ? (await (await api(ctx, `/v1/agents/${op.agentId}`)).json()) as any : agent.agent;
         console.log(`restored "${now?.name ?? 'the agent'}" (${now?.state ?? 'RUNNING'})`);
+        for (const line of foldersAskedLines(now)) console.log(line);
         return;
       }
       console.log(`restored "${agent.name}" (${agent.state})`);
+      for (const line of foldersAskedLines(agent)) console.log(line);
       return;
     }
     case 'share':
@@ -3498,9 +3598,11 @@ export async function main(argv = process.argv.slice(2)) {
           if (op.status !== 'succeeded') return;
           const now = op.agentId ? (await (await api(ctx, `/v1/agents/${op.agentId}`)).json()) as any : j.agent;
           console.log(`restored "${now?.name ?? 'the agent'}" (${now?.state ?? 'RUNNING'})`);
+          for (const line of foldersAskedLines(now)) console.log(line);
           return;
         }
         console.log(`restored "${j.name}" (${j.state})`);
+        for (const line of foldersAskedLines(j)) console.log(line);
         return;
       }
       console.log(`imported "${j.name}" (${j.state})${flags.has('no-telegram') ? ' — no Telegram: talk to it in the web app.' : ' — connect its Telegram bot to finish.'}`);

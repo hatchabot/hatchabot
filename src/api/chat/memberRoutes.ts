@@ -44,7 +44,17 @@ const JoinBody = z.object({
   channel: z.string().nullish(),
   /** A chat-app invite: "Join as <name>" was pressed, so the seat is this session's account's (HB-1149). Never assumed. */
   asAccount: z.boolean().nullish(),
+  /**
+   * The account the page joins as, by a session here: the one its own sign-in named, or the invite named when the page
+   * opened. Another account signed in in this browser since is refused before the invite is used (HB-0457 review).
+   */
+  account: z.string().max(200).nullish(),
 });
+
+/** A join by a session that is not the account the page joins as (JoinBody's `account`): nothing is used or made. */
+const ANOTHER_ACCOUNT_NOW = 'Another account is signed in in this browser now, not the one this page was joining as. Open this invitation again to see who you would join as.';
+/** A Google sign-in turned down at the public address for its second factor, for a reason the gate has no words of its own for. */
+const FACTOR_FIRST = { error: 'This address also asks for your second factor. Open Hatchabot, sign in and give it there, then come back to this page and join.', secondFactor: 'required' };
 
 /**
  * POST /v1/agents/:id/members/:userId/reopen (HB-0814): the @handle the owner
@@ -113,7 +123,9 @@ export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext, se
   const joiningAccount = async (req: FastifyRequest, idToken?: string | null, opts: { acceptingWebChat?: boolean } = {}): Promise<{ accountId?: string; factorRefusal?: { error: string; secondFactor: string } }> => {
     if (idToken && deps.verifier) {
       const token = await deps.verifier.verify(idToken); // throws on a bad token
-      return { accountId: admittedPrincipal(token).ownerId };
+      const accountId = admittedPrincipal(token).ownerId;
+      const factorRefusal = googleFactorRefusal(req, accountId, opts);
+      return factorRefusal ? { factorRefusal } : { accountId };
     }
     let fromCookie = sessions.principalFromCookieHeader?.(req.headers.cookie, requestIsHttps(req))?.ownerId;
     // This open route reads the session itself: at the public address it
@@ -134,10 +146,30 @@ export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext, se
   };
 
   /**
+   * A Google sign-in made on the join page, at the public address: held to the
+   * account's own second factor, as a session of theirs here is (HB-0457
+   * review). A factor they have, or with owner rights must have, counts only
+   * once given in this browser, by a session of that same account. Refused
+   * before the invite is used or anyone let in, so the same link works once it
+   * is given. Undefined: go on (the private address, or no factor asked).
+   */
+  const googleFactorRefusal = (req: FastifyRequest, accountId: string, opts: { acceptingWebChat?: boolean }): { error: string; secondFactor: string } | undefined => {
+    if (!isPublic(req)) return undefined;
+    const gate = sessions.publicAccess;
+    if (!gate) return FACTOR_FIRST;
+    const need = gate.secondFactorNeed(accountId);
+    if (need !== 'yes' && need !== 'missing') return undefined;
+    const session = sessions.principalFromCookieHeader?.(req.headers.cookie, requestIsHttps(req))?.ownerId;
+    const refused = session === accountId ? gate.refuseSession(req.raw, accountId, opts) : need === 'yes' ? 'second factor not given' : 'no second factor';
+    if (!refused) return undefined;
+    return gate.factorRefusal(req.raw, accountId, refused) ?? FACTOR_FIRST;
+  };
+
+  /**
    * A web-chat invite: signed in, let in at once with web chat on. No pairing
    * window, no channel — they talk to it from this app.
    */
-  const joinForWebChat = async (req: FastifyRequest, reply: any, body: { code?: string | null; name?: string | null; idToken?: string | null }) => {
+  const joinForWebChat = async (req: FastifyRequest, reply: any, body: { code?: string | null; name?: string | null; idToken?: string | null; account?: string | null }) => {
     if ((deps.authMode ?? 'password') === 'password') {
       return reply.code(400).send({ error: 'This Hatchabot has no accounts to sign in with, so it cannot offer chat on the web.' });
     }
@@ -146,6 +178,7 @@ export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext, se
     catch (err) { return reply.code(err instanceof IdentityError ? err.statusCode : 401).send({ error: err instanceof IdentityError ? err.userMessage : "That sign-in didn't verify — try again." }); }
     const accountId = joining.accountId;
     if (!accountId) return reply.code(401).send(joining.factorRefusal ?? { error: 'Sign in to this Hatchabot first.', signIn: true });
+    if (body.account && body.account !== accountId) return reply.code(409).send({ error: ANOTHER_ACCOUNT_NOW, accountChanged: true });
     const joined = invites.joinForWebChat(body.code!, body.name ?? '', accountId);
     if ('refused' in joined) return refuse(reply, joined);
     return reply.code(201).send(joined);
@@ -279,7 +312,8 @@ export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext, se
     return {
       valid: true, agentName: agent.name, sharedMemory: agent.sharedMemory, channels,
       ...(check.webChat ? { webChat: true } : {}), authMode: deps.authMode ?? 'password', localAccounts: localAccountsOn(),
-      ...(you ? { signedInAs: roster.accountLabel(you) ?? 'your account here', ...(you === agent.ownerId ? { own: true } : {}), ...(alreadyMember ? { alreadyMember: true } : {}) } : {}),
+      // signedInId: the session's own account, which the page joins as and says so (JoinBody's `account`).
+      ...(you ? { signedInAs: roster.accountLabel(you) ?? 'your account here', signedInId: you, ...(you === agent.ownerId ? { own: true } : {}), ...(alreadyMember ? { alreadyMember: true } : {}) } : {}),
       // Signed in, but this address wants their second factor first (HB-0400): said at once.
       ...(joining.factorRefusal ? { factor: joining.factorRefusal } : {}),
     };
@@ -318,6 +352,9 @@ export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext, se
         } catch (err) {
           return reply.code(err instanceof IdentityError ? err.statusCode : 401).send({ error: err instanceof IdentityError ? err.userMessage : "That sign-in didn't verify — try again." });
         }
+        // Its own second factor at the public address, as for a web-chat invite: refused before the invite is used.
+        const factorFirst = googleFactorRefusal(req, accountId, {});
+        if (factorFirst) return reply.code(401).send(factorFirst);
       } else if (body.asAccount === true) {
         // "Join as <name>" (HB-1149): the session this browser has here,
         // held to the public gate's rules, and only because they chose it
@@ -334,6 +371,7 @@ export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext, se
           return reply.code(409).send({ error: ALREADY_MEMBER, alreadyMember: true });
         }
         accountId = joining.accountId;
+        if (body.account && body.account !== accountId) return reply.code(409).send({ error: ANOTHER_ACCOUNT_NOW, accountChanged: true });
       }
       // Verification can wait. Re-read the invitation before taking its
       // agent's turn, and leave the single-use code intact if it is busy.

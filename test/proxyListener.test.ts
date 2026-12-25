@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { connect, type Socket } from 'node:net';
+import { connect, createServer as netServer, type Socket } from 'node:net';
+import { Agent, request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
 import Fastify from 'fastify';
 import { fetchClosingConnection, viaServe } from './helpers/viaServe.js';
@@ -10,15 +11,17 @@ import { servedRequest } from './helpers/viaServe.js';
 import { mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { _resetForwardedOnAppPort, forwardedOnAppPort, openProxyListener, proxyListenerState, proxyPort, serveOffAppPort, watchForwardedOnAppPort, type ProxyListener } from '../src/api/proxyListener.js';
+import { _resetForwardedOnAppPort, forwardedOnAppPort, HELD_PAGE, holdProxy, openProxyListener, proxyHeld, proxyListenerState, proxyPort, releaseProxy, serveOffAppPort, watchForwardedOnAppPort, type ProxyListener } from '../src/api/proxyListener.js';
 import { markPublicSocket } from '../src/api/trust.js';
 import { world, closeAfterEach, privCookie } from './helpers/publicWorld.js';
 import type { PeerUserLookup } from '../src/ops/peerUser.js';
-import { funnelOn, listenerDownWords, parseFunnelStatus, parseServeStatus, repointArgs, repointServe, serveLeftOnMainPort, tailnetInfo } from '../src/ops/tailnet.js';
+import { funnelOn, listenerDownWords, otherProgramWords, parseFunnelStatus, parseServeStatus, repointArgs, repointServe, SERVE_BESIDE_PORT, serveElsewhereCommand, serveLeftOnMainPort, tailnetInfo } from '../src/ops/tailnet.js';
+import { FUNNEL_PORTS } from '../src/ops/publicIntent.js';
 import { evaluateSafeguards, failingSafeguards, type SafeguardFacts } from '../src/api/safeguards.js';
-import { doctorReport, hatchabotUid, probeProxyListener, publicAccessFacts, type DoctorFacts } from '../src/doctor.js';
+import { boundAddresses, doctorReport, hatchabotUid, probeProxyListener, publicAccessFacts, type DoctorFacts } from '../src/doctor.js';
 import { funnelOnPrivatePort } from '../src/api/machine/reachRoutes.js';
 import { until } from './helpers/until.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 /**
  * HB-1239 and HB-1435, the owner's choice (a), 2026-11-24. The sign-in
@@ -351,8 +354,177 @@ describe('whose address the sign-in limits count (HB-1239, HB-1435)', () => {
   });
 });
 
+describe('held while Tailscale Funnel publishes it (HB-1861, design S99 §3, test 13)', () => {
+  afterEach(() => { releaseProxy(); });
+  /** The listener on a port the kernel chose (listen(0)), in front of an app with routes; `who` finds each connection's user. */
+  async function heldWorld(who: PeerUserLookup = async () => 0): Promise<{ h: PublicApp; proxy: ProxyListener }> {
+    h = await publicApp({ off: true, port: 0 });
+    proxy = await openProxyListener(h.app, 0, { ...process.env }, { peerUser: who, ownUid: OWN });
+    if (!proxy.listening) throw new Error(`no proxy listener: ${proxy.error}`);
+    return { h, proxy };
+  }
+  type Answer = { status: number; body: string; headers: IncomingHttpHeaders } | { error: string };
+  /** A request through the listener on `agent`'s connection (a fresh one by default): its answer, or the error when the connection was cut. */
+  const ask = (port: number, path: string, agent: Agent | false = false) => new Promise<Answer>((resolve) => {
+    const r = httpRequest({ host: '127.0.0.1', port, path, agent }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c: string) => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, body, headers: res.headers }));
+    });
+    r.on('error', (err: NodeJS.ErrnoException) => resolve({ error: err.code ?? String(err) }));
+    r.end();
+  });
+
+  it('a new request gets the page, an upgrade is refused, a connection open before is ended, and the port stays bound; let go, it serves again', async () => {
+    const { h, proxy } = await heldWorld();
+    const routed = vi.spyOn(h.app, 'routing');
+    // A connection opened before, as tailscaled keeps one.
+    const before = connect(proxy.port, '127.0.0.1');
+    before.on('error', () => {});
+    await once(before, 'connect');
+    const ended = once(before, 'close');
+    holdProxy();
+    await ended;
+    expect(proxyHeld()).toBe(true);
+    expect(await ask(proxy.port, '/v1/config')).toEqual({ status: 503, body: `${HELD_PAGE}\n`,
+      headers: expect.objectContaining({ connection: 'close', 'cache-control': 'no-store' }) });
+    // The internet can see the page: it names no port and no command.
+    expect(HELD_PAGE).not.toMatch(/\d|tailscale funnel|reach off/);
+    // An upgrade (the console's WebSocket) is refused, not handed on.
+    const up = connect(proxy.port, '127.0.0.1');
+    up.on('error', () => {});
+    await once(up, 'connect');
+    let reply = '';
+    up.setEncoding('utf8');
+    up.on('data', (c: string) => { reply += c; });
+    const upClosed = once(up, 'close');
+    up.write('GET /v1/agents/a1/ui/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n');
+    await upClosed;
+    expect(reply).toMatch(/^HTTP\/1\.1 503 /);
+    expect(routed).not.toHaveBeenCalled();
+    // Still bound: nothing else can take the port meanwhile, and the setup guide reads it as open, and held (design S99 §3.1).
+    expect(proxyListenerState()).toEqual({ listening: true, port: proxy.port, held: true });
+    const taker = netServer();
+    const took = await new Promise<string>((resolve) => {
+      taker.once('error', (err: NodeJS.ErrnoException) => resolve(err.code ?? 'error'));
+      taker.listen(proxy.port, '127.0.0.1', () => { taker.close(); resolve('bound'); });
+    });
+    expect(took).toBe('EADDRINUSE');
+    releaseProxy();
+    expect(proxyHeld()).toBe(false);
+    expect(proxyListenerState()).toEqual({ listening: true, port: proxy.port });
+    expect(await ask(proxy.port, '/v1/config')).toMatchObject({ status: 200 });
+  });
+
+  it('the request that holds it keeps its answer, and the next request on that keep-alive connection gets the page', async () => {
+    const { h, proxy } = await heldWorld();
+    // A stand-in for the switch: it holds the listener with its own request's socket, then answers on it.
+    const routing = vi.spyOn(h.app, 'routing').mockImplementation(((req: IncomingMessage, res: ServerResponse) => {
+      holdProxy(req.socket as Socket);
+      res.end('answered');
+    }) as never);
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    onTestFinished(() => agent.destroy());
+    expect(await ask(proxy.port, '/v1/config', agent)).toMatchObject({ status: 200, body: 'answered' });
+    expect(await ask(proxy.port, '/v1/config', agent)).toMatchObject({ status: 503, body: `${HELD_PAGE}\n` });
+    expect(routing).toHaveBeenCalledOnce();
+  });
+
+  it('a request waiting at its lookup when the hold begins never reaches the app (S40 review 2, #17)', async () => {
+    const answers: Array<(uid: number) => void> = [];
+    const { h, proxy } = await heldWorld(() => new Promise((resolve) => { answers.push(resolve); }));
+    const routed = vi.spyOn(h.app, 'routing');
+    const waiting = ask(proxy.port, '/v1/config');
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    holdProxy();
+    answers[0]!(0);
+    // Its connection was ended with the hold.
+    expect(await waiting).toMatchObject({ error: expect.any(String) });
+    // One after it, on a connection of its own, gets the page at once, and nobody is looked up for it.
+    expect(await ask(proxy.port, '/v1/config')).toMatchObject({ status: 503 });
+    expect(answers).toHaveLength(1);
+    expect(routed).not.toHaveBeenCalled();
+  });
+
+  it('a connection made while it is held is not looked up (design S99 §3.1); one still open when the hold is let go is ended, and the next is looked up', async () => {
+    const who = vi.fn(async () => 0);
+    const { proxy } = await heldWorld(who);
+    holdProxy();
+    const idle = connect(proxy.port, '127.0.0.1');
+    idle.on('error', () => {});
+    await once(idle, 'connect');
+    // Its request gets the page with nobody asked: a flood through Funnel costs no lookups.
+    expect(await ask(proxy.port, '/v1/config')).toMatchObject({ status: 503 });
+    expect(who).not.toHaveBeenCalled();
+    const ended = once(idle, 'close');
+    releaseProxy();
+    // Not believed nor asked about, it would count as nobody's for as long as it lasts: it goes.
+    await ended;
+    expect(await ask(proxy.port, '/v1/config')).toMatchObject({ status: 200 });
+    expect(who).toHaveBeenCalledOnce();
+  });
+
+  it('the doctor reads the held page as held: no "not open" line and no port to change, and what it saw beats the guess (release review B of wave 13, #1)', async () => {
+    const { proxy } = await heldWorld();
+    holdProxy();
+    // Asked on loopback, the app's own listener says it is held.
+    const seen = await probeProxyListener(proxy.port, {} as NodeJS.ProcessEnv);
+    expect(seen).toEqual({ port: proxy.port, ok: false, held: true });
+    // Another program's 503 with other words is not that page.
+    const other = Fastify();
+    other.get('/', async (_req, reply) => reply.code(503).header('connection', 'close').send('Service Unavailable'));
+    const door = await viaServe(other);
+    expect((await probeProxyListener(door.port, {} as NodeJS.ProcessEnv)).held).toBeUndefined();
+    await other.close();
+    const P = proxy.port;
+    const forwards = (held: boolean) => ({ on: false, port: 8092, safeguards: [], funnel: { toPublicPort: false, toPrivatePort: true },
+      privateForwards: { main: false, proxy: { port: P, commands: ['tailscale funnel --https=10000 --set-path=/ off'], held } } });
+    const facts = {
+      nodeVersion: 'v22.22.2', dockerCli: true, dockerDaemon: { ok: true }, envFile: { present: true, secretKey: true, password: true, authMode: 'accounts' },
+      db: { path: '/x/hatchabot.sqlite', present: true }, service: { manager: 'systemd', active: true, enabled: true },
+      controlPlane: { url: 'http://localhost:8080', ok: true }, backups: { dir: '/b', lastSet: '2026-11-23', ageDays: 0 },
+      tailscale: { installed: true, up: true, dns: SHIM_DNS, serving: true, reachable: true, url: `https://${SHIM_DNS}` },
+      proxyListener: seen,
+    } as DoctorFacts;
+    const notOpen = (lines: ReturnType<typeof doctorReport>) => lines.filter((l) => /is not open|HATCHABOT_PROXY_PORT/.test(`${l.text} ${l.fix ?? ''}`));
+    // With a mark alone the doctor guesses it serves the forward: the listener's answer says it is held.
+    const withForward = doctorReport({ ...facts, publicAccess: forwards(false) });
+    expect(notOpen(withForward)).toEqual([]);
+    expect(withForward.find((l) => l.text.startsWith(`Tailscale Funnel publishes the listener for tailscale serve (127.0.0.1:${P})`))!.text).toContain('Hatchabot holds it closed');
+    // No forward seen now (the listing unreadable, or removed and not looked at since): a line of its own, still no port to change.
+    const noForward = doctorReport({ ...facts, publicAccess: { on: false, port: 8092, safeguards: [] } });
+    expect(notOpen(noForward)).toEqual([]);
+    expect(noForward.find((l) => l.text.startsWith(`Hatchabot's listener for tailscale serve, 127.0.0.1:${P}, is closed`))).toEqual({ level: 'warn',
+      text: `Hatchabot's listener for tailscale serve, 127.0.0.1:${P}, is closed: a look found Tailscale Funnel publishing it to the internet, so tailnet devices get "This address is closed while Tailscale Funnel publishes it"`,
+      fix: `If tailscale funnel status still lists a forward to http://127.0.0.1:${P}, remove it; then open Reach at this machine's own address or run hatchabot reach status: the first look that finds no forward opens it again.` });
+    // A record that cannot be read: a look makes no pass, so the way back is Retry cleanup (release review B of wave 13, #3).
+    expect(doctorReport({ ...facts, publicAccess: { ...forwards(true), offHeld: 'unreadable' } }).find((l) => l.text.startsWith('Tailscale Funnel publishes the listener'))!.fix)
+      .toBe('Remove the forward with tailscale funnel --https=10000 --set-path=/ off, then choose Retry cleanup at Reach (this machine\'s own address) or run hatchabot reach off: while the switch note or the cleanup record cannot be read, a look does not check.');
+    // Serve still on the app's own port: the listener has to open again before serve moves.
+    expect(doctorReport({ ...facts, tailscale: { ...facts.tailscale!, oldPort: true, mainPort: 8080, proxyPort: P, repoint: [] } }).find((l) => /still sends/.test(l.text))!.fix)
+      .toBe('First Hatchabot\'s listener for it has to open again: it is closed while Tailscale Funnel publishes it (below); then restarting Hatchabot moves serve itself');
+    // It answered as itself, serving: the guess of a pending switch does not say it is held.
+    expect(doctorReport({ ...facts, proxyListener: { port: P, ok: true }, publicAccess: forwards(true) }).find((l) => l.text.startsWith('Tailscale Funnel publishes the listener'))!.text)
+      .toContain('that listener is serving it');
+  });
+
+  it('a listener that closed is not held, and the next one opens unheld', async () => {
+    const { h, proxy: first } = await heldWorld();
+    holdProxy();
+    await first.close();
+    expect(proxyHeld()).toBe(false);
+    const next = await openProxyListener(h.app, 0, { ...process.env }, { peerUser: async () => 0, ownUid: OWN });
+    onTestFinished(() => next.close());
+    expect(proxyHeld()).toBe(false);
+    expect(await ask(next.port, '/v1/config')).toMatchObject({ status: 200 });
+  });
+});
+
 describe('an install whose tailscale serve still lands on the app\'s own port (HB-1239)', () => {
   const OPEN = { listening: true, port: 8094 };
+  // The app's listener on every IPv4 address, as HATCHABOT_BIND's default with sign-in on opens it.
+  const ANY = [{ address: '0.0.0.0', port: 8080 }];
   const OLD = { TCP: { '443': { HTTPS: true } }, Web: { [`${SHIM_DNS}:443`]: { Handlers: { '/': { Proxy: 'http://localhost:8080' } } } } };
   const shimmed = (cfg: unknown): Shim => {
     shim = tailscaleShim();
@@ -370,12 +542,208 @@ describe('an install whose tailscale serve still lands on the app\'s own port (H
         [`${SHIM_DNS}:80`]: { Handlers: { '/app': { Proxy: 'http://127.0.0.1:8080' } } },
       },
     });
-    const r = await repointServe(8080, OPEN);
+    const r = await repointServe(8080, OPEN, ANY);
     expect(r).toEqual({ moved: [`${SHIM_DNS}:443`, `${SHIM_DNS}:80/app`], left: [] });
     expect(changes(s)).toEqual(['serve --bg --https=443 http://127.0.0.1:8094', 'serve --bg --http=80 --set-path=/app http://127.0.0.1:8094']);
     expect(s.config().Web![`${SHIM_DNS}:443`]!.Handlers['/']!.Proxy).toBe('http://127.0.0.1:8094');
-    expect(await repointServe(8080, OPEN)).toEqual({ moved: [], left: [] });
+    expect(await repointServe(8080, OPEN, ANY)).toEqual({ moved: [], left: [] });
     expect(changes(s)).toHaveLength(2);
+  });
+
+  // Only an entry that reaches an address the app's listener holds now is Hatchabot's (HB-2057): on a listener bound
+  // to a LAN address alone, 127.0.0.1:PORT is another program's, and its tailnet address is left to it.
+  it.each([
+    ['192.0.2.20', 'http://127.0.0.1:8080', false],
+    ['192.0.2.20', 'http://localhost:8080', false],
+    ['127.0.0.1', 'http://127.0.0.2:8080', false],
+    ['127.0.0.1', 'http://[::1]:8080', false],
+    ['127.0.0.1', 'http://localhost:8080', true],
+    ['127.0.0.1', 'http://127.0.0.1:8080', true],
+    ['0.0.0.0', 'http://[::1]:8080', false],
+    ['0.0.0.0', 'http://127.0.0.5:8080', true],
+    ['::', 'http://127.0.0.1:8080', true],
+    ['::', 'http://[::1]:8080', true],
+    ['::1', 'http://[::1]:8080', true],
+    ['::1', 'http://127.0.0.1:8080', false],
+    ['::1', 'http://localhost:8080', true],
+    ['::ffff:127.0.0.1', 'http://127.0.0.1:8080', true],
+  ] as const)('with the app\'s listener on %s, serve to %s is moved: %s (HB-2057)', async (address, target, moves) => {
+    const s = shimmed({ TCP: { '443': { HTTPS: true } }, Web: { [`${SHIM_DNS}:443`]: { Handlers: { '/': { Proxy: target } } } } });
+    const r = await repointServe(8080, OPEN, [{ address, port: 8080 }]);
+    if (moves) {
+      expect(r).toEqual({ moved: [`${SHIM_DNS}:443`], left: [] });
+      expect(changes(s)).toEqual(['serve --bg --https=443 http://127.0.0.1:8094']);
+    } else {
+      // Never moved, nor left with a command that would take it: returned as another program's (S109 review 1).
+      expect(r).toEqual({ moved: [], left: [], others: [{ where: `${SHIM_DNS}:443`, target: target.replace('http://', '') }] });
+      expect(changes(s)).toEqual([]);
+      expect(s.config().Web![`${SHIM_DNS}:443`]!.Handlers['/']!.Proxy).toBe(target);
+    }
+  });
+
+  it('with the app\'s listener on a LAN address alone, loopback entries at its port, a terminal\'s included, are left as another program\'s; nor is a listener at another port (HB-2057)', async () => {
+    const cfg = {
+      TCP: { '443': { HTTPS: true }, '80': { HTTP: true } },
+      Web: {
+        [`${SHIM_DNS}:443`]: { Handlers: { '/': { Proxy: 'http://127.0.0.1:8080' } } },
+        [`${SHIM_DNS}:80`]: { Handlers: { '/app': { Proxy: 'http://localhost:8080' } } },
+      },
+      Foreground: { session1: { TCP: { '10000': { HTTPS: true } }, Web: { [`${SHIM_DNS}:10000`]: { Handlers: { '/': { Proxy: 'http://[::1]:8080' } } } } } },
+    };
+    const s = shimmed(cfg);
+    const others = [
+      { where: `${SHIM_DNS}:443`, target: '127.0.0.1:8080' }, { where: `${SHIM_DNS}:80/app`, target: 'localhost:8080' }, { where: `${SHIM_DNS}:10000`, target: '[::1]:8080' },
+    ];
+    expect(await repointServe(8080, OPEN, [{ address: '192.0.2.20', port: 8080 }])).toEqual({ moved: [], left: [], others });
+    // An address held at another port is not the app's port.
+    expect(await repointServe(8080, OPEN, [{ address: '0.0.0.0', port: 8081 }])).toEqual({ moved: [], left: [], others });
+    // Nothing held (asked before the listener opened): said, and nothing looked at, never "nothing is Hatchabot's" in silence.
+    const before = s.calls().length;
+    expect(await repointServe(8080, OPEN, [])).toEqual({ moved: [], left: [], error: 'Hatchabot could not tell which addresses its listener holds, so Tailscale serve was left as it is.' });
+    expect(s.calls().slice(before).filter((c) => c[0] === 'serve')).toEqual([]);
+    expect(changes(s)).toEqual([]);
+    expect(s.config()).toEqual(cfg);
+  });
+
+  // S109 review 1, #4: what is left after a move, and while the listener is closed, is Hatchabot's alone; two held
+  // addresses each count.
+  const MIXED = {
+    TCP: { '443': { HTTPS: true }, '8443': { HTTPS: true } },
+    Web: {
+      [`${SHIM_DNS}:443`]: { Handlers: { '/': { Proxy: 'http://127.0.0.1:8080' } } },
+      [`${SHIM_DNS}:8443`]: { Handlers: { '/': { Proxy: 'http://[::1]:8080' } } },
+    },
+  };
+  it('after a move, another program\'s entry beside Hatchabot\'s is not left with a command that would take it (HB-2057)', async () => {
+    const s = shimmed(MIXED);
+    expect(await repointServe(8080, OPEN, [{ address: '127.0.0.1', port: 8080 }]))
+      .toEqual({ moved: [`${SHIM_DNS}:443`], left: [], others: [{ where: `${SHIM_DNS}:8443`, target: '[::1]:8080' }] });
+    expect(changes(s)).toEqual(['serve --bg --https=443 http://127.0.0.1:8094']);
+    expect(s.config().Web![`${SHIM_DNS}:8443`]!.Handlers['/']!.Proxy).toBe('http://[::1]:8080');
+  });
+
+  it('with the listener closed, only Hatchabot\'s entry is left with its command (HB-2057)', async () => {
+    const s = shimmed(MIXED);
+    const r = await repointServe(8080, { listening: false, port: 8094 }, [{ address: '127.0.0.1', port: 8080 }]);
+    expect(r).toMatchObject({ moved: [], noListener: true, left: [{ where: `${SHIM_DNS}:443`, command: 'tailscale serve --bg --https=443 http://127.0.0.1:8094' }], others: [{ where: `${SHIM_DNS}:8443`, target: '[::1]:8080' }] });
+    expect(changes(s)).toEqual([]);
+  });
+
+  it('a listener that holds two addresses (HATCHABOT_BIND=localhost) has each of them moved (HB-2057)', async () => {
+    const s = shimmed(MIXED);
+    expect(await repointServe(8080, OPEN, [{ address: '127.0.0.1', port: 8080 }, { address: '::1', port: 8080 }]))
+      .toEqual({ moved: [`${SHIM_DNS}:443`, `${SHIM_DNS}:8443`], left: [] });
+    expect(changes(s)).toEqual(['serve --bg --https=443 http://127.0.0.1:8094', 'serve --bg --https=8443 http://127.0.0.1:8094']);
+  });
+
+  // S109 review 1, #1: the setup guide's probe, the start's words and the doctor judge serve's entries by the same rule.
+  it('the setup guide\'s probe never takes another program\'s entry as Hatchabot\'s, its address or its old port (HB-2057)', async () => {
+    const lan = [{ address: '192.0.2.20', port: 8080 }];
+    const asked: string[] = [];
+    vi.stubGlobal('fetch', async (url: string) => { asked.push(String(url)); return new Response('ok'); });
+    shimmed(OLD);
+    expect(await tailnetInfo(8094, 8080, lan)).toEqual({ installed: true, up: true, dns: SHIM_DNS, serving: false, cliPath: shim!.bin, others: [{ where: `${SHIM_DNS}:443`, target: 'localhost:8080' }] });
+    expect(asked).toEqual([]);
+    // Held by the listener: Hatchabot's, as before.
+    expect(await tailnetInfo(8094, 8080, [{ address: '127.0.0.1', port: 8080 }])).toMatchObject({ serving: true, oldPort: true, reachable: true, url: `https://${SHIM_DNS}` });
+    expect((await tailnetInfo(8094, 8080, [{ address: '127.0.0.1', port: 8080 }])).others).toBeUndefined();
+    // Served beside it on the port the guide advises: that address, never the other program's on 443.
+    asked.length = 0;
+    shim!.setConfig({ TCP: { '443': { HTTPS: true }, [String(SERVE_BESIDE_PORT)]: { HTTPS: true } }, Web: {
+      [`${SHIM_DNS}:443`]: { Handlers: { '/': { Proxy: 'http://127.0.0.1:8080' } } },
+      [`${SHIM_DNS}:${SERVE_BESIDE_PORT}`]: { Handlers: { '/': { Proxy: 'http://127.0.0.1:8094' } } },
+    } });
+    expect(await tailnetInfo(8094, 8080, lan)).toMatchObject({ serving: true, reachable: true, url: `https://${SHIM_DNS}:8444`, others: [{ where: `${SHIM_DNS}:443`, target: '127.0.0.1:8080' }] });
+    expect(asked).toEqual([`https://${SHIM_DNS}:8444/healthz`]);
+    // Under a path alone, with another program at 443: no address of its own to give, and none asked.
+    asked.length = 0;
+    shim!.setConfig({ TCP: { '443': { HTTPS: true }, '80': { HTTP: true } }, Web: {
+      [`${SHIM_DNS}:443`]: { Handlers: { '/': { Proxy: 'http://127.0.0.1:8080' } } },
+      [`${SHIM_DNS}:80`]: { Handlers: { '/app': { Proxy: 'http://127.0.0.1:8094' } } },
+    } });
+    const pathOnly = await tailnetInfo(8094, 8080, lan);
+    expect(pathOnly).toMatchObject({ serving: true, reachable: false });
+    expect(pathOnly.url).toBeUndefined();
+    expect(asked).toEqual([]);
+  });
+
+  it('the start\'s closed-listener words and the doctor\'s commands leave another program\'s entry out (HB-2057)', () => {
+    const lan = [{ address: '192.0.2.20', port: 8080 }];
+    const handlers = parseServeStatus(JSON.stringify(OLD)).handlers;
+    expect(listenerDownWords(handlers, 8080, 8094, undefined, lan)).toBe('Tailscale serve was left as it is: Hatchabot\'s listener for it, 127.0.0.1:8094, is not open. hatchabot doctor says what to do.');
+    expect(listenerDownWords(handlers, 8080, 8094, undefined, [{ address: '127.0.0.1', port: 8080 }])).toMatch(/still sends your tailnet to port 8080, where every device on it shares one sign-in limit/);
+    expect(serveLeftOnMainPort(handlers, 8080, 8094, lan)).toEqual([]);
+    expect(serveLeftOnMainPort(handlers, 8080, 8094, [{ address: '0.0.0.0', port: 8080 }])).toEqual([{ where: `${SHIM_DNS}:443`, command: 'tailscale serve --bg --https=443 http://127.0.0.1:8094' }]);
+  });
+
+  it('hatchabot doctor says another program\'s entry is that, with the command beside it, never Turn on or a move (HB-2057)', () => {
+    const words = otherProgramWords([{ where: `${SHIM_DNS}:443`, target: '127.0.0.1:8080' }], [{ address: '192.0.2.20', port: 8080 }]);
+    expect(words).toBe(`Tailscale serve sends ${SHIM_DNS}:443 to 127.0.0.1:8080, but Hatchabot listens on 192.0.2.20:8080 only, so that is another program's, and Hatchabot leaves it as it is. To reach Hatchabot on your tailnet too, serve it on another HTTPS port.`);
+    const facts = {
+      nodeVersion: 'v22.22.2', dockerCli: true, dockerDaemon: { ok: true }, envFile: { present: true, secretKey: true, password: true, authMode: 'accounts' },
+      db: { path: '/x/hatchabot.sqlite', present: true }, service: { manager: 'systemd', active: true, enabled: true },
+      controlPlane: { url: 'http://localhost:8080', ok: true }, backups: { dir: '/b', lastSet: '2026-11-23', ageDays: 0 },
+      tailscale: { installed: true, up: true, dns: SHIM_DNS, serving: false, others: words, elsewhere: serveElsewhereCommand(8094) },
+      proxyListener: { port: 8094, ok: true },
+    } as DoctorFacts;
+    const report = doctorReport(facts);
+    expect(report.find((l) => l.text.startsWith('Tailscale up'))).toEqual({ level: 'ok', text: `Tailscale up (${SHIM_DNS}), but nothing it serves reaches Hatchabot. ${words}`, fix: 'Run: tailscale serve --bg --https=8444 http://127.0.0.1:8094' });
+    expect(report.some((l) => /Turn on HTTPS|still sends|sign-in limit/.test(`${l.text} ${l.fix ?? ''}`))).toBe(false);
+    // With 443 free (another program's entry elsewhere), the words say Turn on serves Hatchabot there.
+    expect(otherProgramWords([{ where: `${SHIM_DNS}:10000`, target: '127.0.0.1:8080' }], [{ address: '192.0.2.20', port: 8080 }]))
+      .toMatch(/another program's, and Hatchabot leaves it as it is\. Your tailnet address itself \(443\) is free for Hatchabot: the setup guide's Turn on HTTPS serves it there\.$/);
+  });
+
+  it('the doctor reads the addresses the service binds as the service opens them: a host name resolved, as the setup guide reads it from the listener (S109 release review B)', async () => {
+    const never = async (): Promise<string[]> => { throw new Error('not asked'); };
+    expect(await boundAddresses({}, 8080, never)).toBeUndefined();
+    expect(await boundAddresses({ HATCHABOT_BIND: ' 192.0.2.20 ' }, 8080, never)).toEqual([{ address: '192.0.2.20', port: 8080 }]);
+    expect(await boundAddresses({ HATCHABOT_BIND: '[::]' }, 8080, never)).toEqual([{ address: '::', port: 8080 }]);
+    expect(await boundAddresses({ HATCHABOT_BIND: 'localhost' }, 8080, never)).toEqual([{ address: '127.0.0.1', port: 8080 }, { address: '::1', port: 8080 }]);
+    // A host name (made up): the address it resolves to first, as Node's listen takes it.
+    expect(await boundAddresses({ HATCHABOT_BIND: 'box.lan' }, 8080, async (host) => (host === 'box.lan' ? ['192.0.2.20'] : []))).toEqual([{ address: '192.0.2.20', port: 8080 }]);
+    // One that does not resolve: the service could not open it either; not known.
+    expect(await boundAddresses({ HATCHABOT_BIND: 'box.lan' }, 8080, async () => { throw new Error('ENOTFOUND'); })).toBeUndefined();
+  });
+
+  // S109 release review B, #1: the command beside another program never names a port Funnel may publish, so
+  // Hatchabot's own public-access switch never takes Hatchabot's tailnet entry there (docs/tailscale.md).
+  it('the port the guide advises beside another program is one Funnel cannot publish (S109 release review B)', async () => {
+    expect(FUNNEL_PORTS).not.toContain(SERVE_BESIDE_PORT);
+    expect(serveElsewhereCommand(8094)).toBe(`tailscale serve --bg --https=${SERVE_BESIDE_PORT} http://127.0.0.1:8094`);
+    shimmed({});
+    expect(await funnelOn(8092, SERVE_BESIDE_PORT, 8080, 8094)).toMatchObject({ ok: false, error: 'Funnel listens on 443, 8443, 10000 only.' });
+  });
+
+  // S109 release review B, #5: with serve's configuration unreadable as JSON, where each entry listens is not
+  // known; beside another program's entry, no address rather than perhaps that program's.
+  it('with serve\'s configuration unreadable, the probe gives no address beside another program\'s entry (S109 release review B)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hb-ts-text-'));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const bin = join(dir, 'tailscale');
+    const table = (lines: string[]) => lines.join('\\n');
+    const fake = (serveText: string) => writeFileSync(bin, `#!/bin/sh
+case "$*" in
+  --version) echo 1.80.0 ;;
+  "status --json") echo '{"Self":{"DNSName":"${SHIM_DNS}.","TailscaleIPs":["100.64.0.1"]},"BackendState":"Running"}' ;;
+  "serve status --json") echo 'not json' ;;
+  "serve status") printf '${serveText}\\n' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+    process.env.HATCHABOT_TAILSCALE_BIN = bin;
+    const asked: string[] = [];
+    vi.stubGlobal('fetch', async (url: string) => { asked.push(String(url)); return new Response('ok'); });
+    const lan = [{ address: '192.0.2.20', port: 8080 }];
+    fake(table([`https://${SHIM_DNS} (tailnet only)`, '|-- / proxy http://127.0.0.1:8080', '', `https://${SHIM_DNS}:${SERVE_BESIDE_PORT} (tailnet only)`, '|-- / proxy http://127.0.0.1:8094']));
+    const beside = await tailnetInfo(8094, 8080, lan);
+    expect(beside).toMatchObject({ serving: true, reachable: false, others: [{ target: '127.0.0.1:8080' }] });
+    expect(beside.unreachableWhy).toMatch(/could not be read, and another program has an entry at Hatchabot's port/);
+    expect(beside.url).toBeUndefined();
+    expect(asked).toEqual([]);
+    // Alone there, its entry is the tailnet address, as before.
+    fake(table([`https://${SHIM_DNS} (tailnet only)`, '|-- / proxy http://127.0.0.1:8094']));
+    expect(await tailnetInfo(8094, 8080, lan)).toMatchObject({ serving: true, reachable: true, url: `https://${SHIM_DNS}` });
   });
 
   it('leaves Funnel, a terminal\'s serve and a target elsewhere as they are, and says what to run for what it left', async () => {
@@ -388,7 +756,7 @@ describe('an install whose tailscale serve still lands on the app\'s own port (H
       AllowFunnel: { [`${SHIM_DNS}:8443`]: true },
       Foreground: { session1: { TCP: { '10000': { HTTPS: true } }, Web: { [`${SHIM_DNS}:10000`]: { Handlers: { '/': { Proxy: 'http://localhost:8080' } } } } } },
     });
-    const r = await repointServe(8080, OPEN);
+    const r = await repointServe(8080, OPEN, ANY);
     expect(changes(s)).toEqual([]);
     expect(r.moved).toEqual([]);
     expect(r.left).toEqual([{ where: `${SHIM_DNS}:10000`, why: 'a `tailscale serve` running in a terminal made it: stop that one (Ctrl+C), then run tailscale serve --bg --https=10000 http://127.0.0.1:8094' }]);
@@ -397,7 +765,7 @@ describe('an install whose tailscale serve still lands on the app\'s own port (H
   it('a move Tailscale refuses (no operator rights) is said, with the command, and nothing is claimed moved', async () => {
     const s = shimmed(OLD);
     s.failServe('Access denied: serve config denied\nUse \'sudo tailscale serve\' or \'tailscale set --operator=$USER\'');
-    const r = await repointServe(8080, OPEN);
+    const r = await repointServe(8080, OPEN, ANY);
     expect(r.moved).toEqual([]);
     expect(r.left).toEqual([{ where: `${SHIM_DNS}:443`, command: 'tailscale serve --bg --https=443 http://127.0.0.1:8094' }]);
     expect(r.error).toMatch(/^Access denied: serve config denied/);
@@ -406,7 +774,7 @@ describe('an install whose tailscale serve still lands on the app\'s own port (H
   it('is never moved onto a listener that did not open: nothing changed, and why (the owner\'s call, 2026-11-24)', async () => {
     const s = shimmed(OLD);
     const why = 'The listener for tailscale serve could not open 127.0.0.1:8094: listen EADDRINUSE: address already in use 127.0.0.1:8094';
-    const r = await repointServe(8080, { listening: false, port: 8094, error: why });
+    const r = await repointServe(8080, { listening: false, port: 8094, error: why }, ANY);
     expect(changes(s)).toEqual([]);
     expect(s.config().Web![`${SHIM_DNS}:443`]!.Handlers['/']!.Proxy).toBe('http://localhost:8080');
     expect(r).toEqual({
@@ -605,7 +973,7 @@ describe('the review\'s small things (HB-1239)', () => {
     const was = { PATH: process.env.PATH, BIN: process.env.HATCHABOT_TAILSCALE_BIN };
     try {
       delete process.env.HATCHABOT_TAILSCALE_BIN;
-      process.env.PATH = `${dir}:${was.PATH}`;
+      process.env.PATH = `${pathEntry(dir)}:${was.PATH}`;
       expect(await tailnetInfo(8094, 8080)).toMatchObject({ installed: false });
       expect(existsSync(rec) ? readFileSync(rec, 'utf8') : '').toBe('');
     } finally {

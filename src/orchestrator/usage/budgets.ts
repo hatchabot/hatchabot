@@ -2,10 +2,10 @@ import type { Agent } from '../../domain/types.js';
 import type { RuntimeStatus } from '../../providers/provider.js';
 import type { BudgetStore } from '../../store/budgetStore.js';
 import type { BudgetPauseRow, BudgetRow, SpendAlertRow, Store } from '../../store/store.js';
-import { HOUR_FIELDS } from './usage.js';
+import { hourMix } from './usage.js';
 import { REMAKES_RUNTIME, rethrowIfCrash, settleStartsOwedOn, type OpKind } from '../coordination/operations.js';
 import type { StoredProfile } from './modelScorecard.js';
-import { LOCAL_MODEL, priceMix, type TokenMix } from '../../domain/modelOptions.js';
+import { addMix, LOCAL_MODEL, priceMix, type TokenMix } from '../../domain/modelOptions.js';
 import { envSettings } from '../../config/envCatalog.js';
 import { MAX_BUDGET, type AtLimit } from '../../domain/budgetRules.js';
 
@@ -172,9 +172,7 @@ export function dailyCosts(p: StoredProfile | undefined, tz: string, opts: { loc
       const d = dayOf(h);
       if (d === undefined) continue;
       const byModel = perDay.get(d) ?? new Map<string, TokenMix>();
-      const mix = byModel.get(model) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-      HOUR_FIELDS.forEach((f, i) => { if (f in mix) mix[f as keyof TokenMix] += Number(v[i]) || 0; });
-      byModel.set(model, mix);
+      byModel.set(model, addMix(byModel.get(model) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, hourMix(v)));
       perDay.set(d, byModel);
     }
   }
@@ -272,6 +270,73 @@ export interface BudgetView {
   resumedByHand?: boolean;
   /** Its class moved it to another AI source, which ended this month's switch to a cheaper model: to be judged again on that source after its rebuild ('pending', CLASS_SOURCE, HB-1477), or judged there with nothing cheaper ('cheapest', CLASS_SOURCE_CHEAPEST). */
   classMovedSource?: 'pending' | 'cheapest';
+  /** The machine's budget only, reached: the agent with more than half of the month's spend (HB-2025), which its line names. */
+  mostly?: MachineMostly;
+}
+
+/**
+ * One agent with more than half of the machine's month (HB-2025): its name
+ * and spend (USD); `owner` when it is another account's than the reader's
+ * (that account's name here: its display name, user name or address); and
+ * `gone` when it was deleted or archived since (its spend still counts until
+ * the 1st, as billing history). An agent's usage is read from its own
+ * container, so its figures are its own word: the machine's budget still
+ * judges the plain total (the owner's decision, design S92 option D), and its
+ * 100% message and line name this agent and the way out. No id: it carries
+ * what the line says, no more.
+ */
+export interface MachineMostly { name: string; spent: number; owner?: { name?: string }; gone?: 'deleted' | 'archived' }
+
+/** What machineMostly reads: the agent, and its account's name. */
+export type MostlyStore = Pick<Store, 'getAgent' | 'localAccount' | 'emailForOwner'>;
+/**
+ * The agent with more than half of `spend` (each agent's this month, USD),
+ * named from the store, for `reader` (who reads the words; none: anyone, so
+ * its account is named); undefined when no agent has more than half.
+ */
+export function machineMostly(store: MostlyStore, spend: Map<string, number>, reader?: string): MachineMostly | undefined {
+  let total = 0, top: [string, number] | undefined;
+  for (const [id, x] of spend) {
+    if (!(x > 0)) continue;
+    total += x;
+    if (!top || x > top[1]) top = [id, x];
+  }
+  if (!top || !(2 * top[1] > total)) return undefined;
+  const a = store.getAgent(top[0]);
+  if (!a) return undefined;
+  const account = a.ownerId === reader ? undefined : store.localAccount(a.ownerId);
+  const ownerName = a.ownerId === reader ? undefined : (account ? account.displayName || account.username : store.emailForOwner(a.ownerId));
+  const gone = a.state === 'DELETED' || a.state === 'DELETING' ? 'deleted' as const : a.state === 'ARCHIVED' ? 'archived' as const : undefined;
+  return { name: a.name, spent: r2(top[1]), ...(a.ownerId === reader ? {} : { owner: ownerName ? { name: ownerName } : {} }), ...(gone ? { gone } : {}) };
+}
+
+/**
+ * The words that name it: in the 100% message (`total`: the machine's spend)
+ * or on the line (none). The way out is the budget set to warn, or raised:
+ * the next pass starts what only it paused, or puts back what only it moved,
+ * whoever owns the agent (one its own budget also holds stays). Warn stays
+ * until someone sets it back (nothing does on the 1st), so the words say to
+ * set it back to what it was then, naming a cheaper-model setting it
+ * replaces. A budget that only warns did nothing to undo. The agent's Usage
+ * and Activity are its owner's to open: another account is asked to look,
+ * or to stop it.
+ */
+function mostlyWords(m: MachineMostly, atLimit: AtLimit, month: string, total?: number): string {
+  const inMessage = total !== undefined;
+  const first = `${monthName(nextMonth(month))} 1`;
+  const named = `Most of it (${money(m.spent)}${inMessage ? ` of ${money(total)}` : ''}) is one agent's: "${m.name}"${m.owner ? ` (owned by ${m.owner.name ?? 'another account'})` : ''}`;
+  const undo = atLimit === 'pause' ? 'any agent only this budget paused starts again within ten minutes'
+    : atLimit === 'cheaper' ? 'any agent only this budget moved goes back to its own model within ten minutes' : '';
+  const was = atLimit === 'cheaper' ? '"cheaper model"' : 'pause';
+  const instead = atLimit === 'cheaper' ? ' in place of "cheaper model"' : '';
+  // The message's own last line already says to raise it.
+  const lever = undo ? (inMessage ? `set this budget to warn${instead} (${undo})` : `set this budget to warn (and back to ${was} on ${first}) or raise it`) : '';
+  const back = undo && inMessage ? ` Warn stays until you set it back: set it to ${was} again on ${first}.` : '';
+  const look = m.owner ? `ask ${m.owner.name ?? 'its owner'} to look at it on their Usage page and in its Activity, or to stop it` : 'look at it on the Usage page and in its Activity';
+  const said = m.gone
+    ? `${named}, ${m.gone} since: its spend still counts until ${first}${lever ? `. If that looks wrong, ${lever}` : ''}`
+    : `${named}, whose usage is read from its own container. If that looks wrong, ${lever ? `${lever}, and ` : ''}${look}`;
+  return inMessage ? `${said}.${back}` : said;
 }
 
 export function levelOf(spent: number, usd: number): 0 | 80 | 100 {
@@ -431,7 +496,7 @@ export function budgetLine(v: BudgetView, whose: string): string {
   const after = v.atLimit === 'cheaper' && v.classMovedSource === 'pending' ? ` (${moved}: its budget's first check after it is rebuilt there moves it to that source's cheapest model, if one costs less)`
     : v.atLimit === 'cheaper' && v.classMovedSource === 'cheapest' ? ` (${moved}: it is already on the cheapest model it can run there)`
     : v.atLimit !== 'warn' && v.resumedByHand ? ' (you took over after its budget acted: left alone until the 1st)' : '';
-  if (v.level === 100) return `Over ${of}: ${money(v.spent)} so far${v.onPace && v.onPace > v.spent ? `, on pace for ${money(v.onPace)}` : ''}${after}`;
+  if (v.level === 100) return `Over ${of}: ${money(v.spent)} so far${v.onPace && v.onPace > v.spent ? `, on pace for ${money(v.onPace)}` : ''}${after}${v.mostly ? `. ${mostlyWords(v.mostly, v.atLimit, v.month)}` : ''}`;
   if (v.level === 80) return `Used ${v.pct}% of ${of} (${money(v.spent)})${v.onPace ? ` — on pace for ${money(v.onPace)}` : ''}${v.atLimit === 'pause' ? '; it pauses at 100%' : v.atLimit === 'cheaper' ? '; it moves to a cheaper model at 100%' : ''}`;
   return '';
 }
@@ -443,7 +508,7 @@ export interface BudgetDeps {
     'listBudgets' | 'getBudget' | 'getBudgetPause' | 'listBudgetPauses' | 'openBudgetPauses' | 'resumeBudgetPause'
     | 'retagBudgetPause' | 'getSpendAlert' | 'listSpendAlerts' | 'usageCursor' | 'agentHold' | 'agentHolds' | 'setAgentHold'
     | 'clearAgentHold' | 'transact' | 'recordEvent' | 'getAgent' | 'costBetween' | 'setHibernated' | 'setAgentState'
-    | 'listOperations'
+    | 'listOperations' | 'localAccount' | 'emailForOwner'
   > & Parameters<typeof recordCostDays>[0] & Parameters<typeof settleStartsOwedOn>[0];
   /** Tell the owner (the manager's chat, else the agent's own); true if it reached them. */
   tell(ownerId: string, agent: Agent, text: string): Promise<boolean>;
@@ -790,6 +855,9 @@ export async function runBudgets(deps: BudgetDeps, now = Date.now(), opts: { rec
   const spend = monthSpend(store, month);
   const budgets = store.listBudgets();
   const machineSpent = [...spend.values()].reduce((s, x) => s + x, 0);
+  /** The agent with most of the machine's month, which its 100% message names (HB-2025): read once a pass, when a message needs it. */
+  let mostlyRead: { m?: MachineMostly } | undefined;
+  const mostly = (reader: string) => (mostlyRead ??= { m: machineMostly(store, spend, reader) }).m;
   /**
    * This budget still says `kind` and is still reached. The budget as it is NOW:
    * a start or a stop earlier in this pass can take minutes, and a budget raised,
@@ -1140,7 +1208,7 @@ export async function runBudgets(deps: BudgetDeps, now = Date.now(), opts: { rec
       const did = acted.length || lv !== 100 ? acted : store.listBudgetPauses({ open: true, month })
         .filter((p) => p.scope === b.scope && p.kind === b.atLimit)
         .map((p) => ({ a: byId.get(p.agentId) ?? agent, ...(p.toModel ? { to: p.toModel } : {}), ...(p.alreadyStopped ? { stopped: true } : {}) }));
-      const text = budgetMessage(b, spent, lv as 80 | 100, month, agent, did, now, tz, refused);
+      const text = budgetMessage(b, spent, lv as 80 | 100, month, agent, did, now, tz, refused, b.scope === MACHINE ? mostly(b.ownerId) : undefined);
       const ok = await deps.tell(b.ownerId, agent, text).catch(() => false);
       if (ok || fresh) deps.log?.('budget.told', { agentId: agent.id, scope: b.scope === MACHINE ? MACHINE : 'agent', level: lv, told: ok });
       if (!ok) continue;
@@ -1256,7 +1324,9 @@ export const newAgentStep = envSettings.newAgentAlertEvery.read;
  * (`stopped`: recorded on an agent that was already stopped by hand, which the budget
  * neither stopped nor will start).
  */
-export function budgetMessage(b: BudgetRow, spent: number, level: 80 | 100, month: string, agent: Agent, acted: Array<{ a: Agent; to?: string; stopped?: boolean }>, now: number, tz: string, refused: Agent[] = []): string {
+export function budgetMessage(b: BudgetRow, spent: number, level: 80 | 100, month: string, agent: Agent, acted: Array<{ a: Agent; to?: string; stopped?: boolean }>, now: number, tz: string, refused: Agent[] = [], mostly?: MachineMostly): string {
+  // The machine's at 100%: the agent with most of its month, named with the way out (HB-2025).
+  if (level === 100 && b.scope === MACHINE && mostly) return `${budgetMessage(b, spent, level, month, agent, acted, now, tz, refused)}\n${mostlyWords(mostly, b.atLimit, month, spent)}`;
   const whole_ = b.scope === MACHINE;
   const whose = whole_ ? 'This Hatchabot' : `"${agent.name}"`;
   const of = `${whole(b.usd)} budget for ${monthName(month)}`;

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import childProcess, { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, sep } from 'node:path';
 import { fixtureBin, fixtureToolPath, readerHome, scriptEnv, shellWord, systemPathWithout } from './helpers/scriptEnv.js';
 import { LIVE_PID, OTHER_LIVE_PID, busyCurl, clockReached, clockedSleep, gonePid, writeMarker, type MarkerChange } from './helpers/busyStart.js';
 
@@ -18,6 +18,25 @@ afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, f
  */
 const HANGS = 'case " $* " in *" --max-time "*) exit 28 ;; esac\nexec /bin/sleep 20\n';
 
+/**
+ * A systemctl shim that also writes down, at each call, the PATH the script
+ * has then (after its own changes to it) and where npm, curl and systemctl
+ * are found on it: so a test can see the script was kept to the fixture's
+ * commands (HB-1915 review, 1).
+ */
+function recordingSystemctl(root: string): string {
+  return `#!/usr/bin/env bash
+printf '%s\\n' "$PATH" >> ${shellWord(join(root, 'paths'))}
+for t in npm curl systemctl; do printf '%s=%s\\n' "$t" "$(command -v "$t")"; done >> ${shellWord(join(root, 'resolved'))}
+exit 0
+`;
+}
+/** What recordingSystemctl wrote down: each PATH, and each command where it was found. */
+function recorded(root: string) {
+  const read = (f: string) => existsSync(join(root, f)) ? readFileSync(join(root, f), 'utf8').trim().split('\n').filter(Boolean) : [];
+  return { paths: read('paths'), resolved: read('resolved') };
+}
+
 /** Restart a fake install whose service answers only at `serving`, and FAKE_ALSO_SERVING if given (with the file `page` beside the install, when there is one); returns the URLs curl was asked for. */
 function restart(env: string, serving: string, os = 'Linux', hangs = false, extra: Record<string, string> = {}, data = false, depsRc = 0, folder = '', setup?: (repo: string, home: string) => void, node = true) {
   const root = readerHome('hb-restart-'); dirs.push(root);
@@ -33,7 +52,8 @@ function restart(env: string, serving: string, os = 'Linux', hangs = false, extr
   setup?.(repo, home);
   const bin = fixtureBin(root, dirs);
   const asked = join(root, 'curl.log');
-  for (const tool of ['systemctl', 'launchctl', 'sleep', 'journalctl', 'npm']) writeFileSync(join(bin, tool), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+  for (const tool of ['launchctl', 'sleep', 'journalctl', 'npm']) writeFileSync(join(bin, tool), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(bin, 'systemctl'), recordingSystemctl(root), { mode: 0o755 });
   if (node) symlinkSync(process.execPath, join(bin, 'node')); // .env read as the service reads it (env_named)
   const path = fixtureToolPath(bin, ['bash', 'cat', 'cksum', 'cut', 'date', 'dirname', 'env', 'git', 'grep', 'mkdir',
     'mv', 'ps', 'python3', 'rm', 'sed', 'tail', 'tr']);
@@ -55,7 +75,7 @@ exit "\${FAKE_PAGE_RC:-0}"
   const r = spawnSync('bash', [join(repo, 'scripts', 'restart.sh')], { encoding: 'utf8', env: { ...scriptEnv(home, path, { TMPDIR: home }), ...minuteOn, ...extra }, timeout: 15_000 });
   let calls: string[] = [];
   try { calls = readFileSync(asked, 'utf8').trim().split('\n'); } catch { /* never called */ }
-  return { status: r.status, out: r.stdout + r.stderr, calls, repo };
+  return { status: r.status, out: r.stdout + r.stderr, calls, repo, root, bin, ...recorded(root) };
 }
 
 /** The release in the tree is 1.0.0; its listener's page is `page` (none: nothing written). */
@@ -355,7 +375,7 @@ describe('scripts/restart.sh under an upgrade that rolls back (HB-0840)', () => 
       const root = readerHome('hb-unread-'); dirs.push(root);
       const dir = join(root, 'install'); mkdirSync(join(dir, 'data'), { recursive: true }); mkdirSync(join(dir, 'elsewhere'));
       if (env !== undefined) writeFileSync(join(dir, '.env'), env);
-      const bin = join(root, 'bin'); mkdirSync(bin);
+      const bin = fixtureBin(root, dirs);
       writeFileSync(join(bin, 'uname'), '#!/bin/sh\necho Linux\n', { mode: 0o755 });
       if (node === 'fails') writeFileSync(join(bin, 'node'), '#!/bin/sh\necho "made-up crash" >&2\nexit 1\n', { mode: 0o755 });
       if (node === 'works') symlinkSync(process.execPath, join(bin, 'node'));
@@ -418,14 +438,19 @@ describe('scripts/restart.sh while the start is busy with its database (<databas
     const db = named.startsWith('/') ? named : join(repo, named);
     mkdirSync(dirname(db), { recursive: true });
     for (const pid of o.pids) writeMarker(db, pid, o.beforeBoot);
-    const bin = join(root, 'bin'); mkdirSync(bin);
-    for (const tool of ['systemctl', 'launchctl', 'journalctl']) writeFileSync(join(bin, tool), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    const bin = fixtureBin(root, dirs);
+    // npm a shim too: with none on its PATH, restart.sh puts /opt/homebrew/bin and /usr/local/bin before the shims (HB-1915 review, 1).
+    for (const tool of ['launchctl', 'journalctl', 'npm']) writeFileSync(join(bin, tool), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    writeFileSync(join(bin, 'systemctl'), recordingSystemctl(root), { mode: 0o755 });
     symlinkSync(process.execPath, join(bin, 'node'));
     writeFileSync(join(bin, 'uname'), '#!/usr/bin/env bash\necho Linux\n', { mode: 0o755 });
     const count = join(root, 'curl.count'), clock = join(root, 'clock.log');
     writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\n${busyCurl({ count, db, changes: o.changes ?? [], up: o.up ?? NEVER, answer: ':' })}`, { mode: 0o755 });
-    const r = spawnSync('bash', [join(repo, 'scripts', 'restart.sh')], { encoding: 'utf8', env: { ...scriptEnv(home, `${bin}:/usr/bin:/bin`), ...clockedSleep(clock), ...(o.extra ?? {}) }, timeout: 60_000 });
-    return { status: r.status, out: r.stdout + r.stderr, probes: Number(readFileSync(count, 'utf8')), clock: clockReached(clock) };
+    // The system's commands restart.sh uses, and no other (restart's, and stat for a marker's age).
+    const path = fixtureToolPath(bin, ['bash', 'cat', 'cksum', 'cp', 'cut', 'date', 'dirname', 'env', 'git', 'grep', 'mkdir',
+      'mv', 'ps', 'python3', 'rm', 'sed', 'stat', 'tail', 'tr', 'wc']);
+    const r = spawnSync('bash', [join(repo, 'scripts', 'restart.sh')], { encoding: 'utf8', env: { ...scriptEnv(home, path), ...clockedSleep(clock), ...(o.extra ?? {}) }, timeout: 60_000 });
+    return { status: r.status, out: r.stdout + r.stderr, probes: Number(readFileSync(count, 'utf8')), clock: clockReached(clock), root, bin, ...recorded(root) };
   }
   const WAITS = /Hatchabot's start is copying its database before a change to its form, or making that change \(.*\/data\/hatchabot\.sqlite\.schema-work\.\d+\): waiting for it, up to 30 minutes, then for the rest of the start\./;
   const DONE = "Hatchabot's start is no longer busy with its database: waiting for the rest of the start.";
@@ -433,6 +458,19 @@ describe('scripts/restart.sh while the start is busy with its database (<databas
   const SLOW = 120_000;
   const RESTARTED = /Hatchabot's start restarted while changing its database \(a new start is at it: .*\.schema-work\.\d+\): not waiting longer for it\./g;
   const gone = (at: number, pid = LIVE_PID): MarkerChange => ({ at, pid, gone: true });
+
+  it('this fixture and restart\'s keep the script to their own commands: each PATH it has is in the fixture, and npm, curl and systemctl are its shims (HB-1915 review, 1)', () => {
+    const runs = [busy({ pids: [], up: 1 }), restart('PORT=9137\n', 'http://localhost:9137/healthz')];
+    for (const r of runs) {
+      expect(r.status, r.out).toBe(0);
+      expect(r.paths.length, r.out).toBeGreaterThan(0);
+      const root = realpathSync(r.root);
+      for (const path of r.paths) {
+        for (const entry of path.split(':')) expect(realpathSync(entry).startsWith(root + sep), `${entry} in ${path}`).toBe(true);
+      }
+      expect(new Set(r.resolved)).toEqual(new Set(['npm', 'curl', 'systemctl'].map((t) => `${t}=${join(r.bin, t)}`)));
+    }
+  });
 
   it('a copy done before the usual 60 s: the rest of the start still has its 60 s from then (S1)', () => {
     const r = busy({ pids: [LIVE_PID], changes: [gone(40)], up: 70 });

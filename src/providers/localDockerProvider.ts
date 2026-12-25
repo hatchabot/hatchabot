@@ -1,4 +1,4 @@
-import { gatewayPathOnVolume, GATEWAY_PATH_INSPECT } from './gatewayConfigPath.js';
+import { gatewayConfigOnVolume, gatewayPaths, GATEWAY_PATH_INSPECT, portableConfig } from './gatewayConfigPath.js';
 import { authenticatedHealthShell, GATEWAY_AUTH_REFUSED } from './gatewayHealth.js';
 import type { GatewayHealthCredential } from './provider.js';
 import { readSetting, serviceEnvironment } from '../config/liveSettings.js';
@@ -6,9 +6,9 @@ import { currentShutdown } from '../util/appShutdown.js';
 import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { addAbortSignal, PassThrough, pipeline, type Readable } from 'node:stream';
 import { createHash, randomBytes } from 'node:crypto';
-import { createServer, connect } from 'node:net';
+import { createServer, connect, type AddressInfo, type Socket } from 'node:net';
 import { type FileHandle, mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { createReadStream, createWriteStream, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir, cpus } from 'node:os';
 import { join, dirname } from 'node:path';
 import { promisify } from 'node:util';
@@ -37,7 +37,7 @@ import type {
 } from './provider.js';
 import { DAEMON_KIND_FORMAT, daemonKind, readPinned, type DaemonKind, type PinAsk } from './daemonKind.js';
 import { contextUnansweredWords } from './dockerContext.js';
-import { DISK_FULL_COPY, EmbedderUntouchedError, isDiskFull, OneShotNotGoneError, ProviderError, VOLUME_GONE, VolumeGoneError, VolumeUntouchedError, parseByteSize, parseCgroupMemory, parseChannelsLabel, parseEmbedEngineLabel, parsePluginInstallLabel, parsePluginsLabel, type ContainerStats } from './provider.js';
+import { DISK_FULL_COPY, EmbedderUntouchedError, isDiskFull, OneShotNotGoneError, ProviderError, SshClientTooOldError, VOLUME_GONE, VolumeGoneError, VolumeUntouchedError, parseByteSize, parseCgroupMemory, parseChannelsLabel, parseEmbedEngineLabel, parsePluginInstallLabel, parsePluginsLabel, type ContainerStats } from './provider.js';
 import { redactConsoleIdentities } from '../domain/consoleIdentityShape.js';
 import { captureSeedOutput, type SeedMarkers } from './seedCapture.js';
 import { SEED_STEP_MARK } from '../domain/seedOutput.js';
@@ -130,8 +130,6 @@ const REAP_TRIES = 3;
 const REAP_RETRY_MS = 3_000;
 /** After a volume's listing failed, everyday writes there go ahead without one for this long, then ask once more (HB-0509 review). */
 const LIST_RETRY_MS = 5 * 60_000;
-/** Docker's words for a container that is not there, from `rm -f` or `container inspect`. */
-const NO_SUCH_CONTAINER = /no such (container|object)/i;
 /** Docker's and Podman's words for a network that is not there, from `create`, `run` or `network inspect`. */
 const NO_SUCH_NETWORK = /network \S+ not found|no such network|network not found/i;
 
@@ -150,9 +148,9 @@ const NO_SUCH_NETWORK = /network \S+ not found|no such network|network not found
  * every operation here is coarse enough that process spawn cost is noise.
  */
 import { DEFAULT_PREFIX, dockerNames, LEGACY_PREFIXES } from '../domain/dockerNames.js';
-import { DockerClient, IO_TIMEOUT_MS, UNREACHABLE_WORDS } from './dockerClient.js';
+import { DockerClient, IO_TIMEOUT_MS, NO_SUCH_CONTAINER, UNREACHABLE_WORDS } from './dockerClient.js';
 export { clientUnrunWords } from './dockerClient.js';
-import { portableArchiveArgs, portableArchiveProblem, PORTABLE_STATE_DIR_ERROR } from './portableConfig.js';
+import { portableArchiveArgs, portableArchiveProblem, PORTABLE_CONFIG_DIFFERS, PORTABLE_CONFIG_OUTSIDE, PORTABLE_IMAGE_UNANSWERED, PORTABLE_IMAGE_UNKNOWN, PORTABLE_STATE_DIR_ERROR } from './portableConfig.js';
 import { STATE_CACHE_EXCLUDES } from './volumeCopy.js';
 import { processAlive } from '../domain/processAlive.js';
 import { cachedReads, coalescer, underWay } from '../util/queues.js';
@@ -384,6 +382,31 @@ const EMBED_LOOK_GAP_MS = 1000;
 
 /** The label on every volume one-shot; its value is the install's prefix. */
 export const ONESHOT_LABEL = 'hatchabot.oneshot';
+
+/**
+ * An adopted workspace's archive (stdin) extracted into `dir`, its owner the
+ * archive's refused (importWorkspace adds the one the runtime needs). Then
+ * each regular file the archive made that has more than one name gets a copy
+ * of its own, renamed over it (HB-2062): a tar that keeps hard links (a
+ * Mac's bsdtar, or GNU tar without --hard-dereference) stores AGENTS.md and
+ * CLAUDE.md, two names of one file, as a file and a link the extract makes
+ * again, and every read of a core file refuses a hard link. Only the
+ * archive's own names, inside `dir`, reached through no link; a file the
+ * agent linked there itself is left as it is. Busybox's sh, tar, stat, cp,
+ * mv and realpath, as alpine has them; one it lacks leaves the links, never
+ * fails the copy.
+ */
+export function workspaceExtractScript(dir: string): string {
+  const d = JSON.stringify(dir);
+  return `mkdir -p ${d} && N="\${TMPDIR:-/tmp}/hb-import-names.$$" && tar xvz --no-same-owner -C ${d} > "$N" && ` +
+    `{ R=$(realpath ${d} 2>/dev/null) || R=; while [ -n "$R" ] && IFS= read -r n; do ` +
+    `case "$n" in ''|/*|..|../*|*/..|*/../*) continue;; esac; F="$R/$n"; T="$F.hb-own-$$"; ` +
+    `[ -f "$F" ] && [ ! -L "$F" ] && [ "$(realpath "$F" 2>/dev/null)" = "$F" ] && [ "$(stat -c %h "$F" 2>/dev/null)" -gt 1 ] 2>/dev/null ` +
+    `&& [ ! -e "$T" ] && [ ! -L "$T" ] || continue; ` +
+    `cp -p "$F" "$T" && mv -f "$T" "$F" || { rm -f "$T"; rm -f "$N"; exit 1; }; ` +
+    `done < "$N"; rm -f "$N"; }`;
+}
+
 /**
  * The second label on every one-shot: which process of the app made it. The
  * boot sweep goes by this, not by the time it was made: a runner's clock is
@@ -1488,12 +1511,16 @@ export class LocalDockerProvider implements RuntimeProvider {
     return this.#client.run(['exec', container, 'bash', '-c', script], opts?.timeoutMs);
   }
 
-  async #gatewayPath(runtimeRef: string, kind: 'config' | 'state') {
-    const { container, volume } = this.#names(runtimeRef);
+  async #gatewayConfig(runtimeRef: string) {
+    const { volume } = this.#names(runtimeRef);
+    const output = await this.#gatewayInspect(runtimeRef);
+    return output === undefined ? undefined : gatewayConfigOnVolume(output, volume);
+  }
+
+  async #gatewayInspect(runtimeRef: string) {
+    const { container } = this.#names(runtimeRef);
     const result = await this.#client.run(['container', 'inspect', '--format', GATEWAY_PATH_INSPECT, container]);
-    if (result.code === 0 && !result.incomplete && !result.timedOut && !result.signalled && !result.unreachable) {
-      return gatewayPathOnVolume(result.stdout, volume, kind);
-    }
+    if (result.code === 0 && !result.incomplete && !result.timedOut && !result.signalled && !result.unreachable) return result.stdout;
   }
 
   async execShellOnVolume(runtimeRef: string, script: string, opts?: { readOnly?: boolean; image?: string; gatewayConfig?: boolean }): Promise<ExecResult> {
@@ -1512,7 +1539,7 @@ export class LocalDockerProvider implements RuntimeProvider {
     if (gone) return gone;
     const configEnv: string[] = [];
     if (opts?.gatewayConfig) {
-      const path = await this.#gatewayPath(runtimeRef, 'config');
+      const path = await this.#gatewayConfig(runtimeRef);
       if (!path) return { code: 1, stdout: '', stderr: 'The gateway config path could not be verified.' };
       configEnv.push('--env', 'HB_GATEWAY_CONFIG=' + path);
     }
@@ -2063,9 +2090,9 @@ export class LocalDockerProvider implements RuntimeProvider {
   }
 
   async inspectPortableState(runtimeRef: string, portable: PortableCopyConfig, options?: { skipSize?: boolean; signal?: AbortSignal }): Promise<PortableStateInspection> {
-    const image = (await this.info(runtimeRef)).imageId || this.image;
     const mode = options?.skipSize ? 'inspect' : true;
-    const result = await this.#readArchive(runtimeRef, { ...portable, image }, mode, options?.signal);
+    // The image the container runs now, asked after the volume and its paths (#readArchive).
+    const { data: result, image } = await this.#readArchive(runtimeRef, { ...portable, image: undefined }, mode, options?.signal);
     const inspection = JSON.parse(result.toString()) as PortableStateInspection;
     if (!Number.isSafeInteger(inspection.bytes) || inspection.bytes < (options?.skipSize ? 0 : 1) || !Array.isArray(inspection.omittedEnv)) {
       throw new ProviderError('invalid portable archive measurement', EXPORT_FAILED);
@@ -2074,10 +2101,24 @@ export class LocalDockerProvider implements RuntimeProvider {
   }
 
   async exportState(runtimeRef: string, portable?: PortableCopyConfig): Promise<Buffer> {
-    return this.#readArchive(runtimeRef, portable && { ...portable, image: portable.image ?? (await this.info(runtimeRef)).imageId ?? this.image });
+    return (await this.#readArchive(runtimeRef, portable)).data;
   }
 
-  async #readArchive(runtimeRef: string, portable?: PortableCopyConfig & { image: string }, measure: boolean | 'inspect' = false, signal?: AbortSignal): Promise<Buffer> {
+  /**
+   * The image the agent's container runs, which the archive helper runs on:
+   * it reads that image's ENV (HB-1855). Never the default image in its
+   * place, whose ENV says nothing of this agent's. Asked once the volume and
+   * the container have answered, so a machine without them keeps its own words.
+   */
+  async #portableImage(runtimeRef: string): Promise<string> {
+    const { imageId } = await this.info(runtimeRef);
+    if (imageId === undefined) throw new ProviderError(PORTABLE_IMAGE_UNANSWERED, PORTABLE_IMAGE_UNANSWERED);
+    if (!imageId) throw new ProviderError(PORTABLE_IMAGE_UNKNOWN, PORTABLE_IMAGE_UNKNOWN);
+    return imageId;
+  }
+
+  /** The volume's archive; for a portable copy, also the image its helper ran on (the caller's, or the container's). */
+  async #readArchive(runtimeRef: string, portable?: PortableCopyConfig, measure: boolean | 'inspect' = false, signal?: AbortSignal): Promise<{ data: Buffer; image?: string }> {
     const { volume } = this.#names(runtimeRef);
     // Asked first: `-v name:/vol` CREATES a volume that is not there, empty,
     // and its archive is a valid empty tarball. An export from the wrong
@@ -2087,16 +2128,17 @@ export class LocalDockerProvider implements RuntimeProvider {
     signal?.throwIfAborted();
     await this.#requireVolume(volume, EXPORT_VOLUME_GONE, EXPORT_FAILED);
     signal?.throwIfAborted();
-    const stateRoot = await this.#portableStateRoot(runtimeRef, portable);
+    const { stateRoot, copy } = await this.#portablePaths(runtimeRef, portable);
+    const config = copy && { ...copy, image: copy.image ?? await this.#portableImage(runtimeRef) };
     signal?.throwIfAborted();
     const one = this.#oneShot('ex');
     try {
       const { stdout } = await execFileP(
         this.docker,
-        this.#client.argv(exportArgs(volume, one.flags, portable, measure, stateRoot)),
+        this.#client.argv(exportArgs(volume, one.flags, config, measure, stateRoot)),
         { signal, env: serviceEnvironment(), encoding: 'buffer', maxBuffer: 1024 * 1024 * 1024, timeout: IO_TIMEOUT_MS, killSignal: 'SIGKILL' },
       );
-      return stdout as Buffer;
+      return { data: stdout as Buffer, image: config?.image };
     } catch (err) {
       // A killed client (the timeout, an archive past maxBuffer) leaves the
       // one-shot behind; so does one cut off (a dropped SSH link: 255,
@@ -2113,12 +2155,27 @@ export class LocalDockerProvider implements RuntimeProvider {
     }
   }
 
-  async #portableStateRoot(runtimeRef: string, portable?: PortableCopyConfig) {
-    const stateRoot = portable && await this.#gatewayPath(runtimeRef, 'state');
-    if (portable && stateRoot !== '/home/node/.openclaw' && stateRoot !== '/home/node') {
+  /**
+   * Where a portable copy finds the agent's OpenClaw state and settings,
+   * from one inspect of its container. The settings file must be the one
+   * Hatchabot set and on the volume (portableConfig, HB-1855); the helper is
+   * told it by its place on the volume (its `selector`), never by
+   * Hatchabot's spelling, which on a legacy mount names another file.
+   */
+  async #portablePaths<T extends PortableCopyConfig>(runtimeRef: string, portable?: T): Promise<{ stateRoot?: string; copy?: T }> {
+    if (!portable) return {};
+    const output = await this.#gatewayInspect(runtimeRef);
+    const paths = output === undefined ? undefined : gatewayPaths(output, this.#names(runtimeRef).volume);
+    const stateRoot = paths?.state;
+    if (!paths || (stateRoot !== '/home/node/.openclaw' && stateRoot !== '/home/node')) {
       throw new ProviderError(PORTABLE_STATE_DIR_ERROR, PORTABLE_STATE_DIR_ERROR);
     }
-    return stateRoot;
+    const config = portableConfig(paths, portable.selector);
+    if ('refused' in config) {
+      const message = config.refused === 'outside' ? PORTABLE_CONFIG_OUTSIDE : PORTABLE_CONFIG_DIFFERS;
+      throw new ProviderError(message, message);
+    }
+    return { stateRoot, copy: { ...portable, selector: config.selector } };
   }
 
   async exportStateToFile(runtimeRef: string, file: string, portable?: PortableCopyConfig, signal?: AbortSignal): Promise<void> {
@@ -2128,8 +2185,8 @@ export class LocalDockerProvider implements RuntimeProvider {
     // whole: whoever finds `file` may rely on it to put an agent back.
     const part = `${file}.part`;
     try {
-      const stateRoot = await this.#portableStateRoot(runtimeRef, portable);
-      const config = portable && { ...portable, image: portable.image ?? (await this.info(runtimeRef)).imageId ?? this.image };
+      const { stateRoot, copy } = await this.#portablePaths(runtimeRef, portable);
+      const config = copy && { ...copy, image: copy.image ?? await this.#portableImage(runtimeRef) };
       signal?.throwIfAborted();
       await this.#pipeExport(volume, part, config, stateRoot, signal);
       // On the disk, not just in its cache, before anyone relies on it: the
@@ -2451,7 +2508,7 @@ export class LocalDockerProvider implements RuntimeProvider {
         'sh', '-c',
         // Same untrusted-input rules as importState: refuse the archive's
         // ownership, then set the one the runtime actually needs.
-        `mkdir -p ${dir} && tar xz --no-same-owner -C ${dir} && ` +
+        `${workspaceExtractScript(dir)} && ` +
           `chown -R 1000:1000 /vol/.openclaw && chmod -R a-s /vol/.openclaw`,
       ]), { env: serviceEnvironment() });
       this.#oneShotExit(child, ioName, IO_TIMEOUT_MS, volume).then((end) => {
@@ -2619,8 +2676,20 @@ export class LocalDockerProvider implements RuntimeProvider {
    * destroyed (deleted, moved away), and every one when the runner is removed
    * (`dispose`). They lived until ssh or Hatchabot ended, a connection and a
    * port for every console opened before (HB-1030).
+   *
+   * Its local end is ssh's own (HB-0525): ssh forwards from a socket in a
+   * folder only this user can enter, and the port handed out is one this
+   * process opened itself (listen(0)) and holds for the tunnel's life, each
+   * connection to it passed on to that socket (`openTunnelFront`). A port
+   * picked by opening and closing it, then given to ssh, could be taken by
+   * another process in between, and the first connection that worked was
+   * taken for the forward: a console proxied to whatever listened there.
+   * ssh runs under a watch that ends it when this process ends, however it
+   * ends (`SSH_UNDER_WATCH`); a socket folder a process that ended left is
+   * removed at the next opening (`reclaimTunnelFolders`), and a tunnel whose
+   * socket is gone is opened afresh (HB-0525 review).
    */
-  readonly #tunnels = new Map<number, { local: number; child: ChildProcess; container?: string }>();
+  readonly #tunnels = new Map<number, { local: number; socket: string; child: ChildProcess; container?: string; close: () => void }>();
   /**
    * Opening, so a second caller waits for the same tunnel instead of spawning
    * another (26th audit). Its agent's too: one whose container goes while it
@@ -2636,9 +2705,16 @@ export class LocalDockerProvider implements RuntimeProvider {
     if (!target) return undefined; // tcp:// — no tunnel to be had
     const container = runtimeRef ? this.#names(runtimeRef).container : undefined;
     const open = this.#tunnels.get(port);
-    if (open && open.child.exitCode === null && !open.child.killed) {
-      if (container) open.container = container;
-      return { host: '127.0.0.1', port: open.local };
+    // Handed out once its own port is open (`local`); until then it is still opening.
+    if (open && open.local && open.child.exitCode === null && !open.child.killed) {
+      if (isSocket(open.socket)) {
+        if (container) open.container = container;
+        return { host: '127.0.0.1', port: open.local };
+      }
+      // Its socket gone while ssh lives (a cleaner of the temp folder): every
+      // connection to its port would be refused. It ends, and one opens afresh.
+      this.#tunnels.delete(port);
+      open.close();
     }
     const opening = this.#tunnelOpening.get(port);
     if (opening) {
@@ -2659,7 +2735,7 @@ export class LocalDockerProvider implements RuntimeProvider {
     for (const [port, t] of [...this.#tunnels]) {
       if (!which(t)) continue;
       this.#tunnels.delete(port);
-      try { t.child.kill(); } catch { /* gone */ }
+      t.close();
     }
     for (const [port, o] of [...this.#tunnelOpening]) {
       if (!which(o)) continue;
@@ -2673,37 +2749,103 @@ export class LocalDockerProvider implements RuntimeProvider {
     this.#closeTunnels(() => true);
   }
   async #openTunnel(target: { dest: string; port?: string }, port: number, opening: { container?: string; cancelled: boolean }): Promise<{ host: string; port: number } | undefined> {
+    // Its agent or its runner went while this was being asked, or another
+    // opening took its place: no ssh. Asked after each wait (HB-0525 review).
+    const stale = () => this.#disposed || opening.cancelled || this.#tunnelOpening.get(port) !== opening;
     if (!(await this.reachable())) return undefined;
-    const local = await freePort();
-    // Its agent or its runner went while this was being asked: no ssh.
-    if (this.#disposed || opening.cancelled) return undefined;
-    const child = spawn('ssh', sshTunnelArgs(target, local, port), { env: serviceEnvironment(), stdio: 'ignore' });
-    child.unref(); // never keeps the process alive…
-    const stop = () => { try { child.kill(); } catch { /* gone */ } };
-    process.once('exit', stop); // …and never outlives it, holding a loopback port forever
-    this.#tunnels.set(port, { local, child, container: opening.container });
-    const forget = () => {
+    if (stale()) return undefined;
+    // The forward's local end: a socket ssh makes in a folder only this user
+    // can enter (mkdtemp makes it 0700), so a listener there is ssh's (HB-0525).
+    // Its name carries this process's id, so a later start knows it as left.
+    const parent = tunnelParent(tunnelFolderBase());
+    if (parent.own) reclaimTunnelFolders(parent.dir);
+    const dir = await mkdtemp(join(parent.dir, `hb-tunnel-${process.pid}-`)).catch(() => undefined);
+    if (!dir) return undefined;
+    // Removed where it is done with; one that cannot be (in use, or its rights
+    // changed) is left to the next start's sweep, never thrown from a listener
+    // or a Stop (release review of wave 4).
+    const dropDir = () => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* the next start's sweep */ } };
+    if (stale()) {
+      dropDir();
+      return undefined;
+    }
+    const socket = join(dir, 'gw');
+    // Asked before the spawn, and the opening asked again after the wait.
+    const noFork = await sshKnowsNoFork();
+    if (stale()) {
+      dropDir();
+      return undefined;
+    }
+    let front: TunnelFront | undefined;
+    let child: ChildProcess;
+    try {
+      // Under a watch: it reads its stdin, whose other end only this process
+      // holds, and ends ssh when that closes, as it does when this process
+      // ends, a crash or a kill included. Detached, so the watch, ssh and
+      // nothing else are the process group it ends (SSH_UNDER_WATCH). ssh's
+      // own complaint is kept.
+      child = spawn('/bin/sh', ['-c', SSH_UNDER_WATCH, 'hb-ssh-tunnel', 'ssh', ...sshTunnelArgs(target, socket, port, { noFork })],
+        { env: serviceEnvironment(), stdio: ['pipe', 'ignore', 'pipe'], detached: true });
+    } catch {
+      dropDir();
+      return undefined;
+    }
+    // Never keeps the process alive, nor do its pipes…
+    child.unref();
+    for (const pipe of [child.stdin, child.stderr]) {
+      (pipe as unknown as { unref?: () => void } | null)?.unref?.();
+      pipe?.on('error', () => {});
+    }
+    let said = '';
+    child.stderr?.on('data', (d: Buffer) => { said = (said + d.toString()).slice(-2000); });
+    const ended = new Promise<void>((resolve) => { child.once('close', () => resolve()); child.once('error', () => resolve()); });
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
       process.removeListener('exit', stop);
-      if (this.#tunnels.get(port)?.child === child) this.#tunnels.delete(port);
+      try { child.stdin?.destroy(); } catch { /* gone */ }
+      try { child.kill(); } catch { /* gone */ }
+      front?.close();
+      dropDir();
+    };
+    // …and never outlives it, holding a loopback port forever.
+    const stop = () => { try { child.kill(); } catch { /* gone */ } dropDir(); };
+    process.once('exit', stop);
+    const entry = { local: 0, socket, child, container: opening.container, close };
+    this.#tunnels.set(port, entry);
+    const forget = () => {
+      if (this.#tunnels.get(port) === entry) this.#tunnels.delete(port);
+      close();
     };
     child.once('exit', forget);
-    // No ssh on the service's PATH (or one that cannot run): the child emits
-    // 'error' and never 'exit'. Unhandled, that took the whole service down
-    // when someone opened a runner agent's console (review R21, 2026-10-23).
+    // No shell to run it (or one that cannot run): the child emits 'error'
+    // and never 'exit'. Unhandled, that took the whole service down when
+    // someone opened a runner agent's console (review R21, 2026-10-23).
     // Here it is "console unavailable", said by the caller.
     let failed = false;
     child.once('error', () => { failed = true; forget(); });
     // Wait for the forward to accept (ExitOnForwardFailure ends ssh otherwise).
     // One closed meanwhile (its agent destroyed, its runner removed) is not handed out.
     for (let i = 0; i < 40; i++) {
-      if (failed || child.exitCode !== null || this.#tunnels.get(port)?.child !== child) break;
-      if (await canConnect(local)) {
-        if (this.#tunnels.get(port)?.child === child) return { host: '127.0.0.1', port: local };
-        break;
+      if (failed || closed || child.exitCode !== null || this.#tunnels.get(port) !== entry) break;
+      if (await canConnectPath(socket)) {
+        if (closed || this.#tunnels.get(port) !== entry) break;
+        front = await openTunnelFront(socket).catch(() => undefined);
+        // Closed while its front opened: that front goes with it.
+        if (front && closed) front.close();
+        if (!front || closed || this.#tunnels.get(port) !== entry) break;
+        entry.local = front.port;
+        return { host: '127.0.0.1', port: front.port };
       }
       await new Promise((r) => setTimeout(r, 150));
     }
-    if (!failed) child.kill();
+    const exited = failed || child.exitCode !== null;
+    forget();
+    // An ssh too old for a forward to a socket says so as it ends: said as
+    // that, not as the runner being away (HB-0525 review).
+    if (exited) await Promise.race([ended, new Promise((r) => setTimeout(r, 500))]);
+    if (SSH_TOO_OLD.test(said)) throw new SshClientTooOldError(said);
     return undefined;
   }
 
@@ -3645,36 +3787,191 @@ export function sshTarget(dockerHost: string): { dest: string; port?: string } |
   return m ? { dest: m[1]!, port: m[2] } : undefined;
 }
 
-/** A forward of one local port to the runner's loopback — nothing else. */
-export function sshTunnelArgs(t: { dest: string; port?: string }, local: number, remote: number): string[] {
+/**
+ * A forward of one local socket to the runner's loopback — nothing else. The
+ * socket is ssh's to make, in a folder of this process's (HB-0525), and only
+ * this user may connect to it (StreamLocalBindMask, its default made sure of).
+ *
+ * The forward is this ssh's own, in the process group its watch ends
+ * (`SSH_UNDER_WATCH`), whatever the user's ssh config says (an option given
+ * here wins over the config files): it never shares another ssh's connection
+ * nor becomes the master others share (ControlMaster, ControlPath; a master
+ * outside the group would hold the forward on), and with `noFork` (an ssh
+ * that knows the option, `sshNoForkArgs`) it never goes to the background
+ * after it connects, leaving the group (HB-1979 review).
+ */
+export function sshTunnelArgs(t: { dest: string; port?: string }, localSocket: string, remote: number, { noFork = false }: { noFork?: boolean } = {}): string[] {
   return [
     '-N', '-T',
     '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes',
     '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3',
+    '-o', 'StreamLocalBindMask=0177',
+    '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
+    ...(noFork ? ['-o', 'ForkAfterAuthentication=no'] : []),
     ...(t.port ? ['-p', t.port] : []),
-    '-L', `127.0.0.1:${local}:127.0.0.1:${remote}`,
+    '-L', `${localSocket}:127.0.0.1:${remote}`,
     t.dest,
   ];
 }
 
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createServer();
-    srv.once('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      const p = typeof addr === 'object' && addr ? addr.port : 0;
-      srv.close(() => resolve(p));
-    });
+/**
+ * Where a tunnel's socket folder is made: the system's temp folder, unless its
+ * path would make the socket's too long for a socket (about 100 bytes, counted
+ * in bytes, as the kernel counts it) or holds what ssh's -L reads as a
+ * separator or an escape (":", "\\", "[").
+ */
+export function tunnelFolderBase(base = tmpdir()): string {
+  return /^\/[^:\\[\]]*$/.test(base) && Buffer.byteLength(join(base, tunnelParentName(), `hb-tunnel-${process.pid}-XXXXXX`, 'gw')) <= 100 ? base : '/tmp';
+}
+
+/** The folder of this user's tunnel socket folders, in the temp folder. */
+function tunnelParentName(): string {
+  return `hatchabot-tunnels-${process.getuid?.() ?? 'user'}`;
+}
+
+/**
+ * Where tunnel socket folders are made: `base`'s folder of this user's own
+ * (`own`: made 0700, and checked to be this user's directory, not a link),
+ * so a start looks for what an earlier one left there alone, never through a
+ * temp folder that may hold a million names. If another user holds that name,
+ * `base` itself, and nothing is looked for.
+ */
+function tunnelParent(base: string): { dir: string; own: boolean } {
+  const dir = join(base, tunnelParentName());
+  try { mkdirSync(dir, { mode: 0o700 }); } catch { /* there already, or cannot be made */ }
+  try {
+    const st = lstatSync(dir);
+    const uid = process.getuid?.();
+    if (st.isDirectory() && (uid === undefined || st.uid === uid) && (st.mode & 0o077) === 0) return { dir, own: true };
+  } catch { /* none */ }
+  return { dir: base, own: false };
+}
+
+/**
+ * Remove the tunnel socket folders in `base` (this user's own folder of them)
+ * that a process that has ended left (killed, crashed: its exit cleanup never ran), as their names say
+ * (`hb-tunnel-<its pid>-…`). Never one of a process still running, this one's
+ * or another Hatchabot's, nor one that is not this user's own folder
+ * (HB-0525 review). Its ssh ended with that process (`SSH_UNDER_WATCH`).
+ */
+export function reclaimTunnelFolders(base: string): void {
+  let names: string[];
+  try { names = readdirSync(base); } catch { return; }
+  const uid = process.getuid?.();
+  for (const name of names) {
+    const m = /^hb-tunnel-(\d+)-[A-Za-z0-9]{6}$/.exec(name);
+    if (!m || Number(m[1]) === process.pid || processAlive(Number(m[1]))) continue;
+    const dir = join(base, name);
+    try {
+      const st = lstatSync(dir);
+      if (!st.isDirectory() || (uid !== undefined && st.uid !== uid)) continue;
+      rmSync(dir, { recursive: true, force: true });
+    } catch { /* gone, or not ours to remove */ }
+  }
+}
+
+/**
+ * Whether this machine's ssh takes `-o ForkAfterAuthentication=no`, asked of
+ * it: `-V` ends it once the options before it are read, 0 when it knows the
+ * option, 255 when it does not. OpenSSH 8.7 and later know it, and a config
+ * file of theirs can make ssh go to the background once it connects; an older
+ * ssh refuses the name, and nothing but `-f` (never passed) makes it fork, so
+ * it is left out there (HB-1979 review). Asked at each opening: an ssh
+ * changed meanwhile is answered for as it is.
+ */
+export function sshKnowsNoFork(): Promise<boolean> {
+  return new Promise((resolve) => {
+    try {
+      execFile('ssh', ['-o', 'ForkAfterAuthentication=no', '-V'], { env: serviceEnvironment(), timeout: 5_000, killSignal: 'SIGKILL' }, (err) => resolve(!err));
+    } catch { resolve(false); }
   });
 }
 
-function canConnect(port: number): Promise<boolean> {
+/** Whether a socket is at that path. */
+function isSocket(path: string): boolean {
+  try { return lstatSync(path).isSocket(); } catch { return false; }
+}
+
+/**
+ * How a tunnel's ssh runs (`sh -c` this, then ssh and its arguments), spawned
+ * detached: the shell leads a process group of its own. A watch starts first:
+ * it reads its stdin, a pipe whose other end only Hatchabot's process holds,
+ * to its end, and when that closes (the service ends however it ends, a crash
+ * or SIGKILL included, or it closes the tunnel) it ends the whole group with
+ * TERM, ssh's children with it. Then the shell becomes ssh (exec), its stdin
+ * from /dev/null: a TERM for the tunnel's process is ssh's own, and its exit
+ * is ssh's.
+ *
+ * The end of the pipe ends the watch's loop, never the watch: a shell started
+ * with errexit (bash, as an unprivileged macOS Bash 3.2 /bin/sh is, takes it
+ * from an exported SHELLOPTS) would end on a `read` that fails at the end,
+ * with no TERM sent, and ssh would outlive the service (HB-1979 review).
+ *
+ * No moment leaves ssh unwatched (HB-1979): the watch runs before ssh does,
+ * and a TERM that reaches the shell before it becomes ssh ends it there, with
+ * no ssh started. ssh started in the background with the trap and the watch
+ * set up after it left a moment in which a TERM ended the shell and not ssh;
+ * nor would a trap set before it do, as the child forked to run ssh keeps the
+ * shell's handler until it execs, and a TERM sent to it then is lost.
+ * Without a watch a killed service left ssh running, holding the forward
+ * (HB-0525 review).
+ */
+export const SSH_UNDER_WATCH = [
+  'exec 3<&0 0</dev/null',
+  '( while read -r _ <&3; do :; done; kill -s TERM -- "-$$" 2>/dev/null ) &',
+  'exec 3<&-',
+  'exec "$@"',
+].join('\n');
+
+/** What an ssh before OpenSSH 6.7 says of a forward to a socket, or of StreamLocalBindMask. */
+const SSH_TOO_OLD = /Bad configuration option:\s*StreamLocalBindMask|Bad local forwarding specification/i;
+
+/** Whether the forward's socket accepts a connection yet. */
+function canConnectPath(path: string): Promise<boolean> {
   return new Promise((resolve) => {
-    const s = connect({ host: '127.0.0.1', port });
+    const s = connect({ path });
     const done = (ok: boolean) => { s.destroy(); resolve(ok); };
     s.once('connect', () => done(true));
     s.once('error', () => done(false));
     s.setTimeout(500, () => done(false));
+  });
+}
+
+interface TunnelFront { port: number; close(): void }
+
+/**
+ * The port a runner console's tunnel is handed out on (HB-0525): opened here,
+ * the kernel's pick (listen(0)), and held by this process until the tunnel
+ * closes, so no other process can take it in between; each connection to it
+ * is passed on to the ssh forward's socket. Never keeps the process alive, as
+ * its ssh does not.
+ */
+function openTunnelFront(socket: string): Promise<TunnelFront> {
+  const conns = new Set<Socket>();
+  const keep = (c: Socket) => { conns.add(c); c.once('close', () => conns.delete(c)); c.unref(); };
+  const server = createServer((s) => {
+    const up = connect({ path: socket });
+    keep(s);
+    keep(up);
+    s.on('error', () => up.destroy());
+    up.on('error', () => s.destroy());
+    s.once('close', () => up.destroy());
+    up.once('close', () => s.end());
+    s.pipe(up);
+    up.pipe(s);
+  });
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      server.on('error', () => {});
+      server.unref();
+      const close = () => {
+        server.close();
+        for (const c of conns) c.destroy();
+        conns.clear();
+      };
+      resolve({ port: (server.address() as AddressInfo).port, close });
+    });
   });
 }

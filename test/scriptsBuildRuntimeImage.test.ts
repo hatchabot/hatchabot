@@ -5,9 +5,9 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv } from './helpers/scriptEnv.js';
 import { regexpEscape } from '../src/domain/regexpEscape.js';
-import { baseBuildRepo, baseBuildTag, posixCksum } from '../src/orchestrator/machines/runtimeImages.js';
+import { baseBuildEnv, baseBuildRepo, baseBuildTag, posixCksum } from '../src/orchestrator/machines/runtimeImages.js';
 import { imageRepository } from '../src/domain/imageRepository.js';
 
 // Every test here runs real shell scripts in a sandbox; vitest's 5 s is not
@@ -24,8 +24,11 @@ const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 const shim = (bin: string, name: string, body: string) => writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
 
-/** `user` and `inputs`: what the image built runs as, and its build-inputs label, as docker's inspect says them (node, and this OpenClaw's, unless a test says). */
-function world(opts: { runs?: string; manifest?: boolean; user?: string; inputs?: string } = {}) {
+/**
+ * `user` and `inputs`: what the image built runs as, and its build-inputs label, as docker's inspect says them (node, and this OpenClaw's, unless a test says).
+ * `runsStatus`: the exit status of `openclaw --version` in it (0).
+ */
+function world(opts: { runs?: string; runsStatus?: number; manifest?: boolean; user?: string; inputs?: string } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'hb-build-image-')); dirs.push(root);
   const home = join(root, 'home'), bin = join(root, 'bin'), app = join(root, 'my apps', 'hatchabot');
   for (const d of [home, bin, join(app, 'scripts'), join(app, 'docker')]) mkdirSync(d, { recursive: true });
@@ -42,7 +45,7 @@ function world(opts: { runs?: string; manifest?: boolean; user?: string; inputs?
   shim(bin, 'docker', `echo "docker $*" >> ${JSON.stringify(log)}
 case "$1" in
   inspect) echo ${JSON.stringify(openclaw)} ;;
-  run) echo ${JSON.stringify(opts.runs ?? `OpenClaw ${openclaw}`)} ;;
+  run) echo ${JSON.stringify(opts.runs ?? `OpenClaw ${openclaw}`)}; exit ${opts.runsStatus ?? 0} ;;
   image) case "$4" in *Config.User*) echo ${JSON.stringify(`${opts.user ?? 'node'}|${opts.inputs ?? `v1;openclaw=${openclaw};engine=baked`}`)} ;; *) exit 1 ;; esac ;;
   manifest) exit 1 ;;
 esac
@@ -50,8 +53,8 @@ exit 0`);
   shim(bin, 'npm', 'exit 1');
   shim(bin, 'git', 'exit 128');
   const run = (env: Record<string, string> = {}) =>
-    spawnSync('bash', [join(app, 'scripts', 'build-runtime-image.sh')], { encoding: 'utf8', timeout: 60_000, env: scriptEnv(home, `${bin}:/usr/bin:/bin`, env) });
-  return { openclaw, app, run, calls: () => readFileSync(log, 'utf8') };
+    spawnSync('bash', [join(app, 'scripts', 'build-runtime-image.sh')], { encoding: 'utf8', timeout: 60_000, env: scriptEnv(home, `${pathEntry(bin)}:/usr/bin:/bin`, env) });
+  return { openclaw, app, bin, run, calls: () => readFileSync(log, 'utf8') };
 }
 
 describe('scripts/build-runtime-image.sh (audit, 2026-10-29)', () => {
@@ -88,6 +91,41 @@ describe('scripts/build-runtime-image.sh (audit, 2026-10-29)', () => {
       expect(r.status, runs + r.stdout + r.stderr).toBe(0);
       expect(r.stdout).toContain('Built hatchabot-runtime:2026.9.8 (candidate');
     }
+  });
+
+  it('reads the version in a version line longer than a pipe holds, first or last: never "not that version" (HB-2020)', () => {
+    // The line's words were piped to `grep -q`, which goes at its first match: under pipefail the
+    // sed still writing the rest died of SIGPIPE, and the image was taken for one that ran another
+    // OpenClaw and removed. The words are read whole first now, as promote.sh reads channels.json.
+    const tail = 'made-up-word '.repeat(20_000);
+    for (const runs of [`OpenClaw 2026.9.8 ${tail}`, `OpenClaw ${tail}2026.9.8`]) {
+      const w = world({ runs });
+      const r = w.run({ BUILD_LOCAL: '1', NO_LATEST: '1', OPENCLAW_VERSION: '2026.9.8' });
+      expect(r.status, r.stderr.slice(0, 400)).toBe(0);
+      expect(r.stdout).toContain('Built hatchabot-runtime:2026.9.8 (candidate');
+      expect(w.calls()).not.toContain('docker rmi');
+    }
+    // And one that does not name it, however long, is still refused.
+    const other = world({ runs: `OpenClaw 2026.9.80 ${'made-up-word '.repeat(20_000)}` });
+    const refused = other.run({ BUILD_LOCAL: '1', NO_LATEST: '1', OPENCLAW_VERSION: '2026.9.8' });
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toContain(', not OpenClaw 2026.9.8. Removing it.');
+  });
+
+  it('refuses an image whose openclaw --version fails, though it prints the version, and one whose words could not be read (HB-2020)', () => {
+    // `| sed -n 1p || true` kept the line and lost the status: a CLI that printed its version and then
+    // failed passed for one that runs.
+    const failed = world({ runs: 'OpenClaw 2026.9.8', runsStatus: 3 });
+    const r = failed.run({ BUILD_LOCAL: '1', NO_LATEST: '1', OPENCLAW_VERSION: '2026.9.8' });
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stderr).toContain("runs 'OpenClaw 2026.9.8', and its openclaw --version exited 3");
+    expect(failed.calls()).toContain('docker rmi hatchabot-runtime:2026.9.8');
+    // The words split by a tr that writes them and then fails: no version read, as a failed read was before.
+    const split = world({ runs: 'OpenClaw 2026.9.8' });
+    shim(split.bin, 'tr', 'if [ "$1" = -s ]; then /usr/bin/tr "$@"; exit 1; fi\nexec /usr/bin/tr "$@"');
+    const t = split.run({ BUILD_LOCAL: '1', NO_LATEST: '1', OPENCLAW_VERSION: '2026.9.8' });
+    expect(t.status, t.stdout + t.stderr).toBe(1);
+    expect(t.stderr).toContain("runs 'OpenClaw 2026.9.8', not OpenClaw 2026.9.8. Removing it.");
   });
 
   it('uses a built image only when it runs as node and says what it was built from, as a derived build is checked (HB-1326)', () => {
@@ -367,9 +405,42 @@ describe('scripts/build-runtime-image.sh (audit, 2026-10-29)', () => {
     expect(plain.calls()).toContain('--build-arg SET_BY_HAND= ');
   });
 
+  it('takes packages on lines of their own, as an install\'s settings may hold them, through the app\'s build environment (HB-2020)', () => {
+    // The whole value was matched as one line of names: packages the service inherited on two lines
+    // were refused, though they had built with a tag given. Each line's names are names still.
+    vi.stubEnv('EXTRA_PACKAGES', 'jq\ncurl');
+    try {
+      const w = world();
+      for (const asked of [{ candidate: true, version: '2026.9.8' }, { candidate: true }]) {
+        const env = baseBuildEnv(asked);
+        expect(env.EXTRA_PACKAGES).toBe('jq\ncurl');
+        const given = (extra: Record<string, string>) => w.run({
+          EXTRA_PACKAGES: env.EXTRA_PACKAGES!, NO_LATEST: env.NO_LATEST!, ...(env.OPENCLAW_VERSION ? { OPENCLAW_VERSION: env.OPENCLAW_VERSION } : {}), ...extra,
+        });
+        const dry = given({ DRYRUN: '1' });
+        expect(dry.status, dry.stdout + dry.stderr).toBe(0);
+        const tag = /would build hatchabot-runtime:(\S+)/.exec(dry.stdout)?.[1];
+        // The app names the tag as the script writes it: the one the list on one line gets.
+        expect(baseBuildTag(env, w.openclaw)).toBe(tag);
+        expect(baseBuildTag({ ...env, EXTRA_PACKAGES: 'jq curl' }, w.openclaw)).toBe(tag);
+        // With a tag given, as it built before.
+        const trial = given({ DRYRUN: '1', IMAGE_TAG: 'trial-1' });
+        expect(trial.status, trial.stdout + trial.stderr).toBe(0);
+        expect(trial.stdout).toContain('would build hatchabot-runtime:trial-1 ');
+      }
+      // The build is given the names on one line.
+      const env = baseBuildEnv({ candidate: true, version: '2026.9.8' });
+      const built = w.run({ EXTRA_PACKAGES: env.EXTRA_PACKAGES!, NO_LATEST: '1', OPENCLAW_VERSION: '2026.9.8', BUILD_LOCAL: '1' });
+      expect(built.status, built.stdout + built.stderr).toBe(0);
+      expect(w.calls()).toContain('--build-arg EXTRA_PACKAGES=jq curl ');
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('refuses an extra package ending in "-", which apt reads as "remove", before anything is built (HB-0972)', () => {
     const w = world();
-    for (const packages of ['curl-', 'jq git-']) {
+    // A list on two lines was judged a line at a time, so a good first line let any second one
+    // through: "jq", then "curl-", which apt reads as "remove curl" (HB-2020). Each name is judged.
+    for (const packages of ['curl-', 'jq git-', 'jq\ncurl-', '\ncurl-\njq', '  ', '\n']) {
       const r = w.run({ EXTRA_PACKAGES: packages, DRYRUN: '1' });
       expect(r.status, packages + r.stdout + r.stderr).toBe(1);
       expect(r.stderr).toContain('EXTRA_PACKAGES must be space-separated apt package names');

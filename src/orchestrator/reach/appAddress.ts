@@ -1,5 +1,5 @@
 import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
-import { tailnetInfo, type TailnetInfo } from '../../ops/tailnet.js';
+import { tailnetInfo, type HeldAddress, type TailnetInfo } from '../../ops/tailnet.js';
 
 /**
  * The app's own addresses (HB-0808 step 15 part B): the one to SHOW people
@@ -53,12 +53,14 @@ export interface AppAddressDeps {
   port: () => number;
   /** The proxy's listener, where `tailscale serve` lands (src/api/proxyListener.ts); unset, the app's own port. */
   proxyPort?: () => number;
+  /** The addresses the app's listener holds (`app.addresses()`): another program's serve entry at its port is never its address (HB-2057). */
+  mainAddresses?: () => readonly HeldAddress[];
   /** Public access, as the gate says it is now: on, serving and its address (undefined with no gate). */
   publicStatus: () => { on: boolean; serving: boolean; url?: string } | undefined;
   /** Look again at the tailnet 4 s after the start and every 10 minutes (off under tests). */
   refreshOn: boolean;
   /** The tests' stand-in for the Tailscale probe. */
-  tailnetInfo?: (port: number, mainPort?: number) => Promise<TailnetInfo>;
+  tailnetInfo?: (port: number, mainPort?: number, held?: readonly HeldAddress[]) => Promise<TailnetInfo>;
 }
 
 /**
@@ -88,7 +90,8 @@ export function createAppAddress(deps: AppAddressDeps): AppAddress {
   const refreshDetectedUrl = async (): Promise<void> => {
     if (setting() && !loopbackUrl(setting())) return; // a real setting wins
     // Serve at the proxy's listener, or still at the app's own port (HB-1239): the address is the same.
-    const info = await probe(deps.proxyPort?.() ?? deps.port(), deps.port()).catch(() => undefined);
+    // Only an entry that reaches an address the app's listener holds (HB-2057): another program's is never the QR's or the links'.
+    const info = await probe(deps.proxyPort?.() ?? deps.port(), deps.port(), deps.mainAddresses?.()).catch(() => undefined);
     detectedUrl = info?.url;
   };
   const appUrlFor = (): string | undefined => {

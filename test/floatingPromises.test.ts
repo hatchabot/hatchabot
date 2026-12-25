@@ -15,13 +15,11 @@ import { checkOpsDrift } from '../src/ops/opsDrift.js';
  * reason; a `.catch` is usually shorter.
  */
 const CANNOT_REJECT: Record<string, string> = {
-  // The keyed lock's tails (src/util/queues.ts, `keep`): each one it is given ends in a two-handler `.then(f, f)`.
-  tail: 'a queue tail, already caught',
   // A run of a coalescer (src/util/queues.ts): it is kept with a two-handler `.then(done, done)`.
   'inflight.run': 'a coalescer run, handled where it is kept',
   // Their own bodies catch what can fail.
   'this.#reapOneShot': 'catches the docker call', 'this.#settleOneShot': 'catches every docker call, and its callback only notes the volume and resolves',
-  browsersNow: 'ends in .catch', syncDocsHeld: 'ends in .catch',
+  syncDocsHeld: 'ends in .catch',
   // The app install and the timer passes are exercised below with a store that throws.
   runPendingApp: 'try/catch around each run',
   explainFailedCheckpoint: 'catches the send',

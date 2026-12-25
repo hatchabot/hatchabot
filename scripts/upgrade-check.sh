@@ -32,14 +32,17 @@ if [ ${#TAGS[@]} -eq 0 ]; then
   mapfile -t ALL < <(git tag --merged HEAD --sort=-creatordate | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)
   HERE="$(git tag --points-at HEAD)"
   PREV=""
+  # Here-strings, not printf piped to grep -q: printf writes a line at a
+  # time, and under pipefail one still writing when grep has found the line
+  # and gone dies of SIGPIPE, which read as "not there" (HB-0502 review).
   for t in ${ALL[@]+"${ALL[@]}"}; do
-    printf '%s\n' "$HERE" | grep -qxF "$t" || { PREV="$t"; break; }
+    grep -qxF -- "$t" <<<"$HERE" || { PREV="$t"; break; }
   done
   TAGS=()
   for t in "v1.0.0" "v2.0.0" "$PREV"; do
     [ -n "$t" ] && git rev-parse -q --verify "refs/tags/$t" >/dev/null || continue
-    git merge-base --is-ancestor "$t" HEAD && ! printf '%s\n' "$HERE" | grep -qxF "$t" || continue
-    printf '%s\n' ${TAGS[@]+"${TAGS[@]}"} | grep -qxF "$t" || TAGS+=("$t")
+    git merge-base --is-ancestor "$t" HEAD && ! grep -qxF -- "$t" <<<"$HERE" || continue
+    grep -qxF -- "$t" <<<"$(printf '%s\n' ${TAGS[@]+"${TAGS[@]}"})" || TAGS+=("$t")
   done
 fi
 if [ "$LIST" = 1 ]; then printf '%s\n' ${TAGS[@]+"${TAGS[@]}"}; exit 0; fi

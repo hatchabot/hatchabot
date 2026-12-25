@@ -115,6 +115,7 @@ const INSTALL = [
   'src/api/signIn/firstAccount.ts', 'src/api/signIn/sessionCookie.ts', 'src/api/signIn/signInGuards.ts',
   'src/api/usage/aiSourceRoutes.ts', 'src/config/envCatalog.ts', 'src/config/envFile.ts',
   'src/config/firstOwnerSetup.ts', 'src/config/fleetImage.ts', 'src/config/installTls.ts', 'src/config/legacyEnv.ts',
+  'src/config/serviceEnvNamed.ts',
   'src/config/liveSettings.ts', 'src/domain/appVersion.ts', 'src/domain/localOwner.ts', 'src/domain/processAlive.ts',
   'src/domain/swap.ts', 'src/ops/autoUpgrade.ts', 'src/ops/opsServer.ts', 'src/ops/peerUser.ts',
   'src/ops/publicIntent.ts', 'src/ops/publicOffMark.ts', 'src/ops/tailnet.ts', 'src/orchestrator/accounts/accounts.ts',
@@ -122,7 +123,7 @@ const INSTALL = [
   'src/orchestrator/accounts/security.ts', 'src/orchestrator/accounts/signInChanges.ts',
   'src/orchestrator/backups/recoveryReadiness.ts', 'src/orchestrator/lifecycle/bootRecovery.ts',
   'src/orchestrator/lifecycle/operationsResume.ts', 'src/orchestrator/lifecycle/reconcile.ts',
-  'src/orchestrator/reach/appConfig.ts', 'src/orchestrator/sources/aiSources.ts',
+  'src/orchestrator/ops/doormen.ts', 'src/orchestrator/reach/appConfig.ts', 'src/orchestrator/sources/aiSources.ts',
   'src/orchestrator/sources/sourceChanges.ts', 'src/secrets/localSecretStore.ts', 'src/secrets/secretStore.ts',
   'src/util/adoptionBarrier.ts', 'src/util/servingWriteFence.ts', 'src/util/startPhases.ts', 'src/api/errorHandler.ts',
   { path: ROUTES, near: /function (buildSignInServices|registerInstallSignIn|registerRoutes|startRoutes)\b|register(Accounts|Config|Page|Lifecycle|Schedule|Memory|AiSource)Routes|create(Accounts|SignIn|Security)|routeFactoryStartup/ },
@@ -133,7 +134,7 @@ const INSTALL = [
   'src/orchestrator/coordination/afterRestart.ts',
   'install.sh', 'scripts/setup-host.sh', 'scripts/install-service.sh', 'scripts/systemd-quote.sh', 'scripts/with-docker.sh', 'scripts/build-bundle.sh',
   'scripts/ensure-deps.sh', 'scripts/sqlite-driver.sh', 'scripts/link-cli.sh', 'scripts/cli-launcher.sh', 'scripts/first-run-link.sh', 'scripts/clean-install-test.sh', 'package.json', 'package-lock.json',
-  'scripts/upgrade.sh', 'scripts/upgrade-helpers.sh', 'scripts/service-env.sh', 'scripts/restart.sh', 'scripts/upgrade-step.sh', 'scripts/release-target.sh', 'scripts/release-manifest.sh',
+  'scripts/upgrade.sh', 'scripts/upgrade-helpers.sh', 'scripts/service-env.sh', 'scripts/restart.sh', 'scripts/upgrade-step.sh', 'scripts/release-target.sh', 'scripts/release-latest.sh', 'scripts/release-manifest.sh',
   'scripts/follow-channel.sh', 'scripts/follow-tries.sh', 'scripts/follow-latest.sh', 'scripts/deploy-release.sh', 'scripts/uninstall.sh'];
 export const LIVE_TESTS = [
   {
@@ -172,6 +173,7 @@ export const LIVE_TESTS = [
       'src/orchestrator/lifecycle/autoRebuilds.ts', 'src/orchestrator/machines/runtimeImages.ts', 'src/orchestrator/machines/hostProviders.ts',
       'src/orchestrator/machines/machines.ts', 'src/orchestrator/machines/runtimeCaps.ts', 'src/util/queues.ts',
       'src/orchestrator/machines/buildInputs.ts', 'src/orchestrator/machines/imageRecipe.ts',
+      'src/orchestrator/machines/imageTagTurns.ts', 'src/orchestrator/machines/tagPublish.ts',
       'src/orchestrator/machines/derivedImage.ts', 'src/orchestrator/files/snapshots.ts',
       'src/orchestrator/google/googleConnections.ts', 'src/orchestrator/google/accessOverview.ts',
       'src/orchestrator/files/coreFiles.ts',
@@ -358,7 +360,7 @@ export const LIVE_TESTS = [
       'src/api/agents/agentSecretRoutes.ts', 'src/orchestrator/agentSecrets/agentSecrets.ts',
       'src/orchestrator/agentSecrets/botTokenStep.ts',
       'src/orchestrator/apps/appsAndSources.ts', 'src/orchestrator/apps/dataSourceLimits.ts',
-      'src/orchestrator/apps/dataSources.ts', 'src/orchestrator/transfer/dataPaths.ts',
+      'src/orchestrator/apps/dataSources.ts', 'src/orchestrator/apps/folderShare.ts', 'src/orchestrator/transfer/dataPaths.ts',
       'src/orchestrator/transfer/openclawImport.ts',
       'src/orchestrator/transfer/adopt.ts', 'src/orchestrator/transfer/botPollState.ts', 'src/orchestrator/transfer/cronImport.ts', 'src/orchestrator/transfer/adopts.ts', 'src/api/data/adoptRoutes.ts', 'scripts/smoke.sh', 'scripts/smoke-adopt-full.ts', 'scripts/smoke-adopt-scenario.ts', 'scripts/smoke-service.ts', 'scripts/service-loader.mjs', 'src/util/appShutdown.ts'],
   },
@@ -872,6 +874,8 @@ async function main() {
       if (t.name === 'runner-scenarios' && !/^Runner phases A and B passed$/m.test(tail)) {
         problem = 'no confirmation that runner phases A and B passed';
       }
+      // Install image on real Docker (HB-2032): its copy check runs in every run, and says what it checked.
+      else if (t.name === 'runner-scenarios' && !/^Install image check: .+$/m.test(tail)) problem = 'no Install image check reported';
       if (t.name === 'transfer' && !/^Large transfer verified \(HATCHABOT\/2, source restart, imported SHA-256\): [a-f0-9]{64}$/m.test(tail)) {
         problem = 'no verified large transfer reported';
       }
@@ -886,6 +890,8 @@ async function main() {
     const ended = t.endsOnRelease && installed !== release.version && result !== 'skip' ? installed ?? 'an unknown version' : null;
     const rowNote = [
       ...(t.name === 'runner-scenarios' ? [...tail.matchAll(/^  SKIP  (phase [AB])$/gm)].map(m => m[1] + ' skipped') : []),
+      // What Install image was checked on (scripts/runner-scenarios.mjs --install-image: each side's image store, the ids).
+      ...(t.name === 'runner-scenarios' ? [...tail.matchAll(/^Install image check: (.+)$/gm)].map(m => m[1]) : []),
       t.name === 'core-features' ? coreSearchNote(tail) : '',
       t.name === 'core-features' ? tail.match(/^  Skipped  C6 [^\n]*?  — (.+)$/m)?.[1] : '',
       problem || paths,

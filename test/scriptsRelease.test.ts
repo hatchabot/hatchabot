@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 // @ts-expect-error — a plain .mjs script, no types
 import { jobsOf, stepsOf } from '../scripts/workflow-pins.mjs';
 import { ghProjection } from './helpers/ghProjection.js';
-import { readerHome, scriptEnv, shellWord, systemTool, systemPathWithout } from './helpers/scriptEnv.js';
+import { pathEntry, pathFree, readerHome, scriptEnv, shellWord, systemPathWithout, systemTool } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
 // self-hosted runner CI shares the machine with other work, and vitest's 5 s was not
@@ -25,7 +25,7 @@ vi.setConfig({ testTimeout: 30_000 });
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
-const SCRIPTS = ['release.sh', 'release-check.sh', 'publisher-copy.sh'];
+const SCRIPTS = ['release.sh', 'release-check.sh', 'publisher-copy.sh', 'fixed-in.mjs'];
 /** A made-up project's publish.toml, as the publish kit writes it (the publisher keeps the same file). */
 const PUBLISH_TOML = (exclude = '"publish.toml", "backlog.md"') => `name = "example"\npublic = "example-owner/example"\nprivate = "example-owner/example-dev"\nmode = "squash"\ntag_pattern = "v*.*.*"\nwait_hours = 1\nexclude = [${exclude}]\n`;
 const CHANGELOG = (v: string, body = '### Fixed\n- An agent no longer stalls.\n') => `# Changelog\n\n## [${v}] — 2026-10-10\n\n${body}\n## [9.8.6] — 2026-10-09\n\n- Older.\n`;
@@ -91,7 +91,7 @@ echo "$sha" >> ${shellWord(`${root}/reported-heads`)}
 jq -n --arg sha "$sha" --arg status "$status" --arg conclusion "$conclusion" \
   '[{databaseId:4242, headSha:$sha, status:$status, conclusion:$conclusion}]' | project "$@"
 `, { mode: 0o755 });
-  const env = scriptEnv(home, `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, { HATCHABOT_DEV_SLUG: 'example-owner/example-dev', HATCHABOT_DISPATCH_POLL: '0', HATCHABOT_CI_APPEAR_SECS: '2', HATCHABOT_CI_WAIT_SECS: '10' });
+  const env = scriptEnv(home, `${pathEntry(bin)}:${dirname(process.execPath)}:/usr/bin:/bin`, { HATCHABOT_DEV_SLUG: 'example-owner/example-dev', HATCHABOT_DISPATCH_POLL: '0', HATCHABOT_CI_APPEAR_SECS: '2', HATCHABOT_CI_WAIT_SECS: '10' });
   const git = (cwd: string, ...args: string[]) => {
     const r = spawnSync('git', args, { cwd, env, encoding: 'utf8' });
     if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
@@ -394,6 +394,92 @@ describe('scripts/release.sh refuses a release whose browser image was last refr
   });
 });
 
+describe('scripts/release.sh refuses a version commit whose playbook still says a fix is unreleased (HB-1925)', () => {
+  // A made-up area file of the playbook, its one entry's Fixed in on line 8.
+  const playbook = (w: ReturnType<typeof world>, fixed: string) => {
+    mkdirSync(join(w.work, 'docs', 'troubleshooting'), { recursive: true });
+    writeFileSync(join(w.work, 'docs', 'troubleshooting', 'agents.md'),
+      `# Troubleshooting: Agents\n\n## Agents\n\n### A fix\n\n- **Check:** the tile says so.\n- **Fixed in:** ${fixed}\n- **Code:** \`src/example.ts\`\n`);
+  };
+
+  it('a marker left: refused before CI is asked, naming the line and what to run; no tag', () => {
+    const w = world();
+    playbook(w, '— (unreleased, HB-0001).');
+    w.landed('9.8.7');
+    const r = w.release(['9.8.7']);
+    expect(r.status, out(r)).toBe(1);
+    expect(r.stderr).toContain('docs/troubleshooting/agents.md:8: - **Fixed in:** — (unreleased, HB-0001).');
+    expect(r.stderr).toContain('run node scripts/fixed-in.mjs 9.8.7, land it, and release that');
+    expect(w.originTag('v9.8.7')).toBe('');
+    expect(w.ghLog()).toBe('');
+  });
+
+  it('filled by scripts/fixed-in.mjs in the version commit: tagged, the entry naming the release', () => {
+    const w = world();
+    playbook(w, '— (unreleased, HB-0001).');
+    w.git(w.work, 'add', '.'); w.git(w.work, 'commit', '-q', '-m', 'Fix it (HB-0001)');
+    const fill = w.bash(['-c', 'node scripts/fixed-in.mjs 9.8.7']);
+    expect(fill.status, out(fill)).toBe(0);
+    const sha = w.landed('9.8.7');
+    const r = w.release(['9.8.7']);
+    expect(r.status, out(r)).toBe(0);
+    expect(w.originTag('v9.8.7')).toBe(`tag ${sha} hatchabot v9.8.7`);
+    expect(w.git(w.work, 'show', 'v9.8.7:docs/troubleshooting/agents.md')).toContain('- **Fixed in:** `v9.8.7` (HB-0001).');
+  });
+
+  it('a version commit from before the rule (no scripts/fixed-in.mjs in its tree, as v2.210.0) is tagged, from a checkout that has the rule', () => {
+    const w = world();
+    const filler = readFileSync(join(w.work, 'scripts', 'fixed-in.mjs'));
+    w.git(w.work, 'rm', '-q', 'scripts/fixed-in.mjs');
+    playbook(w, '— (unreleased, HB-0001).');
+    const old = w.landed('9.8.7');
+    // The rule lands after it; the release is cut from the newer checkout with --commit.
+    writeFileSync(join(w.work, 'scripts', 'fixed-in.mjs'), filler);
+    w.git(w.work, 'add', '.'); w.git(w.work, 'commit', '-q', '-m', 'Name the release in the playbook (HB-1925)'); w.git(w.work, 'push', '-q', 'origin', 'main');
+    const r = w.release(['9.8.7', '--commit', old]);
+    expect(r.status, out(r)).toBe(0);
+    expect(r.stderr).toContain(`${old.slice(0, 9)} is from before the playbook's release markers (it has no scripts/fixed-in.mjs): its "Fixed in" lines are not judged.`);
+    expect(w.originTag('v9.8.7')).toBe(`tag ${old} hatchabot v9.8.7`);
+  });
+
+  it('a marker the previous release already had is not this one\'s: the next release is tagged with it left, and refused for a new one', () => {
+    const w = world();
+    playbook(w, '— (unreleased, HB-0001).');
+    const first = w.landed('9.8.7');
+    // v9.8.7 was tagged with its marker (a release from before the rule).
+    w.git(w.work, 'tag', '-a', 'v9.8.7', '-m', 'hatchabot v9.8.7', first); w.git(w.work, 'push', '-q', 'origin', 'v9.8.7');
+    const file = join(w.work, 'docs', 'troubleshooting', 'agents.md');
+    writeFileSync(file, readFileSync(file, 'utf8') + '\n### Another fix\n\n- **Check:** the list says so.\n- **Fixed in:** — (unreleased, HB-0002).\n- **Code:** `src/other.ts`\n');
+    w.landed('9.8.8');
+    const refused = w.release(['9.8.8']);
+    expect(refused.status, out(refused)).toBe(1);
+    expect(refused.stderr).toContain('docs/troubleshooting/agents.md:14: - **Fixed in:** — (unreleased, HB-0002).');
+    expect(refused.stderr).not.toContain('agents.md:8:');
+    expect(refused.stderr).toContain('1 older one(s), there at v9.8.7 already, left as they are');
+    const fill = w.bash(['-c', 'node scripts/fixed-in.mjs 9.8.8']);
+    expect(fill.status, out(fill)).toBe(0);
+    const sha = w.landed('9.8.8');
+    const r = w.release(['9.8.8']);
+    expect(r.status, out(r)).toBe(0);
+    expect(w.originTag('v9.8.8')).toBe(`tag ${sha} hatchabot v9.8.8`);
+    const shipped = w.git(w.work, 'show', 'v9.8.8:docs/troubleshooting/agents.md');
+    expect(shipped).toContain('- **Fixed in:** `v9.8.8` (HB-0002).');
+    expect(shipped).toContain('- **Fixed in:** — (unreleased, HB-0001).');
+  });
+
+  it('a tag already made is not judged by it (--tagged, the public workflow), and a playbook with none passes', () => {
+    const w = world();
+    playbook(w, '— (HB-0001, pending release)');
+    const sha = w.landed('9.8.7');
+    w.git(w.work, 'tag', '-a', 'v9.8.7', '-m', 'hatchabot v9.8.7', sha); w.git(w.work, 'push', '-q', 'origin', 'v9.8.7');
+    expect(w.run('release-check.sh', ['9.8.7', '--tagged', '--repo', 'example-owner/example']).status).toBe(0);
+    const none = world();
+    playbook(none, '— (a setting, not a fix)');
+    none.landed('9.8.7');
+    expect(none.release(['9.8.7']).status).toBe(0);
+  });
+});
+
 describe('scripts/release.sh stops when publish.toml changed since the last release tag (HB-1492)', () => {
   // The publisher's gate holds a tag to its own copy of publish.toml, which nothing here can read:
   // f9efb686 changed `exclude` in the dev repo alone, and v2.191.0 stayed "incomplete" at the gate
@@ -614,7 +700,7 @@ describe('scripts/release-check.sh (the public repo\'s release workflow runs it 
     const attempt = (ci: string) => {
       writeFileSync(output, '');
       return w.bash(['-e', '-c', run], {
-        ...env, GITHUB_REF: `refs/tags/${tag}`, GITHUB_REPOSITORY: 'example-owner/example',
+        ...pathFree(env), GITHUB_REF: `refs/tags/${tag}`, GITHUB_REPOSITORY: 'example-owner/example',
         RUNNER_TEMP: runnerTemp, GITHUB_OUTPUT: output, HB_CI: ci,
       });
     };
@@ -682,8 +768,40 @@ describe('scripts/release-check.sh (the public repo\'s release workflow runs it 
     rmSync(join(w.root, 'bin', 'gh'));
     mkdirSync(join(w.root, 'node-only'));
     symlinkSync(process.execPath, join(w.root, 'node-only', 'node'));
-    const PATH = `${join(w.root, 'bin')}:${join(w.root, 'node-only')}:${systemPathWithout(join(w.root, 'nogh'), ['gh'])}`;
+    const PATH = `${pathEntry(join(w.root, 'bin'))}:${pathEntry(join(w.root, 'node-only'))}:${systemPathWithout(join(w.root, 'nogh'), ['gh'])}`;
     refused(tagged({ PATH }), "Can't check CI: the gh command is not installed.");
+  });
+
+  it('the command docs/releasing.md gives to check a hand-made dev tag asks the dev repo about the tag\'s own commit, whatever origin\'s address (HB-1630)', () => {
+    // Read from the docs, so this is a test of what they say ("How CI gates a release"): a copy
+    // held here stayed green when the docs lost --wait-ci, or named no repo.
+    const documented = /^scripts\/release-check\.sh X\.Y\.Z (.+)$/m.exec(readFileSync('docs/releasing.md', 'utf8'))?.[1];
+    expect(documented, 'docs/releasing.md gives the command on a line of its own').toBeTruthy();
+    const args = documented!.trim().split(/\s+/);
+    expect(args).toEqual(expect.arrayContaining(['--tagged', '--wait-ci']));
+    // The repo it names is the dev repo, as release.sh names it when origin does not say.
+    const dev = /HATCHABOT_DEV_SLUG:-([^}]+)\}/.exec(readFileSync('scripts/release.sh', 'utf8'))?.[1];
+    expect(dev).toBeTruthy();
+    expect(args.includes('--repo') ? args[args.indexOf('--repo') + 1] : 'no --repo').toBe(dev);
+    const w = world();
+    const sha = w.landed('9.8.7');
+    w.git(w.work, 'tag', '-a', 'v9.8.7', '-m', 'hatchabot v9.8.7', sha); w.git(w.work, 'push', '-q', 'origin', 'v9.8.7');
+    w.landed('9.8.8'); // main has moved on, and its CI is not the tag's
+    // origin by an ssh:// address, which the check cannot read a repo from (with no --repo it
+    // asked the public repo); fetched from the local bare repo all the same.
+    writeFileSync(join(w.root, 'bin', 'git'), `#!/usr/bin/env bash
+[ "$*" = "remote get-url origin" ] && { echo ssh://git@github.com/example-owner/example-dev.git; exit 0; }
+exec ${shellWord(systemTool('git'))} "$@"
+`, { mode: 0o755 });
+    const tagged = (ci: string) => w.run('release-check.sh', ['9.8.7', ...args], { HB_CI: ci });
+    const ok = tagged('success');
+    expect(ok.status, out(ok)).toBe(0);
+    expect(ok.stderr).toContain(`CI passed on ${dev}`);
+    expect(w.ghLog()).toContain(`gh run list --repo ${dev} --workflow ci.yml --commit ${sha} --event push --branch main --limit 1 `);
+    const failed = tagged('failure');
+    expect(failed.status, out(failed)).toBe(1);
+    expect(failed.stderr).toContain(`CI failed on ${sha.slice(0, 9)} (failure): https://github.com/${dev}/actions/runs/4242`);
+    expect(failed.stdout).toBe('');
   });
 
   it.each([

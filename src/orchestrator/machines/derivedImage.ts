@@ -1205,6 +1205,13 @@ export function checkTag(tag: string): string {
 }
 
 /**
+ * An Install image's stage (imageInstalls.ts installStage): a tag of the same
+ * `-check` repository whose name is a uuid. It is no build's check: never
+ * listed, owned or deleted as one (runtimeImages.ts ownsCheckTag, HB-2032).
+ */
+export const INSTALL_STAGE = /-check:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
  * Remove the image from docker, and the name a build of it may have left
  * (checkTag: a build stopped between its check and its tag). Absence is
  * success (idempotent delete). The build's name goes first: one that could

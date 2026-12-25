@@ -282,7 +282,7 @@ export const MANIFEST: ToolDef[] = [
     name: 'try_base_candidate',
     tier: 'mutate',
     description:
-      "Try a built candidate on ONE agent: pin that agent to the candidate's tag and rebuild it (memory kept). Use a tag from list_base_images. Requires confirm.",
+      "Try a built candidate on ONE running or stopped agent: pin that agent to the candidate's tag and rebuild it if it is running when confirmed (memory kept); a stopped or sleeping one takes it at its next start. Use a tag from list_base_images. Requires confirm.",
     input_schema: {
       type: 'object',
       additionalProperties: false,
@@ -293,7 +293,7 @@ export const MANIFEST: ToolDef[] = [
   {
     name: 'end_base_trial',
     tier: 'mutate',
-    description: 'End a trial: unpin the agent from its candidate image and rebuild it back onto the fleet default (memory kept). Requires confirm.',
+    description: 'End a trial on a running or stopped agent: unpin it from its candidate image and rebuild it back onto the fleet default if it is running when confirmed (memory kept); a stopped or sleeping one moves back at its next start. Requires confirm.',
     input_schema: {
       type: 'object',
       additionalProperties: false,

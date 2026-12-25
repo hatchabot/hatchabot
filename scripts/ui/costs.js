@@ -175,12 +175,14 @@
     },
     modelPrices: async () => {
       try {
-        window.__override['/v1/model-prices'] = { checked: '2026-10-03', source: 'https://platform.claude.com/docs/en/about-claude/pricing', cacheWrite: 1.25, cacheReadDefault: 0.1,
+        window.__override['/v1/model-prices'] = { checked: '2026-10-03', source: 'https://platform.claude.com/docs/en/about-claude/pricing', cacheWrite: 1.25, cacheWrite1h: 2, cacheReadDefault: 0.1,
           models: [
-            { id: 'claude-opus-5-5', label: 'Opus 5.5', input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5, cacheReadShare: 0.05 },
-            { id: 'claude-opus-4-8', label: 'Opus 4.8', input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25, cacheReadShare: 0.1 },
-            { id: 'claude-haiku-4-5', label: 'Haiku 4.5', input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1.25, cacheReadShare: 0.1 },
-            { id: 'claude-sonnet-4-6', label: 'Sonnet 4.6', input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75, cacheReadShare: 0.1, legacy: true } ],
+            { id: 'claude-opus-5-5', label: 'Opus 5.5', input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5, cacheWrite1h: 8, cacheReadShare: 0.05 },
+            { id: 'claude-opus-4-8', label: 'Opus 4.8', input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25, cacheWrite1h: 10, cacheReadShare: 0.1 },
+            { id: 'claude-haiku-5-5', label: 'Haiku 5.5', input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125, cacheWrite1h: 0.2, cacheReadShare: 0.1,
+              long: { over: 100000, input: 0.5, output: 2.5, cacheRead: 0.05, cacheWrite: 0.625, cacheWrite1h: 1 } },
+            { id: 'claude-haiku-4-5', label: 'Haiku 4.5', input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1.25, cacheWrite1h: 2, cacheReadShare: 0.1 },
+            { id: 'claude-sonnet-4-6', label: 'Sonnet 4.6', input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75, cacheWrite1h: 6, cacheReadShare: 0.1, legacy: true } ],
           local: ['qwen3:8b'], unpriced: ['gemini-9-pro'] };
         openModelPrices();
         await until(() => aiDlg.open && document.getElementById('pricesDrawer').open);
@@ -190,13 +192,34 @@
         ok('an older model is dimmed', [...box.querySelectorAll('tbody tr.mp-old')].some((r) => r.textContent.includes('Sonnet 4.6')));
         const text = box.textContent.replace(/\s+/g, ' ');
         ok('the multipliers: ' + text.slice(0, 200), text.includes('Cache read = 0.1× the input price (0.05× on Opus 5.5)') && text.includes('cache write = 1.25× input'));
+        // A write to the one-hour cache, at its own rate where the transcripts say which (HB-1978).
+        ok('the one-hour cache\'s rate: ' + text.slice(text.indexOf('cache write ='), text.indexOf('cache write =') + 220),
+          text.includes("cache write = 1.25× input to the 5-minute cache and 2× to the one-hour cache (each write at its cache's rate where the agent's transcripts say which; else the 5-minute rate)."));
         ok('the date it was checked', /Checked against Anthropic's pricing page on .*2026/.test(text));
         eq('the link', box.querySelector('a[href^="https://platform.claude.com"]')?.getAttribute('href'), 'https://platform.claude.com/docs/en/about-claude/pricing');
         ok('what caching does', text.includes('Every message re-sends the whole conversation') && text.includes('1.25×'));
+        // How long the cache holds, and the price of writing it again, by the cache an agent uses (HB-1978 review).
+        ok('the cache holds about 5 minutes, or an hour on the one-hour cache', text.includes('While the cache still holds it — about 5 minutes after the last message, or about an hour for an agent set to use the one-hour cache —'));
+        ok('written again at either rate', text.includes('written to the cache again, at 1.25× the input price (2× to the one-hour cache).'));
+        ok('which cache pays when', text.includes('The one-hour cache costs more for each write and needs fewer of them: an agent that is messaged every 10 to 50 minutes is read back from it where the 5-minute cache would be written again.'));
         ok('the worked example', text.includes('300,000-token conversation') && text.includes('$0.15') && text.includes('$1.88') && text.includes('$0.03'));
+        ok('its rewrite on the one-hour cache: ' + text.slice(text.indexOf('written again after a pause'), text.indexOf('written again after a pause') + 120),
+          text.includes('written again after a pause, about $1.88 to the 5-minute cache, or $3.00 to the one-hour cache; an answer of 1,000 tokens about $0.03.'));
         ok('local models are free', text.includes('qwen3:8b') && text.includes('$0'));
         ok('no price known, named', text.includes('No price known: gemini-9-pro'));
+        // Haiku 5.5's long-prompt rate, the whole call (HB-1922): its row has the base rate, the note the other.
+        eq('Haiku 5.5 at its base rate', [...[...box.querySelectorAll('tbody tr')].find((r) => r.textContent.includes('Haiku 5.5')).querySelectorAll('td')].slice(1).map((td) => td.textContent), ['$0.10', '$0.50', '$0.01', '$0.125']);
+        ok('its long-prompt rate: ' + text.slice(text.indexOf('Haiku 5.5:'), text.indexOf('Haiku 5.5:') + 260), text.includes('Haiku 5.5: a call whose prompt is over 100,000 tokens, cached input included, costs $0.50 input, $2.50 output, $0.05 cache read and $0.625 cache write (the 5-minute cache\'s; $1 to the one-hour cache), for the whole call'));
+        ok('only the model that has one', (text.match(/a call whose prompt is over/g) || []).length === 1);
         aiDlg.close();
+        // An API agent's Usage line after the list is read: Haiku 5.5's rate with its long-prompt one, never the base alone (review of HB-1922).
+        const saved = profiles, a = agents.find((x) => x.id === 'a1'), was = a.aiProfileId;
+        try {
+          profiles = [...profiles, { id: 'pk-small', name: 'Small key', vendor: 'anthropic', kind: 'api_key' }];
+          a.aiProfileId = 'pk-small';
+          eq('Haiku 5.5 on the Usage line', billingLine('a1', ['claude-haiku-5-5']), 'claude-haiku-5-5 at $0.1/$0.5 per 1M in/out, $0.5/$2.5 for a call over 100,000 prompt tokens');
+          eq('a model with none, as before', billingLine('a1', ['claude-opus-4-8']), 'claude-opus-4-8 at $5/$25 per 1M in/out');
+        } finally { profiles = saved; a.aiProfileId = was; }
       } finally { if (aiDlg.open) aiDlg.close(); await costCleanup(); }
     },
   });

@@ -931,6 +931,8 @@
     .v2sbar .v2bw { display:none }
   }
   .v2tabs { display:flex; gap:2px; padding:0 12px; border-bottom:1px solid var(--line); overflow-x:auto; flex:none }
+  /* A line the sheet says under its header (v2SheetNote): a switch it did not make, and why. */
+  .v2snote { flex:none; padding:8px 14px; font-size:13px; border-bottom:1px solid var(--line); background:color-mix(in srgb, var(--warn) 12%, transparent) }
   @media (max-height:500px) {
     /* A rotated phone needs room beside its notch and above its home indicator. */
     .console-dlg { width:calc(100% - max(8px, var(--safe-left)) - max(8px, var(--safe-right)));
@@ -1251,6 +1253,7 @@
 
 <dialog id="v2AgentDlg" class="v2sheet" aria-label="Agent settings">
   <div class="v2sbar" id="v2AgentBar"></div>
+  <div class="v2snote" id="v2SheetNote" role="status" hidden></div>
   <div class="v2tabs" role="tablist" id="v2Tabs" aria-label="Its settings" data-on-keydown="v2TabKeys" data-on-keydown-args="[{&quot;$&quot;:&quot;event&quot;},{&quot;$&quot;:&quot;el&quot;}]"></div>
   <div class="v2pane" id="v2Pane"></div>
 </dialog>
@@ -1651,6 +1654,12 @@
         <button data-on-click="resetSetupValues" title="Re-apply every field's declared default">Reset to defaults</button>
         <button class="primary" data-on-click="saveSetupValues">Apply values</button>
       </div>
+    </div>
+    <div id="savedOriginalsRow" hidden>
+      <label>Saved instructions <span style="color:var(--dim)">— what setup saved of SOUL.md and AGENTS.md, before its values went in: what a Download or Send shares</span></label>
+      <div class="pair"><span class="grow sub">One saved before links were checked waits for you to look at it.</span>
+        <button id="originalsBtn" data-on-click="lookAtSavedOriginals">Look at them</button></div>
+      <div id="savedOriginals" style="display:flex;flex-direction:column;gap:8px"></div>
     </div>
     <label>File</label>
     <select id="editFile" data-on-change="pickEditFile">

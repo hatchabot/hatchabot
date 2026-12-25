@@ -276,7 +276,7 @@ it('the inbox takes only its delivery operations, shared lookups, lineage write 
       listHosts(ownerId: string): Host[];
     };
     importTemplate: (manifest: TemplateManifest, opts: {
-      ownerId: string; hostId?: string; aiProfileId?: string; name?: string; values?: Record<string, string>;
+      ownerId: string; hostId?: string; aiProfileId?: string; name?: string; values?: Record<string, string>; share?: boolean;
     }) => {
       agent: Agent;
       needs: { dataSources: TemplateManifest['dataNeeds']; envVars: string[] };

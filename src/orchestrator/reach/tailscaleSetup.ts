@@ -1,4 +1,4 @@
-import { enableServe, listenerNotOpen, repointServe, serveCommand, tailnetInfo, writePublicUrl, type ProxyListenerState, type RepointResult, type TailnetInfo } from '../../ops/tailnet.js';
+import { enableServe, listenerNotOpen, otherProgramWords, repointServe, serveCommand, serveElsewhereCommand, tailnetInfo, takesTailnetRoot, writePublicUrl, type HeldAddress, type ProxyListenerState, type RepointResult, type TailnetInfo } from '../../ops/tailnet.js';
 import type { AppAddress } from './appAddress.js';
 
 /**
@@ -30,6 +30,13 @@ export interface TailscaleSetupDeps {
   publicUrl: () => string | undefined;
   /** The port Hatchabot listens on (`PORT`, read at each call). */
   port: () => number;
+  /**
+   * The addresses its listener holds now (`app.addresses()`, read at each
+   * call, never before it opened): only a serve entry that reaches one is
+   * Hatchabot's, moved or shown as its address; one that does not is another
+   * program's, never taken over (HB-2057).
+   */
+  mainAddresses: () => readonly HeldAddress[];
   /** The proxy's listener, where `tailscale serve` is pointed (HATCHABOT_PROXY_PORT, src/api/proxyListener.ts). */
   proxyPort: () => number;
   /** Whether that listener opened in this process (undefined: none was tried); serve is never moved or turned on onto one that did not. */
@@ -44,16 +51,16 @@ export interface TailscaleSetupDeps {
   platform?: NodeJS.Platform;
   /** The tests' stand-ins for the tailscale commands and the .env write. */
   tailnet?: {
-    info?: (port: number, mainPort?: number) => Promise<TailnetInfo>;
+    info?: (port: number, mainPort?: number, held?: readonly HeldAddress[]) => Promise<TailnetInfo>;
     enableServe?: (port: number) => Promise<{ ok: boolean; error?: string }>;
-    repointServe?: (mainPort: number, listener: ProxyListenerState) => Promise<RepointResult>;
+    repointServe?: (mainPort: number, listener: ProxyListenerState, held: readonly HeldAddress[]) => Promise<RepointResult>;
     writePublicUrl?: (envPath: string, url: string) => Promise<{ ok: boolean; replaced?: boolean; error?: string }>;
   };
 }
 
 export function createTailscaleSetup(deps: TailscaleSetupDeps): TailscaleSetup {
   // Where serve should land, and the app's own port, where it landed before (HB-1239).
-  const info = (): Promise<TailnetInfo> => (deps.tailnet?.info ?? tailnetInfo)(deps.proxyPort(), deps.port());
+  const info = (): Promise<TailnetInfo> => (deps.tailnet?.info ?? tailnetInfo)(deps.proxyPort(), deps.port(), deps.mainAddresses());
   const serveOn = deps.tailnet?.enableServe ?? enableServe;
   const repoint = deps.tailnet?.repointServe ?? repointServe;
   const writeUrl = deps.tailnet?.writePublicUrl ?? writePublicUrl;
@@ -61,12 +68,17 @@ export function createTailscaleSetup(deps: TailscaleSetupDeps): TailscaleSetup {
   return {
     async status() {
       const port = deps.port();
-      const found = await info().catch(() => ({ installed: false }));
-      address.saw((found as { url?: string }).url);
+      const found: TailnetInfo = await info().catch(() => ({ installed: false }));
+      address.saw(found.url);
       const proxyPort = deps.proxyPort();
       const listener = deps.proxyListener();
+      // Another program's entry at the app's port holds the tailnet address itself and nothing reaches Hatchabot
+      // (HB-2057): the way on takes another HTTPS port, never that program's address. With 443 free, Turn on as before.
+      const atRoot = (found.others ?? []).filter(takesTailnetRoot);
+      const elsewhere = atRoot.length > 0 && !found.serving;
       return {
-        ...found, port, proxyPort, serveCommand: serveCommand(proxyPort), publicUrl: address.appUrl(),
+        ...found, port, proxyPort, serveCommand: elsewhere ? serveElsewhereCommand(proxyPort) : serveCommand(proxyPort), publicUrl: address.appUrl(),
+        ...(elsewhere ? { othersWhy: otherProgramWords(atRoot, deps.mainAddresses()) } : {}),
         proxyListening: listener?.listening === true, ...(listener?.error ? { proxyError: listener.error } : {}),
         ...((deps.platform ?? process.platform) === 'darwin' ? { mac: true } : {}),
       };
@@ -92,9 +104,17 @@ export function createTailscaleSetup(deps: TailscaleSetupDeps): TailscaleSetup {
         deps.warn({ error }, 'tailscale.serve_no_listener');
         return { ok: false, refusal: { error, noListener: true } };
       }
+      // Another program's entry at the app's own port holds the tailnet address itself (443, `/`; HB-2057): turning
+      // serve on would take it. One elsewhere (another HTTPS port, a path) leaves 443 free, and Turn on goes ahead.
+      const atRoot = (before.others ?? []).filter(takesTailnetRoot);
+      if (!before.serving && atRoot.length) {
+        const error = otherProgramWords(atRoot, deps.mainAddresses());
+        deps.warn({ error }, 'tailscale.serve_other_program');
+        return { ok: false, refusal: { error, command: serveElsewhereCommand(port) } };
+      }
       // On, but still at the app's own port (an install from before HB-1239): moved where it is, path and all.
       if (before.oldPort === true) {
-        const r = await repoint(deps.port(), listener);
+        const r = await repoint(deps.port(), listener, deps.mainAddresses());
         if (r.noListener) {
           deps.warn({ error: r.error }, 'tailscale.serve_no_listener');
           return { ok: false, refusal: { error: r.error ?? listenerNotOpen(listener.port), noListener: true } };
@@ -110,9 +130,12 @@ export function createTailscaleSetup(deps: TailscaleSetupDeps): TailscaleSetup {
         // could not read, or an entry it does not move (Funnel's, say), is said instead.
         const after = await info().catch(() => before);
         if (!r.moved.length || after.oldPort) {
-          const error = r.error ?? `Tailscale still sends something to port ${deps.port()} from an entry Hatchabot does not move (a Funnel entry, say): run tailscale serve status to see it.`;
+          // Another program's entry at that port (HB-2057) is named, with the way on that leaves it be.
+          const theirs = !r.error && !!r.others?.length;
+          const error = r.error ?? (theirs ? otherProgramWords(r.others!, deps.mainAddresses())
+            : `Tailscale still sends something to port ${deps.port()} from an entry Hatchabot does not move (a Funnel entry, say): run tailscale serve status to see it.`);
           deps.warn({ error, moved: r.moved }, 'tailscale.serve_repoint_failed');
-          return { ok: false, refusal: { error } };
+          return { ok: false, refusal: { error, ...(theirs && r.others!.some(takesTailnetRoot) ? { command: serveElsewhereCommand(port) } : {}) } };
         }
         address.saw(after.url);
         trace()('tailscale.serve_enabled', { dns: after.dns, serving: after.serving === true, moved: r.moved });

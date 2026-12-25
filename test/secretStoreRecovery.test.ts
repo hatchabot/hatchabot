@@ -13,7 +13,7 @@ import { Store } from '../src/store/store.js';
 import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 import { dropAppPending } from '../src/orchestrator/apps/appPending.js';
 import { parkDiscordBot } from '../src/orchestrator/channels/discordPool.js';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv } from './helpers/scriptEnv.js';
 import { SecretNotFoundError } from '../src/secrets/secretStore.js';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
 
@@ -25,7 +25,7 @@ function house() {
   const store = new Store(db);
   const pool = new TelegramPoolProvisioner(db, secrets);
   onTestFinished(() => { if (db.open) db.close(); rmSync(dir, { recursive: true, force: true }); });
-  return { db, store, secrets, pool, file, env: scriptEnv(dir, dir, { NODE_V8_COVERAGE: '' }) };
+  return { db, store, secrets, pool, file, env: scriptEnv(dir, pathEntry(dir), { NODE_V8_COVERAGE: '' }) };
 }
 
 it('checks every secret reference column in the live schema, including both chat apps in discord_bots', async () => {

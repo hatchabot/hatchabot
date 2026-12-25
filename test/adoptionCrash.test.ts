@@ -2,18 +2,17 @@ import { expect, it } from 'vitest';
 import Database from 'better-sqlite3';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { firstAccountAdoption } from '../src/api/signIn/firstAccount.js';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { fixtureBin, scriptEnv } from './helpers/scriptEnv.js';
 import { testWorld } from './helpers/testWorld.js';
 import { seedRunningAgent } from './support/world.js';
 
 it('killing a service during handover closes the held response and reopens the same pinned database', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'hb-drain-crash-')), path = join(dir, 'house.sqlite'), bin = join(dir, 'bin');
-  mkdirSync(bin);
+  const dir = mkdtempSync(join(tmpdir(), 'hb-drain-crash-')), path = join(dir, 'house.sqlite'), bin = fixtureBin(dir);
   const original = testWorld({ db: new Database(path), localOwner: 'dev-owner' });
   await seedRunningAgent({ ...original, owner: 'dev-owner' });
   original.db.close();

@@ -1,9 +1,10 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { hostname, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 // Most of this file runs real scripts in a sandbox (shell, git, SQLite,
 // archives): on a busy CI runner process startup alone can pass the five-second
@@ -23,8 +24,10 @@ vi.setConfig({ testTimeout: 30_000 });
 const SCRIPT = join(__dirname, '..', 'scripts', 'privacy-check.mjs');
 let dir: string, repo: string, db: string, env: string;
 
+// git's ceiling, the tests' temp folder: the CI key (--export-digests) is made only outside a Git
+// working tree (HB-2034), and a checkout the temp folder may be in does not count.
 const run = (args: string[], input = '') => spawnSync('node', [SCRIPT, ...args, '--db', db, '--env', env, '--no-machine'], {
-  cwd: repo, input, encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: dir },
+  cwd: repo, input, encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: dir, GIT_CEILING_DIRECTORIES: dirname(dir) },
 });
 const sh = (...a: string[]) => {
   const r = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Test', '-c', 'user.email=test@example.org', ...a], { cwd: repo, encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: dir } });
@@ -41,8 +44,10 @@ const commit = (file: string, text: string | Buffer) => {
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'hb-privacy-test-'));
   repo = join(dir, 'repo');
-  spawnSync('git', ['init', '-q', '--bare', join(dir, 'origin.git')]);
-  spawnSync('git', ['init', '-q', '-b', 'main', repo]);
+  // Made with this test's HOME and hooks off too: no template or hook of this machine's.
+  const init = (...a: string[]) => spawnSync('git', ['-c', 'core.hooksPath=/dev/null', 'init', '-q', ...a], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: dir } });
+  init('--bare', join(dir, 'origin.git'));
+  init('-b', 'main', repo);
   sh('remote', 'add', 'origin', join(dir, 'origin.git'));
   writeFileSync(join(repo, 'README.md'), 'A project.\n');
   sh('add', '.'); sh('commit', '-qm', 'start'); sh('push', '-q', 'origin', 'main');
@@ -232,6 +237,12 @@ describe('machine names seen before (HB-0504)', () => {
   // The publisher gates with the names of its last values sync; a peer gone from
   // the tailnet since was still one of them, and only the local check had lost it.
   // Invented names; a shim for tailscale; the record in the test's own folder.
+  // The record is never saved inside a Git working tree (HB-2028): git's own
+  // ceiling, the tests' temp folder, keeps a checkout the temp folder may be
+  // in from counting, so these pass wherever the repository is checked out.
+  const ceiling = () => dirname(dir);
+  beforeEach(() => { vi.stubEnv('GIT_CEILING_DIRECTORIES', ceiling()); });
+  afterEach(() => { vi.unstubAllEnvs(); });
   const shim = (peers: string[]) => {
     const f = join(dir, 'tailscale');
     const status = {
@@ -254,8 +265,8 @@ describe('machine names seen before (HB-0504)', () => {
   const home = () => join(dir, 'home');
   const binWith = (peers: string[]) => { const bin = join(dir, 'bin'); mkdirSync(bin, { recursive: true }); copyFileSync(shim(peers), join(bin, 'tailscale')); return bin; };
   /** The script itself, with this test's HOME and tailscale shim (no --no-machine: it reads the record). */
-  const script = (args: string[], bin: string) => spawnSync('node', [SCRIPT, ...args, '--db', db, '--env', env], {
-    cwd: repo, encoding: 'utf8', env: { PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: home() },
+  const script = (args: string[], bin: string, timeout?: number) => spawnSync('node', [SCRIPT, ...args, '--db', db, '--env', env], {
+    cwd: repo, encoding: 'utf8', env: { PATH: `${pathEntry(bin)}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: home(), GIT_CEILING_DIRECTORIES: ceiling() }, timeout,
   });
 
   it('a peer tailscale no longer lists is still checked, from the record kept the run before', async () => {
@@ -351,15 +362,40 @@ describe('machine names seen before (HB-0504)', () => {
     expect(JSON.parse(readFileSync(seenFile(), 'utf8')).machine).toContain('copper-kettle');
   });
 
-  it('a write that fails leaves no temp file and says so', async () => {
+  it('a save that cannot be made leaves no temp file or lock and says so', async () => {
     // @ts-expect-error — a plain .mjs script
     const { writeSeen } = await import('../scripts/privacy-check.mjs');
-    // The rename fails: where the record goes is a folder with something in it.
+    // Where the record goes is a folder with something in it: read again under the lock, it is
+    // left as it is (HB-2028; the rename failed there before).
     mkdirSync(join(seenFile(), 'x'), { recursive: true });
     const notes: string[] = [];
     writeSeen(seenFile(), { machine: ['copper-kettle'], tailnet: [] }, notes);
-    expect(notes).toEqual([expect.stringMatching(/not saved: (EISDIR|ENOTEMPTY|EEXIST); this run checked them all/)]);
-    expect(readdirSync(dirname(seenFile()))).toEqual(['privacy-machines.json']); // no temp file left
+    expect(notes).toEqual([expect.stringMatching(/not saved: the record is not a regular file, and is left as it is; this run checked them all/)]);
+    expect(readdirSync(dirname(seenFile()))).toEqual(['privacy-machines.json']); // no temp file or lock left
+    expect(readdirSync(seenFile())).toEqual(['x']);
+  });
+
+  // Root searches any folder: there is nothing to refuse it.
+  it.skipIf(process.getuid?.() === 0)('a ~/.config this account cannot search is named, with a command that fixes it, and the check stays incomplete until then (HB-0528)', async () => {
+    seed(['copper-kettle']);
+    const config = join(home(), '.config');
+    chmodSync(config, 0o000);
+    try {
+      // The record is there but cannot be reached: a gap naming ~/.config, not "move aside" a file it cannot touch.
+      const r = await values(shim(['linden-attic']));
+      expect(r.gaps).toEqual([expect.stringMatching(/^the record of machine names seen before, ~\/\.config\/hatchabot\/privacy-machines\.json, could not be read \(EACCES\): ~\/\.config cannot be searched by this account \(mode 0000\); to fix it, run: chmod u\+rwx ~\/\.config$/)]);
+      expect([...r.gaps, ...r.notes].join(' ')).not.toContain(dir);
+      // The script: incomplete (3), as before.
+      const text = join(dir, 'ok.md'); writeFileSync(text, 'nothing here\n');
+      expect(script(['--text', text], binWith([])).status).toBe(3);
+      // The command it gives, run as given: the record is read again, and nothing is said.
+      const fix = r.gaps[0]!.split('to fix it, run: ')[1]!;
+      const ran = spawnSync('bash', ['-c', fix], { cwd: dir, encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: home() } });
+      expect(ran.status, ran.stderr).toBe(0);
+      const after = await values(shim([]));
+      expect(after.gaps).toEqual([]);
+      expect(after.got.get('copper-kettle')).toBe('machine');
+    } finally { chmodSync(config, 0o755); }
   });
 
   it('a large record is said, with how to forget machines', async () => {
@@ -373,7 +409,7 @@ describe('machine names seen before (HB-0504)', () => {
     const bin = join(dir, 'bin'); mkdirSync(bin, { recursive: true });
     const text = join(dir, 'notes.md'); writeFileSync(text, 'An example host: copper-kettle.local\n');
     const check = () => spawnSync('node', [SCRIPT, '--text', text, '--db', db, '--env', env], {
-      cwd: repo, encoding: 'utf8', env: { PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: home },
+      cwd: repo, encoding: 'utf8', env: { PATH: `${pathEntry(bin)}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: home, GIT_CEILING_DIRECTORIES: ceiling() },
     });
     copyFileSync(shim(['copper-kettle']), join(bin, 'tailscale'));
     const before = check();
@@ -383,6 +419,382 @@ describe('machine names seen before (HB-0504)', () => {
     expect(after.status, after.stdout + after.stderr).toBe(1);
     expect(after.stdout).toContain("[machine] 'co…(13)'");
     expect(after.stdout + after.stderr).not.toContain('copper-kettle');
+  });
+
+  // The record was written for an ordinary private folder: written through links, read before
+  // its type was known (a FIFO held the hook), taken in any shape, and saved by the last of two
+  // runs alone (HB-2028).
+  describe('where the record is, what it is, and who saves it (HB-2028)', () => {
+    const notSaved = (why: string) => `machine names seen before (~/.config/hatchabot/privacy-machines.json not saved: ${why}; this run checked them all)`;
+    const fixOf = (said: string) => said.split('to fix it, run: ')[1]!;
+    /** A Git repository at `path`, made with this test's HOME and hooks off. */
+    const gitInit = (path: string) => {
+      const r = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', 'init', '-q', path], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: dir } });
+      expect(r.status, r.stderr).toBe(0);
+    };
+
+    it('a ~/.config/hatchabot that is a link, to a folder of this account\'s or into a checkout: nothing is made, changed or written through it', async () => {
+      const shared = join(dir, 'shared-cfg'); mkdirSync(shared); chmodSync(shared, 0o755);
+      mkdirSync(join(home(), '.config'), { recursive: true });
+      symlinkSync(shared, dirname(seenFile()));
+      const r = await values(shim(['copper-kettle']));
+      expect(r.got.get('copper-kettle')).toBe('machine'); // checked all the same
+      expect(r.notes[1]).toMatch(/^machine names seen before \(~\/\.config\/hatchabot\/privacy-machines\.json not saved: ~\/\.config\/hatchabot is a link to a folder outside the home folder; to fix it, run: mv ~\/\.config\/hatchabot /);
+      expect(readdirSync(shared)).toEqual([]);
+      expect(statSync(shared).mode & 0o777).toBe(0o755); // chmod 700 went through the link
+      // One that leads into a checkout: the machine list is never written there.
+      const checkout = join(dir, 'checkout'); gitInit(checkout); mkdirSync(join(checkout, 'cfg'));
+      rmSync(dirname(seenFile())); symlinkSync(join(checkout, 'cfg'), dirname(seenFile()));
+      const into = await values(shim(['copper-kettle']));
+      expect(into.notes[1]).toContain('not saved: ~/.config/hatchabot is a link to a folder outside the home folder');
+      expect(readdirSync(join(checkout, 'cfg'))).toEqual([]);
+      expect([...r.notes, ...into.notes].join(' ')).not.toContain(dir);
+    });
+
+    it('a home folder inside a Git working tree, or a ~/.config that is a link: not saved, and nothing made there', async () => {
+      // An empty folder named .git is no repository, to git or to the check.
+      mkdirSync(join(home(), '.git'), { recursive: true });
+      const empty = await values(shim(['copper-kettle']));
+      expect(empty.notes).toEqual([expect.stringContaining('no record yet')]);
+      rmSync(join(home(), '.config'), { recursive: true });
+      gitInit(home());
+      const r = await values(shim(['copper-kettle']));
+      expect(r.notes).toEqual([expect.stringContaining('no record yet'),
+        notSaved('~/.config/hatchabot is inside a Git working tree (a .git in ~), where the record could be committed: it is saved only outside one')]);
+      expect(existsSync(join(home(), '.config'))).toBe(false);
+      rmSync(join(home(), '.git'), { recursive: true });
+      // A repository above the home folder, one at ~/.config (a dotfiles layout), and a .git file
+      // that names its repository elsewhere (a linked worktree's or a submodule's): each counts.
+      const inGit = (why: string) => notSaved(`~/.config/hatchabot is inside a Git working tree (a .git in ${why}), where the record could be committed: it is saved only outside one`);
+      gitInit(dir);
+      expect((await values(shim(['copper-kettle']))).notes).toEqual([expect.stringContaining('no record yet'), inGit('a folder above the home folder')]);
+      // git's own ceiling just above the home folder: git finds no repository there, nor does the check.
+      vi.stubEnv('GIT_CEILING_DIRECTORIES', dir);
+      const below = await values(shim(['copper-kettle']));
+      expect(below.notes).toEqual([expect.stringContaining('no record yet')]);
+      expect(JSON.parse(readFileSync(seenFile(), 'utf8')).machine).toContain('copper-kettle');
+      rmSync(join(home(), '.config'), { recursive: true }); rmSync(join(dir, '.git'), { recursive: true });
+      vi.stubEnv('GIT_CEILING_DIRECTORIES', ceiling());
+      mkdirSync(join(home(), '.config')); gitInit(join(home(), '.config'));
+      expect((await values(shim(['copper-kettle']))).notes).toEqual([expect.stringContaining('no record yet'), inGit('~/.config')]);
+      rmSync(join(home(), '.config', '.git'), { recursive: true });
+      writeFileSync(join(home(), '.config', '.git'), 'gitdir: ../made-up-repo.git/worktrees/config\n');
+      expect((await values(shim(['copper-kettle']))).notes).toEqual([expect.stringContaining('no record yet'), inGit('~/.config')]);
+      rmSync(join(home(), '.config'), { recursive: true });
+      const dotfiles = join(dir, 'dotfiles-config'); mkdirSync(dotfiles); chmodSync(dotfiles, 0o755);
+      symlinkSync(dotfiles, join(home(), '.config'));
+      const linked = await values(shim(['copper-kettle']));
+      expect(linked.notes[1]).toBe(notSaved('~/.config is a link to a folder outside the home folder: the record is saved only in folders that are not links'));
+      expect(readdirSync(dotfiles)).toEqual([]);
+    });
+
+    it('a record others may read, a link or a FIFO: incomplete (exit 3), said with what to do, and a FIFO never holds the check', async () => {
+      seed(['copper-kettle']);
+      const text = join(dir, 'ok.md'); writeFileSync(text, 'nothing here\n');
+      const bin = binWith([]);
+      chmodSync(seenFile(), 0o644);
+      const open = await values(shim([]));
+      expect(open.gaps).toEqual(['the record of machine names seen before, ~/.config/hatchabot/privacy-machines.json, can be read or written by others (mode 0644); to fix it, run: chmod 600 ~/.config/hatchabot/privacy-machines.json']);
+      expect(open.got.has('copper-kettle')).toBe(false);
+      expect(script(['--text', text], bin).status).toBe(3);
+      // The command it gives, run as given: read again, and nothing said.
+      const ran = spawnSync('bash', ['-c', fixOf(open.gaps[0]!)], { cwd: dir, encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: home() } });
+      expect(ran.status, ran.stderr).toBe(0);
+      const fixed = await values(shim([]));
+      expect(fixed.gaps).toEqual([]);
+      expect(fixed.got.get('copper-kettle')).toBe('machine');
+      // A link at its name, even to a copy of its own beside it: not followed.
+      renameSync(seenFile(), join(dirname(seenFile()), 'copy.json')); symlinkSync('copy.json', seenFile());
+      const linked = await values(shim([]));
+      expect(linked.gaps).toEqual([expect.stringMatching(/^the record of machine names seen before, ~\/\.config\/hatchabot\/privacy-machines\.json, is a link, which this check does not follow: move it aside \(mv /)]);
+      // A FIFO: opened without waiting for a writer, and refused by what it is.
+      rmSync(seenFile());
+      expect(spawnSync('mkfifo', [seenFile()]).status).toBe(0);
+      const fifo = script(['--text', text], bin, 20_000);
+      expect(fifo.signal, 'the check waited on the FIFO').toBeNull();
+      expect(fifo.status, fifo.stdout + fifo.stderr).toBe(3);
+      expect(fifo.stdout).toContain('privacy-machines.json, is not a regular file: move it aside');
+    });
+
+    it('a record of the wrong shape is incomplete (exit 3), never read as an empty or partial one, and left as it is', async () => {
+      const text = join(dir, 'ok.md'); writeFileSync(text, 'nothing here\n');
+      for (const wrong of [
+        '{"machine":"copper-kettle","tailnet":[]}', // a name in place of the list
+        '{"machine":["copper-kettle"]}', // a list missing
+        '{"machine":["copper-kettle",7],"tailnet":[]}', // something not a name
+        '{"machine":["copper-kettle"],"tailnet":null}',
+        '{"machine":["copper-kettle"],"tailnet":[],"machines":["linden-attic"]}', // a list the check does not read
+      ]) {
+        seed([]); writeFileSync(seenFile(), wrong, { mode: 0o600 });
+        const r = await values(shim(['linden-attic']));
+        expect(r.gaps, wrong).toEqual([expect.stringMatching(/privacy-machines\.json, is not the JSON this check writes: move it aside \(mv /)]);
+        expect(readFileSync(seenFile(), 'utf8'), wrong).toBe(wrong);
+      }
+      expect(script(['--text', text], binWith([])).status).toBe(3);
+    });
+
+    it('two runs that read the record before either saved: each adds its names to the record as it is under the lock, so neither drops the other\'s', async () => {
+      // @ts-expect-error — a plain .mjs script
+      const { writeSeen } = await import('../scripts/privacy-check.mjs');
+      seed(['walnut-pantry']);
+      // Both read ['walnut-pantry']; the pre-push hook then saw copper-kettle, the daily sync linden-attic.
+      const hook: string[] = [], daily: string[] = [];
+      writeSeen(seenFile(), { machine: ['walnut-pantry', 'copper-kettle'], tailnet: [] }, hook);
+      writeSeen(seenFile(), { machine: ['walnut-pantry', 'linden-attic'], tailnet: ['tail0example.ts.net'] }, daily);
+      expect([hook, daily]).toEqual([[], []]);
+      const record = JSON.parse(readFileSync(seenFile(), 'utf8'));
+      expect(record.machine.sort()).toEqual(['copper-kettle', 'linden-attic', 'walnut-pantry']);
+      expect(record.tailnet).toEqual(['tail0example.ts.net']);
+      expect(statSync(seenFile()).mode & 0o777).toBe(0o600);
+      expect(readdirSync(dirname(seenFile()))).toEqual(['privacy-machines.json']); // the lock let go, no temp file
+    });
+
+    it('a lock a live run holds: waited for, then not saved and left as it is; one whose run has ended, or over 30 s old by its own time, or dated ahead of the clock, is taken over', async () => {
+      // @ts-expect-error — a plain .mjs script
+      const { writeSeen } = await import('../scripts/privacy-check.mjs');
+      seed(['walnut-pantry']);
+      const lock = `${seenFile()}.lock`;
+      const host = hostname(), now = Date.now();
+      const tokenOf = (pid: number, at: number) => `${pid} ${host} ${at} madeup0001\n`;
+      // This test's own process: a run that is alive.
+      writeFileSync(lock, tokenOf(process.pid, now), { mode: 0o600 });
+      const held: string[] = [];
+      writeSeen(seenFile(), { machine: ['copper-kettle'], tailnet: [] }, held);
+      expect(held).toEqual([expect.stringMatching(/^machine names seen before \(~\/\.config\/hatchabot\/privacy-machines\.json not saved: another run of the check is saving it \(its lock ~\/\.config\/hatchabot\/privacy-machines\.json\.lock is \d+ s old; one whose run has ended is taken over at once, any over 30 s old too, or remove it: rm ~\/\.config\/hatchabot\/privacy-machines\.json\.lock\); this run checked them all\)$/)]);
+      expect(JSON.parse(readFileSync(seenFile(), 'utf8')).machine).toEqual(['walnut-pantry']);
+      expect(readFileSync(lock, 'utf8')).toBe(tokenOf(process.pid, now));
+      // A process that has ended: its pid, on this host.
+      const ended = spawnSync('true').pid!;
+      const old = Date.now() / 1000 - 60;
+      const empty = () => { writeFileSync(lock, ''); utimesSync(lock, old, old); }; // no token: its file's time
+      for (const [make, name] of [
+        [() => writeFileSync(lock, tokenOf(ended, Date.now())), 'copper-kettle'],
+        [() => writeFileSync(lock, tokenOf(process.pid, Date.now() - 60_000)), 'linden-attic'], // a run that hung, or a pid used again
+        [() => writeFileSync(lock, tokenOf(process.pid, Date.now() + 3_600_000)), 'maple-shed'],
+        [empty, 'birch-loft'],
+      ] as const) {
+        make();
+        const notes: string[] = [];
+        writeSeen(seenFile(), { machine: [name], tailnet: [] }, notes);
+        expect(notes, name).toEqual([]);
+        expect(existsSync(lock), name).toBe(false);
+      }
+      expect(JSON.parse(readFileSync(seenFile(), 'utf8')).machine).toEqual(['walnut-pantry', 'copper-kettle', 'linden-attic', 'maple-shed', 'birch-loft']);
+      expect(readdirSync(dirname(seenFile()))).toEqual(['privacy-machines.json']);
+    });
+
+    it('a name twice in a record edited by hand does not hide a new one: decided by name, not count', async () => {
+      seed([]);
+      writeFileSync(seenFile(), JSON.stringify({ machine: ['copper-kettle', 'copper-kettle', 'walnut-pantry', 'walnut-pantry.tail0example.ts.net', 'walnut-pantry'], tailnet: ['tail0example.ts.net'] }), { mode: 0o600 });
+      // Five names held, three of them different; tailscale adds linden-attic and its DNS name: five again.
+      const r = await values(shim(['linden-attic']));
+      expect(r.notes).toEqual([]);
+      expect(JSON.parse(readFileSync(seenFile(), 'utf8')).machine).toEqual(expect.arrayContaining(['linden-attic', 'linden-attic.tail0example.ts.net']));
+      // writeSeen itself: a record holding a name twice, and one new name of the same count.
+      // @ts-expect-error — a plain .mjs script
+      const { writeSeen } = await import('../scripts/privacy-check.mjs');
+      writeFileSync(seenFile(), JSON.stringify({ machine: ['copper-kettle', 'copper-kettle'], tailnet: [] }), { mode: 0o600 });
+      const notes: string[] = [];
+      writeSeen(seenFile(), { machine: ['copper-kettle', 'maple-shed'], tailnet: [] }, notes);
+      expect(notes).toEqual([]);
+      expect(JSON.parse(readFileSync(seenFile(), 'utf8')).machine).toEqual(['copper-kettle', 'maple-shed']);
+    });
+
+    it('--export-digests writes only into a pipe: a redirect to a file is refused (exit 2) with nothing written; its notes go to stderr', () => {
+      const into = join(repo, 'digests.json');
+      const fd = openSync(into, 'w');
+      let r;
+      try {
+        r = spawnSync('node', [SCRIPT, '--export-digests', '--db', db, '--env', env, '--no-machine'], {
+          cwd: repo, encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: dir, GIT_CEILING_DIRECTORIES: dirname(dir) }, stdio: ['pipe', fd, 'pipe'],
+        });
+      } finally { closeSync(fd); }
+      expect(r.status, r.stderr).toBe(2);
+      expect(r.stderr).toMatch(/^usage: .*into a pipe, never a terminal or a file/);
+      expect(readFileSync(into, 'utf8')).toBe('');
+      const piped = run(['--export-digests']); // Node's pipe: a socket
+      expect(piped.status, piped.stderr).toBe(0);
+      expect(Object.keys(JSON.parse(piped.stdout))).toContain('exact');
+      expect(piped.stderr).toMatch(/^✓ privacy fingerprints: .*\nnot covered: .*--no-machine/);
+      // A shell's pipe, the documented use: a FIFO.
+      const shell = spawnSync('bash', ['-c', 'set -o pipefail; "$0" "$@" | cat', process.execPath, SCRIPT, '--export-digests', '--db', db, '--env', env, '--no-machine'], {
+        cwd: repo, encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: dir, GIT_CEILING_DIRECTORIES: dirname(dir) },
+      });
+      expect(shell.status, shell.stderr).toBe(0);
+      expect(Object.keys(JSON.parse(shell.stdout))).toContain('exact');
+    });
+
+    it('a successful --export-digests says on stderr that the record could not be saved', () => {
+      // A key made before the home folder became a Git working tree is read as it is, as the
+      // record is; only a new one is never made there (HB-2034).
+      mkdirSync(dirname(seenFile()), { recursive: true, mode: 0o700 });
+      writeFileSync(join(dirname(seenFile()), 'privacy-ci.key'), `${Buffer.alloc(32, 7).toString('base64url')}\n`, { mode: 0o600 });
+      gitInit(home());
+      const r = script(['--export-digests'], binWith(['copper-kettle']));
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stderr).toContain('not saved: ~/.config/hatchabot is inside a Git working tree');
+      expect(r.stderr).toContain('~/.config/hatchabot/privacy-ci.key is read where it is, but a new key would not be made there: ~/.config/hatchabot is inside a Git working tree (a .git in ~), where the key could be committed: it is saved only outside one\n');
+      expect(existsSync(seenFile())).toBe(false);
+      expect(r.stdout + r.stderr).not.toContain('copper-kettle');
+    });
+  });
+});
+
+// The fingerprint key was made with mkdirSync and writeFileSync, which follow links, and read
+// and chmod-ed through a link at its name: a linked ~/.config/hatchabot, one in a Git working
+// tree, or a link at the key's name got the key written there (HB-2034). It is held to the
+// record's rules now (HB-2028), by the same helpers. --no-machine: only the key is made here.
+describe('the CI key: where it is made, and how it is read (HB-2034)', () => {
+  const KEY = '~/.config/hatchabot/privacy-ci.key';
+  const home = () => join(dir, 'home');
+  const keyPath = () => join(home(), '.config', 'hatchabot', 'privacy-ci.key');
+  /** A made-up key, 32 bytes as the check writes one. */
+  const madeUp = Buffer.alloc(32, 7).toString('base64url');
+  /** --export-digests into a pipe, with this test's HOME; git's ceiling keeps a checkout the temp folder may be in from counting. */
+  const exportDigests = (timeout?: number, ceiling = dirname(dir)) => spawnSync('node', [SCRIPT, '--export-digests', '--db', db, '--env', env, '--no-machine'], {
+    cwd: repo, encoding: 'utf8', timeout, env: { PATH: process.env.PATH ?? '', HOME: home(), GIT_CEILING_DIRECTORIES: ceiling },
+  });
+  /** Why no fingerprints were made: the first line of stderr, after a run that gave none (exit 3). */
+  const notMade = (r: ReturnType<typeof exportDigests>) => {
+    expect(r.signal, 'the check was held').toBeNull();
+    expect(r.status, r.stdout + r.stderr).toBe(3);
+    expect(r.stdout).toBe('');
+    expect(r.stdout + r.stderr).not.toContain(dir);
+    return r.stderr.split('\n')[0]!;
+  };
+  const fixOf = (said: string) => said.split('to fix it, run: ')[1]!;
+  /** A command a message gives, run as given (with the shims in `bin` first, when given). */
+  const runFix = (said: string, bin?: string) => {
+    const r = spawnSync('bash', ['-c', fixOf(said)], { cwd: dir, encoding: 'utf8', env: { PATH: `${bin ? `${pathEntry(bin)}:` : ''}/usr/bin:/bin`, HOME: home() } });
+    expect(r.status, r.stderr).toBe(0);
+  };
+  /** A Git repository at `path`, made with this test's HOME and hooks off. */
+  const gitInit = (path: string) => {
+    const r = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', 'init', '-q', path], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: dir } });
+    expect(r.status, r.stderr).toBe(0);
+  };
+
+  it('a ~/.config/hatchabot that is a link, to a folder of this account\'s or into a checkout: no key is made through it and nothing there changes; the command given makes it a folder of its own', () => {
+    const shared = join(dir, 'shared-cfg'); mkdirSync(shared); chmodSync(shared, 0o755);
+    mkdirSync(join(home(), '.config'), { recursive: true });
+    symlinkSync(shared, dirname(keyPath()));
+    expect(notMade(exportDigests())).toMatch(/^✗ privacy fingerprints: not made — ~\/\.config\/hatchabot\/privacy-ci\.key cannot be made: ~\/\.config\/hatchabot is a link to a folder outside the home folder; to fix it, run: mv ~\/\.config\/hatchabot /);
+    expect(readdirSync(shared)).toEqual([]);
+    expect(statSync(shared).mode & 0o777).toBe(0o755);
+    // A key main made there already is read, never replaced, and where it is is said.
+    writeFileSync(join(shared, 'privacy-ci.key'), `${madeUp}\n`, { mode: 0o600 });
+    const there = exportDigests();
+    expect(there.status, there.stderr).toBe(0);
+    expect(JSON.parse(there.stdout).key).toBe(madeUp);
+    expect(there.stderr.split('\n')[0]).toMatch(/^~\/\.config\/hatchabot\/privacy-ci\.key is read where it is, but a new key would not be made there: ~\/\.config\/hatchabot is a link to a folder outside the home folder; to fix it, run: mv ~\/\.config\/hatchabot /);
+    expect(statSync(shared).mode & 0o777).toBe(0o755);
+    // One that leads into a checkout: the key is never written there.
+    const checkout = join(dir, 'checkout'); gitInit(checkout); mkdirSync(join(checkout, 'cfg'));
+    rmSync(dirname(keyPath())); symlinkSync(join(checkout, 'cfg'), dirname(keyPath()));
+    const into = notMade(exportDigests());
+    expect(into).toContain(`${KEY} cannot be made: ~/.config/hatchabot is a link to a folder outside the home folder`);
+    expect(readdirSync(join(checkout, 'cfg'))).toEqual([]);
+    runFix(into);
+    const made = exportDigests();
+    expect(made.status, made.stderr).toBe(0);
+    expect(lstatSync(dirname(keyPath())).isDirectory()).toBe(true);
+    expect(statSync(keyPath()).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(made.stdout).key).toBe(readFileSync(keyPath(), 'utf8').trim());
+    expect(readdirSync(join(checkout, 'cfg'))).toEqual([]);
+  });
+
+  it('a home folder inside a Git working tree, or a repository at ~/.config: no key is made, and nothing is made there', () => {
+    gitInit(home());
+    expect(notMade(exportDigests())).toBe(`✗ privacy fingerprints: not made — ${KEY} cannot be made: ~/.config/hatchabot is inside a Git working tree (a .git in ~), where the key could be committed: it is saved only outside one`);
+    expect(existsSync(join(home(), '.config'))).toBe(false);
+    // The way out the playbook gives: ~/.config/hatchabot made, and git's own ceiling at the home
+    // folder; from below the ceiling git finds no repository, nor does the check.
+    mkdirSync(dirname(keyPath()), { recursive: true, mode: 0o700 });
+    const ceiled = exportDigests(undefined, home());
+    expect(ceiled.status, ceiled.stderr).toBe(0);
+    expect(statSync(keyPath()).mode & 0o777).toBe(0o600);
+    rmSync(join(home(), '.config'), { recursive: true });
+    rmSync(join(home(), '.git'), { recursive: true });
+    mkdirSync(join(home(), '.config')); gitInit(join(home(), '.config'));
+    expect(notMade(exportDigests())).toContain(`${KEY} cannot be made: ~/.config/hatchabot is inside a Git working tree (a .git in ~/.config), where the key could be committed`);
+    expect(readdirSync(join(home(), '.config'))).toEqual(['.git']);
+  });
+
+  it('a key that is a link is not followed: nothing is written through it, the key it leads to is not changed, and the command given puts that key in its place, kept', () => {
+    mkdirSync(dirname(keyPath()), { recursive: true, mode: 0o700 });
+    // One that leads to nothing yet, in a checkout: the new key was written there.
+    const checkout = join(dir, 'checkout'); gitInit(checkout);
+    symlinkSync(join(checkout, 'privacy-ci.key'), keyPath());
+    expect(notMade(exportDigests())).toMatch(/^✗ privacy fingerprints: not made — ~\/\.config\/hatchabot\/privacy-ci\.key is a link, which this check does not follow/);
+    expect(existsSync(join(checkout, 'privacy-ci.key'))).toBe(false);
+    // One to a key elsewhere that others may read: not chmod-ed through the link, nor read.
+    const elsewhere = join(dir, 'elsewhere.key'); writeFileSync(elsewhere, `${madeUp}\n`); chmodSync(elsewhere, 0o644);
+    rmSync(keyPath()); symlinkSync(elsewhere, keyPath());
+    const linked = notMade(exportDigests());
+    expect(statSync(elsewhere).mode & 0o777).toBe(0o644);
+    // A copy left from before, open to others: the command makes a new one, never readable by others,
+    // not even until a chmod: a cp that notes its copy's mode as soon as it is made.
+    writeFileSync(`${keyPath()}.new`, 'left over\n'); chmodSync(`${keyPath()}.new`, 0o644);
+    const bin = join(dir, 'bin'); mkdirSync(bin);
+    const realCp = spawnSync('sh', ['-c', 'command -v cp'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } }).stdout.trim();
+    writeFileSync(join(bin, 'cp'), `#!/bin/sh\n${realCp} "$@" || exit $?\nfor last; do :; done\nstat -c %a "$last" >> ${JSON.stringify(join(dir, 'cp-modes'))}\n`, { mode: 0o755 });
+    runFix(linked, bin);
+    expect(readFileSync(join(dir, 'cp-modes'), 'utf8')).toBe('600\n');
+    expect(existsSync(`${keyPath()}.new`)).toBe(false);
+    expect(lstatSync(keyPath()).isFile()).toBe(true);
+    expect(statSync(keyPath()).mode & 0o777).toBe(0o600);
+    const kept = exportDigests();
+    expect(kept.status, kept.stderr).toBe(0);
+    expect(JSON.parse(kept.stdout).key).toBe(madeUp); // the same key: the CI secret synced from it stays good
+    expect(readFileSync(elsewhere, 'utf8')).toBe(`${madeUp}\n`);
+  });
+
+  it('a key already there is read as the record is: a good one kept as it is; one others may read made 0600 in place, as main did, and said; a garbled one or a FIFO refused with what to do and left, and a FIFO never holds the check', () => {
+    mkdirSync(dirname(keyPath()), { recursive: true, mode: 0o700 });
+    writeFileSync(keyPath(), `${madeUp}\n`, { mode: 0o600 });
+    const good = exportDigests();
+    expect(good.status, good.stderr).toBe(0);
+    expect(JSON.parse(good.stdout).key).toBe(madeUp);
+    expect(readFileSync(keyPath(), 'utf8')).toBe(`${madeUp}\n`);
+    // Others may read it (a restore, a sync tool that keeps no modes): made 0600 on its descriptor, said, and the same key.
+    chmodSync(keyPath(), 0o640);
+    const open = exportDigests();
+    expect(open.status, open.stderr).toBe(0);
+    expect(open.stderr.split('\n')[0]).toBe(`${KEY} was 0640, made 0600`);
+    expect(JSON.parse(open.stdout).key).toBe(madeUp);
+    expect(statSync(keyPath()).mode & 0o777).toBe(0o600);
+    expect(readFileSync(keyPath(), 'utf8')).toBe(`${madeUp}\n`);
+    // One only its owner may read is taken as it is: nothing to say.
+    chmodSync(keyPath(), 0o400);
+    const owner = exportDigests();
+    expect(owner.status, owner.stderr).toBe(0);
+    expect(owner.stderr).not.toContain(KEY);
+    expect(statSync(keyPath()).mode & 0o777).toBe(0o400);
+    chmodSync(keyPath(), 0o600);
+    writeFileSync(keyPath(), 'not a key\n');
+    expect(notMade(exportDigests())).toBe(`✗ privacy fingerprints: not made — ${KEY} is not a 32-byte key — remove it to make a new one`);
+    expect(readFileSync(keyPath(), 'utf8')).toBe('not a key\n');
+    // A FIFO: opened without waiting for a writer, and refused by what it is.
+    rmSync(keyPath());
+    expect(spawnSync('mkfifo', [keyPath()]).status).toBe(0);
+    expect(notMade(exportDigests(20_000))).toBe(`✗ privacy fingerprints: not made — ${KEY} is not a regular file: move it aside (mv ${KEY} ${KEY}.bad) and run the check again, which makes a new key (--sync-ci sends it)`);
+    expect(lstatSync(keyPath()).isFIFO()).toBe(true);
+  });
+
+  it('the first key in a ~/.config/hatchabot of this account\'s that others may write to: the folder made the owner\'s alone first; one that is a file: said, with the command', () => {
+    mkdirSync(dirname(keyPath()), { recursive: true }); chmodSync(dirname(keyPath()), 0o777);
+    const made = exportDigests();
+    expect(made.status, made.stderr).toBe(0);
+    expect(statSync(dirname(keyPath())).mode & 0o777).toBe(0o700);
+    expect(statSync(keyPath()).mode & 0o777).toBe(0o600);
+    expect(readdirSync(dirname(keyPath()))).toEqual(['privacy-ci.key']); // no temp file left
+    rmSync(dirname(keyPath()), { recursive: true });
+    writeFileSync(dirname(keyPath()), 'not a folder\n');
+    const file = notMade(exportDigests());
+    expect(file).toBe(`✗ privacy fingerprints: not made — ${KEY} could not be read (ENOTDIR): ~/.config/hatchabot is not a folder; to fix it, run: mv ~/.config/hatchabot ~/.config/hatchabot.bad`);
+    runFix(file);
+    expect(exportDigests().status).toBe(0);
+    expect(readFileSync(`${dirname(keyPath())}.bad`, 'utf8')).toBe('not a folder\n');
   });
 });
 
@@ -456,7 +868,7 @@ describe('--public and the hook check (audit issues #40, #41)', () => {
   const put = (file: string, text: string, msg = `add ${file}`) => { writeFileSync(join(work, file), text); g('add', file); g('commit', '-qm', msg); g('push', '-q', 'origin', 'main'); return g('rev-parse', 'HEAD'); };
   const pub = (args: string[], extra: Record<string, string> = {}) => spawnSync('node', [join(work, 'scripts', 'privacy-check.mjs'), ...args, '--db', db, '--env', env, '--no-machine'], {
     cwd: work, encoding: 'utf8',
-    env: { PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: dir, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', ...extra },
+    env: { PATH: `${pathEntry(bin)}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: dir, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', ...extra },
   });
   const publicRun = (extra: Record<string, string> = {}, more: string[] = []) => pub(['--public', '--repo', 'example/project', ...more], extra);
 
@@ -468,7 +880,7 @@ describe('--public and the hook check (audit issues #40, #41)', () => {
     copyFileSync(join(REPO_ROOT, 'scripts', 'privacy-ignore.txt'), join(work, 'scripts', 'privacy-ignore.txt'));
     symlinkSync(join(REPO_ROOT, 'node_modules'), join(work, 'node_modules'));
     writeFileSync(join(work, '.gitignore'), 'node_modules\nscripts\n'); // the copy names the made-up household's values in its comments
-    spawnSync('git', ['init', '-q', '--bare', join(dir, 'public.git')]);
+    g('init', '-q', '--bare', join(dir, 'public.git'));
     g('init', '-q', '-b', 'main'); g('remote', 'add', 'origin', join(dir, 'public.git'));
     g('add', '.'); g('commit', '-qm', 'start'); g('push', '-q', 'origin', 'main');
     // gh: HB_GH=ok (default; prints HB_GH_TEXT), fail (GitHub refuses), missing.

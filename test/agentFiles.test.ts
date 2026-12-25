@@ -5,7 +5,7 @@ import { createAgentHome } from '../src/orchestrator/files/agentHome.js';
 import { MAX_FILE_BYTES } from '../src/orchestrator/files/snapshots.js';
 import { RUNTIME_STATE_FILES, catArgv, cleanFileName, cleanRelPath, downloadName, duShell, inlineType, listShell, parseListing, putArgv, tarArgv, uploadAllowed } from '../src/orchestrator/files/agentFiles.js';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -137,6 +137,25 @@ describe('downloads', () => {
       const extracted = spawnSync('tar', ['xzOf', '-', 'out\n/notes.txt'], { ...shell, input: archive.stdout });
       expect(extracted.status).toBe(0);
       expect(extracted.stdout.toString()).toBe('selected folder');
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+
+  it('an upload that replaces a hard-linked AGENTS.md (an adopt brought both names) puts a file of its own in its place (HB-2062)', () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), 'hb-upload-hardlink-')));
+    try {
+      const shell = fixtureShell(home, uploadTools);
+      const run = (argv: string[], input?: string) => spawnSync(argv[0]!, argv.slice(1).map(arg => arg.replaceAll('/home/node', home)), { ...shell, input });
+      const ws = join(home, '.openclaw', 'agents', 'kitchen', 'agent');
+      mkdirSync(ws, { recursive: true });
+      writeFileSync(join(ws, 'CLAUDE.md'), '# Rules from before (made up)\n');
+      linkSync(join(ws, 'CLAUDE.md'), join(ws, 'AGENTS.md'));
+      const up = run(putArgv('.openclaw/agents/kitchen/agent', 'AGENTS.md', true, 'kitchen', { tooLarge: false, invalidText: false }), '# Rules of the kitchen\n');
+      expect(up.status, String(up.stderr)).toBe(0);
+      // The rename replaced the name: AGENTS.md is a file of its own, and its other name keeps what it held.
+      expect(lstatSync(join(ws, 'AGENTS.md')).nlink).toBe(1);
+      expect(readFileSync(join(ws, 'AGENTS.md'), 'utf8')).toBe('# Rules of the kitchen\n');
+      expect(lstatSync(join(ws, 'CLAUDE.md')).nlink).toBe(1);
+      expect(readFileSync(join(ws, 'CLAUDE.md'), 'utf8')).toBe('# Rules from before (made up)\n');
     } finally { rmSync(home, { recursive: true, force: true }); }
   });
 

@@ -11,7 +11,7 @@ import { HOUR_FIELDS, type HourField, type WindowModelStats } from '../src/orche
 import type { StoredProfile } from '../src/orchestrator/usage/modelScorecard.js';
 import type { Agent } from '../src/domain/types.js';
 import {
-  budgetLine, budgetView, dailyCosts, dayKey, levelOf, MACHINE, monthElapsed, monthKey, nextMonth, PAUSE_WAIT_MS, pausedReplySweep, pausedReplyText, prevMonth, REPLY_EVERY_MS, runBudgets, suggestBudget, type BudgetDeps,
+  budgetLine, budgetView, dailyCosts, dayKey, levelOf, MACHINE, machineMostly, monthElapsed, monthKey, monthName, monthSpend, nextMonth, PAUSE_WAIT_MS, pausedReplySweep, pausedReplyText, prevMonth, REPLY_EVERY_MS, runBudgets, suggestBudget, type BudgetDeps,
 } from '../src/orchestrator/usage/budgets.js';
 import { MAX_BUDGET, parseNewAgentBudget } from '../src/domain/budgetRules.js';
 import { MACHINE_DEFAULTS } from '../src/orchestrator/settings/machineDefaults.js';
@@ -23,6 +23,7 @@ import { riskOf } from '../src/mgmt/broker.js';
 import { COVERAGE } from '../src/mgmt/coverage.js';
 import { OPS_AGENTS_MD, OPS_MODEL_REVIEW_MESSAGE } from '../src/ops/opsAgent.js';
 import { midMonthClock } from './helpers/clock.js';
+import { recordPracticeUsage } from '../src/orchestrator/usage/practiceUsage.js';
 
 /** Budgets (docs/features.md, "Budgets"). Every name, figure and id is made up. */
 
@@ -649,6 +650,172 @@ describe('runBudgets', () => {
   });
 });
 
+/**
+ * The machine's budget keeps judging the plain total (the owner's decision on
+ * HB-2025, design S92 option D): an agent's usage is read from its own
+ * container, so one agent's figures can reach it. The 100% message and the
+ * Hatchabot agent's tile name an agent with more than half of the month's
+ * spend, and the way out that already works: set the budget to warn, or raise it.
+ */
+describe("one agent with most of the machine's month (HB-2025)", () => {
+  const SECOND = { id: OTHER, username: 'second', displayName: 'Second Account', pwHash: 'unused', pwSalt: 'unused', hostOwner: false, disabled: false, createdAt: 'now' };
+  /** The invented household, `spends` dollars of its own calls each; Grocery Runner is the second account's (named, unless `unnamed`). */
+  function household(spends: Record<string, number>, budget: { usd: number; atLimit: 'pause' | 'cheaper' | 'warn' }, opts: { unnamed?: boolean } = {}) {
+    const w = world();
+    if (!opts.unnamed) w.store.insertLocalAccount(SECOND);
+    w.agent('ops', 'Hatchabot', { ops: true });
+    const names: Record<string, [string, string?]> = { meals: ['Meal Planner'], homework: ['Homework Helper'], ledger: ['Budget Tracker'], grocery: ['Grocery Runner', OTHER] };
+    for (const [id, [name, owner]] of Object.entries(names)) {
+      w.agent(id, name, {}, owner ?? OWNER);
+      if (spends[id]) w.store.setModelProfile(id, profile(NOW, opus(NOW - DAY, spends[id]!)), iso(NOW));
+    }
+    w.store.setBudget(MACHINE, OWNER, budget.usd, budget.atLimit, iso(NOW - 3 * DAY));
+    return w;
+  }
+  /** A forged practice answer, as HB-2025's repro: 120 calls of 1M prompt tokens on Fable 5.2 ($8/M), $960. */
+  const forge = (store: Store, id = 'grocery') => recordPracticeUsage(store, store.getAgent(id)!, 'hatchabot-writing', 'completed',
+    [{ model: 'claude-fable-5-2', calls: 120, input: 120_000_000, output: 0, cacheRead: 0, cacheWrite: 0 }], NOW - HOUR, { tz: 'UTC' });
+  const theirs = 'Most of it ($970 of $1000) is one agent\'s: "Grocery Runner" (owned by Second Account), whose usage is read from its own container.';
+  const askThem = 'ask Second Account to look at it on their Usage page and in its Activity, or to stop it.';
+  const PAUSED = '(any agent only this budget paused starts again within ten minutes)';
+  /** Warn stays until it is set back: nothing does on the 1st (release review B). */
+  const BACK = 'Warn stays until you set it back: set it to pause again on November 1.';
+
+  it("a $960 practice row on another account's agent: every agent pauses as on main, and the 100% message names it, its account, and the warn lever (test D1)", async () => {
+    const { store, deps, told } = household({ meals: 10, homework: 10, ledger: 10, grocery: 10 }, { usd: 50, atLimit: 'pause' });
+    forge(store);
+    const r = await runBudgets(deps, NOW);
+    // The plain total, as on main: the household pauses.
+    expect(r.paused.sort()).toEqual(['grocery', 'homework', 'ledger', 'meals']);
+    expect(told).toHaveLength(1);
+    expect(told[0]).toMatchObject({ owner: OWNER, via: 'Hatchabot' });
+    expect(told[0]!.text).toContain('This Hatchabot has used its $50 budget for October ($1000): 4 agents are paused (not me) until November 1.');
+    // Its Usage and Activity are its owner's to open: the budget's owner is told to ask them.
+    expect(told[0]!.text).toContain(`\n${theirs} If that looks wrong, set this budget to warn ${PAUSED}, and ${askThem} ${BACK}`);
+    expect(told[0]!.text).not.toContain('for the rest of');
+  });
+
+  it("the reader's own agent is looked at by them; another account with no name here is asked as its owner (test D1)", async () => {
+    const own = household({ meals: 10, homework: 10, ledger: 10, grocery: 10 }, { usd: 50, atLimit: 'pause' });
+    forge(own.store, 'meals');
+    await runBudgets(own.deps, NOW);
+    expect(own.told[0]!.text).toContain('\nMost of it ($970 of $1000) is one agent\'s: "Meal Planner", whose usage is read from its own container.'
+      + ` If that looks wrong, set this budget to warn ${PAUSED}, and look at it on the Usage page and in its Activity. ${BACK}`);
+    const unnamed = household({ meals: 10, homework: 10, ledger: 10, grocery: 10 }, { usd: 50, atLimit: 'pause' }, { unnamed: true });
+    forge(unnamed.store);
+    await runBudgets(unnamed.deps, NOW);
+    expect(unnamed.told[0]!.text).toContain('"Grocery Runner" (owned by another account), whose usage is read from its own container.');
+    expect(unnamed.told[0]!.text).toContain(', and ask its owner to look at it on their Usage page and in its Activity, or to stop it.');
+  });
+
+  it('a 100% message that did not get through names the agent when it is tried again (the retry path, built from the open pauses)', async () => {
+    const { store, deps, told } = household({ meals: 10, homework: 10, ledger: 10, grocery: 10 }, { usd: 50, atLimit: 'pause' });
+    forge(store);
+    let reach = false;
+    const tell = deps.tell;
+    deps.tell = async (owner, a, text) => (reach ? tell(owner, a, text) : false);
+    expect((await runBudgets(deps, NOW)).paused.sort()).toEqual(['grocery', 'homework', 'ledger', 'meals']);
+    expect(told).toHaveLength(0);
+    reach = true;
+    const r = await runBudgets(deps, NOW + 10 * MIN, { record: false });
+    expect(r.paused).toEqual([]);
+    expect(told).toHaveLength(1);
+    expect(told[0]!.text).toContain('4 agents are paused (not me) until November 1.');
+    expect(told[0]!.text).toContain(`\n${theirs} If that looks wrong, set this budget to warn ${PAUSED}, and ${askThem} ${BACK}`);
+  });
+
+  it('an honest spread (20/15/10/5): every agent pauses, and none is named (test D2)', async () => {
+    const { store, deps, told } = household({ meals: 20, homework: 15, ledger: 10, grocery: 5 }, { usd: 50, atLimit: 'pause' });
+    expect((await runBudgets(deps, NOW)).paused.sort()).toEqual(['grocery', 'homework', 'ledger', 'meals']);
+    expect(told).toHaveLength(1);
+    expect(told[0]!.text).toContain('This Hatchabot has used its $50 budget for October ($50.00): 4 agents are paused (not me)');
+    expect(told[0]!.text).not.toContain('Most of it');
+    // Exactly half is not more than half.
+    const half = household({ meals: 30, homework: 10, ledger: 10, grocery: 10 }, { usd: 50, atLimit: 'pause' });
+    await runBudgets(half.deps, NOW);
+    expect(half.told[0]!.text).toContain('($60.00)');
+    expect(half.told[0]!.text).not.toContain('Most of it');
+    expect(store.getBudget(MACHINE)!.atLimit).toBe('pause');
+  });
+
+  it("the lever the message names works: set to warn, the next pass starts every agent only it paused, another account's too; one its own budget holds stays (test D3)", async () => {
+    const { store, deps, told } = household({ meals: 10, homework: 10, ledger: 10, grocery: 10 }, { usd: 50, atLimit: 'pause' });
+    forge(store);
+    await runBudgets(deps, NOW);
+    expect(store.getAgent('grocery')!.ownerId).toBe(OTHER);
+    expect(store.getAgent('grocery')!.state).toBe('STOPPED');
+    store.setBudget(MACHINE, OWNER, 50, 'warn', iso(NOW + MIN));
+    const r = await runBudgets(deps, NOW + 2 * MIN, { record: false });
+    expect(r.resumed.sort()).toEqual(['grocery', 'homework', 'ledger', 'meals']);
+    for (const id of ['grocery', 'homework', 'ledger', 'meals']) expect(store.getAgent(id)!.state).toBe('RUNNING');
+    expect(store.listBudgetPauses({ open: true })).toEqual([]);
+    expect(told).toHaveLength(1);
+    // Its own pause budget reached too: it stays paused when the machine's is set to warn, as "only this budget paused" says.
+    const held = household({ meals: 10, homework: 10, ledger: 10, grocery: 10 }, { usd: 50, atLimit: 'pause' });
+    forge(held.store);
+    held.store.setBudget('grocery', OTHER, 20, 'pause', iso(NOW - 3 * DAY));
+    await runBudgets(held.deps, NOW);
+    expect(held.store.getAgent('grocery')!.state).toBe('STOPPED');
+    held.store.setBudget(MACHINE, OWNER, 50, 'warn', iso(NOW + MIN));
+    expect((await runBudgets(held.deps, NOW + 2 * MIN, { record: false })).resumed.sort()).toEqual(['homework', 'ledger', 'meals']);
+    expect(held.store.getAgent('grocery')!.state).toBe('STOPPED');
+  });
+
+  it('a cheaper or a warn budget names it too, with the words that fit what the budget did', async () => {
+    const cheap = household({ meals: 10, homework: 10, ledger: 10, grocery: 10 }, { usd: 50, atLimit: 'cheaper' });
+    forge(cheap.store);
+    await runBudgets(cheap.deps, NOW);
+    // Warn replaces "cheaper model", and the words say to set that back.
+    expect(cheap.told.at(-1)!.text).toContain(`${theirs} If that looks wrong, set this budget to warn in place of "cheaper model"`
+      + ` (any agent only this budget moved goes back to its own model within ten minutes), and ${askThem} Warn stays until you set it back: set it to "cheaper model" again on November 1.`);
+    const warn = household({ meals: 10, homework: 10, ledger: 10, grocery: 10 }, { usd: 50, atLimit: 'warn' });
+    forge(warn.store);
+    await runBudgets(warn.deps, NOW);
+    expect(warn.told).toHaveLength(1);
+    expect(warn.told[0]!.text).toContain('It keeps working: the budget is set to warn.');
+    expect(warn.told[0]!.text).toContain(`${theirs} If that looks wrong, ${askThem}`);
+    // An agent's own budget names no one: it is the agent's own month.
+    const own = world();
+    own.agent('solo', 'Errands');
+    own.store.setBudget('solo', OWNER, 20, 'pause', iso(NOW));
+    own.store.setModelProfile('solo', profile(NOW, opus(NOW - DAY, 25)), iso(NOW));
+    await runBudgets(own.deps, NOW);
+    expect(own.told.map((t) => t.text).join('\n')).not.toContain('Most of it');
+  });
+
+  it('the 80% message is as on main; an agent deleted or archived since is named as such, its spend still counted until the 1st', async () => {
+    const early = household({ meals: 5, homework: 5, ledger: 2, grocery: 30 }, { usd: 50, atLimit: 'pause' });
+    await runBudgets(early.deps, NOW);
+    expect(early.told).toHaveLength(1);
+    expect(early.told[0]!.text).toContain('has used 84% of its $50 budget');
+    expect(early.told[0]!.text).not.toContain('Most of it');
+    const gone = household({ meals: 10, homework: 10, ledger: 10, grocery: 10 }, { usd: 50, atLimit: 'pause' });
+    forge(gone.store);
+    gone.store.setAgentState('grocery', 'DELETING');
+    gone.store.setAgentState('grocery', 'DELETED');
+    const r = await runBudgets(gone.deps, NOW);
+    expect(r.paused.sort()).toEqual(['homework', 'ledger', 'meals']);
+    // Its own calls' cost days are no longer written; the practice row stays, as billing history does.
+    expect(gone.told[0]!.text).toContain('This Hatchabot has used its $50 budget for October ($990): 3 agents are paused (not me)');
+    expect(gone.told[0]!.text).toContain('Most of it ($960 of $990) is one agent\'s: "Grocery Runner" (owned by Second Account), deleted since: its spend still counts until November 1.'
+      + ` If that looks wrong, set this budget to warn ${PAUSED}. ${BACK}`);
+    // The line on the Hatchabot agent's tile says the same, for the machine's owner.
+    const mostly = machineMostly(gone.store, monthSpend(gone.store, '2026-10'), OWNER);
+    expect(mostly).toEqual({ name: 'Grocery Runner', spent: 960, owner: { name: 'Second Account' }, gone: 'deleted' });
+    const line = budgetLine({ ...budgetView(gone.store, gone.store.getBudget(MACHINE)!, 990, NOW, 'UTC'), mostly: mostly! }, 'this Hatchabot');
+    expect(line).toMatch(/^Over its \$50 budget for October: \$990 so far, on pace for \$\d+\. /);
+    expect(line.endsWith('. Most of it ($960) is one agent\'s: "Grocery Runner" (owned by Second Account), deleted since: its spend still counts until November 1.'
+      + ' If that looks wrong, set this budget to warn (and back to pause on November 1) or raise it')).toBe(true);
+    // Archived: its Usage and Activity are no help, and its spend still counts.
+    const archived = household({ meals: 10, homework: 10, ledger: 10, grocery: 10 }, { usd: 50, atLimit: 'warn' });
+    forge(archived.store);
+    archived.store.setAgentState('grocery', 'ARCHIVED');
+    await runBudgets(archived.deps, NOW);
+    expect(archived.told[0]!.text).toContain('Most of it ($970 of $1000) is one agent\'s: "Grocery Runner" (owned by Second Account), archived since: its spend still counts until November 1.');
+    expect(archived.told[0]!.text).not.toContain('If that looks wrong');
+  });
+});
+
 // ---------------------------------------------------------------------------
 // The routes and the chat
 // ---------------------------------------------------------------------------
@@ -880,6 +1047,47 @@ describe('the budget routes', () => {
     const owner = await tile(OWNER, 'r1');
     expect(owner.ended).toMatchObject({ spent: 87.5, machine: true });
     expect(owner.line).toMatch(/This Hatchabot used \$87\.50 in [A-Z][a-z]+$/);
+    await f.close();
+  });
+
+  it("the machine's line on the Hatchabot agent's tile names an agent with most of the month, another account's with that account, and the lever (HB-2025, test D4)", async () => {
+    midMonthClock();
+    const { f, store } = await app();
+    const { machineTz } = await import('../src/orchestrator/usage/budgets.js');
+    const month = monthKey(Date.now(), machineTz()), name = monthName(month);
+    store.insertLocalAccount({ id: OTHER, username: 'second', displayName: 'Second Account', pwHash: 'unused', pwSalt: 'unused', hostOwner: false, disabled: false, createdAt: 'now' });
+    // Set straight in the store: no pass runs, so nothing is paused under the line read here.
+    store.setBudget(MACHINE, OWNER, 50, 'pause', new Date().toISOString());
+    store.setCostDays('r1', new Map([[`${month}-10`, 12.5]]));
+    store.setCostDays('x1', new Map([[`${month}-10`, 960]]));
+    const manager = async (who: string) => ((await f.inject({ method: 'GET', url: '/v1/agents', headers: as(who) })).json() as Array<{ id: string; machineBudget?: { line?: string; mostly?: unknown } }>).find((a) => a.id === 'rops');
+    const tile = (await manager(OWNER))!.machineBudget!;
+    // No id: it carries what the line says.
+    expect(tile.mostly).toEqual({ name: 'Theirs', spent: 960, owner: { name: 'Second Account' } });
+    expect(tile.line).toMatch(new RegExp(`^Over its \\$50 budget for ${name}: \\$973 so far(, on pace for \\$[0-9,]+)?\\. `
+      + 'Most of it \\(\\$960\\) is one agent\'s: "Theirs" \\(owned by Second Account\\), whose usage is read from its own container\\. '
+      + `If that looks wrong, set this budget to warn \\(and back to pause on ${monthName(nextMonth(month))} 1\\) or raise it, and ask Second Account to look at it on their Usage page and in its Activity, or to stop it$`));
+    // GET /v1/budgets gives the machine's owner the same; a member gets no machine figure, as before.
+    expect((await f.inject({ method: 'GET', url: '/v1/budgets', headers: as(OWNER) })).json().machine.budget.mostly).toEqual({ name: 'Theirs', spent: 960, owner: { name: 'Second Account' } });
+    expect((await f.inject({ method: 'GET', url: '/v1/budgets', headers: as(OTHER) })).json().machine).toBeUndefined();
+    // Under the budget, or spread, nobody is named; the reader's own agent is theirs to look at.
+    store.setCostDays('x1', new Map([[`${month}-10`, 30]]));
+    expect((await manager(OWNER))!.machineBudget!.mostly).toBeUndefined();
+    store.setCostDays('x1', new Map([[`${month}-10`, 12]]));
+    store.setCostDays('r1', new Map([[`${month}-10`, 40]]));
+    const spread = (await manager(OWNER))!.machineBudget!;
+    expect(spread.mostly).toEqual({ name: 'Garden Notes', spent: 40 });
+    expect(spread.line).toMatch(/"Garden Notes", whose usage is read from its own container\. If that looks wrong, set this budget to warn \(and back to pause on [A-Z][a-z]+ 1\) or raise it, and look at it on the Usage page and in its Activity$/);
+    store.setCostDays('x1', new Map([[`${month}-10`, 40]]));
+    expect((await manager(OWNER))!.machineBudget!.mostly).toBeUndefined();
+    expect((await manager(OWNER))!.machineBudget!.line).toMatch(/^Over its \$50 budget for [A-Z][a-z]+: \$80\.00 so far(, on pace for \$[0-9.,]+)?$/);
+    // A cheaper-model budget: the line says to set that back.
+    store.setCostDays('x1', new Map([[`${month}-10`, 960]]));
+    store.setBudget(MACHINE, OWNER, 50, 'cheaper', new Date().toISOString());
+    expect((await manager(OWNER))!.machineBudget!.line).toContain(`If that looks wrong, set this budget to warn (and back to "cheaper model" on ${monthName(nextMonth(month))} 1) or raise it, and ask Second Account`);
+    // A budget that only warns has no lever to name.
+    store.setBudget(MACHINE, OWNER, 50, 'warn', new Date().toISOString());
+    expect((await manager(OWNER))!.machineBudget!.line).toMatch(/Most of it \(\$960\) is one agent's: "Theirs" \(owned by Second Account\), whose usage is read from its own container\. If that looks wrong, ask Second Account to look at it on their Usage page and in its Activity, or to stop it$/);
     await f.close();
   });
 

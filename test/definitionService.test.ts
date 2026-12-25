@@ -7,9 +7,11 @@ import { Store } from '../src/store/store.js';
 import { createAgentDefinition, type AgentDefinition } from '../src/orchestrator/definition/agentDefinition.js';
 import { createCoreFileTurns } from '../src/orchestrator/files/coreFileTurns.js';
 import { workspacePath } from '../src/orchestrator/files/coreFiles.js';
+import { MAX_FILE_BYTES } from '../src/orchestrator/files/snapshots.js';
 import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import type { Agent, TemplateParam } from '../src/domain/types.js';
 import type { ExecResult } from '../src/providers/provider.js';
+import { templateFileHashes } from '../src/domain/templateParams.js';
 
 /**
  * The definition service (HB-0808 step 15, part C), driven as
@@ -320,6 +322,21 @@ describe('a master\'s definition pushed to its children', () => {
     expect(writes).toBe(0);
   });
 
+  it.each([true, false])('names the pre-params snapshot for a file it could not put back only when one was taken (snapshot taken: %s)', async (taken) => {
+    const w = world();
+    const m = w.agent('m', { params: [TOWN], soul: '# The soul of {{town}}\n', agents: 'Rules for {{town}}.\n' });
+    // The child had no SOUL.md, so there is nothing to put back for it once its AGENTS.md fails.
+    w.agent('c', { parent: 'm', values: { town: 'Ogdenville' }, agents: 'old rules\n' });
+    w.failWrites.add(workspacePath('c', 'AGENTS.md'));
+    // A MEMORY.md past the snapshot limit: no snapshot can be taken before the push.
+    if (!taken) w.files.set(workspacePath('c', 'MEMORY.md'), 'x'.repeat(MAX_FILE_BYTES + 1));
+    const res = await w.d.push.push(m, OWNER, (id) => w.store.getAgent(id));
+    expect(res).toEqual({ ok: true, body: { pushed: 0, results: [{ id: 'c', name: 'Agent c', ok: false, error: taken
+      ? 'write failed, and SOUL.md could not be put back: restore the pre-params snapshot'
+      : 'write failed, and SOUL.md could not be put back; no snapshot could be taken before the push (its events say why), so put it back by hand' }] } });
+    expect(w.store.listSnapshots('c').filter((x) => x.reason === 'pre-params')).toHaveLength(taken ? 1 : 0);
+  });
+
   it('a write that was never run (the machine did not answer) is not one to put back, and the push says only that it failed (HB-1194)', async () => {
     const w = world();
     const m = w.agent('m', { params: [TOWN], soul: '# The soul of {{town}}\n', agents: 'Rules for {{town}}.\n' });
@@ -330,6 +347,78 @@ describe('a master\'s definition pushed to its children', () => {
     ] } });
     expect(w.files.get(workspacePath('c', 'SOUL.md'))).toBe('old soul\n');
     expect(w.files.get(workspacePath('c', 'AGENTS.md'))).toBe('old rules\n');
+  });
+
+  it("carries the master's checked mark to a child, file by file, only where it names the original the child gets (HB-1948)", async () => {
+    const w = world();
+    w.agent('m', { params: [TOWN] });
+    const layer = { soul: '# The soul of {{town}}\n', agents: 'Rules for {{town}}.\n' };
+    const hashes = templateFileHashes(layer);
+    // Its originals as v2.208.0 saved them: hashed, no mark.
+    w.store.setAgentParamState('m', { town: 'Shelbyville' }, { ...layer, originalHashes: hashes });
+    w.agent('c', { parent: 'm', values: { town: 'Ogdenville' }, soul: 'old soul\n', agents: 'old rules\n' });
+    const push = async () => expect(await w.d.push.push(w.store.getAgent('m')!, OWNER, (id) => w.store.getAgent(id))).toMatchObject({ ok: true, body: { pushed: 1 } });
+    const markMaster = (checked: object) => w.store.rawDb()
+      .prepare(`UPDATE agents SET param_files = json_set(param_files, '$.originalHashes.checked', json(?)) WHERE id = 'm'`).run(JSON.stringify(checked));
+    await push();
+    expect(w.store.getAgent('c')!.templateFileHashes).toEqual({ ...hashes, checked: {} });
+    // The owner looked at the master's originals (the mark their confirm writes): the next push marks the child.
+    markMaster(hashes);
+    await push();
+    expect(w.store.getAgent('c')!.templateFileHashes).toEqual({ ...hashes, checked: hashes });
+    // A mark that names other text than the master's original is not carried. (A mark the child holds for
+    // the very text pushed stays, as its owner's look on the child does: taken away here, to see the master's.)
+    markMaster({ soul: templateFileHashes({ soul: 'other text' }).soul, agents: hashes.agents });
+    w.store.rawDb().prepare(`UPDATE agents SET param_files = json_set(param_files, '$.originalHashes.checked', json('{}')) WHERE id = 'c'`).run();
+    await push();
+    expect(w.store.getAgent('c')!.templateFileHashes).toEqual({ ...hashes, checked: { agents: hashes.agents } });
+  });
+
+  it("one look on the master, through its owner's confirm, then a push, marks the child (HB-1948)", async () => {
+    const w = world();
+    w.agent('m', { params: [TOWN] });
+    const layer = { soul: '# The soul of {{town}}\n', agents: 'Rules for {{town}}.\n' };
+    const hashes = templateFileHashes(layer);
+    w.store.setAgentParamState('m', { town: 'Shelbyville' }, { ...layer, originalHashes: hashes });
+    w.agent('c', { parent: 'm', values: { town: 'Ogdenville' }, soul: 'old soul\n', agents: 'old rules\n' });
+    const shown = w.d.originals.look(w.store.getAgent('m')!).originals;
+    expect(w.d.originals.confirm('m', Object.fromEntries(shown.map((o) => [o.key, o.sha256])))).toMatchObject({ ok: true });
+    expect(await w.d.push.push(w.store.getAgent('m')!, OWNER, (id) => w.store.getAgent(id))).toMatchObject({ ok: true, body: { pushed: 1 } });
+    expect(w.store.getAgent('c')!.templateFileHashes).toEqual({ ...hashes, checked: hashes });
+    expect(w.d.originals.look(w.store.getAgent('c')!).originals.map((o) => o.state)).toEqual(['checked', 'checked']);
+  });
+
+  it("keeps a look its owner made on the child when an unchecked master pushes that very text; one of other text goes (HB-1948)", async () => {
+    const w = world();
+    w.agent('m', { params: [TOWN] });
+    const layer = { soul: '# The soul of {{town}}\n', agents: 'Rules for {{town}}.\n' };
+    const hashes = templateFileHashes(layer);
+    w.store.setAgentParamState('m', { town: 'Shelbyville' }, { ...layer, originalHashes: hashes });
+    w.agent('c', { parent: 'm', values: { town: 'Ogdenville' }, soul: 'old soul\n', agents: 'old rules\n' });
+    const push = async () => expect(await w.d.push.push(w.store.getAgent('m')!, OWNER, (id) => w.store.getAgent(id))).toMatchObject({ ok: true, body: { pushed: 1 } });
+    const states = () => w.d.originals.look(w.store.getAgent('c')!).originals.map((o) => o.state);
+    await push();
+    expect(states()).toEqual(['not-checked', 'not-checked']);
+    // Its owner looked at the child's SOUL.md and confirmed it; the master is still not looked at.
+    expect(w.d.originals.confirm('c', { soul: hashes.soul })).toMatchObject({ ok: true });
+    await push();
+    expect(w.store.getAgent('c')!.templateFileHashes?.checked).toEqual({ soul: hashes.soul });
+    expect(states()).toEqual(['checked', 'not-checked']);
+    // The master set up again with other text: the child's look was at the text before, and goes.
+    const other = { soul: '# Another soul of {{town}}\n', agents: layer.agents };
+    w.store.setAgentParamState('m', { town: 'Shelbyville' }, { ...other, originalHashes: templateFileHashes(other) });
+    await push();
+    expect(w.store.getAgent('c')!.templateFileHashes?.checked).toEqual({});
+    expect(states()).toEqual(['not-checked', 'not-checked']);
+  });
+
+  it('marks a child checked from a master with no layer: its files were read just now, never through a link (HB-1948)', async () => {
+    const w = world();
+    const m = w.agent('m', { params: [TOWN], soul: '# The soul of {{town}}\n', agents: 'Rules for {{town}}.\n' });
+    w.agent('c', { parent: 'm', values: { town: 'Ogdenville' }, soul: 'old soul\n', agents: 'old rules\n' });
+    expect(await w.d.push.push(m, OWNER, (id) => w.store.getAgent(id))).toMatchObject({ ok: true, body: { pushed: 1 } });
+    const hashes = templateFileHashes({ soul: '# The soul of {{town}}\n', agents: 'Rules for {{town}}.\n' });
+    expect(w.store.getAgent('c')!.templateFileHashes).toEqual({ ...hashes, checked: hashes });
   });
 
   it('checks the master again after reading it: one the caller no longer has is refused, nothing written', async () => {

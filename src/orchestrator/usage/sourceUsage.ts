@@ -2,9 +2,10 @@ import { envSettings } from '../../config/envCatalog.js';
 import { lastOkFrom, type Store } from '../../store/store.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Agent } from '../../domain/types.js';
-import { agentUsage } from './usage.js';
+import { agentUsage, ReadingRefused, type TokenHealthRaw } from './usage.js';
 import { estimateCost } from './pricing.js';
 import { parseLoopLines } from '../../domain/loopLines.js';
+import { instructionAlertOf, instructionClearHolds, instructionClearOf } from './tokenHealth.js';
 import { CALL_RE, logKey, stampKey } from '../../domain/modelCallLines.js';
 import { hourOfMs, OWN_BRAVE, ownSearchKey } from '../settings/searchUsage.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
@@ -171,6 +172,59 @@ export async function sampleAgentUsage(deps: SampleDeps, a: Agent, now = Date.no
 }
 const sampling = new WeakMap<Store, KeyedLock>();
 
+/**
+ * Its instruction files near or past what OpenClaw puts in every turn, on
+ * its trail once each time the finding changes (HB-0518). What was last said
+ * is kept apart (the 'instruction-alert' hold), not taken from the reading
+ * before: an upgrade, or a pass that saved its reading and failed before
+ * saying it, still says it. What was said is held down to 80% of its limit
+ * (instructionAlertOf), so a file kept trimmed around 85% is one finding.
+ * The owner's Clear from Alerts of it holds while the same files are said,
+ * each no worse than when it was cleared (instructionClearHolds, the page's
+ * rule too): a finding that ends, names other files, or has a file gone from
+ * near to past the limit takes the Clear with it, so it shows again, and the
+ * rest of the Clear stands (HB-1977). In the caller's transaction, with the
+ * reading.
+ */
+function sayInstructionAlert(store: Pick<Store, 'agentHold' | 'setAgentHold' | 'clearAgentHold' | 'recordEvent' | 'dropAttentionAckKeys' | 'getAgent'>, a: Agent, reading: TokenHealthRaw): void {
+  const said = store.agentHold(a.id, 'instruction-alert');
+  const now = instructionAlertOf(reading, a.slug, said);
+  // Read here, in the pass's transaction: a Clear made while the container was read counts.
+  const cleared = instructionClearOf(store.getAgent(a.id)?.attentionAck);
+  if (cleared !== undefined && !(now && instructionClearHolds(cleared, now.key))) store.dropAttentionAckKeys(a.id, ['instructions:']);
+  if (said === now?.key) return;
+  if (!now) { store.clearAgentHold(a.id, 'instruction-alert'); return; }
+  store.setAgentHold(a.id, 'instruction-alert', now.key);
+  store.recordEvent(a.id, 'instructions.near_limit', { key: now.key, line: now.line });
+}
+
+/**
+ * A reading that could not measure one of the agent's instruction files (its
+ * `ffail`: refused, an I/O error, anything but "not there"), or that has no
+ * entry for the agent's directory at all, is no measurement of them: a file it
+ * failed to read is not a file that shrank. The last complete measurement
+ * stays in its place, so the Alert, the trail's hold and the owner's Clear
+ * stay as they were until a read is complete; with none, the reading says
+ * nothing of the agent's files (HB-1977 review). A reading from a reader that
+ * does not count so (no `fv`) is left as it is: it says nothing of them
+ * either (instructionAlertOf). In the caller's transaction.
+ */
+function lastCompleteInstructions(store: Pick<Store, 'usage'>, a: Agent, health: TokenHealthRaw): { reading: TokenHealthRaw; measured: boolean } {
+  if (health.fv !== 2) return { reading: health, measured: true };
+  const own = health.files?.[a.slug];
+  const failed = health.ffail?.[a.slug];
+  if (own && typeof own === 'object' && !(Array.isArray(failed) && failed.length)) return { reading: health, measured: true };
+  const last = store.usage.instructionSizes([a.id]).get(a.id);
+  const kept = last?.fv === 2 ? last.files[a.slug] : undefined;
+  const keptOver = kept ? last?.fover?.[a.slug] : undefined;
+  const { [a.slug]: _files, ...files } = health.files ?? {};
+  const { [a.slug]: _over, ...fover } = health.fover ?? {};
+  return {
+    reading: { ...health, files: kept ? { ...files, [a.slug]: kept } : files, fover: keptOver ? { ...fover, [a.slug]: keptOver } : fover },
+    measured: false,
+  };
+}
+
 async function sampleOnce(deps: SampleDeps, a: Agent, now: number): Promise<{ calls: number; limited: number }> {
   const { store } = deps;
   // The source the container runs: a switch saved but not yet rebuilt still
@@ -269,7 +323,14 @@ async function sampleOnce(deps: SampleDeps, a: Agent, now: number): Promise<{ ca
       store.setModelProfile(a.id, { ...rest, purpose: purposes[a.slug] }, nowIso);
     }
     // Token health from the same read (tokenHealth.ts): a review then wakes nothing.
-    if (u.health) store.setTokenHealth(a.id, u.health, nowIso);
+    if (u.health) {
+      const health = u.health;
+      store.transact(() => {
+        const { reading, measured } = lastCompleteInstructions(store, a, health);
+        store.setTokenHealth(a.id, reading, nowIso);
+        if (measured) sayInstructionAlert(store, a, reading);
+      });
+    }
     // Its web searches from the same read (storeSearchHours).
     if (u.searches) {
       const savedIsOwn = store.appliedSearchKey(a.id) ? undefined : await ownSearchKey(store, deps.secrets, a.id);
@@ -310,7 +371,12 @@ async function sampleOnce(deps: SampleDeps, a: Agent, now: number): Promise<{ ca
       const c = estimateCost(priced);
       if (c.low > 0) store.setAgentTokenRate(a.id, c.low / u.totalTokens, c.partial, nowIso);
     }
-  } catch { /* container busy/unreachable: no token sample this pass */ }
+  } catch (err) {
+    // Container busy or unreachable: no token sample this pass. A reading refused
+    // whole (HB-2016 part 1) is said, by the field that failed, so an agent whose
+    // usage stops is in the log too, not only on its Usage page.
+    if (err instanceof ReadingRefused) deps.log?.('usage.sample_refused', { agentId: a.id, field: err.field });
+  }
   return { calls, limited };
 }
 

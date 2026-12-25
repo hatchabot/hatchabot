@@ -11,6 +11,10 @@
 #   - the commit is origin/main's head, or (with --commit) a commit on main;
 #   - package.json at that commit says X.Y.Z, and CHANGELOG.md there has a
 #     `## [X.Y.Z]` section with something in it (--notes writes the section);
+#   - no "Fixed in" of the playbook there added or changed since the last
+#     release tag still says a fix is unreleased (scripts/fixed-in.mjs X.Y.Z
+#     fills them in the version commit; HB-1925), unless the commit is from
+#     before that rule (it has no scripts/fixed-in.mjs) or X.Y.Z is a pre-release;
 #   - the CI run for the push to main of that commit (ci.yml, event push,
 #     branch main) concluded success — a pull request's run does not count;
 #     one still running is waited for with --wait-ci, refused without;
@@ -97,6 +101,35 @@ if [ -n "$NOTES" ]; then printf '%s\n' "$SECTION" | sed -e '/./,$!d' > "$NOTES";
 # Chromium with known holes for reading pages anyone wrote (HB-0677).
 # Not for a tag already made (--tagged): that one is checked, not chosen.
 # A tree without the file or the line has no browser image to refresh.
+# The playbook's "Fixed in" (HB-1925): a fix written up as unreleased
+# (`— (unreleased, HB-NNNN)`) since the last release tag is in this commit, so
+# this release ships it, and the version commit names the release in its
+# place: scripts/fixed-in.mjs X.Y.Z fills them when it is made
+# (docs/releasing.md, "Cutting a release"). Markers the last tag already had
+# are older than the rule and are not judged here. A commit from before the
+# rule (no scripts/fixed-in.mjs in its tree: v2.210.0's, say, picked with
+# --commit from a newer checkout) is tagged as it was made, and so is a
+# pre-release (X.Y.Z-rc.N): the release it leads to names them. A tag already made
+# (--tagged) is checked, not chosen. Messages to stderr: stdout is the
+# workflow's outputs.
+if [ "$TAGGED" = 0 ]; then
+  FILLER="$(dirname "$0")/fixed-in.mjs"
+  IS_PRE=0; case "$VERSION" in *-*) IS_PRE=1 ;; esac
+  if [ "$IS_PRE" = 1 ]; then
+    echo "· $TAG is a pre-release: the playbook's \"Fixed in\" lines are named by the release it leads to, not judged here." >&2
+  elif ! git cat-file -e "$SHA:scripts/fixed-in.mjs" 2>/dev/null; then
+    echo "· ${SHA:0:9} is from before the playbook's release markers (it has no scripts/fixed-in.mjs): its \"Fixed in\" lines are not judged." >&2
+  else
+    [ -f "$FILLER" ] || die "No scripts/fixed-in.mjs beside release-check.sh: run it from a whole checkout."
+    MARKS_RC=0; node "$FILLER" --check --new-only --rev "$SHA" --version "$VERSION" >&2 || MARKS_RC=$?
+    case "$MARKS_RC" in
+      0) ;;
+      1) die "The playbook at ${SHA:0:9} still says the fixes added since the last release (above) are unreleased, and $TAG would ship them: run node scripts/fixed-in.mjs $VERSION, land it, and release that." ;;
+      *) die "Could not judge the playbook's \"Fixed in\" lines at ${SHA:0:9} (above)." ;;
+    esac
+  fi
+fi
+
 if [ "$TAGGED" = 0 ] && git show "$SHA:docker/Dockerfile.browser" > "$AT/Dockerfile.browser" 2>/dev/null; then
   REFRESH="$(sed -nE 's/^ARG CHROMIUM_REFRESH=([0-9]{4}-[0-9]{2}-[0-9]{2})[[:space:]]*$/\1/p' "$AT/Dockerfile.browser" | sed -n 1p)"
   if [ -n "$REFRESH" ]; then

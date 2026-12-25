@@ -8,7 +8,7 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { BudgetPauseRow, Store } from '../../store/store.js';
 import { coalescer, semaphore, underWay } from '../../util/queues.js';
-import { AgentBusyError } from '../coordination/busy.js';
+import { AgentBusyError, freedWithin, whileBusy, type Reservation } from '../coordination/busy.js';
 import { dockerHoldOf } from '../coordination/dockerHold.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { claimFirstContact } from '../members/claim.js';
@@ -93,6 +93,14 @@ export interface RebuildQueue {
   inFlight(agentId: string): Promise<void> | undefined;
   /** Is a setup or rebuild in flight for the agent, waiting its turn included? */
   isInFlight(agentId: string): boolean;
+  /**
+   * Is a rebuild of the agent pending: in flight here (isInFlight), or kept
+   * queued or running in its record with no worker here (a previous boot's
+   * queued rebuild a budget pause holds back until it settles)? A change that
+   * stops the agent does not begin under one (a restore, a move): at its turn
+   * the rebuild was called off, and what it carried was lost (HB-0489).
+   */
+  rebuildPending(agentId: string): boolean;
   /** Is its rebuild waiting for a slot (the page's "waiting its turn")? */
   isQueued(agentId: string): boolean;
   /** A Delete or an Archive calls off its rebuild still waiting for a slot: it skips itself at its turn. */
@@ -145,6 +153,8 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
   /** The waits of a setup behind another holder (provisionWhenFree), which `stop()` ends. */
   const setupWaits = new Set<ReturnType<typeof setTimeout>>();
   let stopped = false;
+  /** Aborted by `stop()`: a queued setup waiting for its agent stops waiting, its operation still queued (inItsTurn). */
+  const stopping = new AbortController();
   const waitAWhile = (ms: number) => new Promise<void>((r) => {
     const t = setTimeout(() => { setupWaits.delete(t); r(); }, ms);
     t.unref();
@@ -177,15 +187,15 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
       // reconcile's rules on purpose, with the outcome on this record.
       const op = opts.queuedOperationId ? handleFor(operations, opts.queuedOperationId)
         : beginOperation(operations, 'provision', agentId, { from: agent.state, hostId: agent.hostId });
-      if (opts.queuedOperationId) op.start();
       let provider: RuntimeProvider;
-      let result: Awaited<ReturnType<typeof runProvisionSteps>>;
+      let result: Awaited<ReturnType<typeof runProvisionSteps>> | undefined;
       try {
         provider = providerFor(agent.hostId);
-        result = await runProvisionSteps(
+        const steps = (reuse?: Reservation) => runProvisionSteps(
           { store, operations, secrets, provider, channel: deps.channel, log, embedder: deps.embedder(), opsDoor: deps.opsDoor, webOnlyIfNoBot: store.getAgent(agentId)?.webOnlyIfNoBot },
-          agentId,
+          agentId, { reuse },
         );
+        result = opts.queuedOperationId ? await inItsTurn(agentId, op, steps) : await steps();
       } catch (err) {
         op.fail(err);
         // An answered bot-token step whose setup could not start. Another
@@ -201,6 +211,8 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
         }
         throw err;
       }
+      // Not run: left queued for the next start, or settled in its wait.
+      if (!result) return;
       if (result.readyForEmptyRebuild) {
         op.done('Channel setup finished for the empty rebuild.');
         inflight.forget(agentId);
@@ -248,6 +260,46 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
       .catch((err) => logError({ err, agentId }, 'provision task failed'))
       // Let go in the same step as its end, before those waiting on it wake.
       .finally(() => { if (current()) inflight.forget(agentId); }));
+  };
+  /**
+   * A setup queued on disk (an Unarchive's, an accepted share's, one left
+   * to the start) takes its agent before its operation is marked running.
+   * A holder that has the agent (the start's member clean-up, a change) is
+   * waited for with the operation still queued, for up to
+   * SETUP_WAITS_FOR_BUSY_MS. Marked running first, the setup was refused,
+   * its operation failed, and an agent with no answered step to ask again
+   * (an Unarchive) was left for reconcile to fail (HB-1698 review).
+   * Undefined: not run, its operation left queued for the next start (the
+   * stop came) or settled here (the agent no longer needs it, or stayed
+   * busy too long).
+   */
+  const inItsTurn = async <T>(agentId: string, op: OpHandle, steps: (held: Reservation) => Promise<T>): Promise<T | undefined> => {
+    const since = Date.now();
+    for (;;) {
+      let took = false;
+      try {
+        return await whileBusy(agentId, 'provision', (held) => { took = true; op.start(); return steps(held); });
+      } catch (err) {
+        if (took || !(err instanceof AgentBusyError)) throw err;
+      }
+      const left = SETUP_WAITS_FOR_BUSY_MS - (Date.now() - since);
+      if (left > 0) await freedWithin(agentId, left, stopping.signal);
+      if (stopped) return undefined;
+      const now = store.getAgent(agentId);
+      if (deleting(agentId) || now?.state !== 'PROVISIONING') {
+        op.rolledBack('The agent no longer needs its queued setup.');
+        return undefined;
+      }
+      if (Date.now() - since >= SETUP_WAITS_FOR_BUSY_MS) {
+        const why = 'Setup could not start: the agent was busy with another change for 30 minutes. Tap Retry.';
+        store.transact(() => {
+          if (now.pendingAction?.received) store.setAgentPendingAction(agentId, null); // a held token stays held, for the Retry
+          store.setAgentState(agentId, 'FAILED', why);
+          op.fail(why);
+        });
+        return undefined;
+      }
+    }
   };
   /**
    * Setup for an answered bot-token step (a pasted token, or "go on without
@@ -446,7 +498,11 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
     void inflight.run(agentId, (current) => trackedWork(() => task()
       .then(() => checkContextAfterRebuild(agentId, startedAt))
       // A rebuilt agent has a new network namespace: its browser follows it.
-      .then(() => { if (store.getAgent(agentId)?.browser) void browsersNow(agentId); })
+      // Not awaited, but the stop's drain waits for it: dropped, a sweep could
+      // go on after the providers were disposed and the database closed (HB-1698).
+      .then(() => {
+        if (store.getAgent(agentId)?.browser) void trackedWork(() => browsersNow(agentId)).catch((err) => logError({ err, agentId }, 'browser sweep failed'));
+      })
       // Running again: the app install waiting for it goes in now, as at
       // setup's end and after a start (HB-1737), not only at the next restart.
       // Not awaited: the rebuild is over, and its place in the queue goes now.
@@ -566,11 +622,13 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
     kickProvision, provisionWhenFree, resumeAnsweredSteps, kickRebuild, rebuildAfterHandover, oweRebuild, rebuildOrOwe,
     inFlight: (agentId) => inflight.get(agentId),
     isInFlight: (agentId) => inflight.has(agentId),
+    rebuildPending: (agentId) => inflight.has(agentId)
+      || store.operationsWithStatus(['queued', 'running']).some((o) => o.agentId === agentId && o.kind === 'rebuild'),
     isQueued: (agentId) => rebuildQueued.has(agentId),
     callOff: (agentId) => { const run = rebuildQueued.has(agentId) ? inflight.about(agentId) : undefined; if (run) run.calledOff = true; },
     atOnce: () => rebuildGate.limit,
     counts: () => ({ queued: rebuildQueued.size, running: inflight.size }),
     setAtOnce: (n) => { rebuildGate.setLimit(n); },
-    stop: () => { stopped = true; for (const t of setupWaits) clearTimeout(t); setupWaits.clear(); },
+    stop: () => { stopped = true; stopping.abort(); for (const t of setupWaits) clearTimeout(t); setupWaits.clear(); },
   };
 }

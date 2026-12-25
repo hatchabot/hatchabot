@@ -222,6 +222,7 @@ describe('a restore counts as its row begins, inside its take; one its own check
       embedder: () => undefined,
       afterStart: () => {},
       inFlight: () => false,
+      rebuildPending: () => false,
       isArchiving: () => false,
       warn: () => {},
       drillSweepEveryMs: 0,

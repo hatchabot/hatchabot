@@ -13,7 +13,7 @@ import {
   restartOpenclawGateway,
 } from '../src/orchestrator/transfer/openclawImport.js';
 import { openclawAgentIdForWorkspace } from '../src/orchestrator/transfer/cronImport.js';
-import { readerHome, scriptEnv, shellWord } from './helpers/scriptEnv.js';
+import { pathEntry, readerHome, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 import { MemSecrets } from './helpers/memSecrets.js';
 
@@ -326,10 +326,11 @@ describe('the gateway restart on each platform (HB-0981)', () => {
     }
     const cfg = join(box, 'openclaw.json');
     writeConfig(cfg);
+    const binEntry = pathEntry(bin);
     const saved = { PATH: process.env.PATH, HOME: process.env.HOME, HB_SHIM_LOG: process.env.HB_SHIM_LOG };
-    Object.assign(process.env, { PATH: bin, HOME: join(box, 'home'), HB_SHIM_LOG: log });
+    Object.assign(process.env, { PATH: binEntry, HOME: join(box, 'home'), HB_SHIM_LOG: log });
     try {
-      const run = quiesceOpenclawBots(['a1bot'], { configPath: cfg, fetchImpl: quietFetch, settleMs: 0, pollGapMs: 0, platform: o.platform, env: { PATH: bin } });
+      const run = quiesceOpenclawBots(['a1bot'], { configPath: cfg, fetchImpl: quietFetch, settleMs: 0, pollGapMs: 0, platform: o.platform, env: { PATH: binEntry } });
       const res = await run.then((r) => r, (e: Error) => e);
       return { res, calls: existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [], enabled: JSON.parse(readFileSync(cfg, 'utf8')).channels.telegram.accounts.a1bot.enabled };
     } finally {
@@ -379,7 +380,7 @@ describe('the gateway restart on each platform (HB-0981)', () => {
       vi.stubEnv('HATCHABOT_OPENCLAW_GATEWAY_UNIT', unit);
       try {
         const command = restartByHand(gatewayRestart('linux'));
-        const args = execFileSync('/bin/sh', ['-c', command], { cwd: box, env: scriptEnv(box, box), encoding: 'utf8' });
+        const args = execFileSync('/bin/sh', ['-c', command], { cwd: box, env: scriptEnv(box, pathEntry(box)), encoding: 'utf8' });
         expect(args.split('\n')).toEqual(['--user', 'restart', unit, '']);
       } finally { vi.unstubAllEnvs(); }
     },

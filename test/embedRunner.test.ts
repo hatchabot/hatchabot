@@ -11,6 +11,7 @@ import { Store } from '../src/store/store.js';
 import { MemSecrets, testWorld } from './helpers/testWorld.js';
 import { EmbedderService, embedDefault, embedKeyHash, sha256File, EMBED_MODEL_FILE, EMBEDDER_IMAGE, EMBEDDER_KEY_REF } from '../src/embedder/embedder.js';
 import { until } from './helpers/until.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 /**
  * Each runner runs its own memory search service (2.147). Before, the one
@@ -477,7 +478,7 @@ ${cut ? `head -c ${cut} | sh -c "$script"` : 'sh -c "$script"'}
     const bin = join(dir, 'bin');
     mkdirSync(bin);
     symlinkSync(process.execPath, join(bin, 'node'));
-    vi.stubEnv('HOME', dir); vi.stubEnv('PATH', bin);
+    vi.stubEnv('HOME', dir); vi.stubEnv('PATH', pathEntry(bin));
     const big = join(dir, 'model.gguf');
     writeFileSync(big, Buffer.alloc(2 * 1024 * 1024, 32));
     const docker = join(bin, 'docker');

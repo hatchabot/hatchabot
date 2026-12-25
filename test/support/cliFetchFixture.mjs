@@ -3,7 +3,10 @@
 // { path, method?, status?, reply } — or { path, method?, replies: [...] },
 // answered in turn, the last one again once they run out; an answer
 // { reject: 'ECONNRESET' } is a connection that failed, as Node's fetch
-// rejects then (TypeError "fetch failed", the code on its cause) — prints every
+// rejects then (TypeError "fetch failed", the code on its cause); an answer
+// { refusePin: '<file>' } is the CLI refusing its own request, nothing sent,
+// as installFetch refuses one to its install's own https address when the
+// certificate set for it cannot be read (UnusablePinError, HB-1974) — prints every
 // request as "FIXTURE_REQUEST {...}" (its query, if any, as `search`; routes
 // are matched by path alone) for the test to read, and refuses
 // anything else: nothing the CLI does reaches a network or a real install.
@@ -43,5 +46,10 @@ globalThis.fetch = async (url, init = {}) => {
   if (!hit) throw new Error('Unexpected fixture request: ' + method + ' ' + path);
   const answer = hit.replies ? (hit.replies.length > 1 ? hit.replies.shift() : hit.replies[0]) : hit;
   if (answer.reject) throw new TypeError('fetch failed', { cause: Object.assign(new Error(`made-up ${answer.reject}`), { code: answer.reject }) });
+  if (answer.refusePin) {
+    // The CLI's own refusal, made by its own class (loaded by tsx, registered by now).
+    const { UnusablePinError } = await import(new URL('../../src/config/installTls.ts', import.meta.url).href);
+    throw new UnusablePinError(answer.refusePin, Object.assign(new Error('made-up EACCES'), { code: 'EACCES' }));
+  }
   return new Response(answer.base64 ? Buffer.from(answer.base64, 'base64') : JSON.stringify(answer.reply ?? {}), { status: answer.status ?? 200, headers: { 'content-type': 'application/json', ...answer.headers } });
 };

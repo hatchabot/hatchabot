@@ -16,29 +16,28 @@ import { pipeline } from 'node:stream/promises';
 import { semaphore } from '../../util/queues.js';
 import { z } from 'zod';
 import { CuratedSkillSelectionSchema } from '../../openclaw/skills.js';
-import type { Agent, AIProfile, GroupAccess, Host, MemberRole, TemplateParam } from '../../domain/types.js';
+import { DERIVED_HERE, type Agent, type AIProfile, type DerivedImage, type GroupAccess, type Host, type MemberRole, type TemplateParam } from '../../domain/types.js';
 import { buildRuntimeSpec, forgetEmbedDecision, recordApplied } from '../provisioning/runtimeSpec.js';
 import { reindexMemoryIfSwitched } from '../provisioning/memoryIndex.js';
 import { runRebuildHook, waitForHealthy, waitForSkillsSettled } from '../provisioning/readiness.js';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 import { slugify } from '../../domain/slug.js';
-import { sharePathProblem, hostPathTargetProblem } from '../../domain/sharePaths.js';
 import { busyDone, heldFor, markBusy, AgentBusyError } from '../coordination/busy.js';
 import { clearStaleRuntimePins } from '../sources/runtimePins.js';
 import { beginOperation, forgetFilesReplacing, handleFor, rethrowIfCrash, type OpHandle } from '../coordination/operations.js';
 import { clientEnvProblem, ENV_NAME_RE, envValueProblem, MAX_IMPORTED_ENV_VARS, reservedEnvProblem } from '../../domain/envPolicy.js';
-import { buildRecipeInTurn, imageTagTurn, derivedByTag, namedHere, recipeFor, recipeProblem, recordBuilds, sameImageHere, standInAmong, type ImageRecipe } from '../machines/imageRecipe.js';
+import { buildRecipeInTurn, copyOfRecord, IMAGE_TURN_WAIT_MS, imageTagTurn, derivedByTag, namedHere, recipeFor, recipeProblem, recordBuilds, recordIsOn, recordMachine, sameImageHere, standInAmong, type ImageRecipe } from '../machines/imageRecipe.js';
 import { fitWords, imageVersionForMove, isDerived, runningVersionForMove, parseBuildInputs } from '../machines/buildInputs.js';
 import { DERIVED_TAG_PREFIX } from '../machines/derivedImage.js';
 import { defaultMemoryCap, formatMemoryCap, memberMemoryMax, parseMemoryCap } from '../../domain/memoryCap.js';
 import { formatSwapAllowance, parseSwapAllowance } from '../../domain/swap.js';
 import { imageRepository } from '../../domain/imageRepository.js';
 import { posix } from 'node:path';
-import { statSync } from 'node:fs';
 import { MAX_FILE_BYTES } from '../files/snapshots.js';
 import { MAX_TEMPLATE_PARAMS } from './templateLimits.js';
 import { PARAM_KEY_RE, TemplateParamSchema } from '../../domain/templateParams.js';
-import { folderMountNameProblem, MAX_DATA_SOURCES, MAX_MOUNT_NAME } from '../apps/dataSourceLimits.js';
+import { MAX_DATA_SOURCES, MAX_MOUNT_NAME } from '../apps/dataSourceLimits.js';
+import { FOLDER_TO_CONFIRM, folderShare, foldersStillAsked, MAX_FOLDERS_ASKED, sourceNamesTaken, type FolderAsked } from '../apps/folderShare.js';
 import { validGitMountName, normalizeGitUrl } from '../apps/gitSource.js';
 import type { PortableCopyConfig, RuntimeProvider } from '../../providers/provider.js';
 import { manifestSchema as appManifestSchema } from '../apps/apps.js';
@@ -245,6 +244,14 @@ export interface ExportManifest {
      *  re-adds only when the same path is there and safe (audit, 2026-10-23: they
      *  were dropped, and the clone's key stayed on the volume untracked). */
     dataSources?: ExportedDataSource[];
+    /**
+     * The folders of the machine it was on that an import there was asked for
+     * and its owner has not added (HB-1999): never data sources, which every
+     * release mounts where the path is there. A release from before HB-1999
+     * drops the key (its schema strips what it does not know); this one
+     * lists them to the owner as it lists a copy's folders.
+     */
+    foldersAsked?: FolderAsked[];
     /** Home-screen icon (one emoji) and its tint. */
     icon?: string;
     iconColor?: string;
@@ -341,12 +348,23 @@ export class TemplateTaskRefused extends TransferError {
   }
 }
 
+/** An import's target in its words: this machine, or a runner by its name (HB-1572). */
+export const THIS_MACHINE = 'this machine';
+/** "here", or "on <runner>": where an import's target is, in a sentence. */
+export const atTarget = (where: string): string => (where === THIS_MACHINE ? 'here' : `on ${where}`);
+/** "this machine's", or "<runner>'s". */
+const targetOwns = (where: string): string => `${where}'s`;
+/** The same, at the start of a sentence. */
+const TargetOwns = (where: string): string => (where === THIS_MACHINE ? "This machine's" : targetOwns(where));
+
 /**
- * The file carries an image this machine lacks: someone has to decide whether
- * to build it here (only the machine's owner may) or use the default image.
- * `has`: an image of that name is here, the file's own (`same`) or one not
- * taken for it (`other`); the words said "which this machine does not have"
- * of either (HB-1515).
+ * The file carries an image its target lacks: someone has to decide whether
+ * to build it there (only that machine's owner may) or use the default
+ * image. `has`: an image of that name is there, the file's own (`same`) or
+ * one not taken for it (`other`); the words said "which this machine does
+ * not have" of either (HB-1515). `where`: the target, this machine or a
+ * runner by its name, which the words name and the 409 carries: onto a
+ * runner they said "Build it here" (HB-1572).
  */
 export class ImageDecisionNeeded extends TransferError {
   constructor(
@@ -354,7 +372,7 @@ export class ImageDecisionNeeded extends TransferError {
     readonly recipe: ImageRecipe | undefined,
     readonly problem: string | undefined,
     readonly mayBuild: boolean,
-    where = 'this machine',
+    readonly where = THIS_MACHINE,
     readonly has?: 'same' | 'other',
   ) {
     super(
@@ -362,9 +380,9 @@ export class ImageDecisionNeeded extends TransferError {
         : has === 'other' ? `This agent is pinned to the image ${image}, and ${where} already has an image of that name. `
           : `This agent is pinned to the image ${image}, which ${where} does not have. `) +
         (problem
-          ? `It can't be ${has === 'same' ? 'pinned to it' : 'built'} here (${problem}), so it can only run on the default image.`
+          ? `It can't be ${has === 'same' ? 'pinned to it' : 'built'} ${atTarget(where)} (${problem}), so it can only run on the default image.`
           : mayBuild
-            ? 'Build it here from the recipe in the file, or run it on the default image.'
+            ? `Build it ${atTarget(where)} from the recipe in the file, or run it on the default image.`
             : `Only the owner of ${where} can build images, so it can run on the default image, or ask them to import it.`),
     );
     this.name = 'ImageDecisionNeeded';
@@ -428,6 +446,12 @@ const ManifestSchema = z.object({
       pubKey: z.string().max(4000).optional(),
       deployKey: z.string().max(16000).optional(),
     })).max(MAX_DATA_SOURCES).optional(),
+    // Only listed to the owner, never mounted: a bad list is dropped, not fatal.
+    foldersAsked: z.array(z.object({
+      path: z.string().min(1).max(512),
+      access: z.enum(['ro', 'rw']),
+      atHostPath: z.literal(true).optional(),
+    })).max(MAX_FOLDERS_ASKED).optional().catch(undefined),
     // Held to the limit ai.model has: holding an agent on a source's long
     // default pinned that model as its override, and the agent's own backup
     // was refused (HB-0321). Applied only when the destination's source
@@ -451,7 +475,11 @@ const ManifestSchema = z.object({
         agents: z.string().max(MAX_FILE_BYTES).optional(),
         persona: z.string().max(8000).optional(),
         originalHashes: z.object({ soul: z.string().regex(/^[0-9a-f]{64}$/).optional(),
-          agents: z.string().regex(/^[0-9a-f]{64}$/).optional() }).optional().catch(undefined),
+          agents: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+          // Which are checked (HB-1948), dropped alone when malformed: with
+          // the whole, the restored originals came back unverified.
+          checked: z.object({ soul: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+            agents: z.string().regex(/^[0-9a-f]{64}$/).optional() }).optional().catch(undefined) }).optional().catch(undefined),
       }).optional(),
     })).optional().catch(undefined),
     switches: z.object({
@@ -679,7 +707,11 @@ export async function exportAgent(
     if (omittedRefs.has(e.secretRef) || (CHANNEL_TOKEN_ENV.includes(e.name) && !(botToken && e.name === 'TELEGRAM_BOT_TOKEN'))) continue;
     let value: string;
     try { value = await secrets.get(e.secretRef); }
-    catch { missing.push(e.name); continue; }
+    catch {
+      // The file a copy filters is checked against it before anything else (HB-1855), and a Rebuild needs it too.
+      if (e.name === 'OPENCLAW_CONFIG_PATH') throw new TransferError(`Env var "${e.name}" has no stored value (its secret is missing). Remove it in Settings → Environment, then export again.`);
+      missing.push(e.name); continue;
+    }
     if (e.name === 'OPENCLAW_STATE_DIR' && value && posix.resolve('/home/node', value.replace(/^~\//, '')) !== '/home/node/.openclaw') {
       throw new TransferError(PORTABLE_STATE_DIR_ERROR);
     }
@@ -721,6 +753,13 @@ export async function exportAgent(
     }
     dataSources.push(row);
   }
+  // The folders an import asked for that its owner has not added yet
+  // (HB-1999), one added and taken away again included: carried on in a field
+  // of their own, so the next import asks again. Never as data sources: a
+  // Hatchabot from before HB-1999 mounts every folder data source whose path
+  // it has, with the access it names, and its manifest schema drops a key it
+  // does not know.
+  const foldersAsked = foldersStillAsked(store, agent).slice(0, MAX_FOLDERS_ASKED);
   const { memoryCap, swapAllowance } = store.transact(() => {
     const current = store.getAgent(agentId);
     if (!current) throw new TransferError('The agent was deleted during the export.');
@@ -742,6 +781,7 @@ export async function exportAgent(
       sharedMemory: true,
       sharedPaths: agent.sharedPaths,
       ...(dataSources.length ? { dataSources } : {}),
+      ...(foldersAsked.length ? { foldersAsked } : {}),
       // Its owner's choice, not a budget's cheaper one (HB-1165).
       model: ownersModel(store, agent),
       icon: agent.icon,
@@ -967,6 +1007,8 @@ export interface ImportOptions {
   hostId?: string;
   /** A runner import also claims a derived-image row on this machine. */
   localImageProvider?: () => RuntimeProvider | undefined;
+  /** How long a pin waits for its image tag's turn (IMAGE_TURN_WAIT_MS); tests pass a short one. */
+  imageTurnWaitMs?: number;
   /** For a file whose pinned image this machine lacks: build it from the
    *  file's recipe, or run the default image. Unset: ask (ImageDecisionNeeded). */
   image?: 'build' | 'drop';
@@ -1025,12 +1067,15 @@ export function importedLimits(a: { memoryCap?: string; swapAllowance?: string }
  * Decides only; the build itself runs once the agent's row exists (buildPinned),
  * so a mover whose connection drops mid-build sees it PROVISIONING there and
  * waits, instead of reading "not there" and restarting its own copy.
+ * `on`: the target as a derived image's record names a machine
+ * (recordMachine), whose images alone it is judged on (HB-1572).
  */
 export async function settleImage(
   deps: ImageDeps,
   filed: NonNullable<ExportManifest['image']>,
   opts: Pick<ImportOptions, 'image' | 'mayBuild'>,
   where: string,
+  on: string,
 ): Promise<{ pin?: string; build?: ImageRecipe }> {
   const { store, provider } = deps;
   // Named in this fleet's repository, the agent's pin with it: a file from a
@@ -1053,20 +1098,34 @@ export async function settleImage(
   // This machine's own record of the file's lines whose last build is not
   // READY is neither: the image of its name is the build before, and a build
   // is offered, which rebuilds the record (buildPinned; HB-1183 review).
+  // Judged on the target's images alone (HB-1572). On the machine of the
+  // record's own build (recordIsOn), its image of the name is the record's,
+  // as before. On any other it is a copy (copyOfRecord); a copy built from
+  // another build of the record's lines (another stamp) is not pinned, and a
+  // build is offered, which builds it again (`stale`). With no record, a
+  // runner's image of a derived name is never taken by its name: only a
+  // leftover can be there, as Delete is refused while anything pins it.
   const info = listed?.find((t) => t.tag === image.tag);
   let other: string | undefined;
   let unbuilt = false;
+  let stale = false;
   if (info) {
     const recipe = image.recipe ? { tag: image.tag, ...image.recipe } : undefined;
-    const rec = recipe ? derivedByTag((n) => store.getDerivedImage(n))(image.tag) : undefined;
+    const record = derivedByTag((n) => store.getDerivedImage(n))(image.tag);
+    const rec = recipe ? record : undefined;
+    const copy = !!rec && !recordIsOn(rec, on);
     unbuilt = !!rec && rec.status !== 'READY' && recordBuilds(rec, recipe!, listed!) === true;
-    const same = recipe && !unbuilt ? sameImageHere(info, recipe, rec, listed!) : undefined;
+    const same = recipe && !unbuilt ? (copy ? copyOfRecord(info, recipe, rec!, listed!) : sameImageHere(info, recipe, rec, listed!)) : undefined;
+    stale = copy && same === false && !!info.recipe && recordBuilds(rec!, recipe!, listed!) === true;
     const name = image.tag.slice(repo.length + 1);
     const plainByName = !!recipe && !isDerived(info) && (name === 'latest' || isPublishedRelease(name)) && !recipe.packages.length && !recipe.lines?.trim();
-    if (same === false) other = `a different image here already has the name ${image.tag}`;
-    else if (!unbuilt && same === undefined && image.tag !== filed.tag && !plainByName) other = `an image here already has the name ${image.tag}, and nothing here says it is this one`;
+    // The target's images, said as the target's: onto a runner they said
+    // "here" of the runner's (HB-1572). "Nothing here" is this Hatchabot's records.
+    if (same === false && !stale) other = `a different image ${atTarget(where)} already has the name ${image.tag}`;
+    else if (!record && on !== DERIVED_HERE && name.startsWith(DERIVED_TAG_PREFIX)) other = `an image on ${where} already has the name ${image.tag}, and nothing here says it is this one`;
+    else if (!unbuilt && same === undefined && image.tag !== filed.tag && !plainByName) other = `an image ${atTarget(where)} already has the name ${image.tag}, and nothing here says it is this one`;
   }
-  const here = !!info && !other && !unbuilt;
+  const here = !!info && !other && !unbuilt && !stale;
   // Which image runs here is the machine owner's call (PATCH image says so);
   // an import by anyone else pinned whatever tag the file named, a candidate
   // or another owner's derived image included (night review, 2026-09-27).
@@ -1085,7 +1144,7 @@ export async function settleImage(
   }
   if (opts.image === 'drop') return {};
   if (here) {
-    throw new ImageDecisionNeeded(image.tag, undefined, "only this machine's owner can pin an agent to a particular image", false, where, 'same');
+    throw new ImageDecisionNeeded(image.tag, undefined, `only ${targetOwns(where)} owner can pin an agent to a particular image`, false, where, 'same');
   }
   const recipe: ImageRecipe | undefined = image.recipe ? { tag: image.tag, ...image.recipe } : undefined;
   let problem = other ?? (recipe ? recipeProblem(recipe, repo) : (image.problem ?? 'the file has no recipe for it'));
@@ -1096,11 +1155,11 @@ export async function settleImage(
   const existing = !problem ? derivedByTag((n) => store.getDerivedImage(n))(image.tag) : undefined;
   if (existing) {
     const same = recordBuilds(existing, recipe!, await provider.listImageTags().catch(() => undefined));
-    if (same === undefined) problem = "this machine's images could not be read just now — try again";
+    if (same === undefined) problem = `${targetOwns(where)} images could not be read just now — try again`;
     // With no image of that name here, it is the record that has the name:
     // "which this machine does not have. It can't be built here (a different
     // image here already has the name …)" said both (HB-1515 review).
-    else if (!same) problem = info ? `a different image here already has the name ${image.tag}` : `the name ${image.tag} is kept here for a different derived image, in Settings → Advanced → Runtime images`;
+    else if (!same) problem = info ? `a different image ${atTarget(where)} already has the name ${image.tag}` : `the name ${image.tag} is kept here for a different derived image, in Settings → Advanced → Runtime images`;
   }
   if (opts.image !== 'build' || problem || !opts.mayBuild) {
     throw new ImageDecisionNeeded(image.tag, recipe, problem ?? undefined, !!opts.mayBuild, where, info ? 'other' : undefined);
@@ -1108,7 +1167,16 @@ export async function settleImage(
   return { pin: image.tag, build: recipe! };
 }
 
-export async function importImageVersion(deps: ImageDeps, image: Awaited<ReturnType<typeof settleImage>>) {
+/**
+ * The base a record names, which a build of its recipe keeps while it
+ * stands for the recipe's base (buildRecipeOn's `prefer`): only on the
+ * machine of the record's own build, where that name is its image's
+ * (HB-1572). On another machine the same name may be another image.
+ */
+const recordBase = (rec: DerivedImage | undefined, on: string): string | undefined => (rec && recordIsOn(rec, on) ? rec.base : undefined);
+
+/** `on`: the target as a record names a machine (recordMachine), as settleImage was given it, and `where` as its words name it. */
+export async function importImageVersion(deps: ImageDeps, image: Awaited<ReturnType<typeof settleImage>>, on: string, where = THIS_MACHINE) {
   const { store } = deps;
   // The image it will run: its pin, or — when one is to be built — the
   // image here it is built on, as buildRecipeOn picks it (HB-0986 review);
@@ -1117,8 +1185,8 @@ export async function importImageVersion(deps: ImageDeps, image: Awaited<ReturnT
   // "none": the file's own word would judge it (HB-0986 review).
   const inputs = image.build?.inputs ? parseBuildInputs(image.build.inputs) : undefined;
   const tags = image.build ? await deps.provider.listImageTags().catch(() => undefined) : [];
-  if (!tags) throw new TransferError("This machine's images could not be read just now. Try the import again.");
-  const standIn = image.build ? standInAmong(tags, image.build, derivedByTag((n) => store.getDerivedImage(n))(image.build.tag)?.base) : undefined;
+  if (!tags) throw new TransferError(`${TargetOwns(where)} images could not be read just now. Try the import again.`);
+  const standIn = image.build ? standInAmong(tags, image.build, recordBase(derivedByTag((n) => store.getDerivedImage(n))(image.build.tag), on)) : undefined;
   const byName = standIn || inputs?.ok ? undefined
     : await deps.provider.currentImageInfo(image.build?.base ?? image.pin).catch(() => ({} as { openclawVersion?: string; imageId?: string }));
   const baseVersion = standIn && imageVersionForMove(standIn);
@@ -1129,7 +1197,11 @@ export async function importImageVersion(deps: ImageDeps, image: Awaited<ReturnT
   const named = image.build && !standIn && byName?.imageId && tags.some((t) => t.tag === image.build!.base) ? byName.imageId : undefined;
   const checkedOn = { expect: standIn?.imageId ?? (image.build && inputs?.ok ? null : undefined), ...(named ? { named } : {}) };
   const buildBase = inputs?.ok && image.build ? `${imageRepository(image.build.tag)}:${inputs.inputs.openclaw}` : image.build?.base;
-  return { version: here, selectedImage: standIn?.tag ?? buildBase ?? image.pin, checkedOn };
+  // A pin judged by its name: the id of the image under it that the version
+  // was read from, which the pin must still be when it is written (HB-1962
+  // review: another image may take the name while the import waits).
+  const pinnedImageId = image.pin && !image.build ? byName?.imageId : undefined;
+  return { version: here, selectedImage: standIn?.tag ?? buildBase ?? image.pin, checkedOn, pinnedImageId };
 }
 
 /**
@@ -1139,7 +1211,16 @@ export async function importImageVersion(deps: ImageDeps, image: Awaited<ReturnT
  */
 const ROLLBACK_CAUSE_ROOM = 500;
 
-async function buildPinned(deps: ProvisionDeps, recipe: ImageRecipe, ownerId: string, checkedOn: { expect?: string | null; named?: string } | undefined, host: Pick<Host, 'kind' | 'name'>, localImageBusy?: (tag: string) => boolean): Promise<void> {
+/**
+ * Build the image an import pinned, on its target. A derived image's record
+ * is written only by its own build (HB-1572): of a new name, of a record
+ * that is not READY (nothing ready to keep: its recipe's next build anywhere
+ * repairs it, as before), or on the machine the record names. Anywhere
+ * else, a READY record's image is built as a copy, stamped as the record,
+ * and the record is left as it is: an import onto a runner rewrote this
+ * machine's record, or marked a working image failed.
+ */
+async function buildPinned(deps: ProvisionDeps, recipe: ImageRecipe, ownerId: string, checkedOn: { expect?: string | null; named?: string } | undefined, host: Pick<Host, 'kind' | 'name' | 'id'>): Promise<void> {
   const { store, provider } = deps;
   // The tag after the repository, which may name a registry with a port (HB-1357 review).
   const name = recipe.tag.slice(imageRepository(recipe.tag).length + 1);
@@ -1148,11 +1229,10 @@ async function buildPinned(deps: ProvisionDeps, recipe: ImageRecipe, ownerId: st
   // between reading the record and claiming it.
   const tags = derivedName ? await provider.listImageTags().catch(() => undefined) : undefined;
   // The target daemon's turn covers this whole function. A runner has its own
-  // daemon, but shares this row with local Delete. Check before claiming it
-  // synchronously; BUILDING then keeps Delete out until the outcome is stored.
-  if (derivedName && host.kind !== 'local' && localImageBusy?.(recipe.tag)) {
-    throw new TransferError(`The image ${recipe.tag} is busy on this machine. Wait for it to finish, then import again.`, { statusCode: 409 });
-  }
+  // daemon, but shares this row with local Delete: onto a runner the caller
+  // holds this machine's turn of the tag too, taken first, as a pin takes
+  // them (HB-1962 review: a check here that this machine's turn was free
+  // found a pin waiting in it, and rolled back a build its waiter was behind).
   const existing = derivedName ? store.getDerivedImage(derivedName) : undefined;
   // Another import or the Images page may have taken this name since the
   // preflight. Claim the shared BUILDING record before any provider await,
@@ -1160,15 +1240,18 @@ async function buildPinned(deps: ProvisionDeps, recipe: ImageRecipe, ownerId: st
   if (existing?.status === 'BUILDING') throw new TransferError(`The image ${recipe.tag} is already building. Wait for it to finish, then import again.`, { statusCode: 409 });
   // Not the same image: other lines, or a base here that builds something else (HB-0986).
   const same = existing && existing.tag === recipe.tag ? recordBuilds(existing, recipe, tags) : false;
-  if (existing && same === undefined) throw new TransferError("This machine's images could not be read just now. Try the import again.");
+  if (existing && same === undefined) throw new TransferError(`${TargetOwns(host.kind === 'local' ? THIS_MACHINE : host.name)} images could not be read just now. Try the import again.`);
   if (existing && !same) {
     throw new TransferError(`A different image already has the name ${derivedName}. Import using the default image instead.`);
   }
   const newRecord = !!derivedName && !existing;
+  const on = recordMachine(host);
+  // Its own build, or a copy of a READY record another machine's build is.
+  const own = !existing || existing.status !== 'READY' || existing.machine === on;
   if (newRecord) {
     // So it shows among this machine's images, and travels again from here.
-    store.upsertDerivedImage({ name: derivedName!, tag: recipe.tag, base: recipe.base, basePackages: [], dockerfile: recipe.lines ?? '', createdBy: ownerId });
-  } else if (derivedName) {
+    store.upsertDerivedImage({ name: derivedName!, tag: recipe.tag, base: recipe.base, basePackages: [], dockerfile: recipe.lines ?? '', createdBy: ownerId, machine: on });
+  } else if (derivedName && own) {
     store.setDerivedImageStatus(derivedName, 'BUILDING', null);
   }
   deps.log?.('import.image_build', { image: recipe.tag });
@@ -1180,12 +1263,14 @@ async function buildPinned(deps: ProvisionDeps, recipe: ImageRecipe, ownerId: st
   // provider), was told of "this machine" and to build it here (HB-1515
   // re-review).
   const here = host.kind === 'local';
-  const where = here ? 'this machine' : host.name;
-  const failed = `the image ${recipe.tag} could not be built ${here ? 'here' : `on ${where}`}: `;
+  const where = here ? THIS_MACHINE : host.name;
+  const failed = `the image ${recipe.tag} could not be built ${atTarget(where)}: `;
   const room = ROLLBACK_CAUSE_ROOM - failed.length;
   // One it throws is cut at a word in the room too, not mid-word by the reason's own cut (HB-1333 review).
-  // Stamped with the base its record here is given (got.base, below), as a Rebuild of it stamps it (HB-1516).
-  const got = await buildRecipeInTurn(provider, recipe, { where, here, prefer: existing?.base, ...checkedOn, room, asRecord: true }).catch((err: unknown) => {
+  // Stamped with the base its record here is given (got.base, below), as a Rebuild of it stamps it (HB-1516);
+  // a copy, with the record's base, as a move's copy of it is (HB-1572).
+  const copyOf = own ? {} : { stampBase: existing!.base };
+  const got = await buildRecipeInTurn(provider, recipe, { where, here, prefer: recordBase(existing, on), ...checkedOn, room, asRecord: own, ...copyOf }).catch((err: unknown) => {
     rethrowIfCrash(err);
     return { ok: false as const, problem: fitWords(redactConsoleIdentities(String(err instanceof Error ? err.message : err)), room) };
   });
@@ -1193,15 +1278,14 @@ async function buildPinned(deps: ProvisionDeps, recipe: ImageRecipe, ownerId: st
     // The import rolls back completely; a record for an image that never
     // existed would not (found by the 26th audit).
     if (newRecord) store.deleteDerivedImage(derivedName!);
-    else if (derivedName) store.setDerivedImageStatus(derivedName, 'FAILED', got.problem);
+    else if (derivedName && own) store.setDerivedImageStatus(derivedName, 'FAILED', got.problem);
     throw new Error(`${failed}${got.problem}`);
   }
-  if (derivedName) {
-    // What it was built on here, and the base's packages laid on that before
-    // the lines: a Rebuild here builds the same image again, and the lines
-    // stay the owner's alone, under their cap (HB-0986).
-    store.setDerivedImageBase(derivedName, got.base, got.laid);
-    store.setDerivedImageStatus(derivedName, 'READY', null);
+  if (derivedName && own) {
+    // What it was built on there, and the base's packages laid on that before
+    // the lines: a Rebuild builds the same image again, and the lines stay
+    // the owner's alone, under their cap (HB-0986). With its machine, READY, in one write.
+    store.finishDerivedBuild(derivedName, { base: got.base, basePackages: got.laid, machine: on });
   }
 }
 
@@ -1245,6 +1329,38 @@ function parseCopyManifest(raw: unknown): ExportManifest {
   }
 
   return parsed.data as ExportManifest;
+}
+
+/**
+ * The folders of this machine an imported copy's manifest asked for (its
+ * folder data sources and its legacy folders) are mounted by no import
+ * (HB-1999): the manifest is unsigned, and a copy from another household, or
+ * one passed around, could name a household folder by its usual path, with
+ * write access. Those that pass the add route's own check here
+ * (apps/folderShare.ts) are each a line on the agent's timeline
+ * (`import.folder_to_confirm`), which the agent's view lists to its owner
+ * (`foldersAsked`, agentView.ts) until the folder is added on its Data tab,
+ * and which its next export carries on as declarations.
+ */
+export type { FolderAsked } from '../apps/folderShare.js';
+
+/** How much of the list an import's outcome names: under the operation's 600 characters, with the words round it. */
+const FOLDERS_ASKED_ROOM = 320;
+
+/** What an import's outcome says of the folders its copy asked for: which, the access asked, and where to add them. */
+export function foldersAskedWords(asked: readonly FolderAsked[]): string {
+  const named: string[] = [];
+  let used = 0;
+  for (const f of asked) {
+    const one = `${f.path} (${f.access === 'rw' ? 'read and write' : 'read-only'})`;
+    if (used + one.length > FOLDERS_ASKED_ROOM) break;
+    named.push(one);
+    used += one.length + 2;
+  }
+  const n = asked.length, more = n - named.length;
+  const which = named.length ? `: ${named.join(', ')}${more ? `, and ${more} more` : ''}` : '';
+  return `Its copy asked for ${n === 1 ? 'a folder' : `${n} folders`} of this machine, given to it only once you add ${n === 1 ? 'it' : 'them'}${which}. ` +
+    `Its Data tab lists ${n === 1 ? 'it' : 'them'}: add each one it should have, read-only unless it needs to write.`;
 }
 
 export function readAgentUpload(stream: AsyncIterable<Buffer>, options: UploadOptions) {
@@ -1341,8 +1457,9 @@ async function importAgentInner(
       store.listHosts(opts.ownerId)[0]);
   if (!host) throw new TransferError('No host available to import onto.');
   // Before anything is created: the decision may be the caller's to make.
-  const where = host.kind === 'local' ? 'this machine' : host.name;
-  const image = manifest.image ? await settleImage(deps, manifest.image, opts, where) : {};
+  const where = host.kind === 'local' ? THIS_MACHINE : host.name;
+  const on = recordMachine(host);
+  const image = manifest.image ? await settleImage(deps, manifest.image, opts, where, on) : {};
   // Data written by 2026.8+ cannot be read by 2026.7: refused before anything
   // is made, not discovered when the agent fails to start (night review).
   // One rule with a move between machines, moveCrossesDown: this check had
@@ -1350,13 +1467,19 @@ async function importAgentInner(
   // normal upgrade) and letting 2026.9 → 2026.7 through (issue #20, 2026-10-09).
   // The image the OpenClaw check judged, which the build must pick too (HB-0986 review).
   let checkedOn: { expect?: string | null; named?: string } | undefined;
+  // A pin's image as the OpenClaw check judged it, by its id (HB-1962 review).
+  let pinJudged: { imageId?: string } | undefined;
+  const refuseOlder = (here: string | undefined) => {
+    if (moveCrossesDown(manifest.openclawVersion, here)) {
+      throw new TransferError(`This copy was saved by OpenClaw ${manifest.openclawVersion}; ${where} would run it on ${here}, which cannot read it. Update ${targetOwns(where)} image first.`);
+    }
+  };
   if (manifest.openclawVersion) {
-    const selection = await importImageVersion(deps, image);
+    const selection = await importImageVersion(deps, image, on, where);
     const here = selection.version;
     checkedOn = selection.checkedOn;
-    if (moveCrossesDown(manifest.openclawVersion, here)) {
-      throw new TransferError(`This copy was saved by OpenClaw ${manifest.openclawVersion}; this machine would run it on ${here}, which cannot read it. Update this machine's image first.`);
-    }
+    pinJudged = { imageId: selection.pinnedImageId };
+    refuseOlder(here);
   }
   // The file's own refusals, before anything is made: the import now answers
   // as soon as its operation begins and goes on in the background (phase 3),
@@ -1391,17 +1514,25 @@ async function importAgentInner(
     }
   }
 
+  // Onto a runner, this machine's own provider: its turn of a tag is taken
+  // before the runner's, by a pin and by a build alike (lockOrder.ts).
+  const localOf = () => {
+    const local = host.kind !== 'local' ? opts.localImageProvider?.() : undefined;
+    return local && local !== provider ? local : undefined;
+  };
   const localImageBusy = (tag: string) => {
-    const local = opts.localImageProvider?.();
-    return !!local && local !== provider && imageTagTurn(local, tag).busy();
+    const local = localOf();
+    return !!local && imageTagTurn(local, tag).busy();
   };
   const checkBuild = (tag: string) => {
     if (!tag.includes(':derived-')) return; // Plain recipes queue in their provider’s turn.
     if (derivedByTag(name => store.getDerivedImage(name))(tag)?.status === 'BUILDING') {
       throw new TransferError(`The image ${tag} is already building. Wait for it to finish, then import again.`, { statusCode: 409 });
     }
-    if (imageTagTurn(provider, tag).busy() || (host.kind !== 'local' && localImageBusy(tag))) {
-      throw new TransferError(`The image ${tag} is busy on this machine. Wait for it to finish, then import again.`, { statusCode: 409 });
+    // Said of the machine whose turn of the tag is taken: the target's, or this machine's (HB-1572).
+    const busyOn = imageTagTurn(provider, tag).busy() ? where : host.kind !== 'local' && localImageBusy(tag) ? THIS_MACHINE : undefined;
+    if (busyOn) {
+      throw new TransferError(`The image ${tag} is busy on ${busyOn}. Wait for it to finish, then import again.`, { statusCode: 409 });
     }
   };
   const now = new Date().toISOString();
@@ -1495,22 +1626,44 @@ async function importAgentInner(
     }, 'immediate');
     if (image.pin && !image.build) {
       const tag = image.pin;
-      const busy = () => new TransferError(`The image ${tag} is busy on this machine. Wait for it to finish, then import again.`, { statusCode: 409 });
-      const pinOnTarget = () => {
-        const turn = imageTagTurn(provider, tag);
-        if (turn.busy()) throw busy();
-        return turn.run(async () => {
-          const current = await settleImage(deps, manifest.image!, opts, where);
-          if (current.pin !== tag || current.build) throw new TransferError(`The image ${tag} changed. Import again.`, { statusCode: 409 });
-          return createRow();
-        });
-      };
-      const local = host.kind !== 'local' && opts.localImageProvider?.();
-      if (local && local !== provider) {
-        const turn = imageTagTurn(local, tag);
-        if (turn.busy()) throw busy();
-        op = await turn.run(pinOnTarget);
-      } else op = await pinOnTarget();
+      // Said of the machine whose turn it waited for: the target's, or this machine's before a runner's (HB-1572).
+      const busyOn = (w: string) => () => new TransferError(`The image ${tag} is busy on ${w}. Wait for it to finish, then import again.`, { statusCode: 409 });
+      const busy = busyOn(where);
+      // The tag's turn is waited for, up to a minute (HB-1962): refused at
+      // once when another import of the tag, its Delete or a build of it
+      // held the turn, this one lost its upload. Onto a runner, this
+      // machine's turn of the tag first, then the runner's, as an import that
+      // builds for a runner takes them (lockOrder.ts): a waiter never makes
+      // the turn's holder fail, and nothing takes them the other way round
+      // (a Delete or another build takes one alone). One deadline for both.
+      // While it waits it has no row, and holds no other turn; but it does
+      // hold what the request holds from its start: an upload's capacity
+      // slot (requestHolds, given up as the row is made, or as the request
+      // answers), and a move's receipt lease (receiveMove, linked to the row,
+      // finished with the outcome). With one agent left in the fleet's
+      // allowance, another create is refused for that while (429).
+      // On the monotonic clock, so a clock set back meanwhile gives neither
+      // wait more time; keyedLock checks it again as a turn is passed on.
+      const until = performance.now() + (opts.imageTurnWaitMs ?? IMAGE_TURN_WAIT_MS);
+      const pinOnTarget = () => imageTagTurn(provider, tag).within(until, busy, async () => {
+        // In the turn, the image is looked at again: deleted or rebuilt
+        // meanwhile, it is no longer the one the checks above judged.
+        const current = await settleImage(deps, manifest.image!, opts, where, on);
+        if (current.pin !== tag || current.build) {
+          throw new TransferError(`The image ${tag} changed. Import again.`, { statusCode: 409 });
+        }
+        // Another image under the tag (a rebuild of it, while this waited):
+        // the OpenClaw check judged the one it read, by its id, so it judges
+        // this one too, before the row (HB-1962 review: one too old for the
+        // copy cannot read it).
+        if (manifest.openclawVersion && pinJudged) {
+          const again = await importImageVersion(deps, current, on, where);
+          if (again.pinnedImageId !== pinJudged.imageId) refuseOlder(again.version);
+        }
+        return createRow();
+      });
+      const local = localOf();
+      op = local ? await imageTagTurn(local, tag, { here: true }).within(until, busyOn(THIS_MACHINE), pinOnTarget) : await pinOnTarget();
     } else {
       if (image.build) checkBuild(image.build.tag);
       op = createRow();
@@ -1536,26 +1689,23 @@ async function importAgentInner(
   try {
     opts.onOperation?.(op.id, agent.id);
     if (dropped.length) log('import.parts_dropped', { agentId: agent.id, parts: dropped });
-    // Its data sources come back before the spec is built (the repos are cloned
-    // by the seed, the folders mounted). A folder only when the same path is here
-    // and safe to share — a different machine's path is not quietly mounted. And only for the
-    // machine's owner: the data-sources routes let nobody else name a host folder, and an import
-    // bundle is unsigned, so a member's manifest could have named any folder here (2026-10-24).
+    // Its repos come back before the spec is built (cloned by the seed). Its
+    // folders are never mounted by the import (HB-1999): the manifest is
+    // unsigned, so a copy from another household, or one passed around, could
+    // ask for a household folder by its usual path, with write access. Those
+    // that pass the add route's checks are listed to the owner with the access
+    // asked (FolderAsked), to add on its Data tab; the others are not
+    // available here, as before. Only the machine's owner, importing onto this
+    // machine, is shown any: the data-sources routes let nobody else name a
+    // host folder (2026-10-24), and a runner cannot see this machine's folders.
     const hostLocal = host.kind === 'local' && store.isMachineOwner(opts.ownerId);
     const skippedFolders: string[] = [];
+    const askedFolders: FolderAsked[] = [];
     const skippedRepos: string[] = [];
+    const folderDecls: Array<{ path: string; access: 'ro' | 'rw'; atHostPath: boolean; label: string }> = [];
     for (const d of manifest.agent.dataSources ?? []) {
+      if (d.kind === 'folder') { folderDecls.push({ path: d.hostPath ?? '', access: d.access, atHostPath: d.mountAtHostPath === true, label: d.mountName }); continue; }
       if (store.listDataSources(agent.id).some((x) => x.mountName === d.mountName)) continue;
-      if (d.kind === 'folder') {
-        const p = d.hostPath ?? '';
-        if (!hostLocal || !p || folderMountNameProblem(d.mountName) || sharePathProblem(p)
-          || (d.mountAtHostPath && hostPathTargetProblem(p))) { skippedFolders.push(p || d.mountName); continue; }
-        let isFolder = false;
-        try { isFolder = !!statSync(p, { throwIfNoEntry: false })?.isDirectory(); } catch { /* unreadable: not imported */ }
-        if (!isFolder) { skippedFolders.push(p); continue; }
-        store.insertDataSource({ id: randomUUID(), agentId: agent.id, kind: 'folder', access: d.access, mountName: d.mountName, hostPath: p, mountAtHostPath: !!d.mountAtHostPath, createdAt: now });
-        continue;
-      }
       if (!d.repoUrl) continue;
       // The clone's name and address reach the sync script's shell lines: an
       // unsigned bundle is held to what the add route makes (HB-0237).
@@ -1570,7 +1720,24 @@ async function importAgentInner(
         setupBinding: d.setupBinding ?? (!!manifest.agent.setup || manifest.agent.memberPersona !== undefined || dropped.includes('setup')),
         ...(dsSecretRef ? { secretRef: dsSecretRef } : {}), ...(d.pubKey ? { pubKey: d.pubKey } : {}), createdAt: now });
     }
+    // Those its last machine was asked for and did not give, which its export carries on.
+    for (const f of manifest.agent.foldersAsked ?? []) folderDecls.push({ path: f.path, access: f.access, atHostPath: f.atHostPath === true, label: f.path });
+    // Its legacy folders (read-only at /data/<name>) are asked for read-only, as the add route would give them.
+    for (const path of manifest.agent.sharedPaths ?? []) folderDecls.push({ path, access: 'ro', atHostPath: false, label: path });
+    // Judged as the add route judges them, once its repos are made: the name
+    // it would give a folder, not the one the copy wrote, must be free.
+    const taken = sourceNamesTaken(store, agent);
+    for (const f of folderDecls) {
+      const share = hostLocal && f.path ? folderShare(f.path, f.atHostPath) : undefined;
+      if (share?.mountName === undefined || (!f.atHostPath && taken.has(share.mountName))) { skippedFolders.push((f.path || f.label).slice(0, 512)); continue; }
+      const bare = (x: string) => x.replace(/\/+$/, '') || '/';
+      // No more than its view reads back (MAX_FOLDERS_ASKED), which only a made-up copy passes.
+      if (askedFolders.length < MAX_FOLDERS_ASKED && !askedFolders.some((a) => bare(a.path) === bare(f.path))) askedFolders.push({ path: f.path, access: f.access, ...(f.atHostPath ? { atHostPath: true as const } : {}) });
+    }
     if (skippedFolders.length) log('import.folders_not_here', { agentId: agent.id, folders: skippedFolders.slice(0, 8) });
+    // One line each, which the agent's view and its next export read back
+    // (foldersStillAsked): one path (at most 512 characters) fits a timeline line whole.
+    for (const f of askedFolders) log(FOLDER_TO_CONFIRM, { agentId: agent.id, ...f });
     if (skippedRepos.length) log('import.repos_refused', { agentId: agent.id, names: skippedRepos.slice(0, 8) });
     op.step('row-made');
     // Memberships travel verbatim, except the owner seat belongs to whoever
@@ -1658,7 +1825,13 @@ async function importAgentInner(
     const recipe = image.build;
     if (recipe) {
       checkBuild(recipe.tag);
-      await imageTagTurn(provider, recipe.tag).run(() => buildPinned(deps, recipe, opts.ownerId, checkedOn, host, localImageBusy));
+      const build = () => imageTagTurn(provider, recipe.tag).run(() => buildPinned(deps, recipe, opts.ownerId, checkedOn, host));
+      // Onto a runner, this machine's turn of the tag first, then the
+      // runner's, as a pin takes them (lockOrder.ts): a pin that comes while
+      // this builds waits in this machine's turn, holding none this needs,
+      // so nothing it does can fail this build (HB-1962 review).
+      const local = localOf();
+      await (local ? imageTagTurn(local, recipe.tag, { here: true }).run(build) : build());
     }
     const spec = await buildRuntimeSpec(deps, agent.id);
     try {
@@ -1714,7 +1887,10 @@ async function importAgentInner(
     }
     log('agent.imported', { agentId: agent.id, slug: agent.slug, from: manifest.exportedAt });
     const done = store.setAgentState(agent.id, 'RUNNING');
-    op.done('Imported.');
+    // The folders it asked for, in its outcome: the Activity row of the
+    // import and the page's toast at its end say so when it finished in the
+    // background (a move, a large copy), not only its Data tab.
+    op.done(askedFolders.length ? `Imported. ${foldersAskedWords(askedFolders)}` : 'Imported.');
     // Nobody in the owner's seat on its bot: the importer's first message is
     // claimed, as a new agent's is, rather than left a pairing request to
     // find and approve by hand (HB-0076).

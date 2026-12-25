@@ -12,6 +12,7 @@ import { corePageChecks, coreSearchChecks, expectedSearchProvider, judgePlugins,
 
 // @ts-expect-error a plain script module, no types
 import { resultOf } from '../scripts/live.mjs';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 const SCRIPT = join(__dirname, '..', 'scripts', 'gateway-tool.cjs');
 const HELPERS = join(__dirname, '..', 'scripts', 'core-live-helpers.mjs');
@@ -300,7 +301,7 @@ it('a reset must create a new dated excerpt with the previous turn in its summar
       }
       expect(argv[3]).toBe('/home/node/.openclaw/agents/fixture/agent/memory');
       const r = spawnSync(process.execPath, [...argv.slice(1, 3), home, ...argv.slice(4)], {
-        env: { HOME: home, PATH: home }, encoding: 'utf8',
+        env: { HOME: home, PATH: pathEntry(home) }, encoding: 'utf8',
       });
       if (r.error) throw r.error;
       return { code: r.status, out: r.stdout };

@@ -10,6 +10,51 @@
       await deleteHost('h2', 'Laptop');
       await until(() => toastText() === 'Removed "Laptop"');
     },
+    // HB-0371: this machine's ssh block for a runner in a layout before v2.171.0 is said on the runner's row, from Check
+    // and from Add, whether or not Docker answered, apart from the probe's own words; a Check with nothing to say clears it.
+    runnerSshSetupWarning: async () => {
+      const el = (id) => document.getElementById(id);
+      const toastText = () => el('toastBox').textContent;
+      const ADVICE = '/made-up/.ssh/config: the ssh block Hatchabot wrote for studio-tail is not in the layout setup writes now (it has a User or Port line). Nothing was changed.';
+      const rows = [{ id: 'h1', name: 'This machine', kind: 'local', hostname: 'home-box', agentCount: 3 }, { id: 'h7', name: 'Studio', kind: 'cloud', agentCount: 0, settings: { dockerHost: 'ssh://sam@studio-tail' } }];
+      const keys = ['/v1/hosts', '/v1/hosts/h7/ping', '/v1/hosts/h7/install-image', '/v1/hosts/h8/ping', '/v1/hosts/h8/install-image'];
+      window.__override['/v1/hosts'] = rows;
+      window.__override['/v1/hosts/h7/install-image'] = { idle: true };
+      window.__override['/v1/hosts/h8/install-image'] = { idle: true };
+      try {
+        await openAiDlg('hosts');
+        await until(() => el('hostsetup-h7'));
+        ok('nothing said before a Check', el('hostsetup-h7').hidden && !el('hostsetup-h1'));
+        for (const reachable of [false, true]) {
+          window.__override['/v1/hosts/h7/ping'] = reachable ? { reachable, serverVersion: '27.0', hasImage: true, setupWarning: ADVICE }
+            : { reachable, error: 'ssh: connect to host studio-tail port 22: Connection refused', setupWarning: ADVICE };
+          await pingHost('h7');
+          ok(`said on its row (Docker ${reachable ? 'answered' : 'did not answer'})`, !el('hostsetup-h7').hidden && el('hostsetup-h7').textContent === `⚠ ${ADVICE}`);
+          const probe = el('hostping-h7').textContent;
+          ok('apart from the probe: ' + probe, probe.includes(reachable ? 'reachable · Docker 27.0' : 'Connection refused') && !probe.includes('Nothing was changed'));
+        }
+        window.__override['/v1/hosts/h7/ping'] = { reachable: true, serverVersion: '27.0', hasImage: true };
+        await pingHost('h7');
+        ok('a Check with nothing to say clears it', el('hostsetup-h7').hidden && el('hostsetup-h7').textContent === '');
+        // Add: on the new row, and the toast points there, whether or not it answered.
+        for (const reachable of [false, true]) {
+          window.__override['/v1/hosts'] = [...rows, { id: 'h8', name: 'Shed', kind: 'cloud', agentCount: 0, settings: { dockerHost: 'ssh://sam@shed-tail' } }];
+          window.__override['/v1/hosts/h8/ping'] = reachable ? { reachable, serverVersion: '27.0', hasImage: true, setupWarning: ADVICE } : { reachable, error: 'not answering' };
+          el('hostName').value = 'Shed'; el('hostEndpoint').value = 'ssh://sam@shed-tail';
+          window.__answer = { 'POST /v1/hosts': [{ status: 201, body: { id: 'h8', name: 'Shed', reachable, serverVersion: '27.0', hasImage: true, pingError: 'not answering', setupWarning: ADVICE } }] };
+          el('toastBox').textContent = '';
+          el('hostAddBtn').click();
+          await until(() => toastText().includes('Runner "Shed" added'));
+          ok('the toast points to the row: ' + toastText(), toastText().includes("This machine's ssh settings for it need a change by hand: its row says which.") && !toastText().includes('Nothing was changed'));
+          await until(() => el('hostsetup-h8') && el('hostsetup-h8').textContent === `⚠ ${ADVICE}`);
+          ok(`said on the new row (Docker ${reachable ? 'answered' : 'did not answer'})`, !el('hostsetup-h8').hidden);
+        }
+      } finally {
+        window.__answer = {};
+        for (const k of keys) delete window.__override[k];
+        if (aiDlg.open) aiDlg.close();
+      }
+    },
     // HB-1254: a removal refused for an image copy under way offers Remove anyway, which asks the
     // server to stop the copy; declined, nothing more is sent. Another refusal is said as before.
     removeRunnerAnyway: async () => {

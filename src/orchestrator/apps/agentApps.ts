@@ -21,11 +21,12 @@ import {
   mergeConfig,
   mirrorDir,
   outcome,
+  refCommit,
   parseSource,
   releaseTar,
   removeTasks,
   repoFor,
-  resolveRelease,
+  resolveRequested,
   sq,
   staleFilledFields,
   switchTo,
@@ -93,9 +94,11 @@ export interface AgentApps {
    * waiting when it began. When it fails, that request, if nothing had
    * failed it, is marked failed saying so, for Try again (HB-1736), and a
    * run of it under way ends at its lock. One saved while it ran is run
-   * after it, whether it went in or not.
+   * after it, whether it went in or not. `commit`: the one its inspection
+   * read (a new agent's, whose SOUL.md came from it), installed whatever
+   * `ref` points to now; the record keeps `ref` for Update (HB-1939).
    */
-  installNow(a: Agent, source: string, ref: string, values: Record<string, unknown>, allowShared: boolean, requestedBy: string, fromCreation?: boolean): Promise<Installed>;
+  installNow(a: Agent, source: string, ref: string, values: Record<string, unknown>, allowShared: boolean, requestedBy: string, fromCreation?: boolean, commit?: string): Promise<Installed>;
   /** The install waiting for this agent as its page shows it, or null. */
   pendingView(a: Agent): PendingView | null;
   /**
@@ -108,8 +111,10 @@ export interface AgentApps {
    * Save an install to run once the agent is ready (a new agent from a
    * repo): checked now, run after setup. `missing`: required settings with
    * no value; `saved: false`: deleted or archived during submission.
+   * `commit`: the one the page's inspection read, kept with the request so
+   * its run, after a restart too, installs that release (HB-1939).
    */
-  savePending(a: Agent, o: { source: string; ref: string; values: Record<string, unknown>; allowShared: boolean; fromCreation?: boolean }): Promise<PendingSaved>;
+  savePending(a: Agent, o: { source: string; ref: string; commit?: string; values: Record<string, unknown>; allowShared: boolean; fromCreation?: boolean }): Promise<PendingSaved>;
   /** Install the newest commit (or `ref`) from where it came. */
   update(a: Agent, had: AgentApp, o: { ref: string | null | undefined; values: Record<string, unknown> | null | undefined; allowShared: boolean; requestedBy: string }): Promise<AppUpdate>;
   /** Back to the release before the last install or update. */
@@ -387,10 +392,12 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
    * one's place (HB-1737 review). `stillWanted`: a waiting install's run, only
    * while its request is still wanted, judged once the agent is held:
    * forgotten or failed while its source was read, it is not installed
-   * (`superseded`), and what did that says how it went.
+   * (`superseded`), and what did that says how it went. `commit`: the
+   * release to install in place of what `ref` points to now (resolveRequested);
+   * the record and its operation keep `ref`, which Update follows.
    */
   const installFromSource = async (a: Agent, source: string, ref: string, values: Record<string, unknown>, opts: {
-    allowShared?: boolean; requestedBy?: string; fromCreation?: boolean; pendingGen?: string; over?: Over; stillWanted?: () => boolean;
+    allowShared?: boolean; requestedBy?: string; fromCreation?: boolean; pendingGen?: string; over?: Over; stillWanted?: () => boolean; commit?: string;
   } = {}) => {
     const { allowShared = false, requestedBy, over, stillWanted } = opts;
     // What it had when asked, before the fetch: taken after it, an older
@@ -401,7 +408,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
     const src = parseSource(source);
     const label = src.kind === 'dir' ? src.path : src.url;
     const repo = await repoFor(appGit, src, appCacheDir);
-    const rel = await resolveRelease(appGit, repo, ref);
+    const rel = await resolveRequested(appGit, repo, ref, opts.commit, label);
     // The values alone first: refused at once, before anything starts. The
     // config the install would write is judged again inside it.
     const clash = allowShared ? [] : await sharedAppConflicts(a, rel.manifest, values);
@@ -552,7 +559,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       });
       if (!read) return;
       await installFromSource(a, p.source, p.ref, read.values, {
-        allowShared: read.allowShared, fromCreation: p.fromCreation, pendingGen: p.gen,
+        allowShared: read.allowShared, fromCreation: p.fromCreation, pendingGen: p.gen, commit: p.commit,
         // Forgotten (a direct install went in) or failed (one failed over it)
         // since it was read: not installed. Replaced by a newer save, it goes
         // in, and the newer one after it (HB-0929).
@@ -575,8 +582,15 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       // start runs it (HB-1737 review). Recorded, a Start left it for Try again.
       if ((e as { stale?: boolean })?.stale && store.getAgent(agentId)?.state !== 'RUNNING') return;
       const msg = (e as Error)?.message ?? String(e);
+      // Try again installs the commit this agent's instructions were read
+      // from again, not where its ref has moved since (HB-1939): said, with
+      // what to do to use that release, when the ref is elsewhere now.
+      const now = p.commit && !(e as { gone?: boolean })?.gone ? await commitHere(p.source, p.ref).catch(() => undefined) : undefined;
+      const note = now && now !== p.commit
+        ? `Try again installs ${p.commit!.slice(0, 12)} again, the commit this agent's instructions were read from; ${p.ref} is at ${now.slice(0, 12)} now: to use that release, make the agent again.`
+        : '';
       // Only on this request: a newer one saved while it ran keeps no error of it.
-      waiting.setAppPendingError(agentId, msg.slice(0, 2000), p.gen);
+      waiting.setAppPendingError(agentId, note ? `${msg.slice(0, 2000 - note.length - 1)} ${note}` : msg.slice(0, 2000), p.gen);
       trace(agentId)('app.install_failed', { error: msg.slice(0, 300) });
     }
   };
@@ -673,13 +687,22 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
     catch (err) { deps.warn({ agentId, gen: over.was.gen, err: String(err) }, 'app.pending_mark_failed'); }
   };
 
-  /** A waiting install's manifest where it is on this machine: its git folder, as repoFor finds it; a mirror as it is, never fetched. */
-  const manifestHere = async (source: string, ref: string): Promise<AppManifest | undefined> => {
+  /** A source's repository where it is on this machine: its git folder, as repoFor finds it; a mirror as it is, never fetched. Undefined when it is not here. */
+  const repoHere = async (source: string): Promise<string | undefined> => {
     const src = parseSource(source);
-    // Read from its git folder, as repoFor finds it; a mirror as it is, never fetched.
-    if (src.kind === 'dir') return existsSync(src.path) ? (await manifestAt(appGit, await repoFor(appGit, src, appCacheDir), ref)).manifest : undefined;
+    if (src.kind === 'dir') return existsSync(src.path) ? repoFor(appGit, src, appCacheDir) : undefined;
     const mirror = mirrorDir(appCacheDir, src.url);
-    return existsSync(mirror) ? (await manifestAt(appGit, mirror, ref)).manifest : undefined;
+    return existsSync(mirror) ? mirror : undefined;
+  };
+  /** A waiting install's manifest where it is on this machine (repoHere). */
+  const manifestHere = async (source: string, ref: string): Promise<AppManifest | undefined> => {
+    const repo = await repoHere(source);
+    return repo ? (await manifestAt(appGit, repo, ref)).manifest : undefined;
+  };
+  /** The commit a waiting install's ref names on this machine now (repoHere), never fetched. */
+  const commitHere = async (source: string, ref: string): Promise<string | undefined> => {
+    const repo = await repoHere(source);
+    return repo ? refCommit(appGit, repo, ref) : undefined;
   };
 
   return {
@@ -718,7 +741,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
         ...(name ? { chat: appChat(rel.manifest, slugify(name)) ?? null } : {}) };
     },
 
-    installNow: async (a, source, ref, values, allowShared, requestedBy, fromCreation) => {
+    installNow: async (a, source, ref, values, allowShared, requestedBy, fromCreation, commit) => {
       // An install waiting for this agent (a new agent's, failed or not yet
       // run) is superseded by this one once it is in: kept, the next start
       // installed it again, over this one or after Stop app (HB-0252).
@@ -727,7 +750,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       const was = waiting.getAppPending(a.id);
       let failed: { error: unknown } | undefined;
       try {
-        return await installFromSource(a, source, ref, values, { allowShared, requestedBy, fromCreation, ...(was ? { over: { was, source } } : {}) });
+        return await installFromSource(a, source, ref, values, { allowShared, requestedBy, fromCreation, commit, ...(was ? { over: { was, source } } : {}) });
       } catch (e) {
         failed = { error: e };
         throw e;
@@ -761,7 +784,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       return true;
     },
 
-    savePending: async (a, { source, ref, values: given, allowShared, fromCreation = false }) => {
+    savePending: async (a, { source, ref, commit, values: given, allowShared, fromCreation = false }) => {
       // The app's own values only: a key starting with `__` is Hatchabot's
       // own (the yes below is the route's `allowShared`, nothing in the
       // values), so it is dropped here, before anything reads them (HB-1755).
@@ -770,7 +793,8 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       // Packed, where an inspection only lists the files (HB-1017): this is where a new agent's
       // install is accepted, so code over the size limit is refused here, not
       // after the agent is set up.
-      const rel = await resolveRelease(appGit, await repoFor(appGit, parseSource(source), appCacheDir), ref);
+      const src = parseSource(source);
+      const rel = await resolveRequested(appGit, await repoFor(appGit, src, appCacheDir), ref, commit, src.kind === 'dir' ? src.path : src.url);
       const missing = fieldsToAsk(rel.manifest).filter((f) => f.required && !String(f.default ?? '').trim() && !String(values[f.key] ?? '').trim()).map((f) => f.key);
       if (missing.length) return { missing };
       // Judged on what it would be installed with: a mailbox left to the
@@ -798,7 +822,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
         const committed = store.transact(() => {
           if (store.agentHold(a.id, 'app-stop') !== stopGeneration) return false;
           const replaced = waiting.getAppPending(a.id);
-          waiting.setAppPending(a.id, { source, ref, fromCreation, values: { ...stash.values, ...(allowShared ? { [ALLOW_SHARED]: true } : {}) } });
+          waiting.setAppPending(a.id, { source, ref, ...(commit ? { commit } : {}), fromCreation, values: { ...stash.values, ...(allowShared ? { [ALLOW_SHARED]: true } : {}) } });
           if (replaced) store.retireAppSecrets(secrets, pendingSecretRefs(a.id, replaced.values));
           return true;
         }, 'immediate');

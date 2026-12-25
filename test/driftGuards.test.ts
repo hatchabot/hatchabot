@@ -327,6 +327,50 @@ describe('the installer and upgrade never close a pipe early', () => {
   });
 });
 
+// HB-1973: each script that carries the service's Docker daemon settings
+// (drops this shell's, takes .env's) lists them; DOCKER_TLS, which turns TLS
+// on, was left out of all but upgrade.sh's, so a TLS daemon .env names was
+// asked without it, and this shell's leaked in.
+describe('the service\'s Docker daemon settings: every list is upgrade.sh\'s', () => {
+  // Any list of them in code: two or more as words side by side in a script
+  // (`DOCKER_HOST DOCKER_CONTEXT …`), two or more quoted in a row in TS or JS
+  // (`'DOCKER_HOST', 'DOCKER_CONTEXT', …`), and any env_named call that names
+  // one (a first install read `env_named DOCKER_HOST` alone; review of HB-1973).
+  const NAME = '(?:DOCKER_(?:HOST|CONTEXT|TLS_VERIFY|TLS|CERT_PATH|CONFIG))';
+  const words = new RegExp(`(?<![\\w$\\{])${NAME}(?:[ \\t]+${NAME})+(?!\\w)`, 'g');
+  const quoted = new RegExp(`(['"\`])${NAME}\\1(?:\\s*,\\s*(['"\`])${NAME}\\2)+`, 'g');
+  const lists = (text: string) => text.split('\n').flatMap((line, i) => {
+    if (/^\s*(#|\/\/|\*|\/\*)/.test(line)) return [];
+    const found = [...(line.match(words) ?? []), ...(line.match(quoted) ?? [])];
+    if (/\benv_named\b[^;|&]*\bDOCKER_/.test(line)) found.push(line);
+    return found.map((l) => ({ line: i + 1, names: [...new Set(l.match(/DOCKER_[A-Z_]+/g))].sort() }));
+  });
+  it('finds a list that names only some of them, and an env_named call that reads one alone', () => {
+    expect(lists('X="DOCKER_HOST DOCKER_CONTEXT"').map((l) => l.names)).toEqual([['DOCKER_CONTEXT', 'DOCKER_HOST']]);
+    expect(lists("const d = ['DOCKER_HOST', 'DOCKER_TLS'];").map((l) => l.names)).toEqual([['DOCKER_HOST', 'DOCKER_TLS']]);
+    expect(lists('  cd "$T"; env_named DOCKER_HOST; cd -').map((l) => l.names)).toEqual([['DOCKER_HOST']]);
+    expect(lists('if [ -z "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}" ]; then\n# DOCKER_HOST DOCKER_CONTEXT')).toEqual([]);
+  });
+  it('each list in code (scripts, install.sh, bin/, src/) names the same settings as upgrade.sh\'s DAEMON_SETTINGS', () => {
+    const want = /^DAEMON_SETTINGS="([^"]+)"$/m.exec(read('scripts/upgrade.sh'))?.[1]?.split(' ').sort();
+    expect(want).toContain('DOCKER_TLS');
+    const files = ['install.sh', ...readdirSync('scripts').filter((f) => /\.(sh|mjs|cjs|js|ts)$/.test(f)).map((f) => `scripts/${f}`),
+      ...readdirSync('bin').map((f) => `bin/${f}`),
+      ...(readdirSync('src', { recursive: true }) as string[]).filter((f) => /\.(ts|mjs|js|cjs)$/.test(f)).map((f) => `src/${f}`)];
+    const seen: string[] = [];
+    for (const f of files) {
+      if (!statSync(f).isFile()) continue;
+      for (const l of lists(read(f))) {
+        seen.push(f);
+        expect(l.names, `${f}:${l.line}`).toEqual(want);
+      }
+    }
+    for (const f of ['scripts/upgrade.sh', 'scripts/setup-host.sh', 'scripts/candidate-gate.sh', 'scripts/migrate-rename-host.sh', 'scripts/with-docker.sh', 'scripts/uninstall.sh', 'src/cli.ts']) {
+      expect(seen, f).toContain(f);
+    }
+  });
+});
+
 // HB-1427: a bot hand-over's read after its last unanswered post waits out the
 // server's bound on one post (its look at the bot's poll, then its token check
 // with Telegram), so the CLI and the web app wait at least that, and the same.

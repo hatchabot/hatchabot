@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { fixtureBin, fixtureToolPath, putPath, readerHome, scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, fixtureBin, fixtureToolPath, readerHome, scriptEnv, putPath } from './helpers/scriptEnv.js';
 import { privateConfigBatch } from '../src/openclaw/configWriter.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import * as liveSettings from '../src/config/liveSettings.js';
@@ -232,6 +232,7 @@ describe('read-only console state probes', () => {
     mkdirSync(bin); mkdirSync(state); mkdirSync(temporary);
     symlinkSync(process.execPath, join(bin, 'node'));
     symlinkSync('/usr/bin/base64', join(bin, 'base64')); symlinkSync('/bin/rm', join(bin, 'rm'));
+    const binEntry = pathEntry(bin);
     const protectedFile = join(home, 'agent-notes.md'); writeFileSync(protectedFile, 'Keep these agent notes.');
     symlinkSync(protectedFile, join(temporary, 'hb-console-state.cjs'));
     writeFileSync(join(home, 'route'), 'Iface Destination Gateway\neth0 00000000 010012AC\n');
@@ -242,7 +243,7 @@ describe('read-only console state probes', () => {
       const script = remap(source.replace(/echo ([A-Za-z0-9+/=]+) \| base64 -d/, (_all, encoded: string) => `echo ${Buffer.from(remap(Buffer.from(encoded, 'base64').toString('utf8'))).toString('base64')} | base64 -d`))
         .replaceAll('/tmp/hb-console-state.cjs', () => 'tmp/hb-console-state.cjs');
       const result = spawnSync('/bin/sh', ['-c', script], { cwd: home, encoding: 'utf8', timeout: 5000,
-        env: scriptEnv(home, bin, { TMPDIR: temporary }) });
+        env: scriptEnv(home, binEntry, { TMPDIR: temporary }) });
       return { code: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
     } };
     const access = new ConsoleAccess({ store: {} as never, providerFor: () => provider as never, gatewayAddr: async () => undefined });

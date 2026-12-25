@@ -4,11 +4,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv } from './helpers/scriptEnv.js';
 import { testWorld } from './helpers/testWorld.js';
 import { buildConfigCommands } from '../src/openclaw/configWriter.js';
 import { applySearchScript, createSearchWatch, ownSearchKeys, probeBrave, probeDuckDuckGo, readAgentSearchTest, readWebSearch, searchProviderFor, GATEWAY_SEARCH_SCRIPT, gatewaySearchShell, readGatewaySearchTest } from '../src/orchestrator/settings/webSearch.js';
 import { DDG_TURNED_AWAY, duckDuckGoTurnedAway } from '../src/domain/searchAdvice.js';
+import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import { urlHost } from './helpers/urlHost.js';
 
 const T0 = Date.parse('2026-11-03T12:00:00Z');
@@ -358,7 +359,7 @@ describe('the script that moves a running agent', () => {
     try {
       const r = spawnSync('/bin/bash', ['-s'], {
         input: script.replaceAll('/home/node/.openclaw/openclaw.json', join(home, 'openclaw.json')),
-        cwd: home, env: scriptEnv(home, bin, { TMPDIR: home, ...opts.env }), encoding: 'utf8', timeout: 10_000,
+        cwd: home, env: scriptEnv(home, pathEntry(bin), { TMPDIR: home, ...opts.env }), encoding: 'utf8', timeout: 10_000,
       });
       if (r.error) throw r.error;
       return { code: r.status, out: r.stdout.trim(), err: r.stderr, cli: existsSync(calls) ? readFileSync(calls, 'utf8').trim() : '' };
@@ -807,6 +808,58 @@ describe('reading an agent\'s test', () => {
     const r = readAgentSearchTest('', 'something else with made-up-secret in it');
     expect(JSON.stringify(r)).not.toContain('made-up-secret');
   });
+  // HB-0506: DuckDuckGo turning the machine away, in OpenClaw's own words, is said as Settings says it. The words are
+  // those of `@openclaw/duckduckgo-plugin` 2026.9.8, the plugin the pinned OpenClaw loads (its npm package,
+  // dist/.setup/ddg-client: a page of 2xx with no result__a link and g-recaptcha, "are you a human", id="challenge-form"
+  // or name="challenge" in it throws "DuckDuckGo returned a bot-detection challenge."; any other status throws
+  // "DuckDuckGo search error (<status>): <up to 64 KB of the page, or the status text>"). OpenClaw 2026.6.11's built-in
+  // client says the same.
+  const challenge = 'DuckDuckGo returned a bot-detection challenge.';
+  const page = 'DuckDuckGo search error (403): <form id="challenge-form" action="/anomaly.js"><div class="anomaly-modal__title">Unfortunately, bots use DuckDuckGo too.</div>';
+  it.each([
+    ['thrown, as `infer web search --json` prints it', JSON.stringify({ ok: false, error: { type: 'cli_error', message: challenge } }), ''],
+    ['thrown, in its words on stderr', '', `[openclaw] Reason: ${challenge}`],
+    ["the provider's own failure, a string beside the provider", JSON.stringify({ ok: false, capability: 'web.search', provider: 'duckduckgo', outputs: [{ result: {} }], error: challenge }), ''],
+    ['the challenge page quoted with its status, which is no refused key', '', `[openclaw] Reason: ${page}`],
+  ])('DuckDuckGo turning this machine away: %s (HB-0506)', (_how, stdout, stderr) => {
+    expect(readAgentSearchTest(stdout, stderr)).toEqual({ ok: false, why: 'turned-away', provider: 'duckduckgo', detail: DDG_TURNED_AWAY });
+  });
+  it("a provider's own failure given as a string is read, not lost (HB-0506)", () => {
+    expect(readAgentSearchTest(JSON.stringify({ ok: false, provider: 'brave', error: 'Brave Search API error (429): usage limit exceeded' }), '')).toMatchObject({ ok: false, why: 'quota', provider: 'brave' });
+  });
+  it("the agent's trail says it was turned away, not only that the test failed (HB-0506)", () => {
+    expect(eventLabel('search.test_failed', { why: 'turned-away', via: 'cli', provider: 'duckduckgo' })).toBe("a test of this agent's web search was turned away by DuckDuckGo: it answered with a challenge page, not results");
+    expect(eventLabel('search.test_failed', { why: 'unknown', via: 'gateway', provider: 'duckduckgo' })).toBe("a test of this agent's web search failed (duckduckgo), asked of its running gateway");
+  });
+  it("another provider's challenge says nothing about DuckDuckGo", () => {
+    expect(readAgentSearchTest('', '[openclaw] Reason: Gemini API error: complete the captcha')).toMatchObject({ ok: false, why: 'unknown', provider: 'gemini' });
+  });
+  // What an outsider writes (a page a search found, a provider quoting one) never says this machine was turned away:
+  // only DuckDuckGo's own diagnostic, whole, from a provider that is DuckDuckGo or not named (HB-0506, review).
+  it.each([
+    ["Brave's error quoting DuckDuckGo's words", JSON.stringify({ ok: false, error: { type: 'cli_error', message: `Brave Search API error (500): upstream said ${challenge}` } }), ''],
+    ["Gemini's own failure that is DuckDuckGo's words exactly", JSON.stringify({ ok: false, provider: 'gemini', error: challenge }), ''],
+    ["Gemini's reason on stderr quoting them", '', `[openclaw] Reason: Gemini API error (500): a result reads "${challenge}"`],
+    ['a reason, and a challenge page in other lines of the output', JSON.stringify({ ok: false, error: { type: 'cli_error', message: 'DuckDuckGo search error (500): Internal Server Error' } }), '[tool] a snippet: are you a human? <div class="g-recaptcha"></div>'],
+    ['the words in a line that is not the reason', '', `[plugins] a page read: ${challenge}\n[openclaw] Reason: something else`],
+    ['a page of results that has challenge words in it', '', `[openclaw] Reason: DuckDuckGo search error (403): <a class="result__a" href="https://example.org/">Are you a human? A captcha guide</a>`],
+  ])('not turned away: %s (HB-0506)', (_how, stdout, stderr) => {
+    const out = readAgentSearchTest(stdout, stderr);
+    expect(out).toMatchObject({ ok: false });
+    expect((out as { why: string }).why).not.toBe('turned-away');
+    expect(out.detail).not.toContain(DDG_TURNED_AWAY);
+  });
+  it("DuckDuckGo's refusal by status is said as that, never as a refused key: it takes none (HB-0506, review)", () => {
+    const refused = { ok: false, why: 'refused', provider: 'duckduckgo', detail: "DuckDuckGo refused the search (HTTP 403). It takes no key, so no key is wrong: it can refuse a machine's address for a while." };
+    expect(readAgentSearchTest(JSON.stringify({ ok: false, error: { type: 'cli_error', message: 'DuckDuckGo search error (403): Forbidden' } }), '')).toEqual(refused);
+    expect(readAgentSearchTest('', '[openclaw] Reason: DuckDuckGo search error (403): Forbidden')).toEqual(refused);
+    expect(readAgentSearchTest(JSON.stringify({ ok: false, provider: 'duckduckgo', error: 'DuckDuckGo search error (403): Forbidden' }), '')).toEqual(refused);
+    // A page of results refused with a status is still that status, whatever words are in it.
+    expect(readAgentSearchTest('', '[openclaw] Reason: DuckDuckGo search error (403): <a class="result__a" href="https://example.org/">are you a human</a>')).toEqual(refused);
+    // Not a refusal: DuckDuckGo's server failing.
+    expect(readAgentSearchTest('', '[openclaw] Reason: DuckDuckGo search error (502): Bad Gateway')).toEqual({ ok: false, why: 'unknown', provider: 'duckduckgo', detail: 'DuckDuckGo answered the search with an error (HTTP 502), not results.' });
+    expect(eventLabel('search.test_failed', { why: 'refused', via: 'cli', provider: 'duckduckgo' })).toBe("a test of this agent's web search was refused by DuckDuckGo (no key is wrong: it takes none)");
+  });
 });
 
 describe('the routes', () => {
@@ -952,6 +1005,28 @@ describe("the search asked of the agent's running gateway (HB-1598)", () => {
     expect(down.code, down.stderr).toBe(22);
     expect(down.refusedUrl).toBe('http://127.0.0.1:65536/tools/invoke');
     expect(readGatewaySearchTest(down)).toMatchObject({ ok: false, why: 'gateway' });
+  });
+  it("DuckDuckGo's challenge, in OpenClaw's words, through the gateway is said as Settings says it (HB-0506)", () => {
+    expect(readGatewaySearchTest({ code: 0, stdout: JSON.stringify({ status: 200, ok: true, provider: 'duckduckgo', count: 0, toolError: 'DuckDuckGo returned a bot-detection challenge.' }), stderr: '' }))
+      .toEqual({ ok: false, why: 'turned-away', provider: 'duckduckgo', via: 'gateway', detail: DDG_TURNED_AWAY });
+    // Not when another provider says those words, nor when DuckDuckGo's error only quotes a page's.
+    const tool = (provider: string, toolError: string) => readGatewaySearchTest({ code: 0, stdout: JSON.stringify({ status: 200, ok: true, provider, count: 0, toolError }), stderr: '' })!;
+    expect(tool('gemini', 'DuckDuckGo returned a bot-detection challenge.')).toMatchObject({ ok: false, provider: 'gemini' });
+    expect(tool('gemini', 'DuckDuckGo returned a bot-detection challenge.').detail).not.toContain(DDG_TURNED_AWAY);
+    expect(tool('duckduckgo', 'a result says: are you a human? DuckDuckGo returned a bot-detection challenge.')).toMatchObject({ ok: false, why: 'unknown', provider: 'duckduckgo' });
+  });
+  it("OpenClaw 2026.9.8's gateway keeps DuckDuckGo's words from the tool's answer: the failure is DuckDuckGo's, with no reason (HB-0506)", async () => {
+    // The answer of 2026.9.8's /tools/invoke for a provider that threw: WebSearchProviderError.toResult, then
+    // normalizeWebSearchOutput, which wraps the message as content from the web (its package, runtime and
+    // package-update-activation-recovery). The challenge has no status, so its hint is the general one.
+    const message = 'provider_error: Search failed. Check this search provider\'s configuration and connection, or choose another provider.';
+    const details = { kind: 'error', provider: 'duckduckgo', error: 'provider_error',
+      message: `\n<<<EXTERNAL_UNTRUSTED_CONTENT id="0a1b2c3d4e5f6071">>>\nSource: Web Search\n---\n${message}\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="0a1b2c3d4e5f6071">>>`,
+      docs: 'https://docs.openclaw.ai/tools/web' };
+    const r = await runScript(() => ({ status: 200, json: { ok: true, result: { content: [{ type: 'text', text: JSON.stringify(details, null, 2) }], details } } }));
+    expect(r.code, r.stderr).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual({ status: 200, ok: true, toolError: 'provider_error', provider: 'duckduckgo', count: 0 });
+    expect(readGatewaySearchTest(r, false)).toEqual({ ok: false, why: 'unknown', provider: 'duckduckgo', via: 'gateway', detail: 'The search failed for a reason this test does not recognise. The service log has it.' });
   });
   it('leaves a gateway with no tool route to a new process', async () => {
     const old = await runScript(() => ({ status: 404, json: { error: 'not found' } }));

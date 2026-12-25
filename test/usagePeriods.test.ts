@@ -4,6 +4,9 @@ import { Store } from '../src/store/store.js';
 import { testWorld } from './helpers/testWorld.js';
 import { computeUsagePeriod, localDay, snapshotDailyUsage } from '../src/orchestrator/usage/fleetUsage.js';
 import { HOUR_FIELDS } from '../src/orchestrator/usage/usage.js';
+import { windowPricing } from '../src/orchestrator/usage/agentCosts.js';
+import { recordPracticeUsage } from '../src/orchestrator/usage/practiceUsage.js';
+import type { Agent } from '../src/domain/types.js';
 
 /**
  * Status → Usage by period: from the sampler's records (token counter
@@ -108,11 +111,11 @@ describe('computeUsagePeriod', () => {
     expect(den.cost).toEqual({ low: 0.42, high: 0.42, partial: false });
     // No window figure (nothing priced in it): the measured rate, as before.
     expect(computeUsagePeriod(store, OWNER, 'hour', NOW, () => undefined).agents[0]!.cost!.low).toBeCloseTo(400 * 0.6 / 1e6, 9);
-    // Partly on the subscription: the window figure would price the plan part too.
+    // Partly on the subscription: the window's API part (windowPricing's `api`), not the lifetime blend (review of HB-1922).
     store.setAgentAIProfile('den', 'sub');
     store.addTokenSample('den', 'sub', iso(5 * MIN), 125_900);
     const mixed = computeUsagePeriod(store, OWNER, 'hour', NOW, () => 0.42).agents.find((a) => a.name === 'Den')!;
-    expect(mixed.cost!.low).toBeCloseTo(400 * 0.6 / 1e6, 9);
+    expect(mixed.cost).toEqual({ low: 0.42, high: 0.42, partial: false });
   });
 
   // 2026-09-30: an unpriced model showed "est. $0.00+"; and billing followed
@@ -459,5 +462,79 @@ describe('the daily trend point (review, 2026-09-29)', () => {
     store.addTokenSample('kitchen', 'sub', '2026-09-28T09:00:00.000Z', 1150);   // +50 on the 28th
     snapshotDailyUsage(store, Date.parse('2026-09-28T09:05:00.000Z'));
     expect(store.listUsageSnapshots(OWNER, 30).map((s) => [s.day, s.totalTokens, s.usedTokens])).toEqual([['2026-09-27', 1100, 100], ['2026-09-28', 1150, 50]]);
+  }));
+});
+
+describe('Haiku 5.5\'s long calls in the fleet\'s history and its usage window (review of HB-1922)', () => {
+  function withTz<T>(tz: string, f: () => T): T {
+    const prev = process.env.TZ; process.env.TZ = tz;
+    try { return f(); } finally { if (prev === undefined) delete process.env.TZ; else process.env.TZ = prev; }
+  }
+  const HAIKU = 'claude-haiku-5-5';
+  const DAY_NOW = Date.parse('2026-09-28T12:00:00.000Z');
+  const at = (hh: number, mm = 0) => `2026-09-28T${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:00.000Z`;
+  const bucket = (c: Partial<Record<(typeof HOUR_FIELDS)[number], number>>) => HOUR_FIELDS.map((f) => c[f] ?? 0);
+  /** An invented household's notes agent on Haiku 5.5, on an API key; a plan too. */
+  function notesWorld() {
+    const store = new Store(new Database(':memory:'));
+    store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+    store.insertAIProfile({ id: 'hk', ownerId: OWNER, name: 'Small key', vendor: 'anthropic', kind: 'api_key', model: HAIKU, secretRef: 'ai/hk', createdAt: 'now' });
+    store.insertAIProfile({ id: 'plan', ownerId: OWNER, name: 'Max', vendor: 'anthropic', kind: 'subscription', model: HAIKU, secretRef: 'ai/plan', createdAt: 'now' });
+    store.insertAgent({ id: 'notes', ownerId: OWNER, name: 'Garden Notes', slug: 'notes', state: 'RUNNING', aiProfileId: 'hk', hostId: 'h1', runtimeRef: 'mock://notes', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);
+    const profile = (h: Record<string, number[]>) => ({
+      since: Date.parse('2026-09-01T00:00:00Z'), hourly: true, promptErrors: 0, crons: 0, firstCall: 0,
+      models: { [HAIKU]: { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, h } },
+    });
+    return { store, profile };
+  }
+
+  it('the daily point: a practice run is added at what it cost when it ran, not its tokens at the chat\'s rate', () => withTz('UTC', () => {
+    const { store, profile } = notesWorld();
+    // A 40,000-token chat at 09:00 ($0.004), and a 200,000-token practice run at 10:00, one long call ($0.10).
+    store.addTokenSample('notes', 'hk', at(8), 1_000);
+    store.addTokenSample('notes', 'hk', at(9), 41_000);
+    store.setModelProfile('notes', profile({ '2026-09-28T09': bucket({ calls: 1, input: 40_000 }) }), at(9));
+    recordPracticeUsage(store, store.getAgent('notes') as Agent, 'hatchabot-writing', 'completed',
+      [{ model: HAIKU, calls: 1, input: 200_000, output: 0, cacheRead: 0, cacheWrite: 0, long: { input: 200_000, output: 0, cacheRead: 0, cacheWrite: 0 } }], Date.parse(at(10)));
+    snapshotDailyUsage(store, DAY_NOW);
+    const day = store.listUsageSnapshots(OWNER, 30).find((s) => s.day === '2026-09-28')!;
+    expect(day.usedTokens).toBe(240_000);
+    expect(day.costLow).toBeCloseTo(0.104, 9);
+    expect(day.costHigh).toBeCloseTo(0.104, 9);
+  }));
+
+  /** Short calls on the plan at 07:00, a source change at 09:00, one long call on the key at 10:00. */
+  function planThenKey() {
+    const w = notesWorld();
+    const { store } = w;
+    store.setAgentApplied('notes', 'plan', HAIKU, '2026-09-01T00:00:00.000Z');
+    store.setAgentApplied('notes', 'hk', HAIKU, at(9));
+    store.addTokenSample('notes', 'plan', at(6), 1_000);
+    store.addTokenSample('notes', 'plan', at(7), 201_000);
+    store.addTokenSample('notes', 'hk', at(10), 401_000);
+    store.setModelProfile('notes', w.profile({
+      '2026-09-28T07': bucket({ calls: 10, input: 200_000 }),
+      '2026-09-28T10': bucket({ calls: 1, input: 200_000, longInput: 200_000 }),
+    }), at(10));
+    // Its lifetime rate: $0.12 over 400,000 tokens, the plan's short calls and the key's long one blended.
+    store.setAgentTokenRate('notes', 0.12 / 400_000, false, at(10));
+    return store;
+  }
+
+  it('a window partly on a plan: the API part is its own hours\' price, not the lifetime blend', () => withTz('UTC', () => {
+    const store = planThenKey();
+    const pricing = windowPricing(store, OWNER, 24, DAY_NOW);
+    expect(pricing.agents.notes).toMatchObject({ cost: 0.12, api: 0.1 });
+    expect(pricing.billing).toEqual({ api: 0.1, plan: 0.02 });
+    const view = computeUsagePeriod(store, OWNER, 'day', DAY_NOW, (id) => pricing.agents[id]?.api);
+    const notes = view.agents.find((a) => a.id === 'notes')!;
+    expect(notes.cost).toEqual({ low: 0.1, high: 0.1, partial: false });
+  }));
+
+  it('the daily point: the day\'s API tokens at the day\'s API hours\' rate, not one blended with the plan\'s', () => withTz('UTC', () => {
+    const store = planThenKey();
+    snapshotDailyUsage(store, DAY_NOW);
+    const day = store.listUsageSnapshots(OWNER, 30).find((s) => s.day === '2026-09-28')!;
+    expect(day.costLow).toBeCloseTo(0.1, 9);
   }));
 });

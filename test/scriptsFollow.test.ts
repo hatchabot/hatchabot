@@ -3,7 +3,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fixtureBin, fixtureToolPath, hangingStep, scriptEnv, systemTool } from './helpers/scriptEnv.js';
+import { pathEntry, fixtureBin, fixtureToolPath, hangingStep, scriptEnv, systemTool } from './helpers/scriptEnv.js';
 import { bounded } from './helpers/scriptRun.js';
 import { until } from './helpers/until.js';
 import { LIVE_PID, OTHER_LIVE_PID, busyCurl, clockReached, clockedSleep, gonePid, writeMarker, type MarkerChange } from './helpers/busyStart.js';
@@ -50,7 +50,7 @@ describe('scripts/follow-channel.sh', () => {
     const log = join(root, `${name}-upgrades.log`), rc = join(root, `${name}-rc.txt`);
     writeFileSync(join(app, 'scripts', 'upgrade.sh'), `#!/usr/bin/env bash\necho "upgrade $* timer=\${HATCHABOT_UPGRADE_BY_TIMER:-} target=\${HATCHABOT_UPGRADE_TARGET:-}" >> ${JSON.stringify(log)}\nexit "$(cat ${JSON.stringify(rc)})"\n`, { mode: 0o755 });
     const state = join(home, '.local', 'state', 'hatchabot');
-    const follow = (...args: string[]) => spawnSync('bash', [join(app, 'scripts', 'follow-channel.sh'), ...args], { encoding: 'utf8', env: scriptEnv(home, `${bin}:/usr/bin:/bin`) });
+    const follow = (...args: string[]) => spawnSync('bash', [join(app, 'scripts', 'follow-channel.sh'), ...args], { encoding: 'utf8', env: scriptEnv(home, `${pathEntry(bin)}:/usr/bin:/bin`) });
     const run = (code: number) => {
       writeFileSync(rc, String(code));
       return follow('stable');
@@ -73,7 +73,7 @@ describe('scripts/follow-channel.sh', () => {
     const script = join(app, 'scripts/upgrade.sh');
     writeFileSync(script, readFileSync(script, 'utf8').replace('exit "$(cat', `echo '{"tag":"v1.1.0"}' > BUNDLE.json\nexit "$(cat`));
     writeFileSync(join(w.root, 'app-rc.txt'), '0');
-    const fixed = spawnSync('bash', ['-ec', cmd], { cwd: app, encoding: 'utf8', env: scriptEnv(w.home, join(w.root, 'bin') + ':/usr/bin:/bin') });
+    const fixed = spawnSync('bash', ['-ec', cmd], { cwd: app, encoding: 'utf8', env: scriptEnv(w.home, pathEntry(join(w.root, 'bin')) + ':/usr/bin:/bin') });
     expect(fixed.status, fixed.stderr).toBe(0);
     expect(w.run(0).status).toBe(0);
     expect(lines(w.log)).toEqual([kind === 'legacy' ? 'upgrade stable timer= target=' : 'upgrade stable timer=1 target=v1.1.0']);
@@ -141,7 +141,7 @@ describe('scripts/follow-channel.sh', () => {
     expect(installed.status, installed.stdout + installed.stderr).toBe(0);
     expect(readFileSync(w.channelFile, 'utf8').trim()).toBe('stable'); // --install remembers it, as `hatchabot upgrade stable` does
     // Found in the sandbox's own shims, not wherever this machine keeps them (HB-0379).
-    const shims = join(w.root, 'bin');
+    const shims = pathEntry(join(w.root, 'bin'));
     expect(readFileSync(join(w.home, '.config', 'systemd', 'user', 'hatchabot-follow-channel.service'), 'utf8')).toContain(`Environment="PATH=${shims}:${shims}:`);
     // `hatchabot upgrade beta` remembers beta (scripts/upgrade.sh); the timer still says stable.
     writeFileSync(w.channelFile, 'beta\n');
@@ -242,7 +242,7 @@ describe('scripts/follow-channel.sh', () => {
     const app = join(w.root, 'app');
     const tick = (code: number, env: Record<string, string>) => {
       writeFileSync(join(w.root, 'app-rc.txt'), String(code));
-      return spawnSync('bash', [join(app, 'scripts', 'follow-channel.sh'), 'stable'], { encoding: 'utf8', env: scriptEnv(w.home, `${join(w.root, 'bin')}:/usr/bin:/bin`, env) });
+      return spawnSync('bash', [join(app, 'scripts', 'follow-channel.sh'), 'stable'], { encoding: 'utf8', env: scriptEnv(w.home, `${pathEntry(join(w.root, 'bin'))}:/usr/bin:/bin`, env) });
     };
     execFileSync('chmod', ['555', w.state]);
     try {
@@ -279,7 +279,7 @@ describe('scripts/follow-channel.sh', () => {
     const runtime = mkdtempSync(join(tmpdir(), 'hb-follow-runtime-')); dirs.push(runtime);
     const tick = (code: number) => {
       writeFileSync(join(w.root, 'app-rc.txt'), String(code));
-      return spawnSync('bash', [join(app, 'scripts', 'follow-channel.sh'), 'stable'], { encoding: 'utf8', env: scriptEnv(w.home, `${join(w.root, 'bin')}:/usr/bin:/bin`, { XDG_RUNTIME_DIR: runtime }) });
+      return spawnSync('bash', [join(app, 'scripts', 'follow-channel.sh'), 'stable'], { encoding: 'utf8', env: scriptEnv(w.home, `${pathEntry(join(w.root, 'bin'))}:/usr/bin:/bin`, { XDG_RUNTIME_DIR: runtime }) });
     };
     for (const [code, said] of [[3, 'Upgrading to v1.1.0 did not complete 8 times in a row.'], [1, 'Upgrading to v1.1.0 failed and was rolled back.']] as const) {
       execFileSync('chmod', ['755', w.state]);
@@ -319,7 +319,7 @@ describe('scripts/follow-channel.sh', () => {
     const name = `hatchabot-follow-channel-tries-${w.tries.split('-').at(-1)}`;
     const tick = (env: Record<string, string>) => {
       writeFileSync(join(w.root, 'app-rc.txt'), '5');
-      return spawnSync('bash', [join(app, 'scripts', 'follow-channel.sh'), 'stable'], { encoding: 'utf8', env: scriptEnv(w.home, `${join(w.root, 'bin')}:/usr/bin:/bin`, env) });
+      return spawnSync('bash', [join(app, 'scripts', 'follow-channel.sh'), 'stable'], { encoding: 'utf8', env: scriptEnv(w.home, `${pathEntry(join(w.root, 'bin'))}:/usr/bin:/bin`, env) });
     };
     const shared = mkdtempSync(join(tmpdir(), 'hb-follow-shared-')); dirs.push(shared);
     const runtime = mkdtempSync(join(tmpdir(), 'hb-follow-runtime-')); dirs.push(runtime);
@@ -514,7 +514,7 @@ describe('scripts/follow-channel.sh with the real upgrade.sh (audit #042)', () =
     const app = join(root, 'app'), home = join(root, 'home'), bin = join(root, 'bin');
     for (const d of [join(app, 'scripts'), home, bin]) mkdirSync(d, { recursive: true });
     const asked = join(root, 'asked'), restarts = join(root, 'restarts');
-    const env = scriptEnv(home, `${bin}:/usr/bin:/bin`, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: join(app, 'scripts', 'restart.sh'), HATCHABOT_UPGRADE_IMAGE: '0' });
+    const env = scriptEnv(home, `${pathEntry(bin)}:/usr/bin:/bin`, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: join(app, 'scripts', 'restart.sh'), HATCHABOT_UPGRADE_IMAGE: '0' });
     const git = (...args: string[]) => execFileSync(REAL_GIT, args, { cwd: app, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
     git('init', '-q', '-b', 'main');
     for (const f of ['follow-channel.sh', 'follow-tries.sh', 'upgrade.sh', 'upgrade-helpers.sh', 'service-env.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
@@ -551,7 +551,7 @@ describe('scripts/follow-channel.sh, a pinned upgrade killed part-way, with the 
     const root = mkdtempSync(join(tmpdir(), 'hb-follow-pin-')); dirs.push(root);
     const app = join(root, 'app'), home = join(root, 'home'), bin = join(root, 'bin');
     for (const d of [join(app, 'scripts'), home, bin]) mkdirSync(d, { recursive: true });
-    const env = scriptEnv(home, `${bin}:/usr/bin:/bin`, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: 'true', HATCHABOT_UPGRADE_IMAGE: '0' });
+    const env = scriptEnv(home, `${pathEntry(bin)}:/usr/bin:/bin`, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: 'true', HATCHABOT_UPGRADE_IMAGE: '0' });
     const git = (...args: string[]) => execFileSync(REAL_GIT, args, { cwd: app, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
     git('init', '-q', '-b', 'main');
     for (const f of ['follow-channel.sh', 'follow-tries.sh', 'upgrade.sh', 'upgrade-helpers.sh', 'service-env.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
@@ -588,7 +588,7 @@ describe('scripts/follow-channel.sh, an upgrade killed part-way and no network, 
     for (const d of [join(app, 'scripts'), home, bin]) mkdirSync(d, { recursive: true });
     const restarts = join(root, 'restarts');
     writeFileSync(join(bin, 'restart'), `#!/usr/bin/env bash\necho restarted >> ${JSON.stringify(restarts)}\n`, { mode: 0o755 });
-    const env = scriptEnv(home, `${bin}:/usr/bin:/bin`, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: join(bin, 'restart'), HATCHABOT_UPGRADE_IMAGE: '0' });
+    const env = scriptEnv(home, `${pathEntry(bin)}:/usr/bin:/bin`, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: join(bin, 'restart'), HATCHABOT_UPGRADE_IMAGE: '0' });
     const git = (...args: string[]) => execFileSync(REAL_GIT, args, { cwd: app, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
     git('init', '-q', '-b', 'main');
     for (const f of ['follow-channel.sh', 'follow-tries.sh', 'upgrade.sh', 'upgrade-helpers.sh', 'service-env.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
@@ -625,7 +625,7 @@ describe('scripts/follow-channel.sh, a pin left by a kill on a clone, with the r
     const root = mkdtempSync(join(tmpdir(), 'hb-follow-pin-')); dirs.push(root);
     const app = join(root, 'app'), home = join(root, 'home'), bin = join(root, 'bin');
     for (const d of [join(app, 'scripts'), home, bin]) mkdirSync(d, { recursive: true });
-    const env = scriptEnv(home, `${bin}:/usr/bin:/bin`, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: 'true', HATCHABOT_UPGRADE_IMAGE: '0', ...extra });
+    const env = scriptEnv(home, `${pathEntry(bin)}:/usr/bin:/bin`, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: 'true', HATCHABOT_UPGRADE_IMAGE: '0', ...extra });
     const git = (...args: string[]) => execFileSync(REAL_GIT, args, { cwd: app, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
     git('init', '-q', '-b', 'main');
     for (const f of ['follow-channel.sh', 'follow-tries.sh', 'upgrade.sh', 'upgrade-helpers.sh', 'service-env.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
@@ -1113,7 +1113,7 @@ describe('scripts/deploy-release.sh (review, 2026-10-09)', () => {
 
   it('a step that fails part-way (the checkout, after node_modules moved aside) puts prod back and says 3, not 1', () => {
     const w = prodWorld();
-    writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\n[ "$1 $2 $3" = "checkout --quiet v1.1.0" ] && { echo "error: simulated" >&2; exit 1; }\nexec ${JSON.stringify(REAL_GIT)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\n[ "$1 $2 $3" = "checkout --quiet refs/tags/v1.1.0" ] && { echo "error: simulated" >&2; exit 1; }\nexec ${JSON.stringify(REAL_GIT)} "$@"\n`, { mode: 0o755 });
     const r = w.deploy();
     expect(r.status, r.stdout + r.stderr).toBe(3);
     expect(existsSync(join(w.prod, 'node_modules', 'marker'))).toBe(true);
@@ -1384,7 +1384,7 @@ exit 0
     const w = prodWorld();
     // The checkout writes the new files, then stops before it records the new HEAD and index.
     writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash
-if [ "$1 $2 $3" = "checkout --quiet v1.1.0" ]; then
+if [ "$1 $2 $3" = "checkout --quiet refs/tags/v1.1.0" ]; then
   ${JSON.stringify(REAL_GIT)} "$@" || exit 1
   ${JSON.stringify(REAL_GIT)} update-ref --no-deref HEAD "$(${JSON.stringify(REAL_GIT)} rev-parse 'v1.0.0^{commit}')"
   ${JSON.stringify(REAL_GIT)} read-tree v1.0.0
@@ -1411,7 +1411,7 @@ exec ${JSON.stringify(REAL_GIT)} "$@"
     async function killedInCheckout(w: ReturnType<typeof prodWorld>) {
       const started = join(w.root, 'in-checkout');
       writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash
-if [ "$1 $2 $3" = "checkout --quiet v1.1.0" ]; then
+if [ "$1 $2 $3" = "checkout --quiet refs/tags/v1.1.0" ]; then
   ${JSON.stringify(REAL_GIT)} "$@" || exit 1
   ${JSON.stringify(REAL_GIT)} update-ref --no-deref HEAD "$(${JSON.stringify(REAL_GIT)} rev-parse 'v1.0.0^{commit}')"
   ${JSON.stringify(REAL_GIT)} read-tree v1.0.0
@@ -1478,7 +1478,7 @@ exec ${JSON.stringify(REAL_GIT)} "$@"
     it('git killed alone, the deploy living on: the dependencies go back, and a later run takes the lock as its own', () => {
       const w = prodWorld();
       writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash
-if [ "$1 $2 $3" = "checkout --quiet v1.1.0" ]; then
+if [ "$1 $2 $3" = "checkout --quiet refs/tags/v1.1.0" ]; then
   ${JSON.stringify(REAL_GIT)} "$@" || exit 1
   ${JSON.stringify(REAL_GIT)} update-ref --no-deref HEAD "$(${JSON.stringify(REAL_GIT)} rev-parse 'v1.0.0^{commit}')"
   ${JSON.stringify(REAL_GIT)} read-tree v1.0.0
@@ -2283,7 +2283,7 @@ describe('the follow timers refuse to guess where node and docker are (HB-0042)'
   function sandbox(script: string, shims: string[], prod?: string) {
     const root = mkdtempSync(join(tmpdir(), 'hb-follow-path-')); dirs.push(root);
     const home = join(root, 'home'); mkdirSync(home, { recursive: true });
-    const bin = join(root, 'bin'); mkdirSync(bin);
+    const bin = fixtureBin(root, dirs);
     for (const t of ['dirname', 'sed', 'cat', 'mkdir']) symlinkSync(tool(t), join(bin, t));
     for (const s of ['systemctl', ...shims]) writeFileSync(join(bin, s), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     const app = join(root, 'app'); mkdirSync(join(app, 'scripts'), { recursive: true });
@@ -2477,7 +2477,7 @@ describe('the timers count each try once, and an unpublished tag waits during a 
   it('note_try twice in one tick adds on: the second no longer writes over the first from the counts read at the start', () => {
     const root = mkdtempSync(join(tmpdir(), 'hb-follow-tries-')); dirs.push(root);
     // Only what follow-tries.sh runs: date, mv, rm.
-    const bin = join(root, 'bin'); mkdirSync(bin);
+    const bin = fixtureBin(root, dirs);
     for (const tool of ['date', 'mv', 'rm']) {
       const real = execFileSync('sh', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).trim();
       writeFileSync(join(bin, tool), `#!/bin/sh\nexec ${real} "$@"\n`, { mode: 0o755 });
@@ -2731,7 +2731,7 @@ describe('the timers count each try once, and an unpublished tag waits during a 
   it('follow-channel: with an upgrade cut off, a release set aside or within its wait gets the repair alone, nothing counted; one that is due gets the full upgrade (review of HB-0637)', () => {
     const root = mkdtempSync(join(tmpdir(), 'hb-follow-channel-cut-')); dirs.push(root);
     const home = join(root, 'home'); mkdirSync(home, { recursive: true });
-    const bin = join(root, 'bin'); mkdirSync(bin);
+    const bin = fixtureBin(root, dirs);
     for (const t of ['systemctl', 'node', 'docker']) writeFileSync(join(bin, t), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
     const app = join(root, 'app'); mkdirSync(join(app, 'scripts'), { recursive: true });
     for (const f of ['follow-channel.sh', 'systemd-quote.sh', 'follow-tries.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
@@ -2765,13 +2765,14 @@ describe('the timers count each try once, and an unpublished tag waits during a 
   it('follow-channel: an upgrade whose repair of one cut off fails (7) is never counted against the release nor sets it aside; the repair waits on its own clock, the lookup down too, and goes once the cut is repaired (HB-1431)', () => {
     const root = mkdtempSync(join(tmpdir(), 'hb-follow-channel-repair-')); dirs.push(root);
     const home = join(root, 'home'); mkdirSync(home, { recursive: true });
-    const bin = join(root, 'bin'); mkdirSync(bin);
+    const bin = fixtureBin(root, dirs);
     for (const t of ['systemctl', 'node', 'docker']) writeFileSync(join(bin, t), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
     const app = join(root, 'app'); mkdirSync(join(app, 'scripts'), { recursive: true });
     for (const f of ['follow-channel.sh', 'systemd-quote.sh', 'follow-tries.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
     const target = join(root, 'target');
     writeFileSync(target, 'v1.1.0\n');
-    writeFileSync(join(app, 'scripts', 'release-target.sh'), `#!/usr/bin/env bash\n[ -s ${JSON.stringify(target)} ] || exit 1\ncat ${JSON.stringify(target)}\n`, { mode: 0o755 });
+    // Empty, the release could not be found (3, no network as a rule): 1 is a refusal, said since HB-1958.
+    writeFileSync(join(app, 'scripts', 'release-target.sh'), `#!/usr/bin/env bash\n[ -s ${JSON.stringify(target)} ] || exit 3\ncat ${JSON.stringify(target)}\n`, { mode: 0o755 });
     const log = join(root, 'upgrades.log'), rcFile = join(root, 'rc');
     writeFileSync(rcFile, '7\n');
     // An upgrade whose repair fails before the release is touched (7, said only to a caller that knows it), the cut left as it was.
@@ -2836,7 +2837,7 @@ describe('the timers count each try once, and an unpublished tag waits during a 
   it('follow-channel: a repair clock left from a cut repaired by hand goes on a tick that is up to date; under a try helper from before the clock, a failed repair is said to be tried on the next tick (review of HB-1431)', () => {
     const root = mkdtempSync(join(tmpdir(), 'hb-follow-channel-repair2-')); dirs.push(root);
     const home = join(root, 'home'); mkdirSync(home, { recursive: true });
-    const bin = join(root, 'bin'); mkdirSync(bin);
+    const bin = fixtureBin(root, dirs);
     for (const t of ['systemctl', 'node', 'docker']) writeFileSync(join(bin, t), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
     const app = join(root, 'app'); mkdirSync(join(app, 'scripts'), { recursive: true });
     for (const f of ['follow-channel.sh', 'systemd-quote.sh', 'follow-tries.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
@@ -2872,7 +2873,7 @@ describe('the timers count each try once, and an unpublished tag waits during a 
   it('follow-channel: a repair the disk stops waits the disk\'s wait, counted the disk\'s, the release\'s clock left alone (review of HB-0637)', () => {
     const root = mkdtempSync(join(tmpdir(), 'hb-follow-channel-cutdisk-')); dirs.push(root);
     const home = join(root, 'home'); mkdirSync(home, { recursive: true });
-    const bin = join(root, 'bin'); mkdirSync(bin);
+    const bin = fixtureBin(root, dirs);
     for (const t of ['systemctl', 'node', 'docker']) writeFileSync(join(bin, t), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
     const app = join(root, 'app'); mkdirSync(join(app, 'scripts'), { recursive: true });
     for (const f of ['follow-channel.sh', 'systemd-quote.sh', 'follow-tries.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });

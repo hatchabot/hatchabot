@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { shellWord } from './scriptEnv.js';
 import { until } from './until.js';
@@ -49,6 +49,50 @@ export function exited(pid: number): boolean {
     } catch { return true; }
   }
   try { process.kill(pid, 0); return false; } catch { return true; }
+}
+
+/**
+ * Whether every process of process group `pgid` has exited, as `exited` asks
+ * of one: none left in it, or only zombies not reaped yet. A signal 0 to the
+ * group still reaches a zombie, so on a runner whose init reaps slowly a wait
+ * for the group's end by it waited on processes long gone (HB-2020). By /proc
+ * where there is one (each process's group is its stat's fifth field);
+ * elsewhere only a signal 0 that finds no process says so.
+ *
+ * Only ESRCH says the group is empty: EPERM says a process of another user's
+ * is in it. A look is trusted only when its members are the zombies the look
+ * before it saw (one alive when the list was read, that forked and is a
+ * zombie by its stat, left its child out of the look, and was no zombie in
+ * the look before), and when every process it could not read was read by
+ * the look before (one new since, gone before its stat was read, may have
+ * forked first). Otherwise it looks again, and in doubt says "not yet", for
+ * the caller's `until` to ask again.
+ */
+export function groupExited(pgid: number): boolean {
+  try { process.kill(-pgid, 0); } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ESRCH') return true;
+  }
+  if (!existsSync('/proc/self/stat')) return false;
+  // Each process a look read: whether it is one of the group's (a zombie, or the look ended).
+  let before: Map<string, boolean> | undefined;
+  const zombies = (look: Map<string, boolean>) => [...look].filter(([, member]) => member).map(([pid]) => pid).join(' ');
+  for (let look = 0; look < 5; look++) {
+    const read = new Map<string, boolean>();
+    let whole = true;
+    for (const name of readdirSync('/proc')) {
+      if (!/^\d+$/.test(name)) continue;
+      let stat: string;
+      try { stat = readFileSync(`/proc/${name}/stat`, 'utf8'); } catch { if (!before?.has(name)) whole = false; continue; }
+      // "pid (comm) S ppid pgrp ...": the fields follow the last ')', as comm may hold one.
+      const [state = '', , pgrp] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      const member = Number(pgrp) === pgid;
+      if (member && !/^[ZX]/.test(state)) return false;
+      read.set(name, member);
+    }
+    if (whole && before && zombies(read) === zombies(before)) return true;
+    before = read;
+  }
+  return false;
 }
 
 /**

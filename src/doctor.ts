@@ -17,13 +17,13 @@ import { fileURLToPath } from 'node:url';
 import { applyLegacyEnv, defaultBackupsDir, defaultDbPath } from './envCompat.js';
 import { dockerNames } from './domain/dockerNames.js';
 import { otherInstallsHere, sharedFolderFix, sharedFolderWords } from './store/folderMark.js';
-import { activeValues, envValue, inlineComments, launchdValues } from './config/envFile.js';
-import { zonedTarget } from './config/installTls.js';
+import { inlineComments, serviceManagerValues } from './config/envFile.js';
+import { UnusablePinError, installAddress, installCertPath, installCertificate, zonedTarget } from './config/installTls.js';
 import { backupDirectories, ownerMark, readSetStatus } from './orchestrator/backups/backupFiles.js';
 import { setAgeDays } from './orchestrator/backups/recoveryReadiness.js';
-import { mayReachPrivateListener, funnelStatus, serveLeftOnMainPort, serveStatus, tailnetInfo, targetsPort } from './ops/tailnet.js';
+import { handlerOffCommand, handlersTo, mayReachPrivateListener, funnelStatus, otherProgramWords, probeListener, serveElsewhereCommand, serveLeftOnMainPort, serveStatus, tailnetInfo, takesTailnetRoot, targetsPort, type HeldAddress, type ListenerProbe } from './ops/tailnet.js';
 import { opsPort } from './ops/opsServer.js';
-import { proxyPort, proxyPortClash, serveCommand } from './api/proxyListener.js';
+import { forwardsToServe, HELD_PAGE, proxyPort, proxyPortClash, serveCommand } from './api/proxyListener.js';
 import { tailscaleProcesses, trustedUids, type TailscaleProcess } from './ops/peerUser.js';
 import { envFilePath, publicIntentIsStale, readCleanupRecord, readPublicIntent, switchErrorCode } from './ops/publicIntent.js';
 import { PublicCleanupStore } from './store/publicCleanupStore.js';
@@ -85,8 +85,9 @@ export interface DoctorFacts {
   /**
    * `other`: something answered, but not Hatchabot (its page has no version marker): another program on the port, or a proxy sending the address elsewhere (HB-1111).
    * `status`: the answer was not a 2xx, Hatchabot's (with its version) or not.
+   * `unusable`: the install's certificate is set and cannot be used, so its own address was not asked (HB-1982).
    */
-  controlPlane: { url: string; ok: boolean; version?: string; error?: string; other?: true; status?: number };
+  controlPlane: { url: string; ok: boolean; version?: string; error?: string; other?: true; status?: number; held?: true; unusable?: { file: string; why: string } };
   diskFreeGb?: number;
   /**
    * `unreadable`: date-named folders newer than `lastSet` (or any, with none) that this user cannot read, newest first.
@@ -102,9 +103,11 @@ export interface DoctorFacts {
   /**
    * `oldPort`: serve still lands on the app's own port (`mainPort`), not on the listener for it (`proxyPort`, HB-1239);
    * `repoint`: what to run for each place that does (a handler a terminal's `tailscale serve` holds is said, not run).
+   * `others`: serve's entries at the app's own port are another program's (HB-2057), said; `elsewhere`: the command
+   * that serves Hatchabot beside them.
    */
   tailscale?: { installed: boolean; up?: boolean; dns?: string; serving?: boolean; reachable?: boolean; url?: string; appOnly?: boolean;
-    oldPort?: boolean; mainPort?: number; proxyPort?: number; repoint?: string[];
+    oldPort?: boolean; mainPort?: number; proxyPort?: number; repoint?: string[]; others?: string; elsewhere?: string;
     /** tailscaled without a TUN device (tailnetInfo's `userspace`). */
     userspace?: true; mac?: true };
   /**
@@ -112,7 +115,8 @@ export interface DoctorFacts {
    * while the app itself answers. `other`: something answered there that is not Hatchabot. `clash`: its
    * port is the app's own or the public listener's, so it refuses to open (and asking it would reach that one).
    */
-  proxyListener?: { port: number; ok: boolean; other?: true; error?: string; clash?: string };
+  /** `held`: it answered with the page it gives while Tailscale Funnel publishes it (HB-1861): open, and closed to everyone. */
+  proxyListener?: { port: number; ok: boolean; other?: true; error?: string; clash?: string; held?: true };
   /**
    * Tailscale's processes and the users they run as, while serve is on: one of Hatchabot's own user (`own`,
    * this doctor's uid) makes serve's connections as that user, and its header is not believed (HB-1239).
@@ -158,6 +162,21 @@ export interface DoctorFacts {
     privateFunnelAdvice?: string;
     /** Tailscale Funnel as it is configured now. undefined: could not be read. */
     funnel?: { toPublicPort: boolean; toPrivatePort: boolean };
+    /**
+     * Funnel publishes a private listener (`funnel.toPrivatePort`), told apart (HB-1861): `main`, whether a
+     * forward may reach the app's own port; `proxy`, the forwards seen to the listener for tailscale serve, as
+     * the commands that remove each (`advice` instead, for one no command can remove; `serveRestore`, the
+     * command that puts the tailnet address back after one on 443 goes), and whether the service holds it
+     * (`held`: a switch is pending, a note or a cleanup record, so each look makes a pass that holds it; a mark
+     * alone makes no pass. Inferred: what the listener answers the doctor, when it was asked, decides
+     * instead, in publicAccessLines). Absent: one line for both.
+     */
+    privateForwards?: { main: boolean; proxy?: { port: number; commands: string[]; held: boolean; advice?: string; serveRestore?: string } };
+    /**
+     * Public access off, Funnel points at the public port, and another program answers there: its forward, which
+     * Hatchabot leaves alone (HB-1862), as the commands that remove each handler.
+     */
+    publicPortOther?: string[];
     /** Chat-only guests are let in without a second factor (HATCHABOT_PUBLIC_GUESTS_WITHOUT_SECOND_FACTOR=1). */
     guestsExempt?: boolean;
     /** HATCHABOT_PUBLIC_SECOND_FACTOR_FOR_ALL is set to something other than 1: ignored, not a way to weaken. */
@@ -347,6 +366,9 @@ export function doctorReport(f: DoctorFacts): DoctorLine[] {
   const otherFix = 'Another program has the port, or a proxy sends this address elsewhere: see who listens (ss -ltnp on Linux · lsof -nP -iTCP -sTCP:LISTEN on macOS) and check PORT in .env · journalctl --user -u hatchabot -n 50 (Linux)';
   const logsFix = 'journalctl --user -u hatchabot -n 50 (Linux) · ./scripts/restart.sh';
   out.push(cp.ok ? { level: 'ok', text: `Control plane answering at ${cp.url}${cp.version ? ` (v${cp.version})` : ''}` }
+    // The certificate the CLI pins, said as the CLI says it: the CLI sends nothing there until it is put right (HB-1982).
+    : cp.unusable ? { level: 'fail', text: `Control plane not checked at ${cp.url}: the install's certificate, HATCHABOT_TLS_CERT=${cp.unusable.file}, cannot be used: ${cp.unusable.why}`,
+      fix: 'Point HATCHABOT_TLS_CERT in .env at the certificate the service serves (a relative path is from the install folder), or let this user read it; until then the hatchabot command sends nothing to the install\'s own https address' }
     // An answer that is not a 2xx is an answer: its status, Hatchabot's or not (review of HB-1111).
     : cp.status !== undefined ? (cp.version
       ? { level: 'fail', text: `Control plane answers ${cp.status} at ${cp.url} (v${cp.version})`, fix: logsFix }
@@ -396,6 +418,9 @@ export function doctorReport(f: DoctorFacts): DoctorLine[] {
       : t.appOnly ? { level: 'warn', text: 'Tailscale app found, but it is not signed in or its command did not answer', fix: 'Open the Tailscale app and sign in; the setup guide\'s Turn on HTTPS step does the rest' }
       : !t.up ? { level: 'warn', text: 'Tailscale installed but not connected', fix: 'sudo tailscale up (or open the Tailscale app)' }
       : t.serving && t.reachable ? { level: 'ok', text: `Tailscale up, serving ${t.url}` }
+      // Another program has serve's entry at the app's port (HB-2057): a setup that works, said; Turn on would take its
+      // address, so the way on is beside it.
+      : t.others && !t.serving ? { level: 'ok', text: `Tailscale up${t.dns ? ` (${t.dns})` : ''}, but nothing it serves reaches Hatchabot. ${t.others}`, fix: `Run: ${t.elsewhere ?? ''}` }
       : { level: 'ok', text: `Tailscale up${t.dns ? ` (${t.dns})` : ''}${t.serving ? ' — serving, but the address did not answer yet' : ' — HTTPS not turned on (setup guide → Turn on HTTPS)'}` });
     // Pointed at the app's own port, as before 2.192.0 (HB-1239): Hatchabot moves it at each start where Tailscale lets it.
     if (t.oldPort) {
@@ -409,6 +434,8 @@ export function doctorReport(f: DoctorFacts): DoctorLine[] {
         // The command only once the listener answers as Hatchabot: never onto one that is not open.
         fix: f.proxyListener?.ok === true
           ? `Run: ${steps.join('   then: ')}   (with sudo if Tailscale says access denied; restarting Hatchabot does it too when Tailscale lets it)`
+          : f.proxyListener?.held
+            ? 'First Hatchabot\'s listener for it has to open again: it is closed while Tailscale Funnel publishes it (below); then restarting Hatchabot moves serve itself'
           : f.proxyListener
             ? 'First Hatchabot\'s listener for it has to open (the next line); then restarting Hatchabot moves serve itself'
             : 'Start Hatchabot first (it does not answer: see above); at its start it moves serve itself where Tailscale lets it, and then hatchabot doctor gives the command where it does not',
@@ -443,8 +470,15 @@ export function doctorReport(f: DoctorFacts): DoctorLine[] {
       fix: 'Nothing to change for now; until then one person\'s wrong passwords on your tailnet lock the others out for a while',
     });
   }
-  // The listener for tailscale serve (HB-1239): Hatchabot moves serve onto it only once it is open.
-  if (f.proxyListener && !f.proxyListener.ok) {
+  // The listener for tailscale serve (HB-1239): Hatchabot moves serve onto it only once it is open. Held, it is open: another port
+  // would leave the forward to this one and take the tailnet address away (release review B of wave 13, #1).
+  if (f.proxyListener?.held && !f.publicAccess?.privateForwards?.proxy) {
+    out.push({
+      level: 'warn',
+      text: `Hatchabot's listener for tailscale serve, 127.0.0.1:${f.proxyListener.port}, is closed: a look found Tailscale Funnel publishing it to the internet, so tailnet devices get "This address is closed while Tailscale Funnel publishes it"`,
+      fix: `If tailscale funnel status still lists a forward to http://127.0.0.1:${f.proxyListener.port}, remove it; then ${heldWayBack(!f.publicAccess || lookChecks(f.publicAccess))}`,
+    });
+  } else if (f.proxyListener && !f.proxyListener.ok && !f.proxyListener.held) {
     const pl = f.proxyListener;
     const onIt = !!f.tailscale?.serving && !f.tailscale.oldPort;
     out.push({
@@ -456,9 +490,16 @@ export function doctorReport(f: DoctorFacts): DoctorLine[] {
   }
   if (f.swap) out.push(swapLine(f.swap));
   if (f.swap?.lastCheck) out.push(limitsCheckLine(f.swap.lastCheck));
-  if (f.publicAccess) out.push(...publicAccessLines(f.publicAccess));
+  if (f.publicAccess) out.push(...publicAccessLines(f.publicAccess, f.proxyListener));
   return out;
 }
+
+/** Whether a look at Reach makes a pass (HB-1861): not while the switch note or the cleanup record cannot be read. */
+const lookChecks = (p: NonNullable<DoctorFacts['publicAccess']>): boolean => !(p.pending && 'readErrorCode' in p.pending) && p.offHeld !== 'unreadable';
+/** What opens the listener for tailscale serve again once its forward is gone (release review B of wave 13, #3). */
+const heldWayBack = (looks: boolean): string => looks
+  ? 'open Reach at this machine\'s own address or run hatchabot reach status: the first look that finds no forward opens it again.'
+  : 'choose Retry cleanup at Reach (this machine\'s own address) or run hatchabot reach off: while the switch note or the cleanup record cannot be read, a look does not check.';
 
 /** One line on compressed swap: the machine's state, and a warning when agents are set to swap and cannot. */
 /**
@@ -595,11 +636,23 @@ export async function swapFacts(env: Record<string, string>, dbPath: string, pre
  * something anyway). On: a line per safeguard, and every one that is off is
  * a FAILURE: the public address answers 503 until it is fixed.
  */
-export function publicAccessLines(p: NonNullable<DoctorFacts['publicAccess']>): DoctorLine[] {
+export function publicAccessLines(p: NonNullable<DoctorFacts['publicAccess']>, listener?: DoctorFacts['proxyListener']): DoctorLine[] {
   const out: DoctorLine[] = [];
   const off = p.safeguards.filter((c) => !c.ok);
   if (p.funnel?.toPrivatePort) {
-    out.push({ level: 'fail', text: 'Tailscale Funnel publishes the PRIVATE port to the internet: visitors there are treated as this machine, with none of the public safeguards', fix: p.privateFunnelAdvice ?? PRIVATE_FUNNEL_FIX });
+    const to = p.privateForwards;
+    // The app's own port is never held closed: it is the owner's way in (HB-1861).
+    if (!to?.proxy || to.main) out.push({ level: 'fail', text: 'Tailscale Funnel publishes the PRIVATE port to the internet: visitors there are treated as this machine, with none of the public safeguards', fix: `${p.privateFunnelAdvice ?? PRIVATE_FUNNEL_FIX}${to ? ' Until it is gone, stop Hatchabot: it never closes its own port, your way in.' : ''}` });
+    const proxy = to?.proxy;
+    // A forward to it no command can remove (a foreground session, a node name the CLI cannot select) gets the advice for it, not a command.
+    const advice = proxy?.advice;
+    const remove = proxy?.commands.length ? proxy.commands.join(' and ') : 'its own tailscale funnel … off (tailscale funnel status shows it)';
+    const restore = proxy?.serveRestore ? ` Then put the tailnet address back with ${proxy.serveRestore}: removing Funnel's handler on 443 may take serve with it.` : '';
+    // What the listener itself answered beats the guess from a pending switch (release review B of wave 13, #1).
+    const held = listener?.held || (listener?.ok ? false : proxy?.held);
+    if (proxy) out.push(held
+      ? { level: 'fail', text: `Tailscale Funnel publishes the listener for tailscale serve (127.0.0.1:${proxy.port}) to the internet: Hatchabot holds it closed while the forward is there, so tailnet devices get "This address is closed while Tailscale Funnel publishes it". A restart first removes the forward when it can, and is refused while one it cannot remove is there (on 443, a foreground session, a node name the CLI cannot select)`, fix: `${advice ? `${advice} Once it is gone,` : `Remove the forward with ${remove}, then`} ${heldWayBack(lookChecks(p))}${restore}` }
+      : { level: 'fail', text: `Tailscale Funnel publishes the listener for tailscale serve (127.0.0.1:${proxy.port}) to the internet, and that listener is serving it: visitors from the internet count as your tailnet devices`, fix: `${advice ? `${advice} Meanwhile run hatchabot reach off: it closes that listener until the forward is gone.` : `Run hatchabot reach off: it removes the forward, or closes that listener until the forward is gone and names the command (${remove}).`}${restore}` });
   }
   const settings: DoctorLine[] = [];
   if (p.forAllIgnored !== undefined) {
@@ -625,7 +678,10 @@ export function publicAccessLines(p: NonNullable<DoctorFacts['publicAccess']>): 
   if (p.offUnkept && 'readErrorCode' in p.offUnkept) {
     settings.push({ level: 'warn', text: `Cannot check the database folder for a held-Off mark (${p.offUnkept.readErrorCode}).`, fix: 'Restore read access to the database folder, then check Reach settings at the private address.' });
   } else if (p.offUnkept && !p.funnel) {
-    settings.push({ level: 'fail', text: 'A held-Off mark keeps public access off. Hatchabot cannot verify the Funnel configuration at startup.', fix: 'Restore access to tailscale funnel status --json, then restart Hatchabot.' });
+    // The way out when Tailscale is gone (design S99 §3.6): purged, it is not on the machine, and the start goes ahead and lets go
+    // of the marks once the settings read back off. Deleting a mark while tailscaled is only stopped is not safe: it keeps its Funnel
+    // settings and restores them when it starts.
+    settings.push({ level: 'fail', text: 'A held-Off mark keeps public access off. Hatchabot cannot verify the Funnel configuration at startup.', fix: 'Restore access to tailscale funnel status --json, then restart Hatchabot. Do not delete a mark while Tailscale is only stopped: tailscaled keeps its Funnel settings and restores them when it starts. If you removed Tailscale, remove what it left as well, so that none of /var/lib/tailscale, /var/snap/tailscale, /Library/Tailscale or the Tailscale app is left (on Debian or Ubuntu, sudo apt purge tailscale does it): the next start then finds no Tailscale and goes ahead. The marks are the files beside the database whose names contain .public-off-unkept.; a start lets go of them once the saved settings read back off.' });
   } else if (p.heldPrivateForward && !p.funnel?.toPrivatePort) {
     settings.push({ level: 'fail', text: 'Held-Off startup cannot rule out a Funnel forward to a private listener.', fix: p.privateFunnelAdvice ?? PRIVATE_FUNNEL_FIX });
   } else if (p.offUnkept && !pending && !p.offHeld && !p.funnel?.toPrivatePort) {
@@ -635,7 +691,9 @@ export function publicAccessLines(p: NonNullable<DoctorFacts['publicAccess']>): 
       : { level: 'warn', text: `Hatchabot (process ${pid}) stopped before it could finish turning public access off. Its mark keeps the public listener closed across restarts.`, fix: 'To restore public access, free space, then choose Turn on public access in Reach settings at the private address, or run hatchabot reach on.' });
   }
   if (!p.on && (!p.offUnkept || 'pid' in p.offUnkept) && (!pending || pending.stale)) {
-    if (p.funnel?.toPublicPort) out.push({ level: 'warn', text: 'Tailscale Funnel still points at the closed public listener.', fix: 'hatchabot reach off' });
+    if (p.funnel?.toPublicPort) out.push(p.publicPortOther
+      ? { level: 'warn', text: `Tailscale Funnel publishes another program that listens on Hatchabot's public port (127.0.0.1:${p.port}): Hatchabot leaves that forward alone.`, fix: `If you did not publish it yourself, remove it with ${p.publicPortOther.length ? p.publicPortOther.join(' and ') : 'its own tailscale funnel … off (tailscale funnel status shows it)'}. To turn public access on while it runs, choose another HATCHABOT_PUBLIC_PORT.` }
+      : { level: 'warn', text: 'Tailscale Funnel still points at the closed public listener.', fix: 'hatchabot reach off' });
   }
   if (pending || p.offHeld || p.offUnkept) return [...out, ...settings];
   if (!p.on) {
@@ -663,6 +721,8 @@ export function publicAccessLines(p: NonNullable<DoctorFacts['publicAccess']>): 
 /** The public-access facts, from .env, the database (read-only) and the machine. */
 export async function publicAccessFacts(env: Record<string, string>, dbPath: string, mainPort: number, probe: {
   autoUpgrade?: typeof autoUpgradeStatus; funnel?: typeof funnelStatus;
+  /** Who answers at the public listener's address while public access is off (probeListener: never a connect under a test runner). */
+  listener?: ListenerProbe;
   /** The .env the service reads (the note of an unfinished switch sits beside it). */
   envPath?: string;
 } = {}): Promise<NonNullable<DoctorFacts['publicAccess']>> {
@@ -696,24 +756,42 @@ export async function publicAccessFacts(env: Record<string, string>, dbPath: str
   const proxy = proxyPort(env as NodeJS.ProcessEnv);
   const ops = opsPort(env);
   const embed = envSettings.embedPort.read(env);
-  const appBindings = [{ port: mainPort, address: readSetting('HATCHABOT_BIND', env as NodeJS.ProcessEnv) }, { port: proxy, address: '127.0.0.1' }];
+  const mainBinding = { port: mainPort, address: readSetting('HATCHABOT_BIND', env as NodeJS.ProcessEnv) };
+  const proxyBinding = { port: proxy, address: '127.0.0.1' };
+  const appBindings = [mainBinding, proxyBinding];
   const bindings = [...appBindings, { port: ops, address: readSetting('HATCHABOT_OPS_BIND', env as NodeJS.ProcessEnv) },
-    { port: embed, address: envSettings.embedBind.read(env as NodeJS.ProcessEnv) ?? undefined }];
+    { port: embed, address: envSettings.embedBind.read(env as NodeJS.ProcessEnv) ?? undefined, container: true }];
   const fs = await (probe.funnel ?? funnelStatus)(bindings).catch(() => ({ readable: false, entries: [], privateAdvice: undefined }));
   const funnel = fs.readable ? { toPublicPort: fs.entries.some((e) => targetsPort(e, cfg.port)), toPrivatePort: fs.entries.some((e) => mayReachPrivateListener(e, appBindings)) } : undefined;
   // The service owns Funnel changes under its switch lock. The doctor only observes.
   let verifyPrivate = !!offUnkept || !!offHeld;
+  // A switch pending (a note, one that cannot be read, or a cleanup record): each look makes a pass, which holds
+  // the listener for tailscale serve while a forward to it is there. A mark alone makes none (HB-1861).
+  let passPending = !!offHeld;
   let pending: NonNullable<DoctorFacts['publicAccess']>['pending'];
   try {
     const intent = readPublicIntent(probe.envPath ?? envFilePath());
     verifyPrivate ||= !!intent?.verifyPrivate;
+    passPending ||= !!intent;
     if (intent) pending = { at: typeof intent.at === 'string' ? intent.at : undefined, stale: publicIntentIsStale(intent) };
   } catch (error) {
     verifyPrivate = true;
+    passPending = true;
     pending = { readErrorCode: switchErrorCode(error) };
   }
   const heldPrivateForward = verifyPrivate && (!fs.readable || fs.entries.some(e => mayReachPrivateListener(e, bindings)));
+  // The app's own port and the listener for tailscale serve, told apart, by the rule the switch holds that listener by (HB-1861).
+  const toServe = funnel?.toPrivatePort ? forwardsToServe(fs.entries, proxy) : [];
+  // The advice for a forward no command removes, asked of the forwards to that listener alone: another private one's is not its.
+  const serveAdvice = toServe.length && fs.privateAdvice ? (await (probe.funnel ?? funnelStatus)([proxyBinding]).catch(() => undefined))?.privateAdvice : undefined;
+  const privateForwards = funnel?.toPrivatePort ? { main: fs.entries.some(e => mayReachPrivateListener(e, [mainBinding])),
+    ...(toServe.length ? { proxy: { port: proxy, commands: [...new Set(toServe.map(handlerOffCommand))], held: passPending,
+      ...(serveAdvice ? { advice: serveAdvice } : {}), ...(toServe.some(h => h.port === 443) ? { serveRestore: serveCommand(proxy) } : {}) } } : {}) } : undefined;
   const on = cfg.on && !offUnkept;
+  // Off, and Funnel still points at the public port: a leftover, or another program's own forward if one answers there (HB-1862).
+  const publicPortOther = !on && !!funnel?.toPublicPort
+    && await (probe.listener ?? probeListener)('127.0.0.1', cfg.port).catch(() => 'unknown') === 'answered'
+    ? [...new Set(fs.entries.flatMap((e) => handlersTo(e, cfg.port)).map(handlerOffCommand))] : undefined;
   const publicHost = hostOf(cfg.url) ?? hostOf(env.HATCHABOT_PUBLIC_URL);
   const safeguards = evaluateSafeguards({
     authMode,
@@ -731,6 +809,8 @@ export async function publicAccessFacts(env: Record<string, string>, dbPath: str
   });
   return {
     on, unknownProvider: cfg.unknownProvider, url: cfg.url, port: cfg.port, safeguards, funnel, heldPrivateForward, privateFunnelAdvice: fs.privateAdvice,
+    ...(privateForwards ? { privateForwards } : {}),
+    ...(publicPortOther ? { publicPortOther } : {}),
     ...(cfg.guestsWithoutSecondFactor ? { guestsExempt: true } : {}),
     ...(cfg.forAllIgnored !== undefined ? { forAllIgnored: cfg.forAllIgnored } : {}),
     ...(pending ? { pending } : {}), ...(offHeld ? { offHeld } : {}), ...(offUnkept ? { offUnkept } : {}),
@@ -891,6 +971,27 @@ export async function addressesOf(host: string, ms = TARGET_LOOKUP_MS, look: (ho
   } catch { return []; } finally { clearTimeout(timer); }
 }
 
+/** The address a name resolves to first, as Node's listen (and Fastify's, for a name other than localhost) takes it. */
+const lookupFirst = (host: string): Promise<string[]> => dnsLookup(host).then((a) => [a.address]);
+
+/**
+ * The addresses the service's listener holds, from its .env (HB-2057), as
+ * the service opens them: HATCHABOT_BIND when it is an IP address, both
+ * loopbacks for localhost, and for another host name the address it resolves
+ * to first (the setup guide reads the same from the running listener). Unset
+ * (0.0.0.0 or 127.0.0.1, either of which takes 127.0.0.1), or a name that
+ * does not resolve (the service could not have opened it either): not known,
+ * and serve's loopback entries count as before.
+ */
+export async function boundAddresses(env: Record<string, string | undefined>, port: number, look: (host: string) => Promise<string[]> = lookupFirst): Promise<HeldAddress[] | undefined> {
+  const bind = (env.HATCHABOT_BIND ?? '').trim().replace(/^\[|\]$/g, '');
+  if (!bind) return undefined;
+  if (bind.toLowerCase() === 'localhost') return [{ address: '127.0.0.1', port }, { address: '::1', port }];
+  if (isIP(bind)) return [{ address: bind, port }];
+  const [address] = await addressesOf(bind, TARGET_LOOKUP_MS, look);
+  return address ? [{ address, port }] : undefined;
+}
+
 /**
  * The URL doctor asks, or undefined for the listener the .env describes
  * (serviceUrl). --url is asked as given. A saved or shell URL for this
@@ -920,8 +1021,7 @@ export async function doctorTarget(flagUrl: string | undefined, savedUrl: string
 export function envMap(file: string, platform = process.platform): Record<string, string> {
   let text: string;
   try { text = readFileSync(file, 'utf8'); } catch { return {}; /* absent */ }
-  const m = platform === 'darwin' ? Object.fromEntries(launchdValues(text))
-    : Object.fromEntries(Array.from(activeValues(text), ([name, raw]) => [name, envValue(raw)]));
+  const m = Object.fromEntries(serviceManagerValues(text, platform));
   applyLegacyEnv(m);
   return m;
 }
@@ -940,9 +1040,15 @@ export { zonedTarget };
  * LAN or tailnet address the certificate may not name), where doctor checks this machine's own
  * listener. A bind that is a name is checked like any other name. It never turns certificate checks off
  * (NODE_TLS_REJECT_UNAUTHORIZED=0 did, process-wide; CodeQL js/disabling-certificate-validation,
- * 2026-10-24): an https address with no certificate file is checked like any other.
+ * 2026-10-24): an https address with no certificate set is checked like any other. A certificate
+ * set that cannot be used (no such file, not this user's to read, a folder, no PEM certificate in
+ * it) is read as the CLI reads it (installCertificate) and, at the install's own https address as
+ * the CLI judges it (installAddress: loopback or the bind, in any spelling, at `port`, the
+ * install's PORT, 8080 when not given), where the CLI sends nothing until it is put right, said as
+ * such (`unusable`), the listener not asked: taken for none, the probe failed on a certificate
+ * error that named neither the file nor the setting (HB-1982). Elsewhere it is checked like any other.
  */
-export async function probeControlPlane(url: string, certFile?: string, bind?: string): Promise<DoctorFacts['controlPlane']> {
+export async function probeControlPlane(url: string, certFile?: string, bind?: string, port?: number): Promise<DoctorFacts['controlPlane']> {
   const home = `${url.replace(/\/$/, '')}/`;
   try {
     // A bind address with a zone is asked by host and port: by URL, fetch
@@ -954,7 +1060,14 @@ export async function probeControlPlane(url: string, certFile?: string, bind?: s
     }
     const u = zoned ? undefined : new URL(home);
     const hostname = zoned ? `[${zoned.host}]` : u!.hostname;
-    const cert = certFile && existsSync(certFile) ? readFileSync(certFile) : undefined;
+    let cert: string | undefined;
+    if (certFile) {
+      try { cert = installCertificate(certFile).text; } catch (err) {
+        if (!(err instanceof UnusablePinError)) throw err;
+        // Where the CLI refuses to send until it is put right (its own decision); another is checked like any other, as before.
+        if (installAddress(url, { bind, port })) return { url, ok: false, unusable: { file: err.file, why: err.why } };
+      }
+    }
     const bare = (h: string) => h.trim().replace(/^\[|\]$/g, '').toLowerCase();
     // The bind only when it is an address: a name may resolve anywhere, and
     // a certificate can name it, so it is checked like any other name.
@@ -1017,7 +1130,7 @@ export async function probeProxyListener(port: number, env: NodeJS.ProcessEnv = 
   const clash = proxyPortClash(port, env);
   if (clash) return { port, ok: false, clash };
   const r = await probeControlPlane(`http://127.0.0.1:${port}`);
-  return { port, ok: r.ok, ...(r.other ? { other: true as const } : {}), ...(!r.ok && r.error ? { error: r.error } : {}) };
+  return { port, ok: r.ok, ...(r.other ? { other: true as const } : {}), ...(!r.ok && r.error ? { error: r.error } : {}), ...(r.held ? { held: true as const } : {}) };
 }
 /** The version a served page names (`HATCHABOT_VERSION="X"`, versionMarkup in src/api/machine/pageRoutes.ts). */
 export const versionMarker = (html: string) => /HATCHABOT_VERSION="([^"]+)"/.exec(html)?.[1];
@@ -1084,7 +1197,10 @@ function answered(url: string, status: number, body: string, header?: string): D
   // other text is the page's, and it was printed as it was, terminal escapes
   // and all (review of HB-1111). What is no version is no mark.
   const version = [versionMarker(body), metaVersion(body), header?.trim()].find((v) => !!v && VERSION_WORD.test(v));
-  if (status < 200 || status >= 300) return { url, ok: false, status, ...(version ? { version } : {}) };
+  // The page the listener for tailscale serve gives while it is held (HB-1861): asked on loopback, it is Hatchabot's own
+  // listener that says so, whoever the internet is (release review B of wave 13, #1).
+  const held = status === 503 && body.trim() === HELD_PAGE;
+  if (status < 200 || status >= 300) return { url, ok: false, status, ...(version ? { version } : {}), ...(held ? { held: true as const } : {}) };
   return version ? { url, ok: true, version } : { url, ok: false, other: true };
 }
 /** The longest the HTTPS probe waits for a whole answer. */
@@ -1356,7 +1472,9 @@ export async function gatherFacts(urlIn?: string, envIn?: Record<string, string>
     ? rows.filter((l) => l.split('|')[1] === 'bridge' && l.endsWith('|running')).length
     : 0;
   const service = serviceFacts();
-  const controlPlane = await probeControlPlane(url, env.HATCHABOT_TLS_CERT, env.HATCHABOT_BIND);
+  // The certificate where the service opens it: a relative path from the install folder, as written (installCertPath, the CLI's reading).
+  const controlPlane = await probeControlPlane(url, env.HATCHABOT_TLS_CERT ? installCertPath(resolve('.env'), env.HATCHABOT_TLS_CERT) : undefined,
+    env.HATCHABOT_BIND, servicePort(env));
   const df = sh('df', ['-Pk', '.']); // -P: one line per filesystem on macOS too
   const diskFreeGb = df ? Number(df.split('\n').pop()!.split(/\s+/)[3]) / 1e6 : undefined;
   const bdir = env.HATCHABOT_BACKUP_DIR ?? defaultBackupsDir();
@@ -1367,12 +1485,16 @@ export async function gatherFacts(urlIn?: string, envIn?: Record<string, string>
   const port = servicePort(env);
   // Serve lands on the listener for it (HATCHABOT_PROXY_PORT), or still on PORT, as before HB-1239.
   const proxy = proxyPort(env);
-  const ti = await tailnetInfo(proxy, port).catch(() => ({ installed: false }) as Awaited<ReturnType<typeof tailnetInfo>>);
+  // Serve's entries at PORT are the service's only where they reach the address it binds (HB-2057), as the service judges them.
+  const held = await boundAddresses(env, port);
+  const ti = await tailnetInfo(proxy, port, held).catch(() => ({ installed: false }) as Awaited<ReturnType<typeof tailnetInfo>>);
   const repoint = ti.oldPort
-    ? await serveStatus().then((st) => serveLeftOnMainPort(st.handlers, port, proxy).map((l) => l.command ?? `${l.where}: ${l.why}`)).catch(() => [])
+    ? await serveStatus().then((st) => serveLeftOnMainPort(st.handlers, port, proxy, held).map((l) => l.command ?? `${l.where}: ${l.why}`)).catch(() => [])
     : undefined;
   const tailscale: DoctorFacts['tailscale'] = { installed: ti.installed, appOnly: ti.appOnly, up: ti.up, dns: ti.dns, serving: ti.serving, reachable: ti.reachable, url: ti.url,
     ...(ti.oldPort ? { oldPort: true, mainPort: port, proxyPort: proxy, repoint } : {}),
+    // Said only where it holds the tailnet address itself (443, `/`): with 443 free, Turn on serves Hatchabot as before.
+    ...(ti.others?.some(takesTailnetRoot) && held ? { others: otherProgramWords(ti.others.filter(takesTailnetRoot), held), elsewhere: serveElsewhereCommand(proxy) } : {}),
     ...(ti.userspace ? { userspace: true as const, proxyPort: proxy } : {}),
     ...(process.platform === 'darwin' ? { mac: true as const } : {}) };
   // Asked only while the app answers: a stopped service has no listener either, and says so above.

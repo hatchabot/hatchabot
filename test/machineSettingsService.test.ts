@@ -14,13 +14,16 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { Agent } from '../src/domain/types.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { ProviderError } from '../src/providers/provider.js';
+import { ProviderError, type ExecResult } from '../src/providers/provider.js';
 import { Store } from '../src/store/store.js';
 import { MEDIA_KEY_REF, SEARCH_KEY_REF } from '../src/orchestrator/settings/fleetKeys.js';
 import { OWN_BRAVE, SEARCH_CHECKS } from '../src/orchestrator/settings/searchUsage.js';
-import { AGENT_SEARCH_TEST_ARGV } from '../src/orchestrator/settings/webSearch.js';
+import { AGENT_SEARCH_TEST_ARGV, WEB_SEARCH_PREF_OWNER } from '../src/orchestrator/settings/webSearch.js';
+import { DDG_TURNED_AWAY } from '../src/domain/searchAdvice.js';
 import { createMachineSettings, type MachineSettings, type MachineSettingsDeps } from '../src/orchestrator/settings/machineSettings.js';
 import { MemSecrets } from './helpers/memSecrets.js';
+import { onCommand, onShell } from './helpers/modelCommands.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 /**
  * The machine settings service (HB-0808 step 15 part A), driven as the
@@ -332,6 +335,80 @@ describe('an agent\'s search test', () => {
     }
   });
 
+  describe("DuckDuckGo failing in an agent's test, beside Hatchabot's own check (HB-0506)", () => {
+    const NOW = Date.parse('2026-12-20T12:00:00.000Z');
+    const HOUR = 3_600_000;
+    /** OpenClaw 2026.9.8's gateway for a DuckDuckGo that threw: its own words, not the provider's (WebSearchProviderError.toResult). */
+    const noReason = { code: 0, stdout: JSON.stringify({ status: 200, ok: true, provider: 'duckduckgo', count: 0, toolError: 'provider_error' }), stderr: '' };
+    /** A gateway that cannot be asked, so a new process is, and what it prints. */
+    const byCli = (stdout: string) => ({ gateway: { code: 21, stdout: '', stderr: 'gateway auth mode is not supported' }, cli: { code: 1, stdout, stderr: '' } });
+    const fleetSaw = (status: 'ok' | 'turned-away', checkedAt?: string) => JSON.stringify({ mode: 'auto', active: 'duckduckgo', ...(checkedAt ? { checkedAt } : {}),
+      duckduckgo: { status, detail: status === 'ok' ? 'DuckDuckGo works.' : DDG_TURNED_AWAY } });
+    /** The machine settings world with a fixed clock, the trail's details kept, and the agent's answers set by the shared helpers. */
+    async function testOf(answers: { gateway: ExecResult; cli?: ExecResult }, host?: Record<string, unknown>) {
+      const details: Array<Record<string, unknown>> = [];
+      const w = world({ recheckOn: () => false, now: () => NOW, trace: () => (event, detail) => { w.traced.push(event); details.push(detail ?? {}); } });
+      if (host) w.store.insertHost({ id: 'h2', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'runner', settings: host, createdAt: 'now' } as never);
+      const a = await w.agent('a1', host ? { hostId: 'h2' } : {});
+      onShell(w.provider, async () => answers.gateway);
+      onCommand(w.provider, (argv) => (argv.join(' ') === AGENT_SEARCH_TEST_ARGV.join(' ') ? answers.cli : undefined));
+      return { w, details, said: () => w.svc.search.agentTest(a as Agent & { runtimeRef: string }) };
+    }
+    const at = (ms: number) => new Date(ms).toISOString();
+    const seen = (iso: string) => `Hatchabot's own check of DuckDuckGo from this machine, at ${iso.slice(0, 16).replace('T', ' ')} UTC, found: ${DDG_TURNED_AWAY}`;
+    const plain = 'The search failed for a reason this test does not recognise. The service log has it.';
+
+    it('a fresh check of this machine that found it turned away is said after what the agent said; the trail says why', async () => {
+      const { w, details, said } = await testOf({ gateway: noReason });
+      w.store.setOwnerPref(WEB_SEARCH_PREF_OWNER, 'webSearch', fleetSaw('turned-away', at(NOW - HOUR)));
+      const out = await said();
+      expect(out).toEqual({ ok: false, why: 'unknown', provider: 'duckduckgo', via: 'gateway', detail: `${plain} ${seen(at(NOW - HOUR))}` });
+      expect(details).toEqual([{ why: 'unknown', via: 'gateway', provider: 'duckduckgo', stderr: '' }]);
+      // The check found DuckDuckGo working: nothing is added.
+      w.store.setOwnerPref(WEB_SEARCH_PREF_OWNER, 'webSearch', fleetSaw('ok', at(NOW - HOUR)));
+      expect((await said()).detail).toBe(plain);
+    });
+
+    it.each([
+      ['older than one check interval', at(NOW - 7 * HOUR), undefined],
+      ['with no time', undefined, undefined],
+      ['from after now', at(NOW + HOUR), undefined],
+      ['of this machine, for an agent on a runner', at(NOW - HOUR), { dockerHost: 'tcp://runner.example.test:2376' }],
+    ] as const)('a check %s is not said', async (_how, checkedAt, host) => {
+      const { w, said } = await testOf({ gateway: noReason }, host);
+      w.store.setOwnerPref(WEB_SEARCH_PREF_OWNER, 'webSearch', fleetSaw('turned-away', checkedAt));
+      expect(await said()).toEqual({ ok: false, why: 'unknown', provider: 'duckduckgo', via: 'gateway', detail: plain });
+    });
+
+    it("an agent with its own Brave key keeps the gateway's Rebuild advice, with the check after it", async () => {
+      const { w, said } = await testOf({ gateway: noReason });
+      w.store.recordAppliedSearchKey('a1', 'own');
+      w.store.setOwnerPref(WEB_SEARCH_PREF_OWNER, 'webSearch', fleetSaw('turned-away', at(NOW - HOUR)));
+      const out = await said();
+      expect(out.detail).toMatch(/^The search failed for a reason this test does not recognise\. The service log has it\. This agent has a Brave key, but its running gateway is not searching with Brave \(it used DuckDuckGo\): Rebuild it/);
+      expect(out.detail.endsWith(` ${seen(at(NOW - HOUR))}`)).toBe(true);
+    });
+
+    it("DuckDuckGo's refusal by status is said as that, the fresh check beside it; its challenge is Settings' answer alone", async () => {
+      const refused = await testOf(byCli(JSON.stringify({ ok: false, error: { type: 'cli_error', message: 'DuckDuckGo search error (403): Forbidden' } })));
+      refused.w.store.setOwnerPref(WEB_SEARCH_PREF_OWNER, 'webSearch', fleetSaw('turned-away', at(NOW - HOUR)));
+      expect(await refused.said()).toEqual({ ok: false, why: 'refused', provider: 'duckduckgo', via: 'cli',
+        detail: `DuckDuckGo refused the search (HTTP 403). It takes no key, so no key is wrong: it can refuse a machine's address for a while. ${seen(at(NOW - HOUR))}` });
+      expect(refused.details).toMatchObject([{ why: 'refused', via: 'cli', provider: 'duckduckgo' }]);
+      const turned = await testOf(byCli(JSON.stringify({ ok: false, error: { type: 'cli_error', message: 'DuckDuckGo returned a bot-detection challenge.' } })));
+      turned.w.store.setOwnerPref(WEB_SEARCH_PREF_OWNER, 'webSearch', fleetSaw('turned-away', at(NOW - HOUR)));
+      expect(await turned.said()).toEqual({ ok: false, why: 'turned-away', provider: 'duckduckgo', via: 'cli', detail: DDG_TURNED_AWAY });
+      expect(turned.details).toMatchObject([{ why: 'turned-away', via: 'cli', provider: 'duckduckgo' }]);
+      expect(turned.w.traced).toEqual(['search.test_failed']);
+    });
+
+    it("a failure on another provider is not given DuckDuckGo's line", async () => {
+      const { w, said } = await testOf({ gateway: { ...noReason, stdout: JSON.stringify({ status: 200, ok: true, provider: 'gemini', count: 0, toolError: 'provider_error' }) } });
+      w.store.setOwnerPref(WEB_SEARCH_PREF_OWNER, 'webSearch', fleetSaw('turned-away', at(NOW - HOUR)));
+      expect((await said()).detail).not.toContain('DuckDuckGo');
+    });
+  });
+
   it('a CLI refusal for fleet quota is on the agent\'s trail and has the fleet checked again', async () => {
     const w = world({ recheckOn: () => false });
     await w.secrets.put(SEARCH_KEY_REF, madeUpKey('brave'));
@@ -369,7 +446,7 @@ describe('the defaults for this machine', () => {
     const value = execFileSync('/bin/bash', ['-c',
       '. "$1"; env_named HATCHABOT_NEW_AGENT_BUDGET; printf %s "$ENV_HATCHABOT_NEW_AGENT_BUDGET"',
       'reader', join(process.cwd(), 'scripts/service-env.sh')], {
-      cwd: dir, env: { HOME: dir, PATH: dir + ':/usr/bin:/bin' }, encoding: 'utf8',
+      cwd: dir, env: { HOME: dir, PATH: pathEntry(dir) + ':/usr/bin:/bin' }, encoding: 'utf8',
     });
     expect(value, platform).toBe('12 pause');
   });

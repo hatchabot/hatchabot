@@ -39,8 +39,8 @@ export function runnerImageDocker(docker: string, endpoint: string) {
     /** Build one Dockerfile there, tagged and labelled (buildOn). */
     build: (tag: string, dockerfile: string, labels: Record<string, string>, timeoutMs: number, signal?: AbortSignal) =>
       buildOn(docker, dockerConnArgs(endpoint), tag, dockerfile, labels, timeoutMs, signal),
-    /** Copy `image` from here to there (copyImage). */
-    copy: (image: string, opts: CopyOptions) => copyImage(docker, image, dockerConnArgs(endpoint), opts),
+    /** Copy the one image a tag names from here to there (copyImage): a bare repository name or a digest is refused, and nothing runs. */
+    copy: (ref: string, opts: CopyOptions) => copyImage(docker, ref, dockerConnArgs(endpoint), opts),
   };
 }
 
@@ -54,15 +54,25 @@ export interface CopyOptions {
 }
 
 /**
- * `docker save <image> | gzip | docker <conn> load` (load reads gzip as is).
- * Stopped when nothing has moved for `stallMs` (default 3 minutes), or after
- * `timeoutMs` (default 3 hours) at worst; `onProgress` follows it. `signal`
- * kills both dockers, and it ends `stopped` (its caller says why).
+ * A name with its own tag, so one image (HB-2032): `docker save` of a bare
+ * repository name saves every tag of it, and a load there replaced tags no
+ * one had checked; a digest names no tag the load could give it.
  */
-function copyImage(docker: string, image: string, conn: string[], opts: CopyOptions): Promise<{ ok: boolean; error?: string; stopped?: true }> {
+export const oneTaggedName = (ref: string): boolean => /^[^\s@]+:[^\s:/@]+$/.test(ref);
+
+/**
+ * `docker save <ref> | gzip | docker <conn> load` (load reads gzip as is), of
+ * the one image a tag names (oneTaggedName): any other name is refused, and
+ * nothing runs. Stopped when nothing has moved for `stallMs` (default 3
+ * minutes), or after `timeoutMs` (default 3 hours) at worst; `onProgress`
+ * follows it. `signal` kills both dockers, and it ends `stopped` (its caller
+ * says why).
+ */
+function copyImage(docker: string, ref: string, conn: string[], opts: CopyOptions): Promise<{ ok: boolean; error?: string; stopped?: true }> {
   const { signal } = opts;
+  if (!oneTaggedName(ref)) return Promise.resolve({ ok: false, error: `${ref} is not one tagged name, so nothing was copied: a repository with no tag would copy every tag of it.` });
   return new Promise((resolve) => {
-    const save = spawn(docker, ['save', image], { env: serviceEnvironment() });
+    const save = spawn(docker, ['save', ref], { env: serviceEnvironment() });
     const load = spawn(docker, [...conn, 'load'], { env: serviceEnvironment() });
     // Fast compression: the layers are plain tars, so even level 1 roughly
     // halves what crosses the link, at little CPU here.

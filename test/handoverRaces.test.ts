@@ -7,10 +7,14 @@ import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
  * even when one was already queued. A Start waits for that rebuild; removing
  * a member and a model change keep off a volume another operation holds.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { agentArchiveName } from '../src/orchestrator/backups/backupFiles.js';
 import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
+import { answerSnapshotRead, as, makeWorld, seedRunningAgent, type World } from './support/world.js';
 import { until } from './helpers/until.js';
 
 /** Until `done`, failing with its code if it never comes (test/helpers/until.ts). */
@@ -151,6 +155,149 @@ describe('a rebuild already queued when the bot changes (2026-10-09)', () => {
     expect((await w.provider.status(w.store.getAgent(id)!.runtimeRef!)).phase).toBe('stopped');
     letB();
     await settle(() => w.store.getAgent(id)!.state === 'RUNNING');
+  });
+});
+
+/**
+ * A change that stops the agent or rewrites its volume (a restore from a
+ * backup set, a snapshot restore, a move to another Hatchabot) and a rebuild
+ * of it (HB-0489). Begun under a rebuild waiting its turn, it made the
+ * rebuild call itself off at its turn: a restore's reapply then cleared what
+ * was owed and its undo lost the change, a move's undo started the old
+ * container with the change still owed, and a snapshot restore of a running
+ * agent owed nothing at all. None begins while a rebuild is pending; and once
+ * one has begun, no rebuild is queued until it is over.
+ */
+describe('a change that stops the agent and a pending rebuild (HB-0489)', () => {
+  const prev = process.env.HATCHABOT_REBUILD_CONCURRENCY;
+  afterEach(() => { if (prev === undefined) delete process.env.HATCHABOT_REBUILD_CONCURRENCY; else process.env.HATCHABOT_REBUILD_CONCURRENCY = prev; });
+  /** What the rebuild carries: a model the container is not made with yet. */
+  const CHANGED = 'claude-sonnet-5';
+  const DATE = '2026-08-20';
+  const REBUILD_PENDING = /^A rebuild of this agent is not over yet\./;
+
+  /** a1 with a backup set, a snapshot and another server to move to; b1 beside it; every call to that server noted, none answered. */
+  async function household() {
+    process.env.HATCHABOT_REBUILD_CONCURRENCY = '1';
+    const peerFetch = vi.fn(async () => { throw new Error('the other server is made up'); });
+    const w = await makeWorld(undefined, 0, { peerFetch: peerFetch as never });
+    const id = await seedRunningAgent(w);
+    await seedRunningAgent(w, { id: 'b1', slug: 'other', accountId: 'otherbot' });
+    w.store.insertPeer({ id: 'peer', ownerId: w.owner, name: 'Other', url: 'https://example.invalid', secretRef: 'peer/other', createdAt: 'now' });
+    await w.secrets.put('peer/other', 'made-up-peer-key');
+    // The model the change is to: one its source offers.
+    w.store.setAIProfileModels('p1', [CHANGED]);
+    const dir = mkdtempSync(join(tmpdir(), 'hatchabot-restore-queued-'));
+    vi.stubEnv('HATCHABOT_BACKUP_DIR', dir);
+    onTestFinished(() => { vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }); });
+    mkdirSync(join(dir, DATE));
+    writeFileSync(join(dir, DATE, 'hatchabot.sqlite'), 'db');
+    writeFileSync(join(dir, DATE, 'secret-key.env'), 'k');
+    writeFileSync(join(dir, DATE, agentArchiveName(w.store.getAgent(id)!.runtimeRef!)), 'that night');
+    answerSnapshotRead(w.provider);
+    const taken = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/snapshots`, headers: as(), payload: { label: 'before the change' } });
+    expect(taken.statusCode, taken.body).toBe(201);
+    const queue = w.routes!.services.lifecycle.queue;
+    const routes = {
+      restore: () => w.f.inject({ method: 'POST', url: '/v1/backups/restore?wait=1', headers: as(), payload: { agentId: id, date: DATE } }),
+      snapshot: () => w.f.inject({ method: 'POST', url: `/v1/agents/${id}/snapshots/${taken.json().id}/restore?wait=1`, headers: as() }),
+      move: () => w.f.inject({ method: 'POST', url: `/v1/agents/${id}/rehost?wait=1`, headers: as(), payload: { peerId: 'peer' } }),
+    };
+    const rebuild = () => w.f.inject({ method: 'POST', url: `/v1/agents/${id}/rebuild`, headers: as(), payload: {} });
+    const rebuildOps = () => w.store.listOperations([id], 20).filter((o) => o.kind === 'rebuild');
+    const changeApplied = () => settle(() => rebuildOps().some((o) => o.status === 'succeeded') && w.store.getAgent(id)!.state === 'RUNNING'
+      && w.store.getAgent(id)!.appliedModel === CHANGED && !queue.isInFlight(id));
+    return { w, id, peerFetch, queue, routes, rebuild, rebuildOps, changeApplied };
+  }
+  /** The model changed and a1's rebuild queued behind b1's, held mid-build until `letB`. */
+  async function changeQueued(h: Awaited<ReturnType<typeof household>>) {
+    const busyB = hold(h.w.provider, 'provision', (spec) => spec?.agentId === 'b1');
+    expect((await h.w.f.inject({ method: 'POST', url: '/v1/agents/b1/rebuild', headers: as(), payload: {} })).statusCode).toBe(202);
+    await busyB.entered;
+    h.w.store.setAgentModel(h.id, CHANGED);
+    expect((await h.rebuild()).statusCode).toBe(202);
+    expect(h.queue.isQueued(h.id)).toBe(true);
+    return busyB.release;
+  }
+  const kinds = (h: Awaited<ReturnType<typeof household>>) => h.w.store.listOperations([h.id], 20).map((o) => o.kind);
+
+  it('under a rebuild waiting its turn none begins: nothing stopped or sent, the change applies, and each works after', async () => {
+    const h = await household();
+    const letB = await changeQueued(h);
+    const stops = vi.spyOn(h.w.provider, 'stop');
+    const restore = await h.routes.restore();
+    expect(restore.statusCode, restore.body).toBe(400);
+    expect(restore.json()).toMatchObject({ code: 'rebuild_waiting', error: 'A rebuild of this agent is not over yet. Restore it once that is done.' });
+    const snapshot = await h.routes.snapshot();
+    expect(snapshot.statusCode, snapshot.body).toBe(409);
+    expect(snapshot.json().error).toBe('A rebuild of this agent is not over yet. Restore the snapshot once that is done.');
+    const move = await h.routes.move();
+    expect(move.statusCode, move.body).toBe(400);
+    expect(move.json().error).toBe('A rebuild of this agent is not over yet. Move it once that is done.');
+    expect(h.peerFetch).not.toHaveBeenCalled();
+    expect(stops).not.toHaveBeenCalled();
+    expect(kinds(h).filter((k) => k !== 'rebuild')).toEqual([]);
+    expect(h.w.store.getAgent(h.id)).toMatchObject({ state: 'RUNNING' });
+    letB();
+    await h.changeApplied();
+    expect(h.w.store.getAgent(h.id)!.rebuildOnStart).toBeFalsy();
+    // Each refusal let go of what it held: once the rebuild is over, each begins.
+    const restored = await h.routes.restore();
+    expect(restored.statusCode, restored.body).toBe(200);
+    expect(h.w.provider.stateStore.get(h.w.store.getAgent(h.id)!.runtimeRef!)!.toString()).toBe('that night');
+    expect((await h.routes.snapshot()).statusCode).toBe(200);
+    const moved = await h.routes.move();
+    expect(moved.json().error).not.toMatch(REBUILD_PENDING);
+    expect(h.peerFetch).toHaveBeenCalled();
+    expect(h.w.store.getAgent(h.id)).toMatchObject({ state: 'RUNNING', appliedModel: CHANGED });
+  });
+
+  it('under a rebuild that is running none begins, and the change applies', async () => {
+    const h = await household();
+    h.w.store.setAgentModel(h.id, CHANGED);
+    const building = hold(h.w.provider, 'provision', (spec) => spec?.agentId === h.id);
+    expect((await h.rebuild()).statusCode).toBe(202);
+    await building.entered;
+    const stops = vi.spyOn(h.w.provider, 'stop');
+    // The rebuild holds the agent: each is refused by that hold, before its own check.
+    for (const [what, ask] of Object.entries(h.routes)) {
+      const r = await ask();
+      expect(r.statusCode, `${what}: ${r.body}`).toBe(409);
+      expect(r.json().error, what).toBe('Another operation is already running on this agent.');
+    }
+    expect(h.peerFetch).not.toHaveBeenCalled();
+    expect(stops).not.toHaveBeenCalled();
+    expect(kinds(h).filter((k) => k !== 'rebuild')).toEqual([]);
+    building.release();
+    await h.changeApplied();
+  });
+
+  // The other order: once a restore or a move has begun, a rebuild asked for
+  // is refused, not queued to call itself off at its turn.
+  it.each(['restore', 'move'] as const)('once a %s has begun, a rebuild is refused and nothing is queued; asked again after, it applies the change', async (first) => {
+    const h = await household();
+    h.w.store.setAgentModel(h.id, CHANGED);
+    let letGo!: () => void;
+    const gate = new Promise<void>((r) => { letGo = r; });
+    const entered = vi.fn();
+    if (first === 'restore') {
+      const real = h.w.provider.importStateFromFile.bind(h.w.provider);
+      vi.spyOn(h.w.provider, 'importStateFromFile').mockImplementation(async (...a) => { entered(); await gate; return real(...a); });
+    } else {
+      h.peerFetch.mockImplementation(async () => { entered(); await gate; throw new Error('the other server is made up'); });
+    }
+    const begun = h.routes[first]();
+    try {
+      await until(`the ${first} to be under way`, () => entered.mock.calls.length);
+      const refused = await h.rebuild();
+      expect(refused.statusCode, refused.body).toBe(409);
+      expect(h.rebuildOps()).toEqual([]);
+      expect(h.queue.isInFlight(h.id)).toBe(false);
+    } finally { letGo(); }
+    await begun;
+    expect(h.w.store.getAgent(h.id)!.state).toBe('RUNNING');
+    expect((await h.rebuild()).statusCode).toBe(202);
+    await h.changeApplied();
   });
 });
 

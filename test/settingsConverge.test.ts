@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { busyWaiters, heldFor, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { as, makeWorld, seedRunningAgent } from './support/world.js';
+import { DOCS_SYNC_READ } from './helpers/agentsMdReads.js';
 
 /** The profile sync and model retry wake together, then contend for the same agent again. */
 describe('settings saved while an agent is busy (HB-1408, HB-1410)', () => {
@@ -16,7 +17,7 @@ describe('settings saved while an agent is busy (HB-1408, HB-1410)', () => {
     const docsGate = new Promise<void>((resolve) => { releaseDocs = resolve; });
     const shell = w.provider.execShell.bind(w.provider);
     w.provider.execShell = async (ref, script, opts) => {
-      if (/^cat "[^"]*\/AGENTS\.md" 2>\/dev\/null \|\| true$/.test(script)) {
+      if (DOCS_SYNC_READ.test(script)) {
         entered();
         await docsGate;
         return { code: 0, stdout: contents, stderr: '' };

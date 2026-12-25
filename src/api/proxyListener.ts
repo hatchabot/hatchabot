@@ -1,11 +1,11 @@
 import { envSettings } from '../config/envCatalog.js';
 import { currentShutdown } from '../util/appShutdown.js';
 import { closeHttpListener } from './appShutdown.js';
-import { createServer, type Server } from 'node:http';
+import { createServer, type Server, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import type { FastifyInstance } from 'fastify';
 import { isPublic, markProxySocket, viaProxy } from './trust.js';
-import { proxyPort, type ProxyListenerState } from '../ops/tailnet.js';
+import { handlersTo, mayReachPrivateListener, proxyPort, type FunnelEntry, type FunnelHandlerRef, type ListenerBinding, type ProxyListenerState } from '../ops/tailnet.js';
 import { believePeer, capLookups, machineLookup, socketInode, trustedUids, type PeerUser, type PeerUserLookup } from '../ops/peerUser.js';
 import { publicConfig } from './safeguards.js';
 import { underWay } from '../util/queues.js';
@@ -42,8 +42,45 @@ export interface ProxyListener {
  * was tried, as in a test's own app). The setup guide reads it before it
  * moves or turns on serve: never onto a listener that is not open.
  */
-let current: ProxyListenerState | undefined;
-export const proxyListenerState = (): ProxyListenerState | undefined => current;
+let current: HeldState | undefined;
+/** `held`: open, and held while Funnel publishes it (below; design S99 §3.1). */
+type HeldState = ProxyListenerState & { held?: true };
+export const proxyListenerState = (): HeldState | undefined => current;
+
+/**
+ * The gate (HB-1861, design S99 §3): while a readable Funnel listing shows a
+ * forward that may reach this listener, the public-access switch holds it.
+ * The port stays bound, so nothing else can take it and the stop's close
+ * still covers it, but nothing reaches the app: a request gets this page
+ * (503, Connection: close; the internet can see it, so it names no port or
+ * command), an upgrade is refused, and the connections open when the hold
+ * began are ended, all but the one answering the switch, which gets its
+ * answer and closes. Released by a pass whose readable listing shows no such
+ * forward, or by a successful On (src/api/machine/reachRoutes.ts). In memory
+ * only: across a restart the held-Off start's check refuses instead.
+ */
+export const HELD_PAGE = 'This address is closed while Tailscale Funnel publishes it to the internet. The machine\'s owner can see why with hatchabot doctor.';
+let gate: { hold(answering?: Socket): void; release(): void; held(): boolean } | undefined;
+/** Hold this process's listener (when one is open): `answering`, the switch's own request's socket, keeps its answer. */
+export function holdProxy(answering?: Socket): void { gate?.hold(answering); }
+/** Let requests through this process's listener again. */
+export function releaseProxy(): void { gate?.release(); }
+/** Whether this process's listener is held now. */
+export const proxyHeld = (): boolean => !!gate?.held();
+
+/**
+ * The handlers of a Funnel listing that may reach a listener at `to`, the one
+ * rule the switch holds this listener by and the doctor reads (HB-1861): at
+ * its port, an address that may be 127.0.0.1 counts (`localhost`, `0.0.0.0`,
+ * `::ffff:127.0.0.1`, a TCP forward), one that cannot does not (`::1`,
+ * `127.0.0.2`, a LAN address, another port: the owner's D1, a forward seen,
+ * not assumed). An entry with no handler or an unknown target holds nothing
+ * either; it still blocks Off and a start as before.
+ */
+export const forwardsReaching = (entries: FunnelEntry[], to: ListenerBinding): FunnelHandlerRef[] =>
+  entries.flatMap(e => handlersTo(e, to.port).filter(h => mayReachPrivateListener({ ...e, targets: [h.target] }, [to])));
+/** Those that may reach this listener, on loopback at `port`. */
+export const forwardsToServe = (entries: FunnelEntry[], port: number): FunnelHandlerRef[] => forwardsReaching(entries, { port, address: '127.0.0.1' });
 
 /** Why the listener may not have this port (the app's own, or the public listener's), or undefined. */
 export function proxyPortClash(port: number, env: NodeJS.ProcessEnv = process.env): string | undefined {
@@ -103,12 +140,22 @@ export async function openProxyListener(app: FastifyInstance, port: number = pro
     d.answered = true;
     markProxySocket(socket, believePeer(peer, own, trusted));
   };
+  // Held (HB-1861): nothing reaches the app, and the page says why. One key: held or not; let go all at once.
+  const holding = underWay();
+  const refuse = (res: ServerResponse) => {
+    if (res.headersSent || res.writableEnded) return;
+    res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', connection: 'close' });
+    res.end(`${HELD_PAGE}\n`);
+  };
   const s: Server = createServer((req, res) => {
     const socket = req.socket;
     const d = decided.get(socket);
     // Came after an answer: the first request of a connection waits for it, a later one does not.
     const afterAnswer = !!d?.answered;
     void (d?.first ?? Promise.resolve()).then(() => {
+      // Held, now or while it waited at its lookup: never routed (S40 review 2, #17). A connection made while held
+      // has no lookup to wait for, and one with a lookup under way at the hold was ended with it.
+      if (holding.has()) { refuse(res); return; }
       // "Cannot tell" (the cap was full, or the peer was not found), never Hatchabot's own user:
       // asked again at a request after that answer, one at a time, and this request counts as
       // not believed meanwhile. A keep-alive connection that lasts hours, tailscaled's, is not
@@ -129,6 +176,9 @@ export async function openProxyListener(app: FastifyInstance, port: number = pro
     markProxySocket(socket);
     sockets.add(socket);
     socket.once('close', () => sockets.delete(socket));
+    // Held: nothing it sends reaches the app, so nobody is looked up (a flood through Funnel costs no reads);
+    // one still open when the hold is let go is ended then, and its next connection is looked up.
+    if (holding.has()) return;
     const d: Decision = { first: Promise.resolve(), answered: false, peer: undefined, retrying: false, inode: socketInode(socket) };
     d.first = ask(socket, d.inode).then((peer) => settle(socket, d, peer));
     decided.set(socket, d);
@@ -137,6 +187,7 @@ export async function openProxyListener(app: FastifyInstance, port: number = pro
     // Node takes its own error listener off a socket it hands to 'upgrade': a reset with none
     // would end the process (HB-1239 review). Put one on before anything else.
     socket.on('error', () => socket.destroy());
+    if (holding.has()) { socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'); return; }
     if (app.server.listenerCount('upgrade') === 0) { socket.destroy(); return; }
     // Handed on at once: nothing on the upgrade path reads whether the peer is believed, and
     // a socket not decided yet reads as not believed (markProxySocket at its connection).
@@ -164,10 +215,26 @@ export async function openProxyListener(app: FastifyInstance, port: number = pro
   const bound = s.address() as { port: number; address: string };
   const opened = bound.port;
   lookup = capLookups(opts.peerUser ?? machineLookup({ port: opened, own, trusted }), opts.lookupsWaitingMax);
-  const mine: ProxyListenerState = { listening: true, port: opened };
+  const mine: HeldState = { listening: true, port: opened };
   current = mine;
+  const control = {
+    hold(answering?: Socket) {
+      if (!holding.has()) holding.enter();
+      mine.held = true;
+      for (const socket of sockets) if (socket !== answering) socket.destroy();
+    },
+    release() {
+      if (!holding.has()) return;
+      holding.clear();
+      delete mine.held;
+      for (const socket of sockets) if (!decided.has(socket)) socket.destroy();
+    },
+    held: () => holding.has(),
+  };
+  gate = control;
   const close = (): Promise<void> => {
     if (current === mine) current = { listening: false, port: opened, error: 'Hatchabot closed it.' };
+    if (gate === control) gate = undefined;
     return closeHttpListener(s, sockets, shutdown);
   };
   if (shutdown?.stopping) { await close(); return { listening: false, port: opened, close }; }

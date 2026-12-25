@@ -244,7 +244,7 @@ describe('data sources travel with an export (lifecycle #1) and a failed import 
     provider.stateStore.set(runtimeRef, Buffer.from('the-agents-memory'));
   }
 
-  it('a repo comes back with its key as a fresh secret; a folder only where the same path is here', async () => {
+  it('a repo comes back with its key as a fresh secret; a folder is only listed, where the same path is here (HB-1999)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'aud-ds-'));
     try {
       const src = await installation();
@@ -258,11 +258,13 @@ describe('data sources travel with an export (lifecycle #1) and a failed import 
       expect(git).toMatchObject({ access: 'rw', mountName: 'recipes', repoUrl: 'git@github.com:example-owner/recipes.git', pubKey: 'ssh-ed25519 AAAA-made-up test' });
       expect(git.secretRef).toBe(`data-source/${git.id}`);
       expect(await dst.secrets.get(git.secretRef!)).toBe('MADE-UP-PRIVATE-KEY-FOR-THE-TEST');
-      expect(ds.filter((d) => d.kind === 'folder').map((d) => d.hostPath)).toEqual([dir]);
+      // Was: the folder that is here mounted, as the file asked (HB-1999). Now listed to the owner, to add.
+      expect(ds.filter((d) => d.kind === 'folder')).toEqual([]);
+      expect(logged.filter(([e]) => e === 'import.folder_to_confirm').map(([, d]) => d)).toEqual([{ agentId: agent.id, path: dir, access: 'ro' }]);
       const skipped = logged.find(([e]) => e === 'import.folders_not_here');
       expect(skipped?.[1]).toMatchObject({ folders: ['/no/such/folder/on/this/machine'] });
-      // The spec the destination built mounts the folder that is here (the repo is cloned by the sync after the seed).
-      expect(dst.provider.lastSpec?.hostMounts?.map((m) => m.target)).toEqual(['/data/notes']);
+      // The spec the destination built mounts no folder (the repo is cloned by the sync after the seed).
+      expect(dst.provider.lastSpec?.hostMounts ?? []).toEqual([]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

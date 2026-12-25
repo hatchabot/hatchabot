@@ -120,17 +120,20 @@ describe('atomic core-file replacement', () => {
 describe('big files are written on stdin, not in one shell argument (night review)', () => {
   it('a 150 KB MEMORY.md goes through the volume write; a small one through the shell', async () => {
     const { MockProvider } = await import('../src/providers/mockProvider.js');
-    const { writeCoreFile } = await import('../src/orchestrator/files/snapshots.js');
+    const { workspacePath } = await import('../src/orchestrator/files/snapshots.js');
     const provider = new MockProvider();
     const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} });
     await provider.start(runtimeRef);
+    // A restore's, Finish's and Revert's write of a core file (putSnapshotFile) is this one.
+    const write = async (name: string, text: string) =>
+      expect((await writeFileInAgent(provider, runtimeRef, workspacePath('kitchen', name), Buffer.from(text, 'utf8').toString('base64'))).code).toBe(0);
     const big = 'x'.repeat(150_000);
-    await writeCoreFile(provider, runtimeRef, 'kitchen', 'MEMORY.md', big);
+    await write('MEMORY.md', big);
     expect(provider.written).toHaveLength(1);
     expect(provider.written[0]!.bytes.toString('utf8')).toBe(big);
     expect(provider.written[0]!.argv.at(-2)).toBe('/home/node/.openclaw/agents/kitchen/agent/MEMORY.md');
     const before = provider.written.length;
-    await writeCoreFile(provider, runtimeRef, 'kitchen', 'SOUL.md', 'small');
+    await write('SOUL.md', 'small');
     expect(provider.written.length).toBe(before);
     expect(provider.execLog.some((c) => String(c).includes('base64 -d'))).toBe(true);
   });

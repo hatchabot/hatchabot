@@ -5,6 +5,7 @@ import type { FastifyInstance, FastifyServerOptions } from 'fastify';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import type { StartedApp } from '../src/index.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 const listen = vi.hoisted(() => vi.fn(async (_address: { port: number; host: string }) => 'http://127.0.0.1'));
 vi.mock('fastify', async (importOriginal) => {
@@ -24,7 +25,7 @@ beforeEach(() => {
     if (/^(HATCHABOT_|AGENTCLAW_|DOCKER_|XDG_)/.test(key)) vi.stubEnv(key, undefined);
   }
   for (const [key, value] of Object.entries({
-    HOME: dir, PATH: bin, PORT: '0',
+    HOME: dir, PATH: pathEntry(bin), PORT: '0',
     HATCHABOT_DB: join(dir, 'service.sqlite'),
     HATCHABOT_ENV_FILE: join(dir, 'service-settings'),
     HATCHABOT_SECRET_KEY: 'test service passphrase',
@@ -76,7 +77,8 @@ it('uses the catalogue port at startup and reads it again in the reach callbacks
       const status = await app.inject({ url: '/v1/tailscale' });
       expect(status.statusCode, status.body).toBe(200);
       expect(status.json()).toMatchObject({ port });
-      expect(info).toHaveBeenLastCalledWith(8094, port);
+      // With the addresses the app's listener holds (HB-2057): here none, since listen is a stand-in.
+      expect(info).toHaveBeenLastCalledWith(8094, port, app.addresses());
 
       const checks = await gate.evaluate();
       expect(privatePortProbe).toHaveBeenLastCalledWith(port);

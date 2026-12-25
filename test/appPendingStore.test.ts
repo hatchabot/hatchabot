@@ -721,11 +721,11 @@ it('a direct install refused as busy never began: the request waiting when it wa
 });
 
 /** A waiting install as the store gives it back, written out here rather than taken from the store. */
-interface ExpectedPending { fromCreation?: boolean; source: string; ref: string; values: Record<string, unknown>; createdAt: string; error?: string; gen: string | null }
+interface ExpectedPending { fromCreation?: boolean; source: string; ref: string; commit?: string; values: Record<string, unknown>; createdAt: string; error?: string; gen: string | null }
 
 interface PendingOperations {
   getAppPending(agentId: string): ExpectedPending | undefined;
-  setAppPending(agentId: string, p: { source: string; ref: string; values: Record<string, unknown>; fromCreation?: boolean }): string;
+  setAppPending(agentId: string, p: { source: string; ref: string; commit?: string; values: Record<string, unknown>; fromCreation?: boolean }): string;
   listAppPendingRows(): Array<{ agentId: string; source: string; ref: string; vals: string }>;
   replaceAppPendingValues(agentId: string, was: string, values: Record<string, unknown>): boolean;
   setAppPendingError(agentId: string, error: string | null, gen?: string | null): boolean;
@@ -792,7 +792,7 @@ it('the apps service and its waiting-install helpers reach only those operations
   // What the routes asked the store for: the view, an install that supersedes the waiting one, and Try again.
   expectTypeOf<AgentApps['pendingView']>().toEqualTypeOf<(a: Agent) => { requestId: string; source: string; since: string; error: string | null } | null>();
   expectTypeOf<AgentApps['installNow']>().toEqualTypeOf<
-    (a: Agent, source: string, ref: string, values: Record<string, unknown>, allowShared: boolean, requestedBy: string, fromCreation?: boolean) => Promise<Installed>>();
+    (a: Agent, source: string, ref: string, values: Record<string, unknown>, allowShared: boolean, requestedBy: string, fromCreation?: boolean, commit?: string) => Promise<Installed>>();
   expectTypeOf<AgentApps['retryPending']>().toEqualTypeOf<(a: Agent, requestId: string) => boolean>();
   // An install that leaves the waiting request in place is the service's own (installNow's and a waiting run's), never offered (HB-0252).
   expectTypeOf<'installFromSource' extends keyof AgentApps ? true : false>().toEqualTypeOf<false>();

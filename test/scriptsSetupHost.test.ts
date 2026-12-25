@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 import { renderEnv } from '../src/config/envFile.js';
 import { zonedTarget } from '../src/config/installTls.js';
 
@@ -46,7 +46,7 @@ exit 0`);
   shim(bin, 'launchctl', 'exit 0');
   symlinkSync(process.execPath, join(bin, 'node'));
   const run = (extra: Record<string, string> = {}) => spawnSync('bash', [join(app, 'scripts', 'setup-host.sh')], {
-    encoding: 'utf8', input: '', env: scriptEnv(home, `${bin}:/usr/bin:/bin`, { HATCHABOT_SETUP_SIGNIN: 'accounts', ...extra }),
+    encoding: 'utf8', input: '', env: scriptEnv(home, `${pathEntry(bin)}:/usr/bin:/bin`, { HATCHABOT_SETUP_SIGNIN: 'accounts', ...extra }),
   });
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
   return { app, bin, home, log, run, calls };
@@ -515,6 +515,42 @@ exit 0`);
     expect(s2.status, s2.stdout + s2.stderr).toBe(0);
     expect(s2.stdout).toContain('Runtime image already present');
     expect(shell.calls().filter((c) => c.startsWith('docker on ') && !c.startsWith('docker on default'))).toEqual([]);
+  });
+
+  it('DOCKER_TLS as the rest of the daemon settings, as upgrade.sh has it: one .env sets reaches every docker call of a shell without it, and one set only in this shell does not (HB-1973)', () => {
+    const host = 'tcp://192.0.2.20:2376';
+    for (const [where, dotenv, shell, tls] of [
+      ['.env', `HATCHABOT_SECRET_KEY=made-up\nDOCKER_HOST=${host}\nDOCKER_TLS=1\n`, {}, '1'],
+      ['this shell', `HATCHABOT_SECRET_KEY=made-up\nDOCKER_HOST=${host}\n`, { DOCKER_TLS: '1' }, 'unset'],
+    ] as const) {
+      const h = kept('default');
+      shim(h.bin, 'docker', `echo "docker host=\${DOCKER_HOST-unset} tls=\${DOCKER_TLS-unset}: $*" >> ${shellWord(h.log)}
+case "$1 $2" in "image inspect") case "$*" in *--format*) echo 2026.9.8 ;; esac ;; esac
+exit 0`);
+      writeFileSync(join(h.app, '.env'), dotenv, { mode: 0o600 });
+      const r = h.run(shell);
+      expect(r.status, where + r.stdout + r.stderr).toBe(0);
+      const docker = h.calls().filter((c) => c.startsWith('docker '));
+      expect(docker.length, where).toBeGreaterThan(1);
+      expect(docker.filter((c) => !c.startsWith(`docker host=${host} tls=${tls}: `)), where).toEqual([]);
+    }
+  });
+
+  it('a first install takes every daemon setting from the lines HATCHABOT_SETUP_ENV gives the new .env, DOCKER_TLS with them, and none of this shell\'s, as the service will have them (HB-1973 review)', () => {
+    const shell = { DOCKER_HOST: 'tcp://192.0.2.9:2376', DOCKER_CONTEXT: 'made-up-shell-context', DOCKER_TLS: '', DOCKER_CERT_PATH: '/made-up/shell-certs' };
+    for (const [setupEnv, seen] of [
+      ['DOCKER_HOST=tcp://192.0.2.20:2376\nDOCKER_TLS=1\nHATCHABOT_PREFIX=t1', 'host=tcp://192.0.2.20:2376 context=unset tls=1 certs=unset'],
+      ['HATCHABOT_PREFIX=t1', 'host=unset context=unset tls=unset certs=unset'],
+    ] as const) {
+      const h = host();
+      shim(h.bin, 'docker', `echo "docker host=\${DOCKER_HOST-unset} context=\${DOCKER_CONTEXT-unset} tls=\${DOCKER_TLS-unset} certs=\${DOCKER_CERT_PATH-unset}: $*" >> ${shellWord(h.log)}
+exit 0`);
+      const r = h.run({ ...shell, HATCHABOT_SETUP_ENV: setupEnv });
+      expect(r.status, setupEnv + r.stdout + r.stderr).toBe(0);
+      const docker = h.calls().filter((c) => c.startsWith('docker '));
+      expect(docker.length, setupEnv).toBeGreaterThan(1);
+      expect(docker.filter((c) => !c.startsWith(`docker ${seen}: `)), setupEnv).toEqual([]);
+    }
   });
 
   it('no record (a first install), or DOCKER_HOST in .env: as before', () => {

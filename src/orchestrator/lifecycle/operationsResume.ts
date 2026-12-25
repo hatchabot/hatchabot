@@ -376,6 +376,8 @@ export const RECOVERY_AT_START = {
     'setup-purged': { leave: 'The initial reconcile (sweepDockerHolds) clears this mark when the volume exists again and the agent is free. With its volume still absent, setup may create it again.' },
     'owed-hook-attempt': { resume: recoverOwedHookAttempts },
     'capability-alerts': { leave: 'Keep confirmed missing features until the next successful capability check.' },
+    'pending-image': { leave: 'A guard counted only while the import or move that wrote it is its agent\'s and has not ended (followersOf, tagPublish.ts): one left after that ends does nothing, under a later one too.' },
+    'instruction-alert': { leave: 'The next usage pass compares its reading of the instruction files with what the trail last said, and says a change once (HB-0518).' },
   } as const satisfies Record<AgentHoldKind, HoldRule>,
 } as const;
 

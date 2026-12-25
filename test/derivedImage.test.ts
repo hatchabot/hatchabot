@@ -17,7 +17,7 @@ import { derivedNameProblem } from '../src/domain/derivedImageName.js';
 import { createRuntimeImages } from '../src/orchestrator/machines/runtimeImages.js';
 import { buildRecipeOn } from '../src/orchestrator/machines/imageRecipe.js';
 import { descendants } from '../src/util/processTree.js';
-import { scriptEnv, shellWord } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 import { quietOperations } from './helpers/quietOperations.js';
 
@@ -464,7 +464,7 @@ require('node:fs').writeFileSync(process.argv[1] + '.json', JSON.stringify({ cwd
 `);
     await run(bin);
     expect(JSON.parse(readFileSync(bin + '.json', 'utf8'))).toEqual({
-      cwd: realpathSync(dir), HOME: dir, PATH: join(dir, 'bin'), TMPDIR: dir, args,
+      cwd: realpathSync(dir), HOME: dir, PATH: dockerPath, TMPDIR: dir, args,
     });
     expect(readdirSync(coverage)).toEqual([]);
   });
@@ -804,7 +804,7 @@ describe('Store derived_images', () => {
     const s = store();
     s.upsertDerivedImage({ name: 'x', tag: deriveTag('x'), base: 'hatchabot-runtime:latest', dockerfile: 'RUN a', createdBy: 'u1' });
     expect(s.getDerivedImage('x')!.basePackages).toEqual([]);
-    s.setDerivedImageBase('x', 'hatchabot-runtime:2026.9.8', ['jq', 'g++']);
+    s.finishDerivedBuild('x', { base: 'hatchabot-runtime:2026.9.8', basePackages: ['jq', 'g++'], machine: 'here' });
     expect(s.getDerivedImage('x')).toMatchObject({ base: 'hatchabot-runtime:2026.9.8', basePackages: ['jq', 'g++'], dockerfile: 'RUN a' });
     // A re-derive or Rebuild that does not name them keeps them.
     s.upsertDerivedImage({ name: 'x', tag: deriveTag('x'), base: 'hatchabot-runtime:latest', dockerfile: 'RUN b', createdBy: 'u1' });
@@ -895,7 +895,8 @@ describe('POST /v1/images', () => {
   it('a Rebuild asked to goes without its base packages, and they leave the record; not asked, or with none, nothing changes (HB-1562)', async () => {
     const { store, f, asked } = await world();
     try {
-      store.upsertDerivedImage({ name: 'media', tag: deriveTag('media'), base: 'hatchabot-runtime:latest', basePackages: ['jq', 'g++'], dockerfile: 'RUN true', createdBy: OWNER });
+      // This machine's own build: written as the Rebuild starts (one built elsewhere, only as it succeeds: test/runnerImageRecords.test.ts).
+      store.upsertDerivedImage({ name: 'media', tag: deriveTag('media'), base: 'hatchabot-runtime:latest', basePackages: ['jq', 'g++'], dockerfile: 'RUN true', createdBy: OWNER, machine: 'here' });
       store.setDerivedImageStatus('media', 'READY');
       // Was: no way to let go of them but deriving again under a new name.
       const res = await f.inject({ method: 'POST', url: '/v1/images/media/rebuild', headers: H(OWNER), payload: { withoutBasePackages: true } });
@@ -1165,18 +1166,22 @@ const tool = (name: string) => ['/usr/bin', '/bin'].map((d) => join(d, name)).fi
  * holds `$HOME` or `$(…)` misdirected, or ran, a made-up docker that put it in double quotes (HB-1706).
  */
 let dockerHome: string | undefined;
+/** The fixture's bin folder as one PATH entry (HB-1915). */
+let dockerPath: string | undefined;
 function useDockerFixture(dir: string) {
   dockerHome = dir;
+  mkdirSync(join(dir, 'bin'), { recursive: true });
+  dockerPath = pathEntry(join(dir, 'bin'));
   // The worker's own temp folder first, the absolute fixture folder: a build context made under a relative TMPDIR
   // was relative to the checkout, and docker, run in the fixture folder, looked for it there (HB-1706).
   vi.stubEnv('TMPDIR', dir);
-  vi.stubEnv('PATH', join(dir, 'bin'));
+  vi.stubEnv('PATH', dockerPath);
   vi.stubEnv('HOME', dir);
-  onTestFinished(() => { vi.unstubAllEnvs(); dockerHome = undefined; });
+  onTestFinished(() => { vi.unstubAllEnvs(); dockerHome = undefined; dockerPath = undefined; });
 }
 function dockerOptions() {
-  if (!dockerHome) throw new Error('A child process needs a Docker fixture');
-  return { cwd: dockerHome, env: scriptEnv(dockerHome, join(dockerHome, 'bin'), { TMPDIR: dockerHome, NODE_V8_COVERAGE: '' }) };
+  if (!dockerHome || !dockerPath) throw new Error('A child process needs a Docker fixture');
+  return { cwd: dockerHome, env: scriptEnv(dockerHome, dockerPath, { TMPDIR: dockerHome, NODE_V8_COVERAGE: '' }) };
 }
 /**
  * Whether a launch runs the watched shim: by its path, or by a bare name the fixture's PATH (its bin folder, the one
@@ -2036,8 +2041,7 @@ describe('build logs are capped, and a few kept (HB-1190)', () => {
   });
 
   it.runIf(existsSync(tool('yes')) && existsSync(tool('head')))('a derived build that prints more than its cap leaves a log under it, with its last lines', async () => {
-    useDockerFixture(dir);
-    mkdirSync(join(dir, 'bin'));
+    useDockerFixture(dir); // its bin folder made
     writeFileSync(join(dir, 'bin', 'docker'), `#!/bin/sh\n${CHECKS}\n${tool('yes')} "#7 3.21 Unpacking a package of the build" | ${tool('head')} -n 150000\necho "Successfully tagged"\n`);
     chmodSync(join(dir, 'bin', 'docker'), 0o755);
     const res = await buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker: join(dir, 'bin', 'docker'), dataDir: join(dir, 'data') });

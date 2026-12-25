@@ -168,6 +168,78 @@
         if (paramFormDlg.open) paramFormDlg.close();
       }
     },
+    // HB-1948: Saved instructions shows what setup saved as text, never as markup (an agent may have written it),
+    // offers Confirm only for one not looked at, and says why for one a look cannot change.
+    lookAtSavedOriginals: async () => {
+      const a = agents.find((x) => x.id === 'a1'), was = { parameters: a.parameters, paramValues: a.paramValues, state: a.state, hasParamFiles: a.hasParamFiles };
+      const MARKUP = '<img src="x" data-on-click="v2Close"><b>Shed</b> notes & <script>window.__savedOriginalRan = 1<\/script>';
+      const NOT_RECORDED = 'no record of its original from setup; to share it, set it up again on a new agent, from its template or with the file uploaded';
+      const sha = (c) => c.repeat(64);
+      const shown = (soulState) => ({ originals: [
+        { name: 'SOUL.md', key: 'soul', text: MARKUP, sha256: sha('a'), state: soulState },
+        { name: 'AGENTS.md', key: 'agents', text: 'Water the beds at dawn', sha256: sha('b'), state: 'not-recorded', reason: NOT_RECORDED },
+      ] });
+      const PATH = /\/v1\/agents\/a1\/params\/originals$/;
+      window.__answer = window.__answer || {};
+      try {
+        a.parameters = [{ key: 'tone', label: 'Tone', type: 'text', target: 'soul', required: false }];
+        a.paramValues = { tone: 'calm' }; a.state = 'RUNNING'; a.hasParamFiles = false;
+        openV2Agent('a1', 'personality');
+        renderSetupValues(a);
+        ok('no row before setup saved anything', document.getElementById('savedOriginalsRow').hidden);
+        a.hasParamFiles = true;
+        renderSetupValues(a);
+        ok('the row once it has', !document.getElementById('savedOriginalsRow').hidden);
+        window.__answer['GET /v1/agents/a1/params/originals'] = [{ body: shown('not-checked') }];
+        document.getElementById('originalsBtn').click();
+        const box = document.getElementById('savedOriginals');
+        await until(() => box.querySelectorAll('pre').length === 2);
+        const pres = [...box.querySelectorAll('pre')];
+        eq('each text shown whole, as text', pres.map((p) => p.textContent), [MARKUP, 'Water the beds at dawn']);
+        ok('none of its markup became an element, and nothing in it ran', pres.every((p) => p.childElementCount === 0) && !window.__savedOriginalRan);
+        ok('each in a block marked untrusted', pres.every((p) => p.hasAttribute('data-untrusted')));
+        eq('Confirm offered for the one not looked at, and only it', [...box.querySelectorAll('button')].map((b) => b.textContent.trim()), ['Confirm']);
+        ok('it says what the text may be: ' + box.textContent, box.textContent.includes("it may hold another file's contents") && box.textContent.includes('make a new agent from the right text'));
+        ok('the one with no record says why, in the share\'s words', box.textContent.includes('No record of its original from setup; to share it, set it up again on a new agent'));
+        // Confirm asks, then vouches for the text shown by its sha256, and the answer is drawn.
+        window.__confirmAnswer = true;
+        window.__answer['POST /v1/agents/a1/params/originals'] = [
+          { body: shown('checked') },
+          { status: 409, body: { error: 'SOUL.md changed since you looked at it: look at it again. Nothing was confirmed.' } },
+        ];
+        const before = calls('POST', PATH).length;
+        box.querySelector('button').click();
+        await until(() => calls('POST', PATH).length > before && !box.querySelector('button'));
+        eq('it sent the sha256 of the text shown', calls('POST', PATH).at(-1).body, { confirm: { soul: sha('a') } });
+        ok('the question named the file: ' + window.__confirms.at(-1), window.__confirms.at(-1).includes('SOUL.md'));
+        ok('drawn again: SOUL.md is carried now', box.textContent.includes('a Download or Send carries it'));
+        // Changed since the look: the refusal is said, and nothing drawn as confirmed.
+        await confirmSavedOriginal('soul', 'SOUL.md', sha('a'));
+        const said = document.getElementById('editErr')?.textContent + ' ' + document.getElementById('toastBox').textContent;
+        ok('a text changed since the look is refused, and said: ' + said, said.includes('changed since you looked at it'));
+        // The two a look cannot change, changed since setup and no record: neither offers Confirm, each says why.
+        // And the row is there while Setup values is not (a stopped agent): where the share's words send its owner.
+        a.state = 'STOPPED';
+        renderSetupValues(a);
+        ok('Setup values hidden for a stopped agent', document.getElementById('setupValuesRow').hidden);
+        ok('Saved instructions there all the same', !document.getElementById('savedOriginalsRow').hidden);
+        window.__answer['GET /v1/agents/a1/params/originals'] = [{ body: { originals: [
+          { name: 'SOUL.md', key: 'soul', text: 'Tidy the shed on Sundays', sha256: sha('c'), state: 'not-verified', reason: 'changed since setup; no original to share' },
+          { name: 'AGENTS.md', key: 'agents', text: 'Water the beds at dawn', sha256: sha('b'), state: 'not-recorded', reason: NOT_RECORDED },
+        ] } }];
+        document.getElementById('originalsBtn').click();
+        await until(() => box.textContent.includes('Tidy the shed on Sundays'));
+        eq('both texts shown', [...box.querySelectorAll('pre')].map((p) => p.textContent), ['Tidy the shed on Sundays', 'Water the beds at dawn']);
+        eq('no Confirm for either', [...box.querySelectorAll('button')].map((b) => b.textContent.trim()), []);
+        ok('changed since setup says so: ' + box.textContent, box.textContent.includes('SOUL.md — Changed since setup; no original to share.'));
+        ok('no record says so', box.textContent.includes('AGENTS.md — No record of its original from setup'));
+      } finally {
+        Object.assign(a, was); v2Close();
+        delete window.__answer['GET /v1/agents/a1/params/originals'];
+        delete window.__answer['POST /v1/agents/a1/params/originals'];
+        delete window.__savedOriginalRan;
+      }
+    },
     setupValuesWarning: async () => {
       // HB-0567: Apply values and Reset say when the description could not take the values, rather than "applied".
       const a = agents.find((x) => x.id === 'a1'), was = { parameters: a.parameters, paramValues: a.paramValues, state: a.state };

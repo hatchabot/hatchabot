@@ -14,7 +14,7 @@ import { AgentBusyError, markBusy } from '../coordination/busy.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { sameParkedApp, removeParkedApp, parkDiscordBot } from '../channels/discordPool.js';
 import { eventLabel, IN_PROGRESS } from '../health/eventLabels.js';
-import { forgetFilesReplacing, handleFor, holdDeleteEnds, type OperationRecorder } from '../coordination/operations.js';
+import { beginOperation, forgetFilesReplacing, handleFor, holdDeleteEnds, type OperationRecorder } from '../coordination/operations.js';
 import { checkpointMemory } from '../memory/checkpoint.js';
 import { createAgentRecord, SKIP_POOL } from '../provisioning/setup.js';
 import { slugify } from '../../domain/slug.js';
@@ -109,7 +109,7 @@ export interface AgentRecordsDeps {
   /** The conversations service forgets a deleted or archived agent's cached reads (HB-0914, HB-1362). */
   forgetConversations: (agentId: string) => void;
   /** The queue's (rebuildQueue.ts). */
-  kickProvision: (agentId: string, opts?: { webOnlyIfNoBot?: boolean }) => void;
+  kickProvision: (agentId: string, opts?: { webOnlyIfNoBot?: boolean; queuedOperationId?: string }) => void;
   provisionWhenFree: (agentId: string) => void;
   inFlight: (agentId: string) => Promise<void> | undefined;
   callOff: (agentId: string) => void;
@@ -318,6 +318,7 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
       return { ok: false, status: 409, error: 'Restart Hatchabot to finish checking its archived Telegram bot before restoring this agent.' };
     }
     const release = markBusy(agent.id, 'unarchive');
+    let queued: string;
     try {
     // The bots it left in the pool come back to it, if still there. Their
     // identity is checked with the platform again (a Slack deep link needs the
@@ -349,13 +350,27 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
         deps.warn({ agentId: agent.id, kind, err: String(err) }, 'parked bot not restored');
       }
     }
-    store.setAgentState(agent.id, 'PROVISIONING');
-    } finally { release(); }
     // Nobody was asked about Telegram here: with no pool bot free it comes
     // back web-only and the owner is told (Alerts), rather than sitting in
-    // PROVISIONING until someone pastes a token (2026-10-07).
+    // PROVISIONING until someone pastes a token (2026-10-07). Its setup is
+    // queued on disk with the state, in one transaction: a stop that comes
+    // before the setup starts leaves it for the next start, which runs it
+    // (resumeAnsweredSteps). Asked for in memory alone, the stopping queue
+    // dropped it, and the next start failed the agent as interrupted
+    // (HB-1698). Not committed: nothing changed, and it is said.
+    try {
+      queued = store.transact(() => {
+        store.setAgentState(agent.id, 'PROVISIONING');
+        store.setAgentWebOnlyIfNoBot(agent.id, true);
+        return beginOperation(deps.operations, 'provision', agent.id, { from: 'PROVISIONING', hostId: agent.hostId }, { queued: true }).id;
+      }, 'immediate');
+    } catch (err) {
+      deps.logError({ agentId: agent.id, err: String(err) }, 'unarchive could not queue its setup');
+      return { ok: false, status: 500, error: "Couldn't bring the agent back from the archive — try again in a moment." };
+    }
+    } finally { release(); }
     // No await between releasing the restore's lock and provision taking it.
-    kickProvision(agent.id, { webOnlyIfNoBot: true });
+    kickProvision(agent.id, { queuedOperationId: queued });
     return { ok: true, value: answer() };
   };
 

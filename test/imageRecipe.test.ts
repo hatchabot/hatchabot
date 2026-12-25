@@ -8,6 +8,7 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { parseImageFacts, ProviderError, runConfigId } from '../src/providers/provider.js';
 import { until } from './helpers/until.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 const dirs: string[] = [];
 afterEach(() => { vi.unstubAllEnvs(); for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -298,7 +299,7 @@ describe("a recipe's build is used only once it runs as node, on its base (HB-10
     dirs.push(dir);
     const bin = join(dir, 'bin');
     mkdirSync(bin);
-    vi.stubEnv('HOME', dir); vi.stubEnv('PATH', bin);
+    vi.stubEnv('HOME', dir); vi.stubEnv('PATH', pathEntry(bin));
     const L = `sha256:${'a'.repeat(64)}`;
     const docker = join(bin, 'docker');
     writeFileSync(docker, `#!${process.execPath}
@@ -405,7 +406,7 @@ describe("the Docker provider's image listing, read for a recipe (HB-0973)", () 
     const bin = join(dir, 'bin');
     mkdirSync(bin);
     symlinkSync(process.execPath, join(bin, 'node'));
-    vi.stubEnv('HOME', dir); vi.stubEnv('PATH', bin);
+    vi.stubEnv('HOME', dir); vi.stubEnv('PATH', pathEntry(bin));
     const docker = join(bin, 'docker');
     writeFileSync(docker, `#!${process.execPath}
 const a = process.argv.slice(2);

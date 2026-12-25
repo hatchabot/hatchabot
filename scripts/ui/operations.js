@@ -86,24 +86,80 @@
       } finally { delete window.__override['/v1/events']; v2ActOpen.clear(); await v2LoadActivity(true); }
     },
     backupRestoreOtherAccount: async () => {
-      window.__override['/v1/backups'] = { dir: '/backups', keepDays: 7, run: { status: 'idle' }, backups: [
-        { date: '2026-09-26', hasDb: true, hasKey: true, volumes: [{ name: 'Garden Notes', agentId: 'other-agent' }] }] };
+      const mine = agents.find((x) => x.id === 'a1');
+      // Two sets: each restore is of the older one, chosen below the newest (HB-1699).
+      const set = (date) => ({ date, hasDb: true, hasKey: true, volumes: [{ name: 'Garden Notes', agentId: 'other-agent' }, { name: mine.name, agentId: 'a1' }] });
+      window.__override['/v1/backups'] = { dir: '/backups', keepDays: 7, run: { status: 'idle' }, backups: [set('2026-09-27'), set('2026-09-26')] };
+      // An owning account's reply names the operation's kind: the page follows it to its end (HB-1699).
+      const op = { id: 'op_mine', agentId: 'a1', kind: 'restore-backup', kindLabel: 'Restore from a backup', title: 'Restoring from the 2026-09-26 backup',
+        status: 'running', steps: 4, requestedAt: new Date().toISOString() };
       window.__answer = {
-        'POST /v1/backups/restore': ['running', 'held'].map(status => ({ status: 202, body: { operation: { id: 'op_other', status } } })),
+        'POST /v1/backups/restore': [...['running', 'held'].map(status => ({ status: 202, body: { operation: { id: 'op_other', status } } })),
+          { status: 202, body: { operation: op } }],
         'GET /v1/operations/op_other': [{ status: 404, body: { error: 'Not found' } }],
+        'GET /v1/operations/op_mine': [{ body: { ...op, stepN: 2 } },
+          { body: { ...op, status: 'succeeded', stepN: 4, outcome: mine.name + ' is back as it was on 2026-09-26.', finishedAt: new Date().toISOString() } }],
       };
+      window.__calls.length = 0;
+      /** The Restore beside that agent's name in the set of that date. */
+      const restoreOf = (name, date) => until(() => [...document.querySelectorAll('#bkList button')]
+        .find((b) => b.textContent === 'Restore' && b.parentElement.querySelector('span')?.textContent.startsWith(name + ' ')
+          && b.closest('#bkList > div')?.querySelector('b')?.textContent === date));
+      // The page's timed rounds, held from here on: the operation poll's waits (poll()'s `run`, every 2 s), let go one at a
+      // time by `round`, and the agent list's (refresh), never let go: the check reads the list by hand, as every check does.
+      const nativeSet = window.setTimeout, nativeClear = window.clearTimeout, held = new Map();
+      let heldId = -1;
+      const holding = () => {
+        window.setTimeout = function (fn, ms, ...args) {
+          const opWait = Number(ms) === 2000 && fn.name === 'run';
+          if (!opWait && !/refresh\(false\)/.test(String(fn))) return nativeSet.call(window, fn, ms, ...args);
+          held.set(--heldId, { opWait, run: () => fn(...args) });
+          return heldId;
+        };
+        window.clearTimeout = function (id) { if (!held.delete(id)) nativeClear.call(window, id); };
+      };
+      const opWaits = () => [...held].filter(([, t]) => t.opWait);
+      /** One of the operation poll's waits ends: its round runs to its end, and the next wait is set. */
+      const round = async () => {
+        const waits = opWaits();
+        eq('one wait of the operation poll', waits.length, 1);
+        held.delete(waits[0][0]);
+        await waits[0][1].run();
+      };
+      const opReads = () => calls('GET', /\/v1\/operations\/op_mine$/).length;
       try {
         await openAiDlg('backups');
         window.__promptAnswer = 'Garden Notes';
-        (await until(() => [...document.querySelectorAll('#bkList button')].find(b => b.textContent === 'Restore'))).click();
+        (await restoreOf('Garden Notes', '2026-09-26')).click();
         await until(() => document.getElementById('toastBox').textContent.includes('Restore started for “Garden Notes” from 2026-09-26.'));
-        (await until(() => [...document.querySelectorAll('#bkList button')].find(b => b.textContent === 'Restore'))).click();
+        (await restoreOf('Garden Notes', '2026-09-26')).click();
         await until(() => /held.*agent.s owner.*Alerts/i.test(document.getElementById('toastBox').textContent));
+        eq('both posted the other account\'s agent and the older set\'s date', calls('POST', /\/v1\/backups\/restore$/).map((c) => c.body),
+          [{ agentId: 'other-agent', date: '2026-09-26' }, { agentId: 'other-agent', date: '2026-09-26' }]);
         ok('the private operation is not followed', !v2Ops.has('op_other'));
         await v2OpTick();
         eq('no owner-only poll', calls('GET', /\/v1\/operations\/op_other$/).length, 0);
+        // The owner's own agent: its 202 starts the page's poll of it, whose rounds read it to its end.
+        v2Ops.clear();
+        holding();
+        window.__noAutoPoll = false;
+        window.__promptAnswer = mine.name;
+        (await restoreOf(mine.name, '2026-09-26')).click();
+        await until(() => document.getElementById('toastBox').textContent.includes('Restoring “' + mine.name + '” from 2026-09-26'));
+        eq('the owner\'s restore posted its agent and the older set\'s date', calls('POST', /\/v1\/backups\/restore$/).at(-1).body, { agentId: 'a1', date: '2026-09-26' });
+        ok('the owner\'s operation is followed', v2Ops.has('op_mine'));
+        eq('its poll waits before its first read', [opWaits().length, opReads()], [1, 0]);
+        await round();
+        eq('read once, still running: followed, its tile on step 2, and the next wait set',
+          [opReads(), v2Ops.has('op_mine'), v2Find('a1')?.operation?.stepN, opWaits().length], [1, true, 2, 1]);
+        await round();
+        await until(() => document.getElementById('toastBox').textContent.includes(mine.name + ' is back as it was on 2026-09-26.'));
+        eq('read again, ended: no longer followed', [opReads(), v2Ops.has('op_mine')], [2, false]);
+        await round();
+        eq('the poll ends with nothing to follow: no read, no wait', [opReads(), opWaits().length, v2OpPoll], [2, 0, null]);
       } finally {
-        aiDlg.close(); window.__promptAnswer = null; window.__answer = {}; delete window.__override['/v1/backups'];
+        window.__noAutoPoll = true; window.setTimeout = nativeSet; window.clearTimeout = nativeClear; held.clear(); v2OpPoll?.();
+        aiDlg.close(); window.__promptAnswer = null; window.__answer = {}; delete window.__override['/v1/backups']; v2Ops.clear();
       }
     },
     // Recovery readiness (v2.157.0, made-up data): the agent sheet's Recovery row and its guided restore.

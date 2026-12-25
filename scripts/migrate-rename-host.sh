@@ -181,20 +181,35 @@ say "1. Docker image tags"
 # the docker CLI's current context, which the old service followed. It
 # followed this shell's settings and the current context: after Docker
 # Desktop opened on Linux, the tags were made on a Docker that has none of
-# the agents.
-DAEMON_SETTINGS="DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONFIG"
+# the agents. DOCKER_TLS too, as upgrade.sh has it (HB-1973). Read as its
+# unit's EnvironmentFile reads them (env_named, scripts/service-env.sh, the
+# last assignment winning): read by sed, the first `DOCKER_TLS=` of two was
+# taken, and a daemon systemd gave TLS was asked without it (review of
+# HB-1973). One that cannot be read so, or a Docker that cannot list its
+# images, ends the run here, before anything is changed: an image list that
+# failed read as none, and the run went on with no tags made.
+DAEMON_SETTINGS="DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONFIG"
+SERVICE_ENV="$(dirname "$0")/service-env.sh"
+{ [ -r "$SERVICE_ENV" ] && . "$SERVICE_ENV" >/dev/null && declare -F service_env_end >/dev/null; } \
+  || { echo "✗ $SERVICE_ENV could not be read, so $OLD/.env cannot be read as its service reads it — nothing was changed. Run this from a whole Hatchabot checkout (its scripts/ folder)."; exit 1; }
+MIGRATE_FROM="$PWD"; ENV_READ=''
+if cd "$OLD"; then env_named $DAEMON_SETTINGS || true; cd "$MIGRATE_FROM"; fi
+[ -n "$ENV_READ" ] || { echo "✗ Could not read $OLD/.env as its service reads it, so the Docker its agents run on is not known — nothing was changed."; exit 1; }
 for v in $DAEMON_SETTINGS; do
-  unset "$v"; val="$(envval "$OLD/.env" "$v")"
-  [ -z "$val" ] || export "$v=$val"
+  unset "$v"; set_in="ENVSET_$v"; val="ENV_$v"
+  if [ -n "${!set_in:-}" ] && [ -n "${!val}" ]; then export "$v=${!val}"; fi
 done
-if [ -z "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}" ] && [ -r "$(dirname "$0")/service-env.sh" ]; then
+if [ -z "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}" ]; then
   RECORD_DB="$OLD_DB"; [ ! "$OLD_DB" -ef "$DATA/hatchabot.sqlite" ] || RECORD_DB="$DATA/hatchabot.sqlite"
-  CTX="$( . "$(dirname "$0")/service-env.sh" >/dev/null && declare -F service_env_end >/dev/null || exit 0
-    service_docker_context "$RECORD_DB" || true
+  CTX="$( service_docker_context "$RECORD_DB" || true
     printf '%s' "${DOCKER_CONTEXT:-}" )" || CTX=""
   [ -z "$CTX" ] || export DOCKER_CONTEXT="$CTX"
 fi
-for t in $(docker images --format '{{.Tag}}' agentclaw-runtime 2>/dev/null); do
+DAEMON_SAID="the docker CLI's current context"
+if [ -n "${DOCKER_HOST:-}" ]; then DAEMON_SAID="DOCKER_HOST=$DOCKER_HOST"; elif [ -n "${DOCKER_CONTEXT:-}" ]; then DAEMON_SAID="the docker context $DOCKER_CONTEXT"; fi
+TAGS="$(docker images --format '{{.Tag}}' agentclaw-runtime)" \
+  || { echo "✗ The Docker the agents run on ($DAEMON_SAID) could not list its images (above) — nothing was changed. Start it, or correct the DOCKER_* lines in $OLD/.env, then run this again."; exit 1; }
+for t in $TAGS; do
   if docker image inspect "hatchabot-runtime:$t" >/dev/null 2>&1; then echo "   hatchabot-runtime:$t exists"; else docker tag "agentclaw-runtime:$t" "hatchabot-runtime:$t"; echo "   tagged hatchabot-runtime:$t"; fi
 done
 

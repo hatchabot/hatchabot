@@ -23,6 +23,7 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
 import { buildRuntimeSpec } from '../src/orchestrator/provisioning/runtimeSpec.js';
 import { MemSecrets } from './helpers/memSecrets.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -83,7 +84,7 @@ esac
 exit 0
 `, { mode: 0o755 });
   const r = spawnSync('bash', [join(install, 'scripts', 'backup-volumes.sh')], { encoding: 'utf8', env: {
-    HOME: home, PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, HATCHABOT_BACKUP_DIR: backups, HATCHABOT_PREFIX: prefix,
+    HOME: home, PATH: `${pathEntry(bin)}:${dirname(process.execPath)}:/usr/bin:/bin`, HATCHABOT_BACKUP_DIR: backups, HATCHABOT_PREFIX: prefix,
     NODE_PATH: join(dirname(createRequire(import.meta.url).resolve('better-sqlite3/package.json')), '..'),
     GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null',
   } });
@@ -124,7 +125,7 @@ function uninstallLookups(refs: string[], prefix = 'hatchabot') {
   for (const tool of ['docker', 'systemctl', 'npm']) writeFileSync(join(bin, tool), `#!/usr/bin/env bash\necho "${tool} $*" >> ${JSON.stringify(log)}\nexit 0\n`, { mode: 0o755 });
   symlinkSync(process.execPath, join(bin, 'node'));
   const r = spawnSync('bash', [join(install, 'scripts', 'uninstall.sh'), '--yes'], { encoding: 'utf8', env: {
-    HOME: home, PATH: `${bin}:/usr/bin:/bin`, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null',
+    HOME: home, PATH: `${pathEntry(bin)}:/usr/bin:/bin`, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null',
   } });
   return { r, calls: existsSync(log) ? readFileSync(log, 'utf8') : '' };
 }

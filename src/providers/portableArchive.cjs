@@ -132,7 +132,24 @@ function stagingFull(err) {
   return err.code === 'ENOSPC' || err.code === 'EDQUOT' || (err.errcode & 255) === 13;
 }
 
+// This helper runs on the agent's own image with no -e, so its environment is
+// that image's ENV. An image that chooses its own settings file reopens it after
+// a restore that filtered another (HB-1855), even behind a Hatchabot setting
+// naming the same file, which a copy does not carry: refused in every mode.
+function imageChoosesConfig() {
+  let value = process.env.OPENCLAW_CONFIG_PATH;
+  if (!value) return false;
+  if (value.startsWith('~/')) {
+    if (!process.env.HOME) return true;
+    value = process.env.HOME + value.slice(1);
+  }
+  return !value.startsWith('/') || path.posix.normalize(value) !== '/home/node/.openclaw/openclaw.json';
+}
+
 async function archive() {
+  if (imageChoosesConfig()) {
+    throw Error('Its image chooses its own OpenClaw settings file (OPENCLAW_CONFIG_PATH), which a copy cannot carry. Take OPENCLAW_CONFIG_PATH out of its image and keep its settings in openclaw.json, then Rebuild it and try again.');
+  }
   const [root, operation, settings, ...excludes] = process.argv.slice(1);
   const { slug, purpose, stateRoot, workspace, registrationOnly, telegram, telegramDigest, selector, standardEnv, allowedEnv } = JSON.parse(settings);
   const volume = fs.realpathSync(root);
@@ -145,13 +162,24 @@ async function archive() {
     const configs = new Map();
     const omitted = new Set();
     const hidden = new Set([modern, legacy]);
-    const selectedName = value => {
-      // An outside path, pattern or parent traversal cannot identify a config in this archive.
-      const name = value.replace(/^(?:\/home\/node\/|~\/|\.\/)/, '');
-      if (!name || name.split('/').some(part => !/^[\w .-]+$/.test(part) || part === '..' || part === '.')) {
-        throw Error('The selected OpenClaw configuration must be a file inside the agent home.');
-      }
+    const outside = () => Error('The selected OpenClaw configuration must be a file inside the agent home.');
+    const volumeName = name => {
+      // A pattern or parent traversal cannot identify a config in this archive.
+      if (!name || name.split('/').some(part => !/^[\w .-]+$/.test(part) || part === '..' || part === '.')) throw outside();
       return name;
+    };
+    // Hatchabot's own selector comes as the provider found it on the volume, mounted at /home/node.
+    const selectedName = value => {
+      if (!value.startsWith('/home/node/')) throw outside();
+      return volumeName(value.slice('/home/node/'.length));
+    };
+    // A config's own selector is a path in the gateway's container, whose volume a legacy
+    // mount puts at /home/node/.openclaw. A relative path is not resolved: refused.
+    const declaredName = value => {
+      const full = typeof value === 'string' && value.startsWith('~/') ? '/home/node/' + value.slice(2) : value;
+      const home = stateRoot === '/home/node' ? '/home/node/.openclaw/' : '/home/node/';
+      if (typeof full !== 'string' || !full.startsWith(home)) throw outside();
+      return volumeName(full.slice(home.length));
     };
     function read(name) {
       if (configs.has(name)) return configs.get(name);
@@ -185,14 +213,13 @@ async function archive() {
     const primary = stateRoot === '/home/node' ? legacyConfig ?? modernConfig : modernConfig ?? legacyConfig;
     // Restore provisions the conventional config. Put the selected settings there and leave
     // the selector and raw alternate behind. Inspect both primary files for their aliases.
-    const selectors = new Set([selector]);
+    const selectors = new Set(selector ? [selectedName(selector)] : []);
     for (const config of configs.values()) {
-      for (const env of [config.env, config.env?.vars]) if (env?.OPENCLAW_CONFIG_PATH) selectors.add(env.OPENCLAW_CONFIG_PATH);
+      for (const env of [config.env, config.env?.vars]) if (env?.OPENCLAW_CONFIG_PATH) selectors.add(declaredName(env.OPENCLAW_CONFIG_PATH));
     }
     let selected;
-    for (const value of selectors) {
-      if (!value) continue;
-      const config = read(selectedName(value));
+    for (const name of selectors) {
+      const config = read(name);
       if (!config) throw Error('The selected OpenClaw configuration could not be found in the agent home.');
       selected ??= config;
     }

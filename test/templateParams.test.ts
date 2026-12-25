@@ -10,6 +10,9 @@ import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { MAX_FILE_BYTES } from '../src/orchestrator/files/snapshots.js';
 import { isBusy } from '../src/orchestrator/coordination/busy.js';
 import { quietOperations } from './helpers/quietOperations.js';
+import { DOCS_SYNC_READ } from './helpers/agentsMdReads.js';
+import { until } from './helpers/until.js';
+import { templateFileHashes } from '../src/domain/templateParams.js';
 
 /**
  * Sharing Phase 2a over HTTP: declaring setup fields on an agent, and filling
@@ -20,15 +23,18 @@ import { quietOperations } from './helpers/quietOperations.js';
 const OWNER = 'user-owner';
 const H = { 'x-hatchabot-owner': OWNER };
 
-const TEMPLATE = gzipSync(Buffer.from(JSON.stringify({
+const TEMPLATE_PARAMETERS = [
+  { key: 'style', label: 'Investment style', required: true, type: 'choice', options: ['value', 'growth'], target: 'soul' },
+];
+/** A template that declares these setup fields. */
+const template = (parameters: unknown[]) => gzipSync(Buffer.from(JSON.stringify({
   format: 'hatchabot-template', version: 1, exportedAt: 'now',
   agent: { name: 'Stock Watcher', persona: 'p', sharedMemory: false },
   files: { 'SOUL.md': 'A {{style}} advisor.', 'AGENTS.md': '# A' },
   ai: { vendor: 'anthropic' }, dataNeeds: [], envNeeds: [],
-  parameters: [
-    { key: 'style', label: 'Investment style', required: true, type: 'choice', options: ['value', 'growth'], target: 'soul' },
-  ],
+  parameters,
 })));
+const TEMPLATE = template(TEMPLATE_PARAMETERS);
 
 async function world(verifiedEmail?: string) {
   const { store, secrets, provider, f, register } = testWorld();
@@ -220,11 +226,13 @@ describe('PATCH /v1/agents/:id parameters', () => {
 describe('POST /v1/agents/import with values', () => {
   it('substitutes provided values into the seeded files', async () => {
     const { store, f } = await world();
+    // The template's declared setup fields, as the imported agent must carry them: an optional one with a default of its own too (HB-1699).
+    const declared = [...TEMPLATE_PARAMETERS, { key: 'horizon', label: 'Time horizon', required: false, type: 'text', default: 'five years', target: 'soul' }];
     const res = await f.inject({
       method: 'POST',
       url: `/v1/agents/import?telegram=0&values=${encodeURIComponent(JSON.stringify({ style: 'value' }))}`,
       headers: { ...H, 'content-type': 'application/octet-stream' },
-      payload: TEMPLATE,
+      payload: template(declared),
     });
     expect(res.statusCode).toBe(201);
     const detail = await f.inject({ url: `/v1/agents/${res.json().id}`, headers: H });
@@ -232,7 +240,9 @@ describe('POST /v1/agents/import with values', () => {
     const committed = { webOnly: true, hasParamFiles: true, paramValues: { style: 'value' } };
     expect(detail.json()).toMatchObject(committed);
     expect(res.json()).toMatchObject(committed);
-    expect(res.json().parameters).toEqual(detail.json().parameters);
+    // Each reply against the template's own declarations, not one reply against the other (HB-1699).
+    expect(res.json().parameters).toEqual(declared);
+    expect(detail.json().parameters).toEqual(declared);
     const seeded = store.getAgentSeed(res.json().id);
     expect(seeded['SOUL.md']).toBe('A value advisor.');
   });
@@ -1078,7 +1088,7 @@ describe('master ⇄ child lineage (condo-fleet pattern)', () => {
     const gate = new Promise<void>((r) => { release = r; });
     let paused = false;
     provider.execShell = async (ref: string, script: string, opts?: any) => {
-      if (!paused && script === `cat "/home/node/.openclaw/agents/${child.slug}/agent/AGENTS.md" 2>/dev/null || true`) { paused = true; enter(); await gate; }
+      if (!paused && DOCS_SYNC_READ.test(script) && script.startsWith(`node - "/home/node/.openclaw/agents/${child.slug}/agent/AGENTS.md"`)) { paused = true; enter(); await gate; }
       return shell(ref, script, opts);
     };
     const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/push-definition', headers: H, payload: {} });
@@ -1468,26 +1478,29 @@ describe('10th audit regressions', () => {
       workspace: { files: {}, configPatch: { agentId: 'mine', authMode: 'api-key' } }, env: {},
     } as any);
     store.setAgentRuntimeRef('a1', runtimeRef);
-    await f.inject({
-      method: 'PATCH', url: '/v1/agents/a1', headers: H,
-      payload: { parameters: [
-        { key: 'style', label: 'Style', required: true, type: 'text', target: 'soul' },
-        { key: 'docs_repo', label: 'Docs repo', required: true, type: 'text', target: 'datasource' },
-      ] },
-    });
-    store.setAgentParamState('a1', { style: 'calm' }, { soul: 'A {{style}} one.' });
+    const declared = [
+      { key: 'style', label: 'Style', required: true, type: 'text', target: 'soul' },
+      { key: 'docs_repo', label: 'Docs repo', required: true, type: 'text', target: 'datasource' },
+      { key: 'tone', label: 'Tone', required: false, type: 'text', default: 'plain', target: 'soul' },
+    ];
+    const patched = await f.inject({ method: 'PATCH', url: '/v1/agents/a1', headers: H, payload: { parameters: declared } });
+    expect(patched.statusCode, patched.body).toBe(200);
+    // The source's own answers, the optional one's other than its default: those are carried, not the default.
+    store.setAgentParamState('a1', { style: 'calm', tone: 'dry' }, { soul: 'A {{style}} one.' });
     provider.execResponses.set('sh', { code: 0, stdout: 'A calm one.\n', stderr: '' });
     const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/clone', headers: H, payload: { telegram: false } });
     expect(res.statusCode).toBe(201);
     const detail = await f.inject({ url: `/v1/agents/${res.json().id}`, headers: H });
     expect(detail.statusCode).toBe(200);
-    const committed = { webOnly: true, hasParamFiles: true, paramValues: { style: 'calm' }, parentAgentId: 'a1' };
+    const committed = { webOnly: true, hasParamFiles: true, paramValues: { style: 'calm', tone: 'dry' }, parentAgentId: 'a1' };
     expect(detail.json()).toMatchObject(committed);
     expect(res.json()).toMatchObject(committed);
-    expect(res.json().parameters).toEqual(detail.json().parameters);
+    // Each reply against the master's declarations, not one reply against the other (HB-1699).
+    expect(res.json().parameters).toEqual(declared);
+    expect(detail.json().parameters).toEqual(declared);
     const clone = store.listAgents(OWNER).find((a) => a.name === 'Mine (copy)')!;
     expect(clone).toBeTruthy();
-    expect(clone.paramValues).toEqual({ style: 'calm' }); // source's own answers carried
+    expect(clone.paramValues).toEqual({ style: 'calm', tone: 'dry' }); // source's own answers carried
   });
 
   it('distill refuses once 3 proposals are already pending from the same child', async () => {
@@ -1668,5 +1681,290 @@ describe('default AI source (household default for new agents)', () => {
     });
     expect(res.statusCode).toBe(201);
     expect(store.getAgent(res.json().id)!.aiProfileId).toBe('p1'); // own profile, not the invisible default
+  });
+});
+
+describe('originals saved before links were checked (HB-1948)', () => {
+  // What a link led to on v2.208.0, saved as the agent's SOUL.md: made up.
+  const NOTE = 'Shed notes: the spare key hangs by the potting bench.';
+  const leftOut = (name: string) => `${name} (not looked at since it was saved, and it may hold another file's text; its owner can look at it on its Personality tab, under Saved instructions, then share again)`;
+  /** The template the latest Send put in the inbox. */
+  const lastShare = (store: Store) => parseTemplate(store.rawDb().prepare('SELECT blob FROM agent_shares ORDER BY rowid DESC LIMIT 1').pluck().get() as Buffer);
+  /** Its first build settled, then brought up on the mock provider. */
+  async function up(store: Store, provider: MockProvider, id: string) {
+    await until(`${id}'s first build to settle`, () => store.getAgent(id)!.state !== 'PROVISIONING');
+    const a = store.getAgent(id)!;
+    const { runtimeRef } = await provisionRunning(provider, { agentId: id, slug: a.slug,
+      workspace: { files: {}, configPatch: { agentId: a.slug, authMode: 'api-key' } }, env: {} });
+    store.setAgentRuntimeRef(id, runtimeRef);
+    if (a.state === 'FAILED') store.setAgentState(id, 'PROVISIONING');
+    if (store.getAgent(id)!.state !== 'RUNNING') store.setAgentState(id, 'RUNNING');
+  }
+  const send = async (f: Awaited<ReturnType<typeof world>>['f'], id: string) => {
+    const sent = await f.inject({ method: 'POST', url: `/v1/agents/${id}/send`, headers: H, payload: { toEmail: 'reader@example.com' } });
+    expect(sent.statusCode, sent.body).toBe(201);
+    return sent.json() as { filesNotCopied?: string[] };
+  };
+  /** a1 as v2.208.0's first Apply left it: SOUL.md read through a link to a note, the note saved and hashed as the original, no mark; the link a plain file since. */
+  async function legacyWorld(links = new Map<string, string>()) {
+    const w = await world('garden@example.com');
+    await up(w.store, w.provider, 'a1');
+    w.store.setAgentParameters('a1', [STYLE]);
+    const layer = { soul: NOTE, agents: 'Read {{style}}' };
+    w.store.setAgentParamState('a1', { style: 'Garden' }, { ...layer, originalHashes: templateFileHashes(layer) });
+    fakeVolume(w.provider, new Map([['SOUL.md', NOTE], ['AGENTS.md', 'Read Garden'], ['MEMORY.md', 'Garden diary'], ['notes.md', NOTE]]), { links });
+    return w;
+  }
+  /** a1 set up here: its first Apply read its originals by HB-1938's rule. */
+  async function masterWorld(agentsMd = 'Read {{style}}', links = new Map<string, string>()) {
+    const w = await world('garden@example.com');
+    await up(w.store, w.provider, 'a1');
+    w.store.setAgentParameters('a1', [STYLE]);
+    fakeVolume(w.provider, new Map([['SOUL.md', 'Search {{style}}'], ['AGENTS.md', agentsMd]]), { links });
+    const applied = await w.f.inject({ method: 'PUT', url: '/v1/agents/a1/params', headers: H, payload: { values: { style: 'Garden' } } });
+    expect(applied.statusCode, applied.body).toBe(200);
+    return w;
+  }
+
+  it('Download, its scan and Send of an original saved before v2.209.0 carry neither its text nor where it came from, only the reason', async () => {
+    const { store, f, routes } = await legacyWorld();
+    try {
+      const download = await f.inject({ url: '/v1/agents/a1/export?excludeMemory=1', headers: H });
+      expect(download.statusCode, download.body).toBe(200);
+      const brief = JSON.parse(decodeURIComponent(String(download.headers['x-hatchabot-personal'])));
+      expect(brief.filesNotCopied).toEqual([leftOut('SOUL.md'), leftOut('AGENTS.md')]);
+      const file = parseTemplate(download.rawPayload);
+      expect(file.files).toEqual({});
+      expect(JSON.stringify(file)).not.toMatch(/spare key|notes\.md/);
+      const scan = await f.inject({ url: '/v1/agents/a1/export/scan?excludeMemory=1', headers: H });
+      expect(scan.json().filesNotCopied).toEqual([leftOut('SOUL.md'), leftOut('AGENTS.md')]);
+      expect((await send(f, 'a1')).filesNotCopied).toEqual([leftOut('SOUL.md'), leftOut('AGENTS.md')]);
+      expect(lastShare(store).files).toEqual({});
+      expect(JSON.stringify(lastShare(store))).not.toMatch(/spare key|notes\.md/);
+    } finally { await routes.stop(); await f.close(); }
+  });
+
+  it("the owner's own Clone carries it, marked not looked at, so the clone's Send leaves it out too", async () => {
+    const { store, f, provider, routes } = await legacyWorld();
+    try {
+      const clone = await f.inject({ method: 'POST', url: '/v1/agents/a1/clone', headers: H, payload: { telegram: false } });
+      expect(clone.statusCode, clone.body).toBe(201);
+      const id = clone.json().id as string;
+      const copy = store.getAgent(id)!;
+      expect(copy.paramFiles?.soul).toBe(NOTE);
+      expect(copy.templateFileHashes).toMatchObject(templateFileHashes({ soul: NOTE }));
+      expect(copy.templateFileHashes?.checked?.soul).toBeUndefined();
+      await up(store, provider, id);
+      expect((await send(f, id)).filesNotCopied).toContain(leftOut('SOUL.md'));
+      expect(JSON.stringify(lastShare(store))).not.toContain('spare key');
+    } finally { await routes.stop(); await f.close(); }
+  });
+
+  it("an own Clone of an agent whose SOUL.md the agent made a link to AGENTS.md takes AGENTS.md's mark: none from an original saved before, so the clone's Send leaves it out", async () => {
+    const links = new Map([['SOUL.md', 'AGENTS.md']]);
+    const { store, f, provider, routes } = await legacyWorld(links);
+    try {
+      const clone = await f.inject({ method: 'POST', url: '/v1/agents/a1/clone', headers: H, payload: { telegram: false } });
+      expect(clone.statusCode, clone.body).toBe(201);
+      const id = clone.json().id as string;
+      const copy = store.getAgent(id)!;
+      expect(copy.paramFiles?.soul).toBe('Read {{style}}');
+      expect(copy.templateFileHashes?.checked?.soul).toBeUndefined();
+      await up(store, provider, id);
+      links.clear(); // its Send reads its own layer
+      expect((await send(f, id)).filesNotCopied).toEqual([leftOut('SOUL.md'), leftOut('AGENTS.md')]);
+      expect(lastShare(store).files).toEqual({});
+    } finally { await routes.stop(); await f.close(); }
+  });
+
+  it("an own Clone of a master set up here, whose SOUL.md the agent made a link to AGENTS.md, marks it as AGENTS.md is: the clone's Send carries it", async () => {
+    const links = new Map<string, string>();
+    const { store, f, provider, routes } = await masterWorld('Read {{style}}', links);
+    try {
+      links.set('SOUL.md', 'AGENTS.md');
+      const clone = await f.inject({ method: 'POST', url: '/v1/agents/a1/clone', headers: H, payload: { telegram: false } });
+      expect(clone.statusCode, clone.body).toBe(201);
+      const id = clone.json().id as string;
+      expect(store.getAgent(id)!.templateFileHashes?.checked?.soul).toBe(templateFileHashes({ soul: 'Read {{style}}' }).soul);
+      await up(store, provider, id);
+      links.clear();
+      expect((await send(f, id)).filesNotCopied).toBeUndefined();
+      expect(lastShare(store).files).toEqual({ 'SOUL.md': 'Read {{style}}', 'AGENTS.md': 'Read {{style}}' });
+    } finally { await routes.stop(); await f.close(); }
+  });
+
+  it('a MEMORY.md that links to an original left out is named as linking to it, not as outside the share', async () => {
+    const { f, routes } = await legacyWorld(new Map([['MEMORY.md', 'SOUL.md']]));
+    try {
+      const download = await f.inject({ url: '/v1/agents/a1/export', headers: H });
+      expect(download.statusCode, download.body).toBe(200);
+      expect(JSON.parse(decodeURIComponent(String(download.headers['x-hatchabot-personal']))).filesNotCopied)
+        .toEqual([leftOut('SOUL.md'), leftOut('AGENTS.md'), 'MEMORY.md (links to SOUL.md, which was left out)']);
+      expect(parseTemplate(download.rawPayload).files).toEqual({});
+    } finally { await routes.stop(); await f.close(); }
+  });
+
+  it('an agent set up before Hatchabot kept fingerprints of its originals is told so, not that they changed', async () => {
+    const { store, f, provider, routes } = await world('garden@example.com');
+    try {
+      await up(store, provider, 'a1');
+      store.setAgentParameters('a1', [STYLE]);
+      // As v2.203.0 and earlier stored a setup: the layer, no fingerprints.
+      store.setAgentParamState('a1', { style: 'Garden' }, { soul: 'Search {{style}}', agents: 'Read {{style}}' });
+      fakeVolume(provider, new Map([['SOUL.md', 'Search Garden'], ['AGENTS.md', 'Read Garden']]));
+      const unrecorded = (name: string) => `${name} (no record of its original from setup; to share it, set it up again on a new agent, from its template or with the file uploaded)`;
+      expect((await send(f, 'a1')).filesNotCopied).toEqual([unrecorded('SOUL.md'), unrecorded('AGENTS.md')]);
+      expect(lastShare(store).files).toEqual({});
+    } finally { await routes.stop(); await f.close(); }
+  });
+
+  it('a plain agent with no setup still Sends its SOUL.md and AGENTS.md, and one whose SOUL.md links outside still leaves it out', async () => {
+    const { store, f, provider, routes } = await world('garden@example.com');
+    try {
+      await up(store, provider, 'a1');
+      const links = new Map<string, string>();
+      fakeVolume(provider, new Map([['SOUL.md', 'Tend the beds'], ['AGENTS.md', 'Water at dawn'], ['notes.md', NOTE]]), { links });
+      expect((await send(f, 'a1')).filesNotCopied).toBeUndefined();
+      expect(lastShare(store).files).toEqual({ 'SOUL.md': 'Tend the beds', 'AGENTS.md': 'Water at dawn' });
+      links.set('SOUL.md', 'notes.md');
+      expect((await send(f, 'a1')).filesNotCopied).toEqual(['SOUL.md (link target is outside the shared files)']);
+      expect(lastShare(store).files).toEqual({ 'AGENTS.md': 'Water at dawn' });
+    } finally { await routes.stop(); await f.close(); }
+  });
+
+  it('an original set up here is carried by Send, which stamps it; one changed since says why it is not', async () => {
+    const { store, f, routes } = await masterWorld();
+    try {
+      expect((await send(f, 'a1')).filesNotCopied).toBeUndefined();
+      expect(lastShare(store)).toMatchObject({ files: { 'SOUL.md': 'Search {{style}}', 'AGENTS.md': 'Read {{style}}' }, originalsChecked: true });
+      // The Files editor writes the layer: no longer the original setup saved (HB-1696).
+      store.setAgentParamFile('a1', 'soul', 'Search {{style}} and weed');
+      expect((await send(f, 'a1')).filesNotCopied).toEqual(['SOUL.md (changed since setup; no original to share)']);
+      expect(lastShare(store).files).toEqual({ 'AGENTS.md': 'Read {{style}}' });
+    } finally { await routes.stop(); await f.close(); }
+  });
+
+  it('a template imported from a file is carried by Send, and so is an own Clone of it', async () => {
+    const { store, f, provider, routes } = await world('garden@example.com');
+    try {
+      fakeVolume(provider, new Map([['SOUL.md', 'A value advisor.'], ['AGENTS.md', '# A']]));
+      const res = await f.inject({ method: 'POST', url: `/v1/agents/import?telegram=0&values=${encodeURIComponent(JSON.stringify({ style: 'value' }))}`,
+        headers: { ...H, 'content-type': 'application/octet-stream' }, payload: TEMPLATE });
+      expect(res.statusCode, res.body).toBe(201);
+      const id = res.json().id as string;
+      await up(store, provider, id);
+      expect((await send(f, id)).filesNotCopied).toBeUndefined();
+      expect(lastShare(store).files).toEqual({ 'SOUL.md': 'A {{style}} advisor.', 'AGENTS.md': '# A' });
+      const clone = await f.inject({ method: 'POST', url: `/v1/agents/${id}/clone`, headers: H, payload: { telegram: false } });
+      expect(clone.statusCode, clone.body).toBe(201);
+      await up(store, provider, clone.json().id);
+      expect((await send(f, clone.json().id)).filesNotCopied).toBeUndefined();
+      expect(lastShare(store).files).toEqual({ 'SOUL.md': 'A {{style}} advisor.', 'AGENTS.md': '# A' });
+    } finally { await routes.stop(); await f.close(); }
+  });
+
+  it("an own Derive and an own Clone of a master whose AGENTS.md original holds this machine's sections carry it into each copy's Send", async () => {
+    const { store, f, provider, routes } = await masterWorld('Read {{style}}\n\n## Memory policy\n- shared\n');
+    try {
+      expect(store.getAgent('a1')!.paramFiles?.agents).toContain('## Memory policy');
+      const derived = await f.inject({ method: 'POST', url: '/v1/agents/a1/derive', headers: H, payload: { name: 'Bed Two', values: { style: 'herbs' } } });
+      expect(derived.statusCode, derived.body).toBe(201);
+      const clone = await f.inject({ method: 'POST', url: '/v1/agents/a1/clone', headers: H, payload: { telegram: false } });
+      expect(clone.statusCode, clone.body).toBe(201);
+      for (const id of [derived.json().id as string, clone.json().id as string]) {
+        await up(store, provider, id);
+        expect((await send(f, id)).filesNotCopied).toBeUndefined();
+        expect(lastShare(store).files['AGENTS.md']).toContain('Read {{style}}');
+        expect(lastShare(store).files['AGENTS.md']).not.toContain('Memory policy');
+      }
+    } finally { await routes.stop(); await f.close(); }
+  });
+
+  /** The owner's look at a1's saved originals (step-up at the public address; here the private side). */
+  const lookAt = async (f: Awaited<ReturnType<typeof world>>['f'], id = 'a1') => {
+    const look = await f.inject({ url: `/v1/agents/${id}/params/originals`, headers: H });
+    expect(look.statusCode, look.body).toBe(200);
+    return look.json().originals as Array<{ name: string; key: 'soul' | 'agents'; text: string; sha256: string; state: string; reason?: string }>;
+  };
+  const confirm = (f: Awaited<ReturnType<typeof world>>['f'], body: unknown, id = 'a1') =>
+    f.inject({ method: 'POST', url: `/v1/agents/${id}/params/originals`, headers: H, payload: body as object });
+
+  it("its owner looks at the originals saved before links were checked and confirms one: Download and Send carry that one, and only it", async () => {
+    const { store, f, routes } = await legacyWorld();
+    try {
+      const shown = await lookAt(f);
+      expect(shown.map((o) => [o.name, o.text, o.state])).toEqual([['SOUL.md', NOTE, 'not-checked'], ['AGENTS.md', 'Read {{style}}', 'not-checked']]);
+      // AGENTS.md is its own instructions; SOUL.md, the shed note, is not, and is left unconfirmed.
+      const vouched = await confirm(f, { confirm: { agents: shown[1]!.sha256 } });
+      expect(vouched.statusCode, vouched.body).toBe(200);
+      expect(vouched.json().originals.map((o: { state: string }) => o.state)).toEqual(['not-checked', 'checked']);
+      expect((await send(f, 'a1')).filesNotCopied).toEqual([leftOut('SOUL.md')]);
+      expect(lastShare(store).files).toEqual({ 'AGENTS.md': 'Read {{style}}' });
+      const download = await f.inject({ url: '/v1/agents/a1/export?excludeMemory=1', headers: H });
+      expect(download.statusCode, download.body).toBe(200);
+      expect(parseTemplate(download.rawPayload).files).toEqual({ 'AGENTS.md': 'Read {{style}}' });
+      expect(JSON.stringify(parseTemplate(download.rawPayload))).not.toContain('spare key');
+      // The fingerprints setup kept are as they were: the look wrote only its mark.
+      expect(store.getAgent('a1')!.templateFileHashes).toEqual({ ...templateFileHashes({ soul: NOTE, agents: 'Read {{style}}' }), checked: { agents: shown[1]!.sha256 } });
+    } finally { await routes.stop(); await f.close(); }
+  });
+
+  it('an original changed between the look and the confirm is refused, nothing marked; one changed since setup cannot be confirmed, and Send still says why', async () => {
+    const { store, f, routes } = await legacyWorld();
+    try {
+      const shown = await lookAt(f);
+      // The Files editor saved AGENTS.md's layer after the look.
+      store.setAgentParamFile('a1', 'agents', 'Read {{style}} twice');
+      const stale = await confirm(f, { confirm: { soul: shown[0]!.sha256, agents: shown[1]!.sha256 } });
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json().error).toBe('AGENTS.md changed since you looked at it: look at it again. Nothing was confirmed.');
+      expect(store.getAgent('a1')!.templateFileHashes?.checked).toBeUndefined();
+      const again = await lookAt(f);
+      expect(again[1]).toMatchObject({ text: 'Read {{style}} twice', state: 'not-verified', reason: 'changed since setup; no original to share' });
+      const changed = await confirm(f, { confirm: { agents: again[1]!.sha256 } });
+      expect(changed.statusCode).toBe(409);
+      expect(changed.json().error).toBe('AGENTS.md: changed since setup; no original to share. Nothing was confirmed.');
+      expect((await send(f, 'a1')).filesNotCopied).toEqual([leftOut('SOUL.md'), 'AGENTS.md (changed since setup; no original to share)']);
+      // A body that names nothing, or no sha256, changes nothing either.
+      for (const body of [{}, { confirm: {} }, { confirm: { soul: 'not-a-hash' } }]) expect((await confirm(f, body)).statusCode).toBe(400);
+      expect(store.getAgent('a1')!.templateFileHashes?.checked).toBeUndefined();
+    } finally { await routes.stop(); await f.close(); }
+  });
+
+  it('an original setup kept no fingerprint of is shown with why, and a look cannot make it shareable', async () => {
+    const { store, f, provider, routes } = await world('garden@example.com');
+    try {
+      await up(store, provider, 'a1');
+      store.setAgentParameters('a1', [STYLE]);
+      store.setAgentParamState('a1', { style: 'Garden' }, { soul: 'Search {{style}}', agents: 'Read {{style}}' });
+      fakeVolume(provider, new Map([['SOUL.md', 'Search Garden'], ['AGENTS.md', 'Read Garden']]));
+      const shown = await lookAt(f);
+      expect(shown.map((o) => o.state)).toEqual(['not-recorded', 'not-recorded']);
+      expect(shown[0]!.reason).toBe('no record of its original from setup; to share it, set it up again on a new agent, from its template or with the file uploaded');
+      expect((await confirm(f, { confirm: { soul: shown[0]!.sha256 } })).statusCode).toBe(409);
+      expect((await send(f, 'a1')).filesNotCopied).toHaveLength(2);
+      expect(lastShare(store).files).toEqual({});
+    } finally { await routes.stop(); await f.close(); }
+  });
+
+  it('a share accepted is checked only when the app that sent it stamped it: one from an older app is not, and its Send leaves the files out', async () => {
+    const { store, f, provider, routes } = await world('garden@example.com');
+    try {
+      const stamped = gzipSync(JSON.stringify({ ...parseTemplate(TEMPLATE), originalsChecked: true }));
+      const training = templateFileHashes({ soul: 'A {{style}} advisor.', agents: '# A' });
+      const ids: Record<string, string> = {};
+      for (const [id, blob] of [['older', TEMPLATE], ['stamped', stamped]] as const) {
+        store.insertShare({ id, fromOwner: 'user-other', toEmail: 'garden@example.com', toOwner: OWNER, agentName: 'Stock Watcher', blob, createdAt: 'now' });
+        const accepted = await f.inject({ method: 'POST', url: `/v1/inbox/${id}/accept`, headers: H, payload: { name: `From ${id}`, values: { style: 'growth' } } });
+        expect(accepted.statusCode, accepted.body).toBe(201);
+        ids[id] = accepted.json().id;
+      }
+      expect(store.getAgent(ids.stamped!)!.templateFileHashes).toEqual({ ...training, checked: training });
+      expect(store.getAgent(ids.older!)!.templateFileHashes).toMatchObject(training);
+      expect(store.getAgent(ids.older!)!.templateFileHashes?.checked ?? {}).toEqual({});
+      fakeVolume(provider, new Map([['SOUL.md', 'A growth advisor.'], ['AGENTS.md', '# A']]));
+      await up(store, provider, ids.older!);
+      expect((await send(f, ids.older!)).filesNotCopied).toEqual([leftOut('SOUL.md'), leftOut('AGENTS.md')]);
+    } finally { await routes.stop(); await f.close(); }
   });
 });

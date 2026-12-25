@@ -107,6 +107,30 @@ esac
   }
 });
 
+it.each([
+  ['a marker came', 'marker', true, undefined],
+  ['none came', 'quiet', true, /desktop: Chrome logged none of the page's scenario markers/],
+  ['none came, none asked for', 'quiet', false, undefined],
+  ['none came, the page ran no scenario (the click-through names that)', 'empty', true, undefined],
+])('a finished page that reported scenarios, none of whose markers came, is refused when they are asked for (HB-2088): %s', async (_case, mode, requireMarkers, refused) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hb-ui-markers-'));
+  const { cwd, env } = fixtureShell(dir, []);
+  const cli = join(dir, 'docker');
+  // Chrome's console line, as it logs one for a page with a profile folder; none, as for one off the record.
+  writeFileSync(cli, `#!/bin/sh
+if [ "$1" = context ]; then echo unix:///fixture; exit; fi
+[ "$3" = run ] || exit 0
+[ "$8" = marker ] && printf '%s\\n' '[1224/000000.000000:INFO:CONSOLE(1)] "data-ui-running=first", source: file:///w/page.html (1)' >&2
+if [ "$8" = empty ]; then echo '<html data-ui-done="1" data-ui-results="[]">'
+else echo '<html data-ui-done="1" data-ui-results="[{&quot;name&quot;:&quot;first&quot;,&quot;ok&quot;:true}]">'; fi
+`, { mode: 0o700 });
+  try {
+    const result = runChrome(cli, [mode], { label: 'desktop', timeoutMs: 60_000, cwd, env, requireMarkers });
+    if (refused) await expect(result).rejects.toThrow(refused);
+    else await expect(result).resolves.toContain('data-ui-done="1"');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 it('the broad runner releases its pipes when a failed client leaves a helper holding stdout', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hb-ui-retained-pipe-'));
   const cli = join(dir, 'docker'), helper = join(dir, 'helper-pid');

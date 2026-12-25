@@ -57,7 +57,8 @@ async function loadHosts() {
           <span class="sub">· ${h.agentCount ?? 0} agent${h.agentCount === 1 ? '' : 's'}</span>
           <div class="sub">${where}</div>
           ${local ? '' : html`<div class="sub hostembed">Memory search <span id="hostembed-${h.id}">…</span> <span id="hostembedacts-${h.id}" style="display:inline-flex;gap:6px"></span></div>`}
-          <div class="sub" id="hostping-${h.id}"></div></span>
+          <div class="sub" id="hostping-${h.id}"></div>
+          ${local ? '' : html`<div class="sub" id="hostsetup-${h.id}" style="color:var(--warn);overflow-wrap:anywhere" hidden></div>`}</span>
         <span style="display:flex;gap:6px">${check}${drain}${del}</span>
       </div>`;
     })}`;
@@ -143,11 +144,21 @@ async function embedMoveAll(mode, when) {
   loadEmbedFleet();
 }
 
+/** What this machine's ssh setup for a runner needs changed by hand (HB-0371): on its row, apart from
+ *  whether Docker answered (an old block's port can reach another, healthy daemon); none clears it. */
+function showRunnerSetupWarning(id, text) {
+  const el = $(`hostsetup-${id}`);
+  if (!el) return;
+  el.textContent = text ? `⚠ ${text}` : '';
+  el.hidden = !text;
+}
+
 async function pingHost(id) {
   const el = $(`hostping-${id}`);
   if (el) { el.textContent = 'checking…'; el.style.color = 'var(--dim)'; }
   try {
     const r = await api(`/v1/hosts/${id}/ping`);
+    showRunnerSetupWarning(id, r.setupWarning);
     // A copy under way (started from another page, or before a reload): follow it instead.
     const copy = await api(`/v1/hosts/${id}/install-image`).catch(() => null);
     if (imageCopyUnderWay(copy)) { followImageCopy(id); return; }
@@ -237,9 +248,11 @@ async function addHost() {
       const h = await api('/v1/hosts', { method: 'POST', body: { name, dockerHost } });
       $('hostName').value = ''; $('hostEndpoint').value = '';
       await loadHosts();
+      showRunnerSetupWarning(h.id, h.setupWarning);
+      const setup = h.setupWarning ? " This machine's ssh settings for it need a change by hand: its row says which." : '';
       toast(h.reachable
-        ? `Runner "${name}" added — Docker ${h.serverVersion} reachable${h.hasImage === false ? '. The runtime image is missing — use Install image on its row.' : '.'}${h.warning ? ` ${h.warning}` : ''}`
-        : `Runner "${name}" added, but it didn't answer yet (${h.pingError || 'unreachable'}) — check step 2, then Check its row.`, 20000);
+        ? `Runner "${name}" added — Docker ${h.serverVersion} reachable${h.hasImage === false ? '. The runtime image is missing — use Install image on its row.' : '.'}${h.warning ? ` ${h.warning}` : ''}${setup}`
+        : `Runner "${name}" added, but it didn't answer yet (${h.pingError || 'unreachable'}) — check step 2, then Check its row.${setup}`, 20000);
       if (h.reachable) pingHost(h.id);
     } catch (e) { $('hostErr').textContent = e.message; }
   });

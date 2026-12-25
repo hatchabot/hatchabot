@@ -20,6 +20,7 @@ import { deferred } from './helpers/agentRoutesWorld.js';
 import { turnWatch } from './helpers/lockTurns.js';
 import { MemSecrets } from './helpers/memSecrets.js';
 import { testWorld } from './helpers/testWorld.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 /**
  * Apps in agents (docs/apps-in-agents.md): a repo with hatchabot.json installed
@@ -898,6 +899,177 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
     await f.close();
   });
 
+  /**
+   * A branch that moves on (HB-1939): release A in a work tree, pushed to a
+   * bare repository in a temp folder (the source agents are made from; hooks
+   * off, as every git here). `release` commits another release there and
+   * pushes it: the bare repository's HEAD moves on to it.
+   */
+  function movingRepo(chat: string) {
+    const work = repo({ ...MANIFEST, chat });
+    const bare = mkdtempSync(join(tmpdir(), 'hb-app-bare-'));
+    tmp.push(bare);
+    execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'clone', '-q', '--bare', '--', work, bare]);
+    const head = () => gitIn(bare, 'rev-parse', 'HEAD').toString().trim();
+    const release = (next: string) => { commit(work, { ...MANIFEST, chat: next }); gitIn(work, 'push', '-q', bare, 'main'); return head(); };
+    return { bare, head, release };
+  }
+  const MAILBOX = { mailbox: 'demo@example.org' };
+
+  it('a new agent from a branch that moves on installs the commit its page read, from its waiting request after a restart too; Update then follows the branch (HB-1939)', async () => {
+    const { f, store } = await app();
+    const src = movingRepo('Release A: run the demo tick each minute.');
+    const read = await f.inject({ method: 'POST', url: '/v1/apps/inspect', headers: as, payload: { source: src.bare, name: 'Demo' } });
+    expect(read.statusCode, read.body).toBe(200);
+    const { sha: a, chat } = read.json() as { sha: string; chat: string };
+    // Creation writes SOUL.md from that reading, then saves the install for once the agent runs.
+    store.setAgentState('a1', 'STOPPED');
+    store.setAgentPersona('a1', chat);
+    const saved = await f.inject({ method: 'POST', url: '/v1/agents/a1/app/pending', headers: as,
+      payload: { fromCreation: true, source: src.bare, commit: a, values: MAILBOX } });
+    expect(saved.statusCode, saved.body).toBe(200);
+    // The branch moves on to release B before the first install runs, and Hatchabot restarts.
+    const b = src.release('Release B: run the demo sweep each hour.');
+    expect(b).not.toBe(a);
+    await f.close();
+    store.setAgentState('a1', 'RUNNING');
+    const after = testWorld({ store, provider: new FakeAgent(), secrets: await planSecret() });
+    const routes = await after.register({ appGit: hostGit });
+    await routes.resumeOperations();
+    const row = store.getAgentApp('a1');
+    expect(row?.sha, 'the commit the page read, not the one the branch moved to').toBe(a);
+    expect(row).toMatchObject({ ref: 'HEAD', manifest: { chat: store.getAgent('a1')!.persona } });
+    expect(store.getAppPending('a1')).toBeUndefined();
+    // Update follows the branch, and its other instructions are offered on the App row.
+    const upd = await after.f.inject({ method: 'POST', url: '/v1/agents/a1/app/update', headers: as, payload: {} });
+    expect(upd.statusCode, upd.body).toBe(200);
+    expect(store.getAgentApp('a1')).toMatchObject({ sha: b, previousSha: a, ref: 'HEAD' });
+    expect(upd.json().app.guidance?.reason).toBe('changed');
+    await after.f.close();
+  });
+
+  it('an install given the commit it was read at takes that commit though the branch moved on, and keeps the branch for Update; one whose commit is gone installs nothing (HB-1939)', async () => {
+    const { f, store } = await app();
+    store.insertAgent({ ...store.getAgent('a1')!, id: 'a2', slug: 'demo-two', runtimeRef: 'mock://a2' });
+    const src = movingRepo('Release A: run the demo tick each minute.');
+    const a = src.head();
+    const b = src.release('Release B: run the demo sweep each hour.');
+    const post = (url: string, body: Record<string, unknown>) =>
+      f.inject({ method: 'POST', url, headers: as, payload: { source: src.bare, values: MAILBOX, ...body } });
+    // A commit the branch had, gone from the repository: pushed, the branch forced back, and pruned.
+    // A new agent still being set up had its install saved while it was there.
+    const gone = src.release('Release C: withdrawn.');
+    store.insertAgent({ ...store.getAgent('a1')!, id: 'a3', slug: 'demo-three', runtimeRef: 'mock://a3', state: 'STOPPED' });
+    const early = await post('/v1/agents/a3/app/pending', { fromCreation: true, commit: gone });
+    expect(early.statusCode, early.body).toBe(200);
+    gitIn(src.bare, 'update-ref', 'refs/heads/main', b);
+    gitIn(src.bare, 'gc', '-q', '--prune=now');
+    expect(spawnSync('git', ['-C', src.bare, 'cat-file', '-e', `${gone}^{commit}`]).status).not.toBe(0);
+    const goneSaid = new RegExp(`^Commit ${gone.slice(0, 12)}, the one read when this install was asked for, is no longer in ${src.bare}\\. Nothing was installed`);
+
+    for (const url of ['/v1/agents/a1/app', '/v1/agents/a1/app/pending']) {
+      const r = await post(url, { fromCreation: true, commit: gone });
+      expect(r.statusCode, r.body).toBe(400);
+      expect(r.json().error).toMatch(goneSaid);
+      // Not a full commit id: its schema's refusal.
+      const short = await post(url, { commit: a.slice(0, 12) });
+      expect(short.statusCode, short.body).toBe(400);
+      expect(short.json().error).toMatch(/^commit: /);
+    }
+    expect(store.getAgentApp('a1')).toBeUndefined();
+    expect(store.getAppPending('a1')).toBeUndefined();
+
+    // The CLI's create: the commit its inspection read, while the branch is at B.
+    const put = await post('/v1/agents/a1/app', { fromCreation: true, commit: a });
+    expect(put.statusCode, put.body).toBe(200);
+    expect(store.getAgentApp('a1')).toMatchObject({ sha: a, ref: 'HEAD' });
+    const upd = await f.inject({ method: 'POST', url: '/v1/agents/a1/app/update', headers: as, payload: {} });
+    expect(upd.statusCode, upd.body).toBe(200);
+    expect(store.getAgentApp('a1')).toMatchObject({ sha: b, previousSha: a, ref: 'HEAD' });
+    // A client that sends no commit installs what the branch points to, as before.
+    const older = await post('/v1/agents/a2/app', {});
+    expect(older.statusCode, older.body).toBe(200);
+    expect(store.getAgentApp('a2')).toMatchObject({ sha: b, ref: 'HEAD' });
+    // The request saved while C was there runs once its agent does: failed saying why, for Try again, not installed from the branch.
+    store.setAgentState('a3', 'RUNNING');
+    const retry = await f.inject({ method: 'POST', url: '/v1/agents/a3/app/pending', headers: as, payload: { requestId: store.getAppPending('a3')!.gen } });
+    expect(retry.statusCode, retry.body).toBe(200);
+    expect(await until('the waiting request to fail', () => store.getAppPending('a3')?.error)).toMatch(goneSaid);
+    expect(store.getAgentApp('a3')).toBeUndefined();
+    await f.close();
+  });
+
+  it('with a commit, a named branch that moved on is kept for Update, and the ref is held to its rules as without one: its form, and that it still names a commit, any commit (HB-1939)', async () => {
+    const { f, store } = await app();
+    store.insertAgent({ ...store.getAgent('a1')!, id: 'a2', slug: 'demo-two', runtimeRef: 'mock://a2' });
+    const src = movingRepo('Release A: run the demo tick each minute.');
+    const a = src.head();
+    gitIn(src.bare, 'update-ref', 'refs/heads/stable', a);
+    const read = await f.inject({ method: 'POST', url: '/v1/apps/inspect', headers: as, payload: { source: src.bare, ref: 'stable' } });
+    expect(read.json().sha).toBe(a);
+    // `stable` moves on to B after the inspection.
+    const b = src.release('Release B: run the demo sweep each hour.');
+    gitIn(src.bare, 'update-ref', 'refs/heads/stable', b);
+    gitIn(src.bare, 'update-ref', 'refs/heads/gone-branch', a);
+    gitIn(src.bare, 'update-ref', '-d', 'refs/heads/gone-branch');
+    const post = (url: string, body: Record<string, unknown>) =>
+      f.inject({ method: 'POST', url, headers: as, payload: { source: src.bare, values: MAILBOX, ...body } });
+
+    // A ref of the wrong form, or one that no longer names a commit (a deleted branch), is refused as without a commit: nothing saved or installed.
+    store.setAgentState('a2', 'STOPPED');
+    for (const [ref, said] of [['-x', /^Not a ref: -x$/], ['gone-branch', /^No commit "gone-branch" in the repo\.$/]] as const) {
+      for (const url of ['/v1/agents/a1/app', '/v1/agents/a2/app/pending']) {
+        const r = await post(url, { fromCreation: true, ref, commit: a });
+        expect(r.statusCode, `${url} ${ref}: ${r.body}`).toBe(400);
+        expect(r.json().error, `${url} ${ref}`).toMatch(said);
+      }
+    }
+    expect(store.getAgentApp('a1')).toBeUndefined();
+    expect(store.getAppPending('a2')).toBeUndefined();
+    store.setAgentState('a2', 'RUNNING');
+
+    // The commit read, with the branch kept; Update follows the branch.
+    const put = await post('/v1/agents/a1/app', { fromCreation: true, ref: 'stable', commit: a });
+    expect(put.statusCode, put.body).toBe(200);
+    expect(store.getAgentApp('a1')).toMatchObject({ sha: a, ref: 'stable' });
+    const upd = await f.inject({ method: 'POST', url: '/v1/agents/a1/app/update', headers: as, payload: {} });
+    expect(upd.statusCode, upd.body).toBe(200);
+    expect(store.getAgentApp('a1')).toMatchObject({ sha: b, previousSha: a, ref: 'stable' });
+    // A branch forced back behind the commit read still names a commit: the commit goes in, not where the branch is.
+    gitIn(src.bare, 'update-ref', 'refs/heads/stable', a);
+    const back = await post('/v1/agents/a2/app', { fromCreation: true, ref: 'stable', commit: b });
+    expect(back.statusCode, back.body).toBe(200);
+    expect(store.getAgentApp('a2')).toMatchObject({ sha: b, ref: 'stable' });
+    await f.close();
+  });
+
+  it('a waiting install whose release fails is tried again at that release, and its failure says where its branch is now and what to do to use it (HB-1939)', async () => {
+    const { f, store, provider } = await app();
+    const src = movingRepo('Release A: run the demo tick each minute.');
+    const a = src.head();
+    store.setAgentState('a1', 'STOPPED');
+    const saved = await f.inject({ method: 'POST', url: '/v1/agents/a1/app/pending', headers: as, payload: { fromCreation: true, source: src.bare, commit: a, values: MAILBOX } });
+    expect(saved.statusCode, saved.body).toBe(200);
+    // A's tests fail in the agent; the author fixes them in B.
+    provider.testCode = 1;
+    const b = src.release('Release B: run the demo sweep each hour.');
+    store.setAgentState('a1', 'RUNNING');
+    const retry = async () => {
+      const r = await f.inject({ method: 'POST', url: '/v1/agents/a1/app/pending', headers: as, payload: { requestId: store.getAppPending('a1')!.gen } });
+      expect(r.statusCode, r.body).toBe(200);
+    };
+    await retry();
+    const error = await until('the waiting request to fail', () => store.getAppPending('a1')?.error);
+    expect(error).toMatch(/tests failed/);
+    expect(error).toContain(`Try again installs ${a.slice(0, 12)} again, the commit this agent's instructions were read from; HEAD is at ${b.slice(0, 12)} now: to use that release, make the agent again.`);
+    // Try again installs that release again, not the branch's.
+    provider.testCode = 0;
+    await retry();
+    await until('the install to go in', () => store.getAgentApp('a1'));
+    expect(store.getAgentApp('a1')!.sha).toBe(a);
+    await f.close();
+  });
+
   it('an update and a roll back replace its files: each counts once, inside its take; one its take finds changed, or with nothing new, counts nothing (HB-1465)', async () => {
     // The release is fetched before the take: what changes meanwhile is judged in it (appStillAsWas).
     let fetching: (() => void) | undefined;
@@ -1178,7 +1350,7 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
     writeFileSync(join(shim, 'git'), '#!/bin/sh\nexec sleep 5\n', { mode: 0o755 });
     const path = process.env.PATH;
     try {
-      process.env.PATH = `${shim}:/usr/bin:/bin`;
+      process.env.PATH = `${pathEntry(shim)}:/usr/bin:/bin`;
       const quick = gitOnHost(300);
       expect(await quick(['archive'])).toMatchObject({ code: 1, stderr: '', noExit: 'timed out after 0.3 s' });
       await expect(releaseTar(quick, '/nonexistent', 'a'.repeat(40))).rejects.toThrow(/^git archive failed: timed out after 0\.3 s$/);
@@ -1212,7 +1384,7 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
       expect(tar.equals(plain)).toBe(true);
       expect(await codeSizeBound(hostGit, gitOf(dir), sha)).toBeGreaterThanOrEqual(tar.length);
       // The machine's own attributes file is not read either.
-      process.env.PATH = `${shim}:/usr/bin:/bin`;
+      process.env.PATH = `${pathEntry(shim)}:/usr/bin:/bin`;
       expect((await hostGit(['env'])).stdout.toString()).toBe('GIT_ATTR_NOSYSTEM=1\n');
     } finally {
       for (const k of names) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
@@ -3165,13 +3337,14 @@ describe('apps: what the 2026-10-22 review found', { timeout: INTEGRATION_TIMEOU
     writeFileSync(join(shim, 'git'), '#!/bin/sh\nprintf "LC_ALL=%s\\n" "$LC_ALL"\n', { mode: 0o755 });
     const names = ['PATH', 'LANG', 'LANGUAGE', 'LC_ALL'] as const;
     const saved = Object.fromEntries(names.map((k) => [k, process.env[k]]));
+    const pathBefore = process.env.PATH;
     const put = (env: Record<string, string | undefined>) => {
       for (const [k, v] of Object.entries(env)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
     };
     try {
-      put({ PATH: `${shim}:/usr/bin:/bin`, LANG: 'de_DE.UTF-8', LANGUAGE: 'de', LC_ALL: undefined });
+      put({ PATH: `${pathEntry(shim)}:/usr/bin:/bin`, LANG: 'de_DE.UTF-8', LANGUAGE: 'de', LC_ALL: undefined });
       expect((await hostGit(['env'])).stdout.toString()).toBe('LC_ALL=C\n');
-      put({ PATH: saved.PATH });
+      put({ PATH: pathBefore });
       // Where git's German messages are on the machine, a half-made folder is still told apart and cloned again.
       const asked = spawnSync('git', ['--git-dir', join(shim, 'none'), 'rev-parse', '--git-dir'], { encoding: 'utf8' });
       if (asked.status === 128 && !/not a git repository/.test(asked.stderr)) {

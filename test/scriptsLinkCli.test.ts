@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { cliScriptPath, fixtureBin, readerHome, scriptEnv, shellWord } from './helpers/scriptEnv.js';
+import { pathEntry, cliScriptPath, fixtureBin, readerHome, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts in a sandbox; vitest's 5 s was not
 // enough under load on the self-hosted runner (2026-10-23).
@@ -28,7 +28,7 @@ function bundle(folder = 'hatchabot', homeName = 'home', onPath = true) {
   writeFileSync(join(app, 'bin', 'hatchabot.mjs'), '// a made-up CLI\n');
   for (const f of ['link-cli.sh', 'uninstall.sh', 'cli-launcher.sh', 'backup-owner.sh', 'service-env.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
   for (const t of ['systemctl', 'docker', 'npm', 'launchctl']) shim(bin, t, 'exit 0');
-  const path = [...(onPath ? [launchers] : []), cliScriptPath(bin)].join(':');
+  const path = [...(onPath ? [pathEntry(launchers)] : []), cliScriptPath(bin)].join(':');
   const options = { cwd: home, encoding: 'utf8' as const, input: '', env: scriptEnv(home, path, { TMPDIR: home, SHELL: '/bin/bash' }) };
   const run = (script: string, ...args: string[]) => spawnSync('bash', [join(app, 'scripts', script), ...args], options);
   const expectLauncher = (name: string) => {

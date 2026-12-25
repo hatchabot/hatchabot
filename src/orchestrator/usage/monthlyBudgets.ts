@@ -4,7 +4,7 @@ import type { Agent, AIProfile } from '../../domain/types.js';
 import type { RuntimeProvider, RuntimeStatus } from '../../providers/provider.js';
 import type { BudgetPauseRow, BudgetRow } from '../../store/store.js';
 import {
-  MACHINE, budgetView, machinePriceGapNote, machineTz, monthKey, monthSpend, monthUnpriced, pausedReplySweep, priceGapNote,
+  MACHINE, budgetView, machineMostly, machinePriceGapNote, machineTz, monthKey, monthSpend, monthUnpriced, pausedReplySweep, priceGapNote,
   prevMonth, primeSpendAlert, recordCutOffPauses, runBudgets, settleOwnerStarts, stepView,
   type BudgetDeps, type BudgetStorage, type BudgetView, type ReplyDeps, type StepView,
 } from './budgets.js';
@@ -122,7 +122,8 @@ export interface MonthlyBudgets {
   /** NO_CHAT_NOTE when no chat app reaches this owner (for this agent), else "". */
   chatNoteOf(ownerId: string, agentId?: string): string;
   /** The machine-wide budget's view. */
-  machineBudgetView(now?: number): MachineBudgetView;
+  /** `viewer`: who reads it; an agent it names (`budget.mostly`) that is another account's names that account. */
+  machineBudgetView(now?: number, viewer?: string): MachineBudgetView;
   /**
    * Set (or with `usd` null, remove) one agent's monthly budget: stored, in
    * the token actions as `meta` says, on its timeline, and a pass run at once
@@ -446,14 +447,20 @@ export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
     const agents = store.listAllActiveAgents().filter((a) => a.state !== 'DELETED' && a.state !== 'DELETING' && a.state !== 'ARCHIVED');
     return machinePriceGapNote(agents.filter((a) => tokens.has(a.id) || !!unpricedModelOf(a)).length);
   };
-  /** The machine-wide budget's view (its spend is every agent's, any owner's). */
-  const machineBudgetView = (now = Date.now()): MachineBudgetView => {
+  /**
+   * The machine-wide budget's view (its spend is every agent's, any owner's).
+   * Reached, it names an agent with more than half of the month (`mostly`,
+   * HB-2025), which its line on the Hatchabot agent's tile says.
+   */
+  const machineBudgetView = (now = Date.now(), viewer?: string): MachineBudgetView => {
     const tz = machineTz(), month = monthKey(now, tz);
     const sum = (m: Map<string, number>) => Math.round([...m.values()].reduce((x, y) => x + y, 0) * 100) / 100;
-    const spent = sum(monthSpend(store, month));
+    const spend = monthSpend(store, month), spent = sum(spend);
     const b = store.getBudget(MACHINE);
     const al = store.getSpendAlert(MACHINE);
-    return { ...(b ? { budget: budgetView(store, b, spent, now, tz) } : {}), ...(al ? { alertEvery: stepView(al, spent, now, tz) } : {}), spent, lastMonth: sum(monthSpend(store, prevMonth(month))) };
+    const view = b ? budgetView(store, b, spent, now, tz) : undefined;
+    const mostly = view?.level === 100 ? machineMostly(store, spend, viewer) : undefined;
+    return { ...(view ? { budget: { ...view, ...(mostly ? { mostly } : {}) } } : {}), ...(al ? { alertEvery: stepView(al, spent, now, tz) } : {}), spent, lastMonth: sum(monthSpend(store, prevMonth(month))) };
   };
 
   const setAgentBudget: MonthlyBudgets['setAgentBudget'] = async (agent, set, meta) => {
@@ -498,7 +505,7 @@ export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
     }, 'immediate');
     trace('admin')('budget.machine_set', { usd, atLimit });
     await runBudgetPass({ record: false });
-    return { view: machineBudgetView(), atLimit };
+    return { view: machineBudgetView(undefined, ownerId), atLimit };
   };
   const setAgentSpendAlert: MonthlyBudgets['setAgentSpendAlert'] = (agent, every, meta) => {
     const now = Date.now(), tz = machineTz(), nowIso = new Date(now).toISOString();

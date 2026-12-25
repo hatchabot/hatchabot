@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ghProjection } from './helpers/ghProjection.js';
-import { readerHome, scriptEnv, shellWord } from './helpers/scriptEnv.js';
+import { pathEntry, readerHome, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
 // self-hosted runner CI shares the machine with other work, and vitest's 5 s was not
@@ -206,7 +206,7 @@ case "$1 $2" in
   *) exit 1 ;;
 esac
 `, { mode: 0o755 });
-  const env = scriptEnv(join(root, 'home'), `${bin}:/usr/bin:/bin`, {});
+  const env = scriptEnv(join(root, 'home'), `${pathEntry(bin)}:/usr/bin:/bin`, {});
   mkdirSync(join(root, 'home'), { recursive: true });
   const git = (cwd: string, ...args: string[]) => {
     const r = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Test', '-c', 'user.email=test@example.org', ...args], { cwd, env, encoding: 'utf8' });

@@ -10,6 +10,7 @@ import { syncDataSourceDocs } from '../src/orchestrator/files/agentsMd.js';
 import { urlIs } from './helpers/urlHost.js';
 import { makeWorld, seedRunningAgent, as } from './support/world.js';
 import { until } from './helpers/until.js';
+import { agentsMdSyncAnswer, isAgentsMdSyncRead } from './helpers/agentsMdReads.js';
 
 /** The browser-binding cookie the start route set (night review, 2026-09-28). */
 const nonceOf = (res: { cookies: Array<{ name: string; value: string }> }) => res.cookies.find((c) => c.name === 'hb_oauth')?.value ?? '';
@@ -373,7 +374,7 @@ describe('attach / detach / remove', () => {
       const file = { text: start };
       const inner = (w.provider.execShell as (...a: unknown[]) => Promise<unknown>).bind(w.provider);
       w.provider.execShell = (async (ref: string, script: string, ...rest: unknown[]) => {
-        if (script.includes('AGENTS.md') && script.startsWith('cat ')) return { code: 0, stdout: file.text, stderr: '' };
+        if (isAgentsMdSyncRead(script)) return agentsMdSyncAnswer(script, file.text);
         if (script.includes('AGENTS.md') && script.includes('base64 -d')) {
           file.text = Buffer.from(/echo "([A-Za-z0-9+/=]+)"/.exec(script)![1]!, 'base64').toString('utf8');
           return { code: 0, stdout: '', stderr: '' };

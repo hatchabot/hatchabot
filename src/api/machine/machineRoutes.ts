@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { describeCompressedSwap } from '../../domain/swap.js';
-import { ensureRunnerKey, runnerSetupSnippet } from '../../orchestrator/machines/runnerSetup.js';
+import { checkSshConfigBlock, ensureRunnerKey, runnerSetupSnippet } from '../../orchestrator/machines/runnerSetup.js';
 import { endpointKey } from '../../orchestrator/machines/hosts.js';
 import type { Host } from '../../domain/types.js';
 import { pingRunner } from '../../providers/resolveProvider.js';
@@ -53,6 +53,9 @@ export function registerMachineRoutes(app: FastifyInstance, ctx: RouteContext): 
     // Without this a *successful* probe renders as "unreachable — no response".
     // Looked for as the image its agents run and Install image copies (HB-1108), not hatchabot-runtime:latest.
     const ping = await pingRunner(dockerHost, { image: ctx.machines.images.defaultBase });
+    // This machine's ssh block for the runner, read only: an older layout's, or a config that cannot
+    // be read, is said beside the probe, whether or not the runner answered (HB-0371).
+    const setupWarning = await checkSshConfigBlock(dockerHost).catch((err: unknown) => `Could not check this machine's ssh block for the runner: ${String(err).slice(0, 200)}`);
     // Which OpenClaw its image runs, beside this machine's: a runner left on
     // an old image is offered the update (a runner sat on 2026.7 while the
     // fleet moved to 2026.9.8, 2026-10-07, with no button to say so).
@@ -62,7 +65,7 @@ export function registerMachineRoutes(app: FastifyInstance, ctx: RouteContext): 
       const here = local ? await providerFor(local).currentImageInfo().catch(() => undefined) : undefined;
       return { imageVersion: there?.openclawVersion, currentVersion: here?.openclawVersion };
     })() : {};
-    return { reachable: ping.ok, serverVersion: ping.version, hasImage: ping.hasImage, ...versions, error: ping.error, ...(ping.ok ? await swapOf() : {}) };
+    return { reachable: ping.ok, serverVersion: ping.version, hasImage: ping.hasImage, ...versions, error: ping.error, ...(setupWarning ? { setupWarning } : {}), ...(ping.ok ? await swapOf() : {}) };
   });
 
   // The control plane's dedicated runner key (created on first ask) plus the
@@ -157,7 +160,7 @@ export function registerMachineRoutes(app: FastifyInstance, ctx: RouteContext): 
 
     const added = await add({ ownerId: ownerIdOf(req), name, dockerHost });
     if ('already' in added) return addedAlready(added.already);
-    const { host, ping, twins } = added;
+    const { host, ping, twins, setupWarning } = added;
     // Saved regardless — a runner that's briefly unreachable now may be up at
     // provision time — but surface the probe so the owner sees a bad endpoint.
     return reply.code(201).send({
@@ -166,6 +169,7 @@ export function registerMachineRoutes(app: FastifyInstance, ctx: RouteContext): 
       serverVersion: ping.version,
       hasImage: ping.hasImage,
       pingError: ping.error,
+      ...(setupWarning ? { setupWarning } : {}),
       ...(twins.length ? { warning: `This is the same Docker as "${twins[0]!.name}", under another address. Keep one of the two: agents belong on one row.` } : {}),
     });
   });

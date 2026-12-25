@@ -1,8 +1,8 @@
-// web/app/core.js: shared state and helpers: the running version, $, escaping markup (esc, html`…`, raw), an image's tag, the visual viewport, the lists of sources and hosts, the classic map choice, api() and the server clock, toast(), the newest answer (latest), waits and polls (sleep, poll), copying, sizes and times (fmtBytes, ago, clock), the phone width, arrow keys between tabs, a question with several answers (askChoice), the page's own confirm() and prompt() (askConfirm, askText), and a button kept busy (withBusy).
+// web/app/core.js: shared state and helpers: the running version, $, escaping markup (esc, html`…`, raw), an image's tag, the visual viewport, the lists of sources and hosts, the classic map choice, api() and the server clock, toast(), the newest answer (latest), waits and polls (sleep, poll), copying, sizes and times (fmtBytes, ago, clock), the phone width, arrow keys between tabs, a question with several answers (askChoice), the page's own confirm() and prompt() (askConfirm, askText) and a notice in the same dialog (askNotice), and a button kept busy (withBusy).
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: $, actionFor, ago, api, askChoice, askConfirm, askText, availableModels, availableSource,
+/* offers: $, actionFor, ago, api, askChoice, askConfirm, askNotice, askText, availableModels, availableSource,
    CLASSIC_WAS_ON, clock, copyText, DEMO, DEV, fmtBytes, hosts, html, imageTagOf, isPhone, latest, onAction,
    openingRequest, pageRequest, pendingQuestions, renewDialogOpening, setRequestOwner, poll, profiles, raw, readFleetMeta, readHosts, readProfiles, registerActions,
    registerPageHooks, requireRequestSession, runPageHooks, serverAheadMs, setTextAsParsed, sleep, staleModels, toast, trackQuestion, untrustedTexts,
@@ -652,14 +652,21 @@ function askConfirm(text, { yes = 'OK', no = 'Cancel', danger = false, signal } 
 function askText(text, { value = '', placeholder = '', yes = 'OK', no = 'Cancel', signal } = {}) {
   return askInConfirmDlg(text, yes, no, { value: String(value ?? ''), placeholder: String(placeholder ?? '') }, false, signal);
 }
-/** One question in #confirmDlg once the one before is answered: a yes or no, or with `field`, a text (askConfirm, askText). */
+/**
+ * Something said that must be read, not asked (HB-0523): `text` in the same dialog, its turn after the questions before
+ * it, with one button (`ok`) and no other. Resolves once it is closed, by the button, Esc or any other way.
+ */
+function askNotice(text, { ok = 'OK', signal } = {}) {
+  return askInConfirmDlg(text, ok, null, null, false, signal).then(() => undefined);
+}
+/** One question in #confirmDlg once the one before is answered: a yes or no, or with `field`, a text (askConfirm, askText); `no` null: a notice (askNotice). */
 function askInConfirmDlg(text, yes, no, field, danger = false, signal) {
   let dismiss;
   const asked = confirmTurn.then(() => new Promise((resolve) => {
     if (signal?.aborted) { resolve(field ? null : false); return; }
     const dlg = $('confirmDlg'), input = $('confirmField'), back = document.activeElement;
     $('confirmText').textContent = text;
-    $('confirmYes').textContent = yes; $('confirmNo').textContent = no;
+    $('confirmYes').textContent = yes; $('confirmNo').textContent = no ?? ''; $('confirmNo').hidden = no === null;
     $('confirmYes').className = danger ? 'danger' : 'primary';
     input.hidden = !field;
     input.value = field?.value ?? ''; input.placeholder = field?.placeholder ?? '';

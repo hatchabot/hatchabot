@@ -56,7 +56,12 @@ it('projects agent lifecycle replies, including the tombstone', async () => {
   await w.ask('POST', '/v1/agents/a1/archive');
   vi.mocked(w.ctx.lifecycle.queue.kickProvision).mockClear();
   await w.ask('POST', '/v1/agents/a1/restore', {}, 202);
-  expect(w.ctx.lifecycle.queue.kickProvision).toHaveBeenCalledWith('a1', { webOnlyIfNoBot: true });
+  // Its setup queued on disk with its state, web-only if no bot is free (HB-1698).
+  expect(w.ctx.lifecycle.queue.kickProvision).toHaveBeenCalledWith('a1', { queuedOperationId: expect.stringMatching(/^op_/) });
+  expect(w.store.getAgent('a1')?.webOnlyIfNoBot).toBe(true);
+  // Settled as the queue's run of it, which this fixture stands in for, would.
+  const queued = vi.mocked(w.ctx.lifecycle.queue.kickProvision).mock.calls[0]![1]!.queuedOperationId!;
+  w.store.updateOperation(queued, { status: 'succeeded', outcome: 'Set up and running.', recovery: null, finishedAt: new Date().toISOString() });
   await w.ask('POST', '/v1/agents/a1/provision', {}, 202);
   await w.ask('DELETE', '/v1/agents/a1');
 });

@@ -201,7 +201,7 @@ export function registerBackupRoutes(app: FastifyInstance, ctx: RouteContext): v
       // These preflight refusals describe the backup or agent state without private diagnostics.
       const safePreflight = err instanceof RestoreError &&
         (err.code === 'other_key' || err.code === 'agent_missing' || err.code === 'backup_running'
-          || err.code === 'archive_unreadable' || err.code === 'no_runtime' || err.code === 'not_restorable_state');
+          || err.code === 'archive_unreadable' || err.code === 'no_runtime' || err.code === 'not_restorable_state' || err.code === 'rebuild_waiting');
       if (!ownsAgent() && !safePreflight) {
         if (err instanceof AgentBusyError) return reply.code(409).send({ error: 'Another operation is already running on this agent.' });
         if (!(err instanceof RestoreError)) req.log.error({ err }, 'backup restore failed');

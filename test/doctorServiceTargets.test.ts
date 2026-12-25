@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import dns from 'node:dns';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
@@ -13,7 +13,7 @@ import { contextRecordPath, pinDockerContext } from '../src/providers/dockerCont
 import { RUNTIME_MISSING_REASON } from '../src/orchestrator/lifecycle/reconcile.js';
 import { ENV_SETTINGS } from '../src/config/envCatalog.js';
 import { installFixtureDoctor } from './helpers/doctorRepair.js';
-import { fixtureBin, fixtureToolPath, scriptEnv, shellWord } from './helpers/scriptEnv.js';
+import { pathEntry, fixtureBin, fixtureToolPath, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 import { inlineComments } from '../src/config/envFile.js';
 
 /**
@@ -175,11 +175,12 @@ describe('serviceUrl and scripts/restart.sh work out the same listener', () => {
         writeFileSync(join(bin, tool), `#!/bin/sh\nexec ${real} "$@"\n`, { mode: 0o755 });
       }
       symlinkSync(process.execPath, join(bin, 'node'));
+      const binEntry = pathEntry(bin);
       const listener = (text: string, platform: 'linux' | 'darwin' = 'linux') => {
         writeFileSync(join(bin, 'uname'), `#!/bin/sh\necho ${platform === 'darwin' ? 'Darwin' : 'Linux'}\n`, { mode: 0o755 });
         writeFileSync(join(sandbox, '.env'), text);
         return execFileSync(bash, ['-c', `set -euo pipefail\n${part}\nprintf '%s' "$LISTENER"`], {
-          cwd: sandbox, encoding: 'utf8', env: scriptEnv(sandbox, bin),
+          cwd: sandbox, encoding: 'utf8', env: scriptEnv(sandbox, binEntry),
         });
       };
       for (const text of cases) {
@@ -237,9 +238,10 @@ describe('service_port reads PORT as the service and doctor do, in the one copy 
       mkdirSync(withNode); mkdirSync(without);
       symlinkSync(process.execPath, join(withNode, 'node'));
       const bash = execFileSync('sh', ['-c', 'command -v bash'], { encoding: 'utf8' }).trim();
-      const port = (bin: string, v: string) => execFileSync(bash, ['-c', `set -euo pipefail\n${fnOf('service-env.sh')}\nservice_port "$1"`, '_', v], { encoding: 'utf8', env: { HOME: sandbox, PATH: bin } });
-      for (const v of values) expect(port(withNode, v), JSON.stringify(v)).toBe(String(servicePort({ PORT: v })));
-      expect(values.map((v) => port(without, v).trim())).toEqual(['8080', '9137', '9137', '9137', '8080', '8080', '8080', '8080', '8080', '8080', '8080', '9137', '9137']);
+      const port = (folder: string, v: string) => execFileSync(bash, ['-c', `set -euo pipefail\n${fnOf('service-env.sh')}\nservice_port "$1"`, '_', v], { encoding: 'utf8', env: { HOME: sandbox, PATH: folder } });
+      const withNodeEntry = pathEntry(withNode), withoutEntry = pathEntry(without);
+      for (const v of values) expect(port(withNodeEntry, v), JSON.stringify(v)).toBe(String(servicePort({ PORT: v })));
+      expect(values.map((v) => port(withoutEntry, v).trim())).toEqual(['8080', '9137', '9137', '9137', '8080', '8080', '8080', '8080', '8080', '8080', '8080', '9137', '9137']);
     } finally { rmSync(sandbox, { recursive: true, force: true }); }
   });
 });
@@ -378,7 +380,7 @@ exit 0
     const code = `const { gatherFacts } = await import(${JSON.stringify(resolve('src/doctor.ts'))}); process.chdir(${JSON.stringify(work)}); console.log('FACTS ' + JSON.stringify(await gatherFacts()));`;
     const r = await new Promise<{ stdout: string; stderr: string }>((done) => execFile(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', code], {
       cwd: resolve('.'), encoding: 'utf8', timeout: 60_000,
-      env: { HOME: dir, PATH: bin, HATCHABOT_TAILSCALE_BIN: join(bin, 'no-tailscale') },
+      env: { HOME: dir, PATH: pathEntry(bin), HATCHABOT_TAILSCALE_BIN: join(bin, 'no-tailscale') },
     }, (_err, stdout, stderr) => done({ stdout: String(stdout), stderr: String(stderr) })));
     const line = r.stdout.split('\n').find((l) => l.startsWith('FACTS '));
     expect(line, r.stderr).toBeDefined();
@@ -407,7 +409,7 @@ exit 0
     const map = { PORT: String(mainPort()), HATCHABOT_PROXY_PORT: String(proxyPort()), DOCKER_HOST: 'unix:///made-up/map.sock' };
     const code = `const { gatherFacts } = await import(${JSON.stringify(resolve('src/doctor.ts'))}); process.chdir(${JSON.stringify(work)}); console.log('FACTS ' + JSON.stringify(await gatherFacts(undefined, ${JSON.stringify(map)})));`;
     const r = await new Promise<{ stdout: string; stderr: string }>((done) => execFile(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', code], {
-      cwd: resolve('.'), encoding: 'utf8', timeout: 60_000, env: { HOME: dir, PATH: bin, HATCHABOT_TAILSCALE_BIN: join(bin, 'no-tailscale') },
+      cwd: resolve('.'), encoding: 'utf8', timeout: 60_000, env: { HOME: dir, PATH: pathEntry(bin), HATCHABOT_TAILSCALE_BIN: join(bin, 'no-tailscale') },
     }, (_err, stdout, stderr) => done({ stdout: String(stdout), stderr: String(stderr) })));
     const line = r.stdout.split('\n').find((l) => l.startsWith('FACTS '));
     expect(line, r.stderr).toBeDefined();
@@ -415,6 +417,25 @@ exit 0
     const hosts = readFileSync(log, 'utf8').split('\n').filter(Boolean);
     expect(hosts.length).toBeGreaterThan(0);
     expect(new Set(hosts)).toEqual(new Set(['unix:///made-up/map.sock']));
+  }, 90_000);
+
+  // HB-1982: doctor took a configured certificate it could not use for none, and probed
+  // without it. It reads it as the CLI does: where the service opens it, from the install folder.
+  it('a relative HATCHABOT_TLS_CERT that cannot be used is said by its place in the install folder, and nothing is probed', async () => {
+    const bin = mkdtempSync(join(dir, 'bin-'));
+    const work = mkdtempSync(join(dir, 'work-'));
+    writeFileSync(join(bin, 'docker'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    writeFileSync(join(work, '.env'), '');
+    const map = { PORT: String(mainPort()), HATCHABOT_PROXY_PORT: String(proxyPort()), HATCHABOT_TLS_CERT: 'certs/absent.pem' };
+    const code = `const { gatherFacts } = await import(${JSON.stringify(resolve('src/doctor.ts'))}); process.chdir(${JSON.stringify(work)}); console.log('FACTS ' + JSON.stringify(await gatherFacts(undefined, ${JSON.stringify(map)})));`;
+    const r = await new Promise<{ stdout: string; stderr: string }>((done) => execFile(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', code], {
+      cwd: resolve('.'), encoding: 'utf8', timeout: 60_000, env: { HOME: dir, PATH: pathEntry(bin), HATCHABOT_TAILSCALE_BIN: join(bin, 'no-tailscale') },
+    }, (_err, stdout, stderr) => done({ stdout: String(stdout), stderr: String(stderr) })));
+    const line = r.stdout.split('\n').find((l) => l.startsWith('FACTS '));
+    expect(line, r.stderr).toBeDefined();
+    expect(JSON.parse(line!.slice('FACTS '.length)).controlPlane).toEqual({
+      url: `https://localhost:${mainPort()}`, ok: false, unusable: { file: `${realpathSync(work)}/certs/absent.pem`, why: 'there is no such file' },
+    });
   }, 90_000);
 });
 
@@ -452,25 +473,26 @@ case "$1" in --version) printf 'Docker version 99.0\\n' ;; version) printf '99.0
 if [ "$1 $2" = 'volume ls' ] && [ -f ${JSON.stringify(bin)}/vols-"$to" ]; then while IFS= read -r v; do echo "$v"; done < ${JSON.stringify(bin)}/vols-"$to"; fi
 exit 0
 `, { mode: 0o755 });
+    const binPath = pathEntry(bin);
     const db = join(work, 'service.sqlite');
     writeFileSync(join(work, '.env'), `PORT=${mainPort()}\nHATCHABOT_PROXY_PORT=${proxyPort()}\nHATCHABOT_BIND=127.0.0.1\nHATCHABOT_DB=${db}\nHATCHABOT_BACKUP_DIR=${join(work, 'backups')}\n`);
     const calls = () => readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => ({ to: l.slice(0, l.indexOf('|')), args: l.slice(l.indexOf('|') + 1) }));
     return {
-      bin, work, db, calls,
+      bin, binPath, work, db, calls,
       switchTo: (name: string) => writeFileSync(current, `${name}\n`),
       /** The Docker of that context stops answering. */
       down: (name: string) => writeFileSync(join(bin, `down-${name}`), ''),
       /** The volumes the Docker of that context has. */
       volumes: (name: string, ...vols: string[]) => writeFileSync(join(bin, `vols-${name}`), vols.map((v) => `${v}\n`).join('')),
       /** The service's start, as it pins: the same writer, on this machine's client. */
-      started: () => withServiceSettings(() => pinDockerContext({ PATH: bin, HOME: dir }, { info() {}, warn() {} }, { record: contextRecordPath(db) })),
+      started: () => withServiceSettings(() => pinDockerContext({ PATH: binPath, HOME: dir }, { info() {}, warn() {} }, { record: contextRecordPath(db) })),
       clear: () => writeFileSync(log, ''),
       facts: async (): Promise<DoctorFacts> => {
         const code = `const { gatherFacts } = await import(${JSON.stringify(resolve('src/doctor.ts'))}); process.chdir(${JSON.stringify(work)}); console.log('FACTS ' + JSON.stringify(await gatherFacts()));`;
         const r = await new Promise<{ stdout: string; stderr: string }>((done) => execFile(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', code], {
           cwd: resolve('.'), encoding: 'utf8', timeout: 60_000,
           // The shell's own context is never the service's (HB-0550).
-          env: { HOME: dir, PATH: bin, DOCKER_CONTEXT: 'made-up-shell-context', HATCHABOT_TAILSCALE_BIN: join(bin, 'no-tailscale') },
+          env: { HOME: dir, PATH: binPath, DOCKER_CONTEXT: 'made-up-shell-context', HATCHABOT_TAILSCALE_BIN: join(bin, 'no-tailscale') },
         }, (_err, stdout, stderr) => done({ stdout: String(stdout), stderr: String(stderr) })));
         const line = r.stdout.split('\n').find((l) => l.startsWith('FACTS '));
         expect(line, r.stderr).toBeDefined();
@@ -598,7 +620,7 @@ exit 0
     const still = await m.facts();
     expect(contextLines(still).slice(1).map((l) => [l.level, l.text])).toEqual([['warn', '1 of this machine\'s 2 agents have no volume on the docker context "desktop-linux", where Hatchabot\'s service stays across restarts; the docker CLI\'s current context is "default": "hatchabot-kitchen-1-vol"']]);
     // The move: DOCKER_CONTEXT=default in .env, then a restart, which writes it down; with the line gone again, later starts stay there.
-    await withServiceSettings(() => pinDockerContext({ PATH: m.bin, HOME: dir, DOCKER_CONTEXT: 'default' }, { info() {}, warn() {} }, { record: contextRecordPath(m.db) }));
+    await withServiceSettings(() => pinDockerContext({ PATH: m.binPath, HOME: dir, DOCKER_CONTEXT: 'default' }, { info() {}, warn() {} }, { record: contextRecordPath(m.db) }));
     m.switchTo('desktop-linux');
     const right = await m.facts();
     expect(right.dockerContext).toEqual({ pinned: 'default', current: 'desktop-linux' });
@@ -806,13 +828,14 @@ describe('a bind address with a zone is asked by host and port, which Node takes
 });
 
 describe.skipIf(!haveOpenssl || process.platform !== 'linux')('doctor\'s TLS probe on the address the .env binds to', () => {
-  let dir: string; let close: () => void; let url: string;
+  let dir: string; let close: () => void; let url: string; let connections = 0;
   let own: ReturnType<typeof namedCert>; let other: ReturnType<typeof namedCert>;
   beforeAll(async () => {
     dir = mkdtempSync(join(tmpdir(), 'hb-doctor-bind-'));
     own = namedCert(dir, 'own', 'DNS:made-up-box.example.org');
     other = namedCert(dir, 'other', 'DNS:made-up-box.example.org');
     const server = createHttpsServer({ key: own.key, cert: own.cert }, (_req, res) => { res.end('<html><script>HATCHABOT_VERSION="9.9.9"</script></html>'); });
+    server.on('connection', () => { connections++; });
     await new Promise<void>((r) => server.listen(0, '127.0.0.2', r));
     url = `https://127.0.0.2:${(server.address() as { port: number }).port}`;
     close = () => server.close();
@@ -828,6 +851,23 @@ describe.skipIf(!haveOpenssl || process.platform !== 'linux')('doctor\'s TLS pro
     expect(await probeControlPlane(url, own.certPath)).toMatchObject({ url, ok: false });
     expect(await probeControlPlane(url, own.certPath, '192.0.2.10')).toMatchObject({ url, ok: false });
     expect(await probeControlPlane(url, other.certPath, '127.0.0.2')).toMatchObject({ url, ok: false });
+  });
+
+  // HB-1982: a certificate set that cannot be used is said where the CLI refuses to send, by the
+  // CLI's own decision (installAddress): 127/8 is loopback whatever the bind, at the install's
+  // PORT. At another port it is a distinct service, checked like any other, as before.
+  it('a certificate that cannot be used is said at 127.0.0.2, the CLI\'s loopback, at the install\'s port, unasked; at another port it is probed', async () => {
+    const absent = join(dir, 'absent.crt');
+    const port = Number(new URL(url).port);
+    const before = connections;
+    for (const bind of ['127.0.0.2', undefined, '192.0.2.10', '::ffff:127.0.0.2']) {
+      expect(await probeControlPlane(url, absent, bind, port), String(bind)).toEqual({ url, ok: false, unusable: { file: absent, why: 'there is no such file' } });
+    }
+    expect(connections).toBe(before);
+    const elsewhere = await probeControlPlane(url, absent, '127.0.0.2', port === 8080 ? 8443 : 8080);
+    expect(elsewhere).toMatchObject({ url, ok: false, error: expect.stringMatching(/self.signed|certificate/i) });
+    expect(elsewhere.unusable).toBeUndefined();
+    expect(connections).toBe(before + 1);
   });
 
   // Fifteenth review: a bind that is a name may resolve anywhere, and a

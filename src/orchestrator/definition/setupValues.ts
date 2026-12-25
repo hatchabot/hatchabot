@@ -1,4 +1,3 @@
-import { templateFileHashes } from '../../domain/templateParams.js';
 import { z } from 'zod';
 import type { Agent } from '../../domain/types.js';
 import { DATA_SOURCES_HEADING, GOOGLE_ACCOUNTS_HEADING, INSTALL_HEADING, OPERATOR_HEADING, PEERS_HEADING, readSection, removeInstallSections, removeSectionEverywhere, replaceSection, SCHEDULED_RESULTS_HEADING, unsureSections, withInstallSection } from '../../openclaw/workspace.js';
@@ -9,8 +8,8 @@ import { AgentBusyError, whileBusy } from '../coordination/busy.js';
 import { refused, said, type Answer } from '../consult/answers.js';
 import { workspacePath } from '../files/coreFiles.js';
 import { TurnRefused } from '../files/coreFileTurns.js';
-import { autoSnapshot, CoreFileTooBigError, MAX_FILE_BYTES, readCoreFile, SnapshotError, writeFileInAgent } from '../files/snapshots.js';
-import { applyParamValues, readTemplateOriginal, renderedTooBig, renderPersona, resolveParamValues } from '../transfer/template.js';
+import { autoSnapshot, CoreFileLinkError, CoreFileTooBigError, MAX_FILE_BYTES, putFileInPlace, readCoreFile, SnapshotError, writeFileInAgent } from '../files/snapshots.js';
+import { applyParamValues, checkedFileHashes, readTemplateOriginal, renderedTooBig, renderPersona, resolveParamValues } from '../transfer/template.js';
 import { TransferError } from '../transfer/transfer.js';
 
 /** The AGENTS.md sections Hatchabot keeps (files/agentsMd.ts, syncDataSourceDocs), but its install section. */
@@ -129,6 +128,8 @@ export function createSetupValues(deps: SetupValuesDeps): SetupValues {
       // (audit 2026-09-03).
       class NoPlaceholders extends Error {}
       let warning: string | undefined;
+      /** Whether the pre-params snapshot was taken: a failed write names it only then. */
+      let snapped = false;
       /**
        * The values and the layer the files now hold, recorded before the turn
        * ends: a snapshot waiting on it took the new files with the old values
@@ -165,8 +166,20 @@ export function createSetupValues(deps: SetupValuesDeps): SetupValues {
           const unseen = Object.fromEntries(Object.entries(fresh.paramValues ?? {}).filter(([key]) => !editableParams.some((p) => p.key === key)));
           resolved = resolveParamValues(fields, body.reset ? unseen : { ...unseen, ...(vals.data ?? {}) });
           let paramFiles = fresh.paramFiles;
-          const read = (name: string, original = false) => (original ? readTemplateOriginal : readCoreFile)(providerFor(fresh.hostId), fresh.runtimeRef!, fresh.slug, name).catch((err: unknown) => {
+          // The live file (its sections Hatchabot keeps) is read never through
+          // a link (HB-2051), as the editor and a merge read: `head` followed
+          // one, and the sections of what it led to were written into the new
+          // AGENTS.md. One that is a link, a hard link or a folder refuses the
+          // change, saying what to do; nothing is changed yet. A master's
+          // first edit reads its originals by HB-1938's rule (a share's).
+          const provider = providerFor(fresh.hostId);
+          const read = (name: string, original = false) => (original
+            ? readTemplateOriginal(provider, fresh.runtimeRef!, fresh.slug, name)
+            : readCoreFile(provider, fresh.runtimeRef!, fresh.slug, name)).catch((err: unknown) => {
             if (err instanceof CoreFileTooBigError) throw new TransferError(`${name} is over ${MAX_FILE_BYTES / 1024}KB — trim it before changing its setup values.`);
+            if (err instanceof CoreFileLinkError) {
+              throw new TransferError(`${name} is ${err.what}, which Apply values does not read — ${putFileInPlace(name, err.kind)}, then apply the values again. Nothing was changed.`);
+            }
             throw err;
           });
           let liveAgents: string | undefined;
@@ -206,14 +219,15 @@ export function createSetupValues(deps: SetupValuesDeps): SetupValues {
           fits();
           // The description too: over the limit, the agent's own backup could not be imported (HB-0309).
           if (typeof paramFiles.persona === 'string') renderPersona(paramFiles.persona, resolved);
-          await autoSnapshot(snapshotDeps(fresh), agent.id, 'pre-params');
+          snapped = (await autoSnapshot(snapshotDeps(fresh), agent.id, 'pre-params')) !== undefined;
           if (!fresh.paramFiles) {
             // Seal the original before a runtime write can land. A restart or
             // failed write may leave the live files with a partially applied answer.
+            // Read by HB-1938's rule, never through a link, so each is checked (HB-1948).
             const original = store.getAgent(agent.id)?.persona || undefined;
             store.setAgentParamState(agent.id, fresh.paramValues ?? null, {
               ...paramFiles, persona: original,
-              originalHashes: fresh.templateFileHashes === undefined ? templateFileHashes(paramFiles) : {},
+              originalHashes: fresh.templateFileHashes === undefined ? checkedFileHashes(paramFiles) : {},
             }, fresh.paramValues ? undefined : original);
           }
           // All the files or none: a SOUL.md written and an AGENTS.md that
@@ -227,6 +241,8 @@ export function createSetupValues(deps: SetupValuesDeps): SetupValues {
           const written: Array<[string, string | undefined]> = [];
           for (const w of writes) {
             let beforeRead = true;
+            // Never through a link (HB-2041): what a link led to, put back,
+            // became the agent's own file. One refused is not put back.
             const before = await readCoreFile(providerFor(fresh.hostId), fresh.runtimeRef!, fresh.slug, w.name).catch(() => {
               beforeRead = false;
               return undefined;
@@ -262,7 +278,9 @@ export function createSetupValues(deps: SetupValuesDeps): SetupValues {
         if (res.code !== 0) {
           return refused(500,
             res.lost.length
-              ? `Write failed, and ${res.lost.join(', ')} could not be put back: restore the pre-params snapshot.`
+              ? snapped
+                ? `Write failed, and ${res.lost.join(', ')} could not be put back: restore the pre-params snapshot.`
+                : `Write failed, and ${res.lost.join(', ')} could not be put back; no snapshot could be taken before the change (the agent's events say why), so put ${res.lost.length === 1 ? 'it' : 'them'} back by hand.`
               : 'Write failed. Nothing was changed.',
           );
         }

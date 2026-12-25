@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fixtureBin, fixtureToolPath, scriptEnv, shellWord } from './helpers/scriptEnv.js';
+import { pathEntry, fixtureBin, fixtureToolPath, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
 // self-hosted runner CI shares the machine with other work, and vitest's 5 s was not
@@ -413,7 +413,7 @@ describe('the units hold an install folder with a % or a $ in its name (audit, 2
     for (const u of ['hatchabot.service', 'hatchabot-backup.service', 'hatchabot-backup.timer']) writeFileSync(join(app, 'deploy', u), readFileSync(join('deploy', u)));
     for (const f of ['scripts/with-docker.sh', 'scripts/backup-volumes.sh']) shim(app, f, 'exit 0');
     writeFileSync(join(app, '.env'), 'HATCHABOT_SECRET_KEY=made-up\n');
-    const env = scriptEnv(home, `${bin}:/usr/bin:/bin`);
+    const env = scriptEnv(home, `${pathEntry(bin)}:/usr/bin:/bin`);
     for (const [script, ...args] of [['install-service.sh'], ['follow-channel.sh', '--install', 'stable']]) {
       const r = spawnSync('bash', [join(app, 'scripts', script!), ...args], { encoding: 'utf8', input: '', cwd: app, env });
       expect(r.status, script + r.stdout + r.stderr).toBe(0);
@@ -455,7 +455,7 @@ describe('scripts/install-service.sh without a docker group or $USER (review, 20
     const log = join(root, 'calls.log');
     for (const t of ['systemctl', 'loginctl', 'docker', 'node', 'pgrep']) shim(bin, t, `echo "${t} $*" >> ${JSON.stringify(log)}; exit 0`);
     shim(bin, 'getent', 'exit 2'); // no such group
-    const r = spawnSync('bash', [join(app, 'scripts', 'install-service.sh')], { encoding: 'utf8', input: '', env: scriptEnv(home, `${bin}:/usr/bin:/bin`) });
+    const r = spawnSync('bash', [join(app, 'scripts', 'install-service.sh')], { encoding: 'utf8', input: '', env: scriptEnv(home, `${pathEntry(bin)}:/usr/bin:/bin`) });
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).toMatch(/Lingering/);
     expect(existsSync(join(home, '.config', 'systemd', 'user', 'hatchabot.service'))).toBe(true);

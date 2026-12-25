@@ -39,6 +39,7 @@ import { until } from './helpers/until.js';
 import { quietOperations } from './helpers/quietOperations.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 import { MemSecrets } from './helpers/memSecrets.js';
+import { agentsMdSyncAnswer, DOCS_SYNC_READ, isAgentsMdSyncRead } from './helpers/agentsMdReads.js';
 
 /**
  * What a restart may not lose (HB-0809; HB-0820, HB-0830).
@@ -1072,7 +1073,7 @@ describe('a memory budget still to be told when the process ends', () => {
     const writes: string[] = [];
     const shell = h.provider.execShell.bind(h.provider);
     h.provider.execShell = async (ref, script, opts) => {
-      if (script.startsWith('cat ') && script.includes('/AGENTS.md')) return { code: 0, stdout: Buffer.from(bookOf.get(ref)!).toString('base64'), stderr: '' };
+      if (isAgentsMdSyncRead(script)) return agentsMdSyncAnswer(script, bookOf.get(ref)!);
       const staged = /echo "([A-Za-z0-9+/=]+)" \| base64 -d > "[^"]*AGENTS\.md\.tmp-[0-9a-f]+"/.exec(script);
       if (staged && / mv -fT -- /.test(script)) { bookOf.set(ref, Buffer.from(staged[1]!, 'base64').toString()); writes.push(ref); return { code: 0, stdout: '', stderr: '' }; }
       return shell(ref, script, opts);
@@ -2018,7 +2019,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     // An agent owed nothing is asked only what every running one is at a start
     // (its memory budget's read): what follows a start is several calls each.
     const gardenRef = w.store.getAgent(other)!.runtimeRef!;
-    expect(scripts.filter((s) => s.ref === gardenRef).map((s) => s.script)).toEqual(['cat "/home/node/.openclaw/agents/garden/agent/AGENTS.md" 2>/dev/null | base64']);
+    expect(scripts.filter((s) => s.ref === gardenRef).map((s) => s.script.split('\n')[0])).toEqual([`node - "/home/node/.openclaw/agents/garden/agent/AGENTS.md" <<'HB_CORE_BASE64'`]);
   });
 
   it('HB-0833 review: what follows a start, owed at the boot, runs for six agents at a time, for one whose snapshot restore is held once that is over, and not for a task parked as a clash', async () => {
@@ -2068,7 +2069,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     expect(scrubbed).not.toContain(refOf(held));
     expect(w.store.dataSourceRemovals(held)).toHaveLength(1);
     // The clash is its owner's to settle: asked only what every running agent is (its memory budget's read).
-    expect(scripts.filter((x) => x.ref === refOf(clash)).map((x) => x.script)).toEqual(['cat "/home/node/.openclaw/agents/garage/agent/AGENTS.md" 2>/dev/null | base64']);
+    expect(scripts.filter((x) => x.ref === refOf(clash)).map((x) => x.script.split('\n')[0])).toEqual([`node - "/home/node/.openclaw/agents/garage/agent/AGENTS.md" <<'HB_CORE_BASE64'`]);
     // Its owner chooses, and the restore is over. A snapshot restore never
     // starts it, so what the boot left for it is done now. Was: never, and
     // its deploy key stayed on its volume until its next start.
@@ -2865,7 +2866,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     const other = await seedRunningAgent(w, { id: 'a2', name: 'Garden', slug: 'garden', accountId: 'gardenbot' });
     const kitchenRef = w.store.getAgent(id)!.runtimeRef!, gardenRef = w.store.getAgent(other)!.runtimeRef!;
     // The sync's read of AGENTS.md (agentsMd.ts syncDataSourceDocs): one per agent it writes.
-    const SYNC_READ = /^cat "[^"]*\/AGENTS\.md" 2>\/dev\/null \|\| true$/;
+    const SYNC_READ = DOCS_SYNC_READ;
     // The push reaches its first agent, whose container does not answer: the process ends there.
     const shell = w.provider.execShell.bind(w.provider);
     let reached: string | undefined;
@@ -2908,7 +2909,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     const status = w.provider.status.bind(w.provider);
     let looks = 0;
     w.provider.status = async (ref) => { if (ref === kitchenRef && ++looks === 3) await w.provider.start(kitchenRef); return status(ref); };
-    const SYNC_READ = /^cat "[^"]*\/AGENTS\.md" 2>\/dev\/null \|\| true$/;
+    const SYNC_READ = DOCS_SYNC_READ;
     const shell = w.provider.execShell.bind(w.provider);
     const synced: string[] = [];
     w.provider.execShell = async (ref, script, opts) => {
@@ -2935,7 +2936,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     w.store.addConnectionRemoval(id, 'old@example.org');
     w = await restartWorld(w);
     closers.push(() => w.f.close());
-    const SYNC_READ = /^cat "[^"]*\/AGENTS\.md" 2>\/dev\/null \|\| true$/;
+    const SYNC_READ = DOCS_SYNC_READ;
     const shell = w.provider.execShell.bind(w.provider);
     const synced: string[] = [];
     w.provider.execShell = async (ref, script, opts) => { if (SYNC_READ.test(script)) synced.push(ref); return shell(ref, script, opts); };

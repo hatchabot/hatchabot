@@ -64,7 +64,10 @@ describe('a practice run is recorded as the agent spending it (HB-0933)', () => 
     const spent = { ...MIX, input: 3_000_000 };
     recordPracticeUsage(store, agent, 'hatchabot-writing', 'timeout', [spent], now - 3_600_000);
     const deltas = store.tokenDeltas(new Set(['a1']), iso(now - 2 * DAY));
-    expect(deltas).toContainEqual({ agentId: 'a1', at: iso(now - 3_600_000), prevAt: iso(now - 3_600_000), delta: tokensOf(spent), profileId: 'p1' });
+    // With what it cost as priced when it ran: the fleet's daily point adds that, not its tokens at another rate (review of HB-1922).
+    const usd = store.practiceUsageFor(['a1'], iso(now - 2 * DAY))[0]!.usd;
+    expect(usd).toBeGreaterThan(0);
+    expect(deltas).toContainEqual({ agentId: 'a1', at: iso(now - 3_600_000), prevAt: iso(now - 3_600_000), delta: tokensOf(spent), profileId: 'p1', practiceUsd: usd });
     const spikes = findUsageSpikes(store, [store.getAgent('a1')!], { ratio: 3, minTokens: 1_000_000, newAgentTokens: 1_000_000 }, now);
     expect(spikes.map((s) => [s.agent.id, s.tokens])).toEqual([['a1', tokensOf(spent)]]);
   });

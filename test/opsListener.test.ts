@@ -33,6 +33,7 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import { testWorld } from './helpers/testWorld.js';
 import { quietOperations } from './helpers/quietOperations.js';
 import { until } from './helpers/until.js';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 
 const stops: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const stop of stops.splice(0)) await stop(); });
@@ -574,7 +575,7 @@ exit 0
         store: w.store, operations: quietOperations(w.store), opsDoor: door, secrets: w.secrets,
         providerFor: () => provider, trace: () => () => {}, agentGone: () => false,
         withCoreFilesTurn: <T>(_id: string, fn: () => Promise<T>) => fn(), channel: { kind: 'telegram' } as never, embedder: () => undefined,
-        afterStart: () => {}, inFlight: () => false, isArchiving: () => false, warn: () => {}, drillSweepEveryMs: 0,
+        afterStart: () => {}, inFlight: () => false, rebuildPending: () => false, isArchiving: () => false, warn: () => {}, drillSweepEveryMs: 0,
       });
       stops.push(async () => backups.stop());
       const r = await backups.sets.restore({ agent: w.store.getAgent(agent.id)!, date: '2026-11-21', otherKey: false, requestedBy: 'o' })();
@@ -600,4 +601,48 @@ it('a disconnected management request releases admission after its peer check', 
     expect(await barrier.exclusive(() => true, 100)).toBe(true);
     expect(mcp).not.toHaveBeenCalled();
   } finally { accept(true); req.emit('end'); await shutdown.stop(); }
+});
+
+/**
+ * A caller that hangs up while the door's peer check is out (HB-1698, item
+ * 11; fixed by HB-1817's close watch): its call stays in the stop's drain
+ * while the check is out, so the store cannot close under it, and leaves it
+ * as soon as the check ends, calling no tool. Before HB-1817 the body reader
+ * waited for a close that had already come, and the stop ran to its deadline.
+ */
+it("a management caller gone while the peer check is out holds the stop's finalizers until the check ends, then lets them run at once, with no tool called (HB-1698)", async () => {
+  const { createOpsServer } = await import('../src/ops/opsServer.js');
+  const reported: string[] = [];
+  const shutdown = new AppShutdown((name) => { reported.push(name); });
+  stops.push(() => shutdown.stop());
+  // Stands in for the store's close, which the stop runs last.
+  const storeClosed = vi.fn();
+  shutdown.last('store', storeClosed);
+  let asked!: () => void, answer!: (ok: boolean) => void;
+  const checking = new Promise<void>((resolve) => { asked = resolve; });
+  const tool = vi.fn();
+  const server = createOpsServer({ shutdown, mcp: tool, allowedHosts: () => undefined,
+    peerOk: () => { asked(); return new Promise<boolean>((resolve) => { answer = resolve; }); } });
+  // The door's own listener, so the test sees when the door's side of the connection closed.
+  let doorSide!: net.Socket;
+  const raw = net.createServer((socket) => { doorSide = socket; server.emit('connection', socket); });
+  await new Promise<void>((resolve) => { raw.listen(0, '127.0.0.1', () => resolve()); });
+  stops.push(async () => { raw.close(); });
+  const caller = net.connect((raw.address() as net.AddressInfo).port, '127.0.0.1');
+  caller.on('error', () => {});
+  caller.write('POST /mcp HTTP/1.1\r\nHost: door\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}');
+  await checking;
+  const gone = new Promise<void>((resolve) => { doorSide.once('close', () => resolve()); });
+  caller.destroy();
+  await gone;
+  const stopped = shutdown.stop();
+  // The check is still out: the drain holds it, and the store stays open.
+  await nextTurn(); await nextTurn();
+  expect(storeClosed).not.toHaveBeenCalled();
+  answer(true);
+  await stopped;
+  expect(storeClosed).toHaveBeenCalledOnce();
+  expect(tool).not.toHaveBeenCalled();
+  // Promptly: the drain ended with the check, not at its deadline.
+  expect(reported).toEqual([]);
 });

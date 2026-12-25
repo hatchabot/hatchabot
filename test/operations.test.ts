@@ -592,7 +592,7 @@ describe('migrate: killed at every step, then a restart', () => {
         const sync = vi.spyOn(ConsoleAccess.prototype, 'syncWhenUp');
         try {
           await routes.resumeOperations();
-          expect(sync).toHaveBeenCalledWith(id);
+          expect(sync).toHaveBeenCalledWith(id, expect.objectContaining({ stopped: expect.any(AbortSignal) }));
           expect(ctx.store.getOperation(op.id)?.params.undoStart).toBe('handed-off');
           expect(start).toHaveBeenCalledTimes(1);
         } finally { await routes.stop(); await app.f.close(); }

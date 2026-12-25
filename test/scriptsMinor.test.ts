@@ -2,6 +2,7 @@ import { copyCoreLiveHelpers, copyRuntimePins } from './helpers/runtimePinsFixtu
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { until } from './helpers/until.js';
 import { fixtureBin, fixtureLauncher, fixtureToolPath, readerHome, sandboxedScript, scriptEnv, shellWord, systemTool } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
@@ -150,6 +151,7 @@ describe('scripts/candidate-gate.sh asks the Docker the service runs its agents 
   echo "context \\"$5\\": context not found: fixture" >&2; exit 1; fi
 echo "docker $1 $2 (host=\${DOCKER_HOST:-} context=\${DOCKER_CONTEXT:-current})" >> ${shellWord(calls)}
 echo "tls=\${DOCKER_TLS_VERIFY:-} certs=\${DOCKER_CERT_PATH:-} config=\${DOCKER_CONFIG:-}" >> ${shellWord(join(root, 'settings.log'))}
+echo "host=\${DOCKER_HOST-unset} tls=\${DOCKER_TLS-unset} certs=\${DOCKER_CERT_PATH-unset}" >> ${shellWord(join(root, 'daemon.log'))}
 exit 1`);
     shim(bin, 'hatchabot', `echo "hatchabot $*" >> ${shellWord(calls)}`);
     shim(bin, 'gate cli', `echo "hatchabot $*" >> ${shellWord(calls)}`);
@@ -163,8 +165,9 @@ exit 1`);
     });
     const docker = () => (existsSync(calls) ? readFileSync(calls, 'utf8') : '').split('\n').filter((l) => l.startsWith('docker '));
     const settings = () => readFileSync(join(root, 'settings.log'), 'utf8').split('\n')[0];
+    const daemonSeen = () => readFileSync(join(root, 'daemon.log'), 'utf8').split('\n')[0];
     const cli = () => (existsSync(calls) ? readFileSync(calls, 'utf8') : '').split('\n').filter((l) => l.startsWith('hatchabot '));
-    return { run, docker, settings, config, cli, bin, app, home };
+    return { run, docker, settings, daemonSeen, config, cli, bin, app, home };
   }
 
   it.each(['gate cli', 'hatchabot'])('the context the service wrote down, with no CLI call before creation (%s)', (cli) => {
@@ -212,6 +215,9 @@ esac`);
     const r = g.run();
     if (outcome === 'interrupted') expect(r.signal).toBe('SIGTERM');
     else expect(r.status, r.stderr).toBe(1);
+    // create runs as a background job writing to a file of its own (HB-2029: $! from a process
+    // substitution is unset on a Mac's bash 3.2), and the file goes with the gate, however it ends.
+    expect(readdirSync(g.home).filter((f) => f.startsWith('candidate-gate.'))).toEqual([]);
     const calls: string[][] = readFileSync(join(g.home, 'cli-argv'), 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line));
     const name = readFileSync(join(g.home, 'created'), 'utf8').trim();
     expect(name).toMatch(/^gate-/);
@@ -233,6 +239,37 @@ esac`);
         expect(calls).toContainEqual(['console', 'fixture-id', '--check']);
       } else expect(r.stdout).toContain('no running container for fixture-slug');
     }
+  });
+
+  // create is a background job (HB-2029), which a non-interactive bash shields from the terminal's
+  // Ctrl-C: the gate's clean-up ends it, as the process substitution it was ended with the gate.
+  it('stopped during create\'s readiness wait, the gate ends create too, and deletes the agent', async () => {
+    const g = gate();
+    const pidFile = join(g.home, 'create-pid'), ended = join(g.home, 'create-ended');
+    // The stand-in holds none of the gate's output, so the run returns when the gate ends; ended,
+    // it ends its sleep and leaves a mark.
+    shim(g.bin, 'gate cli', `case "$1" in
+  create) exec 2>/dev/null
+    echo 'created-id fixture-id'; echo "$$" > ${shellWord(pidFile)}
+    trap 'kill $(jobs -p) 2>/dev/null; : > ${shellWord(ended)}; exit 143' TERM
+    kill -TERM "$PPID"
+    ${shellWord(systemTool('sleep'))} 300 & wait ;;
+  delete) echo "$*" >> "$HOME/deleted" ;;
+  *) exit 1 ;;
+esac`);
+    shim(g.bin, 'docker', `case "$1 $2" in
+  'image inspect') [[ "$*" == *openclaw-version* ]] && echo 2026.7.1 ;;
+esac`);
+    const r = g.run();
+    try {
+      expect(r.signal, r.stdout + r.stderr).toBe('SIGTERM');
+      await until('create to be ended by the gate\'s clean-up', () => existsSync(ended));
+    } finally {
+      // Left running (the check failed): ended here, by its own pid, so its sleep goes too.
+      if (!existsSync(ended) && existsSync(pidFile)) try { process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGTERM'); } catch { /* gone */ }
+    }
+    expect(readFileSync(join(g.home, 'deleted'), 'utf8')).toBe('delete fixture-id --yes\n');
+    expect(readdirSync(g.home).filter((f) => f.startsWith('candidate-gate.'))).toEqual([]);
   });
 
   it.each(['Linux', 'Darwin'] as const)('uses DOCKER_CONTEXT alone from .env ahead of the recorded context (%s)', (platform) => {
@@ -287,6 +324,23 @@ esac`);
     const mine = gate({ platform, dotenv: 'DOCKER_HOST=tcp://127.0.0.1:2376\nDOCKER_TLS_VERIFY=1\nDOCKER_CERT_PATH=/made-up/certs\n' });
     expect(mine.run({ DOCKER_CERT_PATH: '/made-up/my-certs' }).status).toBe(1);
     expect(mine.settings()).toBe('tls=1 certs=/made-up/my-certs config=');
+  });
+
+  it.each(['Linux', 'Darwin'] as const)('DOCKER_TLS .env gives the service goes with its other daemon settings, as upgrade.sh carries it; one this shell has, even exported empty, wins, as for the others (HB-1973, %s)', (platform) => {
+    const dotenv = 'DOCKER_HOST=tcp://127.0.0.1:2376\nDOCKER_TLS=1\nDOCKER_CERT_PATH=/made-up/certs\n';
+    const tls = gate({ platform, dotenv });
+    expect(tls.run().status).toBe(1);
+    expect(tls.daemonSeen()).toBe('host=tcp://127.0.0.1:2376 tls=1 certs=/made-up/certs');
+    // Both at once: this shell's empty DOCKER_TLS (TLS off) and DOCKER_CERT_PATH over .env's.
+    const off = gate({ platform, dotenv });
+    expect(off.run({ DOCKER_TLS: '', DOCKER_CERT_PATH: '' }).status).toBe(1);
+    expect(off.daemonSeen()).toBe('host=tcp://127.0.0.1:2376 tls= certs=');
+    const none = gate({ platform, dotenv: 'DOCKER_HOST=tcp://127.0.0.1:2376\n' });
+    expect(none.run().status).toBe(1);
+    expect(none.daemonSeen()).toBe('host=tcp://127.0.0.1:2376 tls=unset certs=unset');
+    const mine = gate({ platform, dotenv: 'DOCKER_HOST=tcp://127.0.0.1:2376\n' });
+    expect(mine.run({ DOCKER_TLS: '1' }).status).toBe(1);
+    expect(mine.daemonSeen()).toBe('host=tcp://127.0.0.1:2376 tls=1 certs=unset');
   });
 });
 
@@ -762,6 +816,67 @@ exit 0`);
       const r = t.run(shell);
       expect(r.status, r.stdout + r.stderr).toBe(0);
       expect(t.called().split('\n').filter((l) => l.startsWith('docker '))).toEqual(['docker images (host= context=made-up-engine)', 'docker image (host= context=made-up-engine)', 'docker tag (host= context=made-up-engine)']);
+    });
+
+    /** The legacy install, its docker client noting the host and TLS each call has; `images` fails when `fails` is given. */
+    function onTcp(oldEnv: string, fails = false) {
+      const t = onDocker(oldEnv);
+      shim(t.bin, 'docker', `echo "docker $1 (host=\${DOCKER_HOST:-} tls=\${DOCKER_TLS-unset})" >> ${shellWord(t.calls)}
+${fails ? '[ "$1" = images ] && { echo "error during connect: made-up: connection refused" >&2; exit 1; }' : ''}
+[ "$1" = images ] && echo 2026.7.1
+[ "$1" = image ] && exit 1
+exit 0`);
+      return t;
+    }
+    const docker = (t: ReturnType<typeof onDocker>) => t.called().split('\n').filter((l) => l.startsWith('docker '));
+    const untouched = (t: ReturnType<typeof onDocker>) => {
+      expect(t.called()).not.toMatch(/docker tag|systemctl --user (stop|enable|disable)/);
+      expect(existsSync(join(t.home, 'hatchabot-prod'))).toBe(false);
+      expect(readFileSync(join(t.old, 'data', 'agentclaw.sqlite'), 'utf8')).toBe('old-db');
+    };
+
+    it('DOCKER_TLS as the rest of the daemon settings, as upgrade.sh has it: the one its .env sets, read as its unit reads it (the last assignment), never this shell\'s (HB-1973)', () => {
+      for (const [where, oldEnv, tls] of [
+        ['its .env', 'DOCKER_HOST=tcp://192.0.2.20:2376\nDOCKER_TLS=1\n', '1'],
+        ['its .env, the last of two', 'DOCKER_HOST=tcp://192.0.2.9:2376\nDOCKER_TLS=\nDOCKER_HOST=tcp://192.0.2.20:2376\nDOCKER_TLS=1\n', '1'],
+        ['its .env, emptied by the last', 'DOCKER_HOST=tcp://192.0.2.20:2376\nDOCKER_TLS=1\nDOCKER_TLS=\n', 'unset'],
+        ['this shell', 'DOCKER_HOST=tcp://192.0.2.20:2376\n', 'unset'],
+      ] as const) {
+        const t = onTcp(oldEnv);
+        const r = t.run({ ...shell, DOCKER_TLS: where === 'this shell' ? '1' : '' });
+        expect(r.status, where + r.stdout + r.stderr).toBe(0);
+        const at = `(host=tcp://192.0.2.20:2376 tls=${tls})`;
+        expect(docker(t), where).toEqual([`docker images ${at}`, `docker image ${at}`, `docker tag ${at}`]);
+      }
+    });
+
+    it('a Docker that cannot list its images ends the run at step 1, before anything is changed: a failed list is not an empty one (HB-1973 review)', () => {
+      const t = onTcp('DOCKER_HOST=tcp://192.0.2.20:2376\nDOCKER_TLS=1\n', true);
+      const r = t.run(shell);
+      expect(r.status, r.stdout + r.stderr).toBe(1);
+      expect(r.stderr).toContain('error during connect: made-up: connection refused');
+      expect(r.stdout).toContain('✗ The Docker the agents run on (DOCKER_HOST=tcp://192.0.2.20:2376) could not list its images (above) — nothing was changed.');
+      expect(docker(t)).toEqual(['docker images (host=tcp://192.0.2.20:2376 tls=1)']);
+      untouched(t);
+    });
+
+    it('an old .env that cannot be read as its unit reads it, or no reader beside the script: refused at step 1, nothing changed, no Docker asked (HB-1973 review)', () => {
+      const unread = onTcp('DOCKER_HOST=tcp://192.0.2.20:2376\nDOCKER_TLS=1\n');
+      // A node that fails the reading of .env (systemd's rules, scripts/service-env.sh), and runs anything else.
+      rmSync(join(unread.bin, 'node'));
+      shim(unread.bin, 'node', `case "\${2:-}" in *'readFileSync(".env"'*) exit 1 ;; esac\nexec ${shellWord(process.execPath)} "$@"`);
+      const r = unread.run(shell);
+      expect(r.status, r.stdout + r.stderr).toBe(1);
+      expect(r.stdout).toContain(`✗ Could not read ${unread.old}/.env as its service reads it, so the Docker its agents run on is not known — nothing was changed.`);
+      expect(docker(unread)).toEqual([]);
+      untouched(unread);
+      const alone = onTcp('DOCKER_HOST=tcp://192.0.2.20:2376\n');
+      rmSync(join(dirname(alone.home), 'service-env.sh'));
+      const a = alone.run(shell);
+      expect(a.status, a.stdout + a.stderr).toBe(1);
+      expect(a.stdout).toMatch(/✗ .*service-env\.sh could not be read, so .*\/\.env cannot be read as its service reads it — nothing was changed\./);
+      expect(docker(alone)).toEqual([]);
+      untouched(alone);
     });
 
     it('none in its .env: the docker CLI\'s current context, which the old service followed, not this shell\'s settings; or the context a Hatchabot start wrote down beside its database', () => {

@@ -11,7 +11,7 @@ import { execFile } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv } from './helpers/scriptEnv.js';
 import { opsTable, opStepLine, startedOperation } from '../src/cli.js';
 
 /** `stall`: the fake takes the request and then never finishes: no answer at all, or an answer whose body never ends. */
@@ -23,9 +23,11 @@ let base = '';
 const home = mkdtempSync(join(tmpdir(), 'hb-cli-ops-'));
 
 const bin = join(home, 'bin');
+let binEntry = '';
 beforeAll(async () => {
   mkdirSync(bin);
   symlinkSync(process.execPath, join(bin, 'node'));
+  binEntry = pathEntry(bin);
   server = createServer((req: IncomingMessage, res: ServerResponse) => {
     let body = '';
     req.on('data', (c) => { body += c; });
@@ -46,11 +48,17 @@ afterAll(() => { server.closeAllConnections(); server.close(); rmSync(home, { re
 const AGENT = { role: 'owner', id: 'agent-0001-test', name: 'Test Agent', slug: 'test-agent', hostId: 'h1', state: 'RUNNING', runtimeRef: 'fixture-runtime-1' };
 /** What GET /v1/agents lists, when a test needs another agent than AGENT. */
 let listed: unknown[] | undefined;
+/**
+ * What GET /v1/agents?all=1 lists besides: another account's agents, which a
+ * machine owner with no seat on them finds only in the whole machine's roster.
+ */
+let othersOnly: unknown[] | undefined;
 /** What GET /v1/hosts lists, when a test needs other machines. */
 let machines: unknown[] | undefined;
 function common(req: IncomingMessage): ReturnType<Handler> {
   if (req.url === '/v1/config') return { json: { authMode: 'accounts' } };
-  if (req.method === 'GET' && (req.url === '/v1/agents' || req.url === '/v1/agents?all=1')) return { json: listed ?? [AGENT] };
+  if (req.method === 'GET' && req.url === '/v1/agents') return { json: listed ?? [AGENT] };
+  if (req.method === 'GET' && req.url === '/v1/agents?all=1') return { json: [...(listed ?? [AGENT]), ...(othersOnly ?? [])] };
   if (req.method === 'GET' && req.url === '/v1/hosts') {
     return { json: machines ?? [{ id: 'h1', name: 'box', kind: 'local' }, { id: 'h2', name: 'Test Runner', kind: 'cloud' }] };
   }
@@ -69,7 +77,7 @@ function runNode(ms: number, args: string[]): Promise<{ code: number; out: strin
   return new Promise((resolve) => {
     execFile(process.execPath, args, {
       cwd: join(__dirname, '..'),
-      env: scriptEnv(home, bin, { HATCHABOT_URL: base, HATCHABOT_TOKEN: 'made-up-cli-credential', NO_COLOR: '1' }),
+      env: scriptEnv(home, binEntry, { HATCHABOT_URL: base, HATCHABOT_TOKEN: 'made-up-cli-credential', NO_COLOR: '1' }),
       timeout: ms,
     }, (err, stdout, stderr) => resolve({ code: err ? ((err as { code?: number }).code ?? 1) : 0, out: String(stdout), err: String(stderr) }));
   });
@@ -81,7 +89,10 @@ it('gives the CLI child a private PATH containing only node and disables Git hoo
   expect(r.code, r.err).toBe(0);
   const env = JSON.parse(r.out);
   expect(env.HOME).toBe(home);
-  expect(env.PATH).toBe(bin);
+  // One entry, the one the fixture gave, and it is the bin folder (HB-1915).
+  expect(env.PATH).toBe(binEntry);
+  expect(env.PATH.split(':')).toEqual([binEntry]);
+  expect(realpathSync(env.PATH)).toBe(realpathSync(bin));
   expect(readdirSync(bin)).toEqual(['node']);
   expect(realpathSync(join(bin, 'node'))).toBe(realpathSync(process.execPath));
   expect(env).toMatchObject({ GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' });
@@ -211,31 +222,43 @@ describe('hatchabot ops', () => {
 });
 
 describe('hatchabot backups restore', () => {
+  /**
+   * Another account's agent, on no seat of the machine owner's: only the whole
+   * machine's roster (?all=1) lists it, so a restore that read only the
+   * ordinary roster could not find it (HB-1699). Another foreign agent comes
+   * first: the one named is posted, not the first one of another account's.
+   */
+  const FIRST = { id: 'agent-0003-other', name: 'Grocery Runner', slug: 'grocery-runner', state: 'RUNNING', foreign: true };
+  const OTHERS = { id: 'agent-0002-other', name: 'Meal Planner', slug: 'meal-planner', state: 'RUNNING', foreign: true };
+  const restorePosts = () => seen.filter(s => s.method === 'POST' && s.url === '/v1/backups/restore').map(s => JSON.parse(s.body));
+
   it('reports a restore started for another account without polling its owner-only operation', async () => {
     seen.length = 0;
-    listed = [{ id: AGENT.id, name: AGENT.name, foreign: true }];
+    othersOnly = [FIRST, OTHERS];
     handler = req => req.method === 'POST' && req.url === '/v1/backups/restore'
       ? { status: 202, json: { operation: { id: 'op_other', status: 'running' } } } : undefined;
     try {
-      const r = await cli('backups', 'restore', AGENT.name, '2026-10-01', '--yes');
+      const r = await cli('backups', 'restore', OTHERS.name, '2026-10-01', '--yes');
       expect(r.code, r.err).toBe(0);
-      expect(r.out.trim()).toBe('Restore started for "Test Agent" from the 2026-10-01 backup.');
+      expect(r.out.trim()).toBe('Restore started for "Meal Planner" from the 2026-10-01 backup.');
+      expect(restorePosts()).toEqual([{ agentId: OTHERS.id, date: '2026-10-01' }]);
       expect(seen.some(s => s.url.startsWith('/v1/operations/'))).toBe(false);
-    } finally { listed = undefined; }
+    } finally { othersOnly = undefined; }
   }, 60_000);
 
   it('exits unsuccessfully for an already held shared restore and directs the agent owner to Alerts', async () => {
     seen.length = 0;
-    listed = [{ id: AGENT.id, name: AGENT.name, foreign: true }];
+    othersOnly = [FIRST, OTHERS];
     handler = req => req.method === 'POST' && req.url === '/v1/backups/restore'
       ? { status: 202, json: { operation: { id: 'op_other', status: 'held' } } } : undefined;
     try {
-      const r = await cli('backups', 'restore', AGENT.name, '2026-10-01', '--yes', '--no-wait');
+      const r = await cli('backups', 'restore', OTHERS.name, '2026-10-01', '--yes', '--no-wait');
       expect(r.code).toBe(1);
       expect(r.err).toMatch(/held.*agent.s owner.*Alerts/i);
       expect(r.out).not.toContain('Restore started');
+      expect(restorePosts()).toEqual([{ agentId: OTHERS.id, date: '2026-10-01' }]);
       expect(seen.some(s => s.url.startsWith('/v1/operations/'))).toBe(false);
-    } finally { listed = undefined; }
+    } finally { othersOnly = undefined; }
   }, 60_000);
 
   it("wants the agent's own name and --yes before it posts; then follows the restore", async () => {

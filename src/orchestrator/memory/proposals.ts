@@ -8,7 +8,7 @@ import { refused, said, type Answer, type Refusal } from '../consult/answers.js'
 import type { AgentTurns } from '../consult/consults.js';
 import { workspacePath } from '../files/coreFiles.js';
 import { TurnRefused } from '../files/coreFileTurns.js';
-import { autoSnapshot, CoreFileTooBigError, MAX_FILE_BYTES, readCoreFile, SnapshotError, writeFileInAgent, type SnapshotStore } from '../files/snapshots.js';
+import { autoSnapshot, CoreFileLinkError, CoreFileTooBigError, MAX_FILE_BYTES, putFileInPlace, readCoreFile, SnapshotError, writeFileInAgent, type SnapshotStore } from '../files/snapshots.js';
 import { TransferError } from '../transfer/transfer.js';
 
 /** A proposal waiting on a master, as the store lists it. */
@@ -206,11 +206,18 @@ export function createProposals(deps: ProposalsDeps): Proposals {
         // refuses the merge. `head … || true` read it as empty, and the
         // merge wrote the proposal alone over the whole playbook (audit #018).
         // Only a file that is not there starts empty.
+        // Never through a link (HB-2033, HB-2041): an AGENTS.md made a link
+        // to another file of the master's home was read, the block appended,
+        // and the whole written back as its own AGENTS.md, which the editor
+        // then showed and snapshots kept.
         let existing: string | undefined;
         try {
           existing = await readCoreFile(providerFor(fresh.hostId), fresh.runtimeRef, fresh.slug, 'AGENTS.md');
         } catch (err) {
           if (err instanceof CoreFileTooBigError) throw new TransferError(`The master's AGENTS.md is over ${MAX_FILE_BYTES / 1024}KB — trim it before merging more.`);
+          if (err instanceof CoreFileLinkError) {
+            throw new TransferError(`The master's AGENTS.md is ${err.what}, which a merge does not write into — ${putFileInPlace('AGENTS.md', err.kind)}, then merge again. Nothing was merged; the proposal is still waiting.`);
+          }
           throw err;
         }
         // Found there: merged already, by a write whose answer was lost.

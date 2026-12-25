@@ -145,7 +145,8 @@ export interface ApiClient {
   imageLog(name: string): Promise<{ status: string; error?: string; log: string }>;
   buildImage(body: { name: string; dockerfile: string; base?: string }): Promise<void>;
   rebuildImage(name: string, base?: string): Promise<void>;
-  removeImage(name: string): Promise<void>;
+  /** What the Delete left behind, said by the server (a runner's image stays there, HB-1572), or nothing. */
+  removeImage(name: string): Promise<string | void>;
   // Base-image candidates (optional so older fakes/clients still type-check).
   listBaseImages?(): Promise<BaseImages>;
   baseBuild?(): Promise<{ running?: boolean; version?: string; candidate?: boolean; ok?: boolean; error?: string; log?: string }>;
@@ -162,6 +163,14 @@ export interface ImageSummary {
   base: string;
   pinnedBy: number;
   error?: string;
+  /**
+   * The machine of its own build (HB-1572): this machine, a runner by its
+   * name (its image is there, and this machine's tag of its name, if any, a
+   * copy), a runner since removed, or not known. Absent from an older server.
+   */
+  machine?: { here?: true; name?: string; removed?: true; unknown?: true; onThisMachine?: boolean };
+  /** A Rebuild here of one built elsewhere is running (HB-1572). */
+  rebuildingHere?: true;
 }
 
 export type ErrCode =
@@ -606,9 +615,22 @@ export class Broker {
     if (name === 'delete_base_image' && typeof args.tag === 'string' && args.tag.includes(':derived-')) {
       const imgName = args.tag.split(':derived-')[1] ?? '';
       const { images } = await this.api.listImages();
-      if (images.some((i) => i.name === imgName)) {
+      const rec = images.find((i) => i.name === imgName);
+      if (!rec) return;
+      // This machine's copy of a runner's image is deleted as a tag: its record stays (HB-1572).
+      const runner = typeof rec.machine?.name === 'string' ? rec.machine.name : undefined;
+      if (!runner) {
         throw new BrokerError('INVALID_INPUT',
           `"${args.tag}" is a derived image. Use remove_image with name "${imgName}" — that deletes the image AND forgets its Dockerfile.`);
+      }
+      // What the route would refuse after Confirm, refused now (HB-1572 review 1): a Rebuild
+      // here of it builds this machine's own, and with no copy here there is nothing to delete.
+      if (rec.rebuildingHere === true) {
+        throw new BrokerError('INVALID_INPUT', `"${args.tag}" is being built on this machine (a Rebuild of "${imgName}"): wait for that build to end.`);
+      }
+      const here = this.api.listBaseImages ? await this.api.listBaseImages() : undefined;
+      if (here && !here.tags.some((t) => t.tag === args.tag && t.exists)) {
+        throw new BrokerError('NOT_FOUND', `Nothing to delete on this machine: "${imgName}"'s image is on ${runner}, and this machine has no copy of it.`);
       }
     }
   }
@@ -699,6 +721,12 @@ export class Broker {
     }
     if (name === 'try_base_candidate' || name === 'end_base_trial') {
       const agent = await this.#resolve(args.agent);
+      // Only where the rebuild that follows is taken, as the page's try
+      // picker offers it (HB-0515 review): a failed, provisioning or
+      // rebuilding agent's rebuild is refused, after its pin had changed.
+      if (agent.state !== 'RUNNING' && agent.state !== 'STOPPED') {
+        throw new BrokerError('INVALID_INPUT', `"${agent.name}" is ${agent.state.toLowerCase()}: only a running or stopped agent can ${name === 'try_base_candidate' ? 'try a candidate' : 'end its trial here'}, since it is rebuilt or takes the image at its next start. Once it is running or stopped, ask again.`);
+      }
       const imgs = await this.#need(this.api.listBaseImages).call(this.api);
       if (name === 'end_base_trial') {
         // The manager's own pin is deliberate (it never follows a promote), not a trial (night review).
@@ -846,11 +874,17 @@ export class Broker {
       case 'build_base_candidate':
         return this.#need(this.api.buildBaseCandidate).call(this.api, r.spec!.version, r.spec!.packages);
       case 'try_base_candidate':
-        await this.#need(this.api.setAgentImage).call(this.api, r.agentId, r.spec!.tag!);
+      case 'end_base_trial': {
+        // Its state again at confirm: a card filed while it ran or was stopped
+        // may be confirmed after it failed or began a rebuild, whose rebuild is
+        // refused after its pin had changed (release review of wave 4).
+        const now = await this.api.getAgent(r.agentId);
+        if (now.state !== 'RUNNING' && now.state !== 'STOPPED') {
+          throw new BrokerError('INVALID_INPUT', `"${now.name}" is ${now.state.toLowerCase()} now, so nothing was changed: only a running or stopped agent can ${name === 'try_base_candidate' ? 'try a candidate' : 'end its trial here'}. Once it is running or stopped, ask again.`);
+        }
+        await this.#need(this.api.setAgentImage).call(this.api, r.agentId, name === 'try_base_candidate' ? r.spec!.tag! : null);
         return this.#rebuild(r.agentId, { afterChange: true });
-      case 'end_base_trial':
-        await this.#need(this.api.setAgentImage).call(this.api, r.agentId, null);
-        return this.#rebuild(r.agentId, { afterChange: true });
+      }
       case 'create_agent': {
         const s = r.spec!;
         const created = await this.api.createAgent({
@@ -1023,12 +1057,17 @@ export function summarize(tool: string, r: Resolved): string {
       (r.spec?.packages?.length ? `, with ${r.spec.packages.join(', ')} added` : '') +
       `\nThe fleet keeps running ${r.spec?.current ? `OpenClaw ${r.spec.current}` : 'its current image'}. Nothing changes for any agent until you try the candidate on one agent, and then press Promote in the web app (Settings → Advanced → Runtime images).`;
   }
+  // As the page's confirms say it (HB-0515): only a running agent rebuilds.
+  // A stopped or sleeping one stays so and takes the image at its next start
+  // (the rebuild asks stoppedWaits; HB-0469). Which it is, is its state when
+  // the card is confirmed, not when it was filed: the card says both, and the
+  // answer to the confirm says what happened (the rebuild's own reply).
   if (tool === 'try_base_candidate') {
     return `🧪 Try ${r.spec?.tag}${r.spec?.version ? ` (OpenClaw ${r.spec.version})` : ''} on "${r.agentName}"` +
-      `\nPins this one agent to the candidate and rebuilds it (memory kept; briefly offline). Every other agent stays on ${r.spec?.current ? `OpenClaw ${r.spec.current}` : 'the fleet default'}. Undo with end_base_trial.`;
+      '\nPins this one agent to the candidate. If it is running when you confirm, it rebuilds then (memory kept; briefly offline); if it is stopped or asleep, it stays that way and moves onto it when it next starts. Every other agent keeps its current image. Undo with end_base_trial.';
   }
   if (tool === 'end_base_trial') {
-    return `↩ End the trial on "${r.agentName}": unpin it from ${r.spec?.tag} and rebuild it onto the fleet default (memory kept).`;
+    return `↩ End the trial on "${r.agentName}": unpin it from ${r.spec?.tag}. If it is running when you confirm, it rebuilds onto the fleet default then (memory kept; briefly offline); if it is stopped or asleep, it stays that way and moves onto the fleet default when it next starts.`;
   }
   if (tool === 'create_agent' || tool === 'update_definition') {
     const s = r.spec!;

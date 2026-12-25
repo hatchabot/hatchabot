@@ -1404,3 +1404,136 @@
       }
     },
   });
+  // HB-0518: an agent whose instruction files are near what OpenClaw puts in every turn says so under its Alerts, in the
+  // server's words, keyed on which files and how far; one with room has no such line. A made-up size on one of the deck's agents.
+  Object.assign(T, {
+    instructionSizeIsAnAlert: async () => {
+      const list = await (await fetch('/v1/agents')).json();
+      const line = 'its AGENTS.md has 18,400 characters, near the 20,000 of it OpenClaw puts in every turn — shorten it under Files, or ask the agent to move what it rarely needs into another file';
+      const oldView = v2View;
+      try {
+        window.__override['/v1/agents'] = list.map((a) => a.id === 'a8' ? { ...a, unread: false, rebuild: undefined, attentionAck: '', instructionSize: { key: 'AGENTS.md:near', line } } : a);
+        await refresh(false);
+        const a = v2Find('a8');
+        const alert = agentAttention(a).find((f) => f.key === 'instructions:AGENTS.md:near');
+        eq("its alerts say it in the server's words", alert?.why, line);
+        ok("its tile's reasons say so", v2Status(a).why.some((w) => w.includes('its AGENTS.md has 18,400 characters')));
+        eq('View by Alerts puts it under Alerts', v2ViewKey(a, 'attention')[1], '⚠ Alerts');
+        await openV2Agent('a8', 'overview');
+        ok('its Overview lists it', [...document.querySelectorAll('.v2why li')].some((li) => li.textContent.includes('its AGENTS.md has 18,400 characters')));
+        ok('one with room has no such alert', !agentAttention(v2Find('a9')).some((f) => f.key.startsWith('instructions:')));
+      } finally {
+        delete window.__override['/v1/agents'];
+        if (v2AgentDlg.open) v2Close();
+        v2SetView(oldView);
+        await refresh(false);
+      }
+    },
+    // HB-1977 review: a Clear from Alerts of an instruction-size finding holds while the same files are said, each no worse
+    // than when it was cleared. MEMORY.md cleared while over and trimmed to near stays cleared; cleared while near and now
+    // past the limit (OpenClaw cuts it) shows again, as does another file in its place. A stored Clear is read with what it
+    // says; one that says neither near nor over holds as near. The server drops a Clear that no longer holds, by the same rule.
+    instructionClearHoldsWhileNoWorse: async () => {
+      const list = await (await fetch('/v1/agents')).json();
+      const line = (name) => `its ${name} has 19,000 characters, near the 20,000 of it OpenClaw puts in every turn`;
+      const show = async (key, ack) => {
+        window.__override['/v1/agents'] = list.map((a) => a.id === 'a8' ? { ...a, unread: false, rebuild: undefined, attentionAck: ack, instructionSize: { key, line: line(key.split(':')[0]) } } : a);
+        await refresh(false);
+        return v2Find('a8');
+      };
+      try {
+        // What else a8 has flagged, as a Clear holds it: the same in every Clear below.
+        const others = attentionFingerprint(await show('MEMORY.md:near', '')).split('\n').filter((k) => k && !k.startsWith('instructions:'));
+        const ack = (...keys) => [...others, ...keys].sort().join('\n');
+        // 1. Cleared while over, trimmed to near: no worse, so it stays cleared.
+        let a = await show('MEMORY.md:near', ack('instructions:MEMORY.md:over'));
+        ok('cleared while over, trimmed to near: still cleared', attentionCleared(a));
+        ok('so it is not under Alerts', v2ViewKey(a, 'attention')[1] !== '⚠ Alerts');
+        // 2. Cleared while near, now past the limit: worse, so it shows again.
+        const cleared = attentionFingerprint(await show('MEMORY.md:near', ''));
+        a = await show('MEMORY.md:over', cleared);
+        ok('cleared while near, now past the limit: shows again', !attentionCleared(a));
+        eq('under Alerts', v2ViewKey(a, 'attention')[1], '⚠ Alerts');
+        a = await show('MEMORY.md:near,total:over', ack('instructions:MEMORY.md:near,total:near'));
+        ok('the total gone past its limit: shows again', !attentionCleared(a));
+        // 3. Another file in its place: shows again.
+        a = await show('AGENTS.md:near', cleared);
+        ok('another file in its place: shows again', !attentionCleared(a));
+        a = await show('AGENTS.md:near,total:near', ack('instructions:MEMORY.md:over,total:near'));
+        ok('one file for another beside the total: shows again', !attentionCleared(a));
+        // 4. A stored Clear that says neither near nor over holds as near.
+        a = await show('MEMORY.md:near', ack('instructions:MEMORY.md'));
+        ok('a Clear that does not say how far holds while near', attentionCleared(a));
+        a = await show('MEMORY.md:over', ack('instructions:MEMORY.md'));
+        ok('and not once past the limit', !attentionCleared(a));
+        // What a Clear made now stores: how far each file is.
+        eq('a Clear keeps how far each file was', attentionFingerprint(await show('MEMORY.md:over,total:near', '')), ack('instructions:MEMORY.md:over,total:near'));
+      } finally {
+        delete window.__override['/v1/agents'];
+        await refresh(false);
+      }
+    },
+  });
+
+  // HB-1999: an import gives a copy none of the folders of this machine it asked for. Its Data tab lists them, with the
+  // access asked, each with an Add that goes through the add route: read-only first, writable only where the copy asked to
+  // write (and asked again), one at its own path kept there. Made-up folders.
+  Object.assign(T, {
+    importedFoldersAskedOnDataTab: async () => {
+      const asked = [{ path: '/srv/made-up/recipes', access: 'rw' }, { path: '/srv/made-up/menus', access: 'ro', atHostPath: true }];
+      const given = (path, access, more) => ({ id: 'ds-' + path.split('/').pop(), kind: 'folder', access, mountName: path.split('/').pop(), hostPath: path, ...more });
+      const rows = () => [...document.querySelectorAll('#dataList [data-asked]')];
+      const press = (row, words) => [...row.querySelectorAll('button')].find((b) => b.textContent.trim() === words).click();
+      const sent = () => calls('POST', '/v1/agents/a1/data-sources').map((c) => c.body);
+      try {
+        await withAgents((a) => a.id === 'a1' ? { ...a, dataSources: [], foldersAsked: asked } : undefined);
+        openV2Agent('a1', 'knowledge');
+        await until(() => rows().length === 2);
+        eq('each folder its copy asked for, listed', rows().map((r) => r.querySelector('code').textContent), ['/srv/made-up/recipes', '/srv/made-up/menus']);
+        ok('with the access it asked for', rows()[0].textContent.includes('asked for read and write') && rows()[1].textContent.includes('asked for read-only · at its own path'));
+        eq('read-only offered first; writable only where it asked to write', rows().map((r) => [...r.querySelectorAll('button')].map((b) => b.textContent.trim())), [['Add read-only', 'Add writable'], ['Add read-only']]);
+        ok('none of them given yet', document.getElementById('dataList').textContent.includes('No folders'));
+        // Writable: asked again first, and turned down: nothing sent (its button's action, awaited to its end).
+        const writable = [...rows()[0].querySelectorAll('button')].find((b) => b.textContent.trim() === 'Add writable');
+        eq('its button adds this folder writable', JSON.parse(writable.dataset.onClickArgs).slice(0, 2), [0, 'rw']);
+        window.__confirmAnswer = false;
+        await addAskedFolder(0, 'rw', writable);
+        ok('asked first', window.__confirms.some((q) => q.includes('WRITE access to /srv/made-up/recipes')));
+        eq('turned down: nothing sent', sent(), []);
+        // Writable, said yes: the add route asked for write access, and drawn as given.
+        const confirmsBefore = window.__confirms.length;
+        window.__confirmAnswer = true;
+        scenarioReply('POST /v1/agents/a1/data-sources', { id: 'a1', dataSources: [given('/srv/made-up/recipes', 'rw')], foldersAsked: [asked[1]] });
+        press(rows()[0], 'Add writable');
+        await until(() => sent().length === 1 && rows().length === 1);
+        ok('asked again before it was sent', window.__confirms.slice(confirmsBefore).some((q) => q.includes('WRITE access to /srv/made-up/recipes')));
+        eq('sent to the add route, writable', sent()[0], { kind: 'folder', access: 'rw', path: '/srv/made-up/recipes' });
+        ok('drawn as given, writable', !!document.querySelector('#dataList [data-ds="ds-recipes"]')?.textContent.includes('writable'));
+        eq('no longer listed as asked', rows().map((r) => r.querySelector('code').textContent), ['/srv/made-up/menus']);
+        // Read-only, one press; the one at its own path keeps it.
+        scenarioReply('POST /v1/agents/a1/data-sources', { id: 'a1', dataSources: [given('/srv/made-up/recipes', 'rw'), given('/srv/made-up/menus', 'ro', { mountAtHostPath: true })] });
+        press(rows()[0], 'Add read-only');
+        await until(() => sent().length === 2 && !document.getElementById('dataAsked'));
+        eq('read-only, at its own path', sent()[1], { kind: 'folder', access: 'ro', path: '/srv/made-up/menus', atHostPath: true });
+        ok('drawn as given, read-only', !!document.querySelector('#dataList [data-ds="ds-menus"]')?.textContent.includes('read-only'));
+        v2Close();
+        // An import the page waited for (201): its toast names them, and where they are listed.
+        window.__answer = { 'POST /v1/agents/import': [{ status: 201, body: { kind: 'agent', id: 'restored-f', name: 'Test Agent', foldersAsked: asked } }] };
+        await importAgentFile(new File(['not gzip'], 'test-agent.hatchabot'));
+        eq('the restore names the folders asked for and where to add them', $('toastBox').textContent,
+          'Test Agent restored — booting. Its copy asked for 2 folders of this machine (/srv/made-up/recipes, /srv/made-up/menus), given to it only once you add them: its Data tab lists them.');
+        // Many: named up to 320 characters, as the server's outcome names them, then how many more.
+        const many = Array.from({ length: 12 }, (_, i) => ({ path: `/srv/made-up/household-folder-number-${String(i).padStart(2, '0')}`, access: 'ro' }));
+        window.__answer = { 'POST /v1/agents/import': [{ status: 201, body: { kind: 'agent', id: 'restored-g', name: 'Test Agent', foldersAsked: many } }] };
+        await importAgentFile(new File(['not gzip'], 'test-agent.hatchabot'));
+        eq('a long list is cut short', $('toastBox').textContent,
+          `Test Agent restored — booting. Its copy asked for 12 folders of this machine (${many.slice(0, 7).map((f) => f.path).join(', ')}, and 5 more), given to it only once you add them: its Data tab lists them.`);
+      } finally {
+        window.__answer = {};
+        delete window.__routes['POST /v1/agents/a1/data-sources'];
+        window.__confirmAnswer = true;
+        v2Close();
+        await agentsCleanup();
+      }
+    },
+  });

@@ -71,6 +71,8 @@ it('the next scenario gets the post-load page even if its predecessor failed wit
   const signIn = readFileSync('web/app/signin.js', 'utf8');
   runInContext(signIn.slice(signIn.indexOf('let backupResolve'), signIn.indexOf('function downloadBackupCodes')), page);
   runInContext(signIn.slice(signIn.indexOf('const pageSecretOwner'), signIn.indexOf('function pageClearLast')), page);
+  // One codes request of a kind at a time (HB-0523): the reset lets a scenario's turn still out go, as a reload does.
+  runInContext(signIn.slice(signIn.indexOf('const pageCodesTurns'), signIn.indexOf('async function sfConfirmTotp')), page);
   const sheetCode = readFileSync('web/app/sheet.js', 'utf8');
   runInContext(sheetCode.match(/^function webChatSeen\([\s\S]*?^}/m)[0], page);
   runInContext(sheetCode.slice(sheetCode.indexOf('async function openWebChatPanel('), sheetCode.indexOf('async function webChatSend(')), page);

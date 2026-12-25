@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { keyedLock } from '../src/util/queues.js';
+import { keyedLock, queuesForTests } from '../src/util/queues.js';
+import { until } from './helpers/until.js';
 
 /**
  * The one keyed lock (src/util/queues.ts, HB-1465): every hand-written
@@ -101,6 +102,42 @@ describe('keyedLock', () => {
       expect(ran).toEqual(['first starts', 'first ends', 'after']);
     });
 
+    it('a waiter that gives up leaves the line at once, while the turn before it is still held, and the one behind it waits on (HB-1962 review)', async () => {
+      const lock = keyedLock();
+      const g = gate();
+      const held = lock.run('a', () => g.held);
+      // Imports timing out one after another behind a Docker call that does not return.
+      const late = [1, 2, 3].map(() => lock.run('a', async () => 'never', 5));
+      const after = lock.run('a', async () => 'after', 60_000);
+      expect(lock.waiting('a')).toBe(4);
+      for (const refused of late) await expect(refused).rejects.toThrow('It waited too long for its turn.');
+      // Gone, not kept waiting on the holder until it ends: only the live one behind them is left.
+      expect(lock.waiting('a')).toBe(1);
+      expect(lock.has('a')).toBe(true);
+      g.open();
+      await held;
+      expect(await after).toBe('after');
+      await settle();
+      expect(lock.size).toBe(0);
+    });
+
+    it('refuses a waiter whose limit passed before the turn came, though its timer has not run yet (an event loop held up), and lets in the next (HB-1962 review)', async () => {
+      const lock = keyedLock();
+      const g = gate();
+      const held = lock.run('a', () => g.held);
+      let ran = false;
+      const late = lock.run('a', async () => { ran = true; }, 20);
+      const next = lock.run('a', async () => 'next');
+      // The event loop is held past the limit, and the holder ends in the same tick: its end comes before the timer.
+      const busyUntil = performance.now() + 40;
+      while (performance.now() < busyUntil) { /* held up */ }
+      g.open();
+      await held;
+      await expect(late).rejects.toThrow('It waited too long for its turn.');
+      expect(await next).toBe('next');
+      expect(ran).toBe(false);
+    });
+
     it('gives a holder that throws at once, not in a promise, its error as a rejection, and the next still runs', async () => {
       const lock = keyedLock();
       let free!: Promise<unknown>;
@@ -156,6 +193,157 @@ describe('keyedLock', () => {
         return `outer, ${again}`;
       });
       expect(out).toBe('outer, refused: It waited too long for its turn.');
+    });
+  });
+
+  describe('a signal, a try and a close (design S91: the image tag turns)', () => {
+    it('a waiter whose signal aborts leaves the line at once, refused with its reason, and never runs; the holder and the one behind it go on', async () => {
+      const lock = keyedLock();
+      const ran: string[] = [];
+      const g = gate();
+      const held = lock.run('a', async () => { await g.held; ran.push('holder'); });
+      const job = new AbortController();
+      const stopped = lock.run('a', async () => { ran.push('stopped job'); }, undefined, job.signal);
+      const behind = lock.run('a', async () => { ran.push('behind'); });
+      expect(lock.waiting('a')).toBe(2);
+      job.abort(new Error('the job was stopped'));
+      await expect(stopped).rejects.toThrow('the job was stopped');
+      // Gone while the turn before it is still held.
+      expect(lock.waiting('a')).toBe(1);
+      g.open();
+      await Promise.all([held, behind]);
+      expect(ran).toEqual(['holder', 'behind']);
+    });
+
+    it('a signal aborted already is refused before it takes even a free turn; one aborted once its turn is taken does not end it', async () => {
+      class Busy extends Error {}
+      const lock = keyedLock({ refusal: () => new Busy('refused') });
+      const job = new AbortController();
+      job.abort('no reason given as an Error');
+      let ran = false;
+      await expect(lock.run('a', async () => { ran = true; }, undefined, job.signal)).rejects.toBeInstanceOf(Busy);
+      expect(ran).toBe(false);
+      expect(lock.size).toBe(0);
+      const later = new AbortController();
+      const g = gate();
+      const taken = lock.run('b', async () => { await g.held; return 'ran to its end'; }, 60_000, later.signal);
+      await until('the turn to be taken', () => lock.has('b'));
+      later.abort(new Error('too late'));
+      g.open();
+      expect(await taken).toBe('ran to its end');
+    });
+
+    it('a wait limit past what a timer counts (Infinity) is no limit: the waiter is not refused at once, as Node runs such a timer, and runs once its turn comes', async () => {
+      const lock = keyedLock();
+      const g = gate();
+      const held = lock.run('a', () => g.held);
+      const forever = lock.run('a', async () => 'its turn came', Number.POSITIVE_INFINITY);
+      const longer = lock.run('a', async () => 'and this one', 2 ** 31);
+      // A waiter of 1 ms behind them is refused: a timer of 1 ms has run, which is what Node made of theirs.
+      await expect(lock.run('a', async () => 'never', 1)).rejects.toThrow('It waited too long for its turn.');
+      expect(lock.waiting('a')).toBe(2);
+      g.open();
+      await held;
+      expect(await forever).toBe('its turn came');
+      expect(await longer).toBe('and this one');
+    });
+
+    it('a wait limit that is no number (NaN) is no time left: refused once its timer runs, never run; on a free turn it is taken', async () => {
+      const lock = keyedLock();
+      const g = gate();
+      const held = lock.run('a', () => g.held);
+      let ran = false;
+      await expect(lock.run('a', async () => { ran = true; }, Number(undefined))).rejects.toThrow('It waited too long for its turn.');
+      await expect(lock.run('a', async () => { ran = true; }, Number.NaN)).rejects.toThrow('It waited too long for its turn.');
+      expect(lock.waiting('a')).toBe(0);
+      g.open();
+      await held;
+      expect(ran).toBe(false);
+      expect(await lock.run('b', async () => 'free', Number.NaN)).toBe('free');
+    });
+
+    it('a waiter whose signal aborts after its turn came runs to its end, and is counted once', async () => {
+      const before = queuesForTests();
+      const lock = keyedLock();
+      const g = gate(), running = gate(), done = gate();
+      const held = lock.run('a', () => g.held);
+      const job = new AbortController();
+      const waiter = lock.run('a', async () => { running.open(); await done.held; return 'ran to its end'; }, 60_000, job.signal);
+      expect(lock.waiting('a')).toBe(1);
+      g.open();
+      await held;
+      await running.held;
+      job.abort(new Error('too late'));
+      done.open();
+      expect(await waiter).toBe('ran to its end');
+      await until('the key to be idle', () => lock.size === 0);
+      expect(queuesForTests()).toEqual(before);
+    });
+
+    it('tryRun takes a free turn in the same step as its look, and on a held one answers undefined with nothing joining the line', async () => {
+      const lock = keyedLock();
+      let ran = false;
+      const first = lock.tryRun('a', async () => { ran = true; return 'first'; });
+      expect(first).toBeDefined();
+      // Held from this step: a second try finds it so before the first has run.
+      expect(lock.has('a')).toBe(true);
+      expect(ran).toBe(false);
+      expect(lock.tryRun('a', async () => 'second')).toBeUndefined();
+      expect(lock.waiting('a')).toBe(0);
+      const g = gate();
+      const waiter = lock.run('a', () => g.held.then(() => 'waiter'));
+      expect(lock.tryRun('a', async () => 'behind a waiter')).toBeUndefined();
+      expect(await first).toBe('first');
+      g.open();
+      expect(await waiter).toBe('waiter');
+      await until('the key to be free', () => !lock.has('a'));
+      expect(await lock.tryRun('a', async () => 'free again')).toBe('free again');
+    });
+
+    it('close() refuses every waiter, with a limit or none, and every later run or try, a free key\'s too; turns taken run to their end; open() lets takes in again', async () => {
+      class Stopping extends Error {}
+      const lock = keyedLock();
+      const ran: string[] = [];
+      const g = gate();
+      const held = lock.run('a', async () => { await g.held; ran.push('holder'); });
+      const unlimited = lock.run('a', async () => { ran.push('unlimited'); });
+      const limited = lock.run('a', async () => { ran.push('limited'); }, 60_000);
+      lock.close(() => new Stopping('stopping'));
+      await expect(unlimited).rejects.toBeInstanceOf(Stopping);
+      await expect(limited).rejects.toBeInstanceOf(Stopping);
+      expect(lock.waiting('a')).toBe(0);
+      await expect(lock.run('free', async () => { ran.push('later run'); })).rejects.toBeInstanceOf(Stopping);
+      await expect(lock.tryRun('free', async () => { ran.push('later try'); })!).rejects.toBeInstanceOf(Stopping);
+      g.open();
+      await held;
+      expect(ran).toEqual(['holder']);
+      lock.open();
+      expect(await lock.run('free', async () => 'open again')).toBe('open again');
+    });
+
+    it('counts a waiter a signal or a close refused no more, and leaves none of their refusals unhandled', async () => {
+      const seen: unknown[] = [];
+      const note = (reason: unknown) => { seen.push(reason); };
+      process.on('unhandledRejection', note);
+      try {
+        const before = queuesForTests();
+        const lock = keyedLock();
+        const g = gate();
+        const held = lock.run('a', () => g.held);
+        const job = new AbortController();
+        lock.run('a', async () => 'never', undefined, job.signal);
+        lock.run('a', async () => 'never');
+        job.abort(new Error('stopped'));
+        lock.close();
+        lock.tryRun('b', async () => 'never');
+        g.open();
+        await held;
+        await until('every key to be idle', () => lock.size === 0);
+        // A turn of the event loop: a rejection left unhandled is reported by then.
+        await new Promise((r) => setImmediate(r));
+        expect(queuesForTests()).toEqual(before);
+        expect(seen).toEqual([]);
+      } finally { process.off('unhandledRejection', note); }
     });
   });
 

@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest';
-import { firstThen, heldPort, onFreePort, TAKEN } from './helpers/ports.js';
+import { describe, expect, it, onTestFinished } from 'vitest';
+import type { ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { bandPorts, firstThenFrom, GATEWAYS_FROM, heldPort, listenOnFreePort, onFreePort, TAKEN } from './helpers/ports.js';
 import { until } from './helpers/until.js';
 import { DOORMAN_CONSOLE_PORT, DOORMAN_DOOR_PORT, doormanRoutes, doormanScript, HOST_ALIAS } from '../src/providers/doorman.js';
 
@@ -37,46 +39,71 @@ describe('the forwarder', () => {
   it('forwards a connection, the way it does in the container', async () => {
     const net = await import('node:net');
     const { spawn } = await import('node:child_process');
-    const far = net.createServer((c) => c.end('FAR-END'));
-    await new Promise<void>((r) => far.listen(0, '127.0.0.1', () => r()));
-    const farPort = (far.address() as { port: number }).port;
+    // Every port of this scenario, the far end's and each one chosen again included, from a band of its
+    // own below the agents' gateways, which no other test draws from: another test's listener never
+    // takes a port it chooses again, and answers in its place (HB-0530).
+    const BAND: [number, number] = [17_300, 17_799];
+    const choose = bandPorts(...BAND);
+    // The far end says a word of this run's own: another run of this test, whose door won a port
+    // this one chose again, answers with another, never taken for this run's (HB-0530).
+    const marker = `FAR-END ${randomUUID()}`;
+    const far = net.createServer((c) => { c.on('error', () => {}); c.end(marker); });
+    onTestFinished(() => new Promise<void>((r) => far.close(() => r())));
+    const farPort = await listenOnFreePort(far, { choose });
     // The real script, run the way the doorman container runs it, on a port outside the kernel's
     // ephemeral range. A port taken before the script opens it ends the script (EADDRINUSE), and
-    // another is chosen (HB-0505). It is up when the far end answers through it.
-    const ask = (port: number) => new Promise<string>((resolve) => {
+    // another is chosen (HB-0505). It is up when the far end answers through it. A port someone else
+    // holds (it accepts and says nothing, or says another run's word) is asked again until that
+    // port's script has ended.
+    const ask = (port: number, child: ChildProcess) => new Promise<string>((resolve) => {
       const c = net.connect(port, '127.0.0.1');
-      c.on('data', (d) => { resolve(d.toString()); c.destroy(); });
-      c.on('error', (e) => resolve(`error ${(e as NodeJS.ErrnoException).code}`));
-      setTimeout(() => { resolve('timeout'); c.destroy(); }, 3000);
+      const end = (said: string) => { clearTimeout(timer); child.off('close', gone); c.destroy(); resolve(said); };
+      const gone = () => end('ended');
+      const timer = setTimeout(() => end('timeout'), 3000);
+      child.once('close', gone);
+      c.on('data', (d) => end(d.toString()));
+      c.on('error', (e) => end(`error ${(e as NodeJS.ErrnoException).code}`));
     });
-    const children: Array<import('node:child_process').ChildProcess> = [];
-    // The first port it is given is held here, so the choosing again is shown every run.
-    const held = await heldPort('0.0.0.0');
-    try {
-      const { port, opened: got } = await onFreePort(async (listen) => {
-        const child = spawn(process.execPath, ['-e', doormanScript()], {
-          env: { ...process.env, DOORMAN_ROUTES: JSON.stringify([{ listen, host: '127.0.0.1', port: farPort }]), DOORMAN_MAX: '4' },
-          stdio: ['ignore', 'ignore', 'pipe'],
-        });
-        children.push(child);
-        let err = ''; let ended = false;
-        child.stderr!.on('data', (d) => { err += d; });
-        child.once('exit', () => { ended = true; });
-        // Not up yet (refused), or someone else's listener until the script ends: asked again.
-        return until(`the door on ${listen} to answer from the far end, or its script to end`, async () => {
-          if (ended) return /EADDRINUSE/.test(err) ? TAKEN : `ended: ${err}`;
-          const answer = await ask(listen);
-          return answer === 'FAR-END' && answer;
-        }, { ms: 10_000, every: 50 });
-      }, { choose: firstThen(held.port) });
-      expect(got).toBe('FAR-END');
-      expect(port).not.toBe(held.port);
-      expect(children).toHaveLength(2);
-    } finally {
-      for (const c of children) c.kill();
-      far.close();
-      await held.release();
-    }
+    const children: ChildProcess[] = [];
+    onTestFinished(() => { for (const c of children) c.kill(); });
+    // The ports each script ended on, taken before it could open them.
+    const takenOn: number[] = [];
+    // The first two ports it is given are held here, so the choosing again is shown every run,
+    // a second port taken too included (HB-0530). The second answers as another run's door
+    // would, through to its own far end. Each is let go of however the test ends, the first
+    // even when the second cannot be had.
+    const held = await heldPort('0.0.0.0', { choose });
+    onTestFinished(held.release);
+    const second = await heldPort('0.0.0.0', { choose, says: `FAR-END ${randomUUID()}` });
+    onTestFinished(second.release);
+    const { port, opened: got } = await onFreePort(async (listen) => {
+      const child = spawn(process.execPath, ['-e', doormanScript()], {
+        env: { ...process.env, DOORMAN_ROUTES: JSON.stringify([{ listen, host: '127.0.0.1', port: farPort }]), DOORMAN_MAX: '4' },
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      children.push(child);
+      let err = ''; let ended = false;
+      child.stderr!.on('data', (d) => { err += d; });
+      // Its stderr read to the end: an EADDRINUSE said just before it exited is in `err`.
+      child.once('close', () => { ended = true; });
+      // Not up yet (refused), or someone else's listener until the script ends: asked again.
+      return until(`the door on ${listen} to answer from the far end, or its script to end`, async () => {
+        if (ended) return /EADDRINUSE/.test(err) ? (takenOn.push(listen), TAKEN) : `ended: ${err}`;
+        const answer = await ask(listen, child);
+        return answer === marker && answer;
+      }, { ms: 10_000, every: 50 });
+    }, { choose: firstThenFrom(choose, held.port, second.port) });
+    // Through to this run's far end: its own word.
+    expect(got).toBe(marker);
+    expect([held.port, second.port]).not.toContain(port);
+    expect(takenOn.slice(0, 2)).toEqual([held.port, second.port]);
+    // Every port it used in its band, below the agents' gateways.
+    for (const p of [farPort, held.port, second.port, port, ...takenOn]) expect(p >= BAND[0] && p <= BAND[1] && p < GATEWAYS_FROM, `port ${p}`).toBe(true);
+    // One script listens, the one that answered; every other ended on a port it found taken,
+    // however many ports were (another run can take one in the same moment: HB-0530).
+    const listening = children.filter((c) => c.exitCode === null && c.signalCode === null);
+    expect(listening).toHaveLength(1);
+    expect(children.length - listening.length).toBe(takenOn.length);
   }, 15_000);
 });
 

@@ -268,7 +268,7 @@ interface SharedOperations {
   setAgentParamFile(id: string, key: 'soul' | 'agents' | 'persona', text: string | undefined): void;
   latestSnapshot(agentId: string): StoredSnapshot | undefined;
   insertSnapshot(s: StoredSnapshot & { agentId: string }): void;
-  pruneAutoSnapshots(agentId: string, keep: number, spare?: string[]): number;
+  pruneAutoSnapshots(agentId: string, keep: number, spare?: string[], holding?: readonly string[]): number;
   activeOperationFor(agentId: string): OperationRow | undefined;
   transact<T>(fn: () => T, mode?: 'deferred' | 'immediate'): T;
 }

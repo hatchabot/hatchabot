@@ -120,6 +120,20 @@ export function launchdValues(text: string): Map<string, string> {
 }
 
 /**
+ * The settings the service is given from the file, by the rules of the
+ * service manager that starts it: on a Mac the shell its launchd job sources
+ * the file with (launchdValues: `export NAME=` sets it, a ` # note` after the
+ * value is no part of it, a line that would need the shell throws); elsewhere
+ * systemd's EnvironmentFile (activeValues and envValue: a note is part of the
+ * value, `export NAME=` sets nothing). Doctor and the CLI's pin read it so
+ * (doctor's envMap, installTlsSettings).
+ */
+export function serviceManagerValues(text: string, platform: NodeJS.Platform = process.platform): Map<string, string> {
+  if (platform === 'darwin') return launchdValues(text);
+  return new Map(Array.from(activeValues(text), ([name, raw]) => [name, envValue(raw)]));
+}
+
+/**
  * The values a shell sourcing the file ends with: plain and exported
  * assignments alike, the last per name. The tidy moves `export` lines under
  * "Other settings", after the plain ones: an `export PORT=1` above a later

@@ -11,6 +11,8 @@ import { createMachines, type Machines } from '../src/orchestrator/machines/mach
 import { createImageInstalls } from '../src/orchestrator/machines/imageInstalls.js';
 import { registerMachineRoutes } from '../src/api/machine/machineRoutes.js';
 import { blockedMessage, cleanPackages } from '../src/orchestrator/machines/runtimeImages.js';
+import { imageTagsOf, ImageTurnsStopped } from '../src/orchestrator/machines/imageTagTurns.js';
+import { SETUP_PURGED } from '../src/orchestrator/coordination/dockerHold.js';
 import { sameEndpoint } from '../src/orchestrator/machines/hosts.js';
 import { dockerNames } from '../src/domain/dockerNames.js';
 import type { Agent, Host } from '../src/domain/types.js';
@@ -19,19 +21,32 @@ import { quietOperations } from './helpers/quietOperations.js';
 import { envSettings } from '../src/config/envCatalog.js';
 import { clearLiveSettings, setLiveSetting } from '../src/config/liveSettings.js';
 
-// Install image's copy, held by the test: nothing is saved or loaded.
-const copies = vi.hoisted(() => ({ calls: [] as string[], opts: [] as Array<Record<string, unknown>>, release: undefined as undefined | ((r: { ok: boolean; error?: string; pulled?: string; differs?: string }) => void) }));
+// Install image's copy, held by the test: nothing is saved or loaded. Released ok, its stage is on the
+// runner (`land`, set by world()), as a real copy leaves it for Install to check and name (HB-2032).
+const copies = vi.hoisted(() => ({
+  calls: [] as string[], opts: [] as Array<Record<string, unknown>>,
+  release: undefined as undefined | ((r: { ok: boolean; error?: string; pulled?: string; differs?: string }) => void),
+  land: undefined as undefined | ((stage: string, pulled: boolean) => void),
+}));
+// The runner's ssh block on this machine: no ~/.ssh/config is read or written. Each call is noted, and
+// answers what the test sets: what to move by hand, or a failure to read it.
+const sshBlocks = vi.hoisted(() => ({ setUp: [] as string[], checked: [] as string[], advice: undefined as string | undefined, fails: undefined as string | undefined }));
 vi.mock('../src/orchestrator/machines/runnerSetup.js', async (importOriginal) => {
   const real = await importOriginal<typeof import('../src/orchestrator/machines/runnerSetup.js')>();
   return {
     ...real,
     ensureRunnerKey: async () => 'ssh-ed25519 made-up',
-    ensureSshConfigBlock: async () => {},
+    ensureSshConfigBlock: async (endpoint: string) => {
+      sshBlocks.setUp.push(endpoint);
+      if (sshBlocks.fails) throw new Error(sshBlocks.fails);
+      return sshBlocks.advice;
+    },
+    checkSshConfigBlock: async (endpoint: string) => { sshBlocks.checked.push(endpoint); return sshBlocks.advice; },
     installRuntimeImage: (dockerHost: string, opts: Record<string, unknown> = {}) => {
       copies.calls.push(dockerHost);
       copies.opts.push(opts);
       return new Promise((resolve) => {
-        copies.release = resolve;
+        copies.release = (r) => { if (r.ok) copies.land?.(String(opts.stage), !!r.pulled); resolve(r); };
         // As the real one ends when it is stopped (its docker killed; test/runnerSetup.test.ts).
         const signal = opts.signal as AbortSignal | undefined;
         signal?.addEventListener('abort', () => resolve({ ok: false, stopped: true, error: `Stopped: ${String(signal.reason)}` } as never), { once: true });
@@ -41,14 +56,14 @@ vi.mock('../src/orchestrator/machines/runnerSetup.js', async (importOriginal) =>
 });
 
 // A runner's probe answers what the test says, and never runs docker; held while `hold` is set.
-const pings = vi.hoisted(() => ({ calls: [] as string[], images: [] as Array<string | undefined>, hold: false, held: [] as Array<() => void> }));
+const pings = vi.hoisted(() => ({ calls: [] as string[], images: [] as Array<string | undefined>, hold: false, held: [] as Array<() => void>, answers: false }));
 vi.mock('../src/providers/resolveProvider.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/providers/resolveProvider.js')>()),
   pingRunner: async (dockerHost: string, opts: { image?: string } = {}) => {
     pings.calls.push(dockerHost);
     pings.images.push(opts.image);
     if (pings.hold) await new Promise<void>((r) => { pings.held.push(r); });
-    return { ok: false, error: 'not reached in this test' };
+    return pings.answers ? { ok: true, version: '29.0.0', hasImage: false } : { ok: false, error: 'not reached in this test' };
   },
 }));
 
@@ -111,11 +126,31 @@ interface FakeMachine {
   /** The memory search engine its images carry, as currentImageInfo answers. */
   imageEngine?: 'baked' | 'none';
   runs?: Record<string, string>;
+  /**
+   * How many more times inspecting each container fails, as a busy Docker's does (HB-2031): it answers
+   * nothing ({}), as the Docker provider's inspect does for any failure, or rejects with `infoRejects`.
+   */
+  infoFails?: Record<string, number>;
+  infoRejects?: boolean;
+  /** The containers Docker says are gone (status absent), and the volumes that are gone too. */
+  gone?: string[];
+  noVolume?: string[];
+  /** Its volume listing fails, as a Docker that does not answer does. */
+  volumesFail?: boolean;
   /** The container a ref names, where it is not the ref's own name (a legacy ref). */
   names?: Record<string, string>;
   /** Tags moved (from, to); `tagFails` makes docker refuse. */
   tagged?: Array<[string, string]>;
   tagFails?: boolean;
+  /**
+   * Its image names (name → id), as `docker image inspect` answers them: made from `tags` when first
+   * asked (this machine has the default image too), then as tagImage and removeImageTag write them.
+   */
+  named?: Record<string, string>;
+  /** The labels of each image copied here (an Install's stage), as they were on this machine (HB-2032). */
+  copied?: Record<string, Record<string, string>>;
+  /** Inspecting an image fails, as a Docker that does not answer does. */
+  inspectFails?: boolean;
 }
 
 interface World {
@@ -147,6 +182,39 @@ function world(o: { defaultBase?: string } = {}): World {
     store, machines: { h1: { daemon: 'daemon-one', stopped: [], statsCalls: 0 }, h2: { daemon: 'daemon-two', stopped: [], statsCalls: 0 } },
     traced: [], told: [], disowned: [], removing: new Set(), forgotten: [], embedRemoved: [], derived: [], base: [], distReads: 0,
   } as unknown as World;
+  const defaultBase = o.defaultBase ?? BASE;
+  const canon = (ref: string) => (/:[^:/]*$/.test(ref) || ref.includes('@') ? ref : `${ref}:latest`);
+  /** A machine's image names, made when first asked. */
+  const namesOf = (m: FakeMachine, hostId: string): Record<string, string> => {
+    if (!m.named) {
+      m.named = Object.fromEntries((m.tags ?? []).map((t) => [canon(t.tag), t.imageId]));
+      if (hostId === 'h1' && !m.named[canon(defaultBase)]) m.named[canon(defaultBase)] = 'img-default';
+    }
+    return m.named;
+  };
+  /** An image's labels: one copied here keeps its own; else its OpenClaw (`defaultRuns`), and its row's extra packages and build inputs. */
+  const labelsOf = (m: FakeMachine, id: string): Record<string, string> => {
+    if (m.copied?.[id]) return { ...m.copied[id] };
+    const row = m.tags?.find((t) => t.imageId === id);
+    return {
+      ...(m.defaultRuns ? { 'org.agentclaw.openclaw-version': m.defaultRuns } : {}),
+      ...(row?.extraPackages?.length ? { 'org.hatchabot.extra-packages': row.extraPackages.join(' ') } : {}),
+      ...(row?.buildInputs ? { 'org.hatchabot.build-inputs': row.buildInputs } : {}),
+    };
+  };
+  const noSuch = (ref: string) => new Error(`image inspect failed: Error response from daemon: No such image: ${ref}`);
+  const idOf = (m: FakeMachine, hostId: string, ref: string): string | undefined => {
+    const names = namesOf(m, hostId);
+    return names[canon(ref)] ?? (Object.values(names).includes(ref) ? ref : undefined);
+  };
+  // A copy released ok leaves its stage on the runner: the image named so here, with its labels as they are here.
+  copies.land = (stage) => {
+    const id = namesOf(w.machines.h1!, 'h1')[stage];
+    const runner = w.machines.h2;
+    if (!id || !runner) return;
+    namesOf(runner, 'h2')[stage] = id;
+    (runner.copied ??= {})[id] = labelsOf(w.machines.h1!, id);
+  };
   const providerFor = (hostId: string) => {
     const m = w.machines[hostId];
     if (!m) throw new Error(`no host ${hostId}`);
@@ -163,10 +231,41 @@ function world(o: { defaultBase?: string } = {}): World {
       imagesInUse: async () => m.inUse ?? { containers: [], tags: [] },
       containers: { containerName: (ref: string) => m.names?.[ref] ?? ref.replace(/^mock:\/\//, '') },
       listImageTags: async () => { if (m.listFails) throw new Error('docker images: context deadline exceeded'); return m.tags ?? []; },
-      currentImageInfo: async () => ({ ...(m.defaultRuns ? { openclawVersion: m.defaultRuns } : {}), ...(m.imageEngine ? { embedEngine: m.imageEngine } : {}) }),
-      info: async (ref: string) => (m.runs?.[ref] ? { openclawVersion: m.runs[ref] } : {}),
+      currentImageInfo: async () => ({ ...(m.defaultRuns ? { openclawVersion: m.defaultRuns } : {}), ...(m.imageEngine ? { embedEngine: m.imageEngine } : {}), platform: 'linux/amd64' }),
+      daemonPlatform: async () => 'linux/amd64',
+      images: {
+        inspectImage: async (ref: string) => {
+          if (m.inspectFails) throw new Error('image inspect failed: context deadline exceeded');
+          const id = idOf(m, hostId, ref);
+          if (!id) throw noSuch(ref);
+          return { id, user: 'node', layers: [], labels: labelsOf(m, id) };
+        },
+      },
+      removeImageTag: async (ref: string) => {
+        const names = namesOf(m, hostId);
+        if (!names[canon(ref)]) throw new Error(`rmi failed: Error response from daemon: No such image: ${ref}`);
+        delete names[canon(ref)];
+      },
+      info: async (ref: string) => {
+        if (m.infoFails?.[ref]) {
+          m.infoFails[ref]--;
+          if (m.infoRejects) throw new Error('docker inspect: context deadline exceeded');
+          return {};
+        }
+        return m.runs?.[ref] && !m.gone?.includes(ref) ? { openclawVersion: m.runs[ref] } : {};
+      },
+      status: async (ref: string) => (m.gone?.includes(ref) ? { phase: 'absent' } : m.runs?.[ref] ? { phase: 'running', healthy: true } : { phase: 'unknown' }),
+      volumesThere: async (refs: string[]) => {
+        if (m.volumesFail) throw new Error('volume ls failed: context deadline exceeded');
+        return new Set(refs.filter((r) => !m.noVolume?.includes(r)));
+      },
       resources: { stats: async () => { m.statsCalls++; return m.statsAnswer ? m.statsAnswer() : []; }, compressedSwap: async () => undefined },
-      tagImage: async (from: string, to: string) => { if (m.tagFails) throw new Error('No such image'); (m.tagged ??= []).push([from, to]); },
+      tagImage: async (from: string, to: string) => {
+        if (m.tagFails) throw new Error('No such image');
+        (m.tagged ??= []).push([from, to]);
+        const id = idOf(m, hostId, from);
+        if (id) namesOf(m, hostId)[canon(to)] = id;
+      },
     } as never;
   };
   const data = mkdtempSync(join(tmpdir(), 'hb-machines-'));
@@ -262,6 +361,47 @@ describe('the machines', () => {
       await world().svc.hosts.add({ ownerId: OWNER, name: 'Spare', dockerHost: 'ssh://spare.invalid' });
       expect(pings.images).toEqual([BASE]);
     } finally { await app.close(); }
+  });
+
+  it('Add and Check say what is wrong with the runner\'s ssh block on this machine, whether or not it answers, and that a step failed; Check only reads it (HB-0371)', async () => {
+    const w = world();
+    const app = Fastify();
+    registerMachineRoutes(app, {
+      store: w.store, providerFor: () => ({}), ownedAgent: () => undefined, ownsLocalHost: () => true, holdOnce: () => true,
+      hostBeingRemoved: () => false, machines: w.svc,
+    } as never);
+    const ADVICE = 'The made-up words of what to move by hand.';
+    sshBlocks.setUp.length = 0; sshBlocks.checked.length = 0;
+    try {
+      // Nothing to say: nothing said.
+      expect((await app.inject({ method: 'GET', url: '/v1/hosts/h2/ping' })).json()).not.toHaveProperty('setupWarning');
+      sshBlocks.advice = ADVICE;
+      for (const answers of [false, true]) {
+        // A block that sends it to an old port can reach another daemon, which answers: said all the same.
+        pings.answers = answers;
+        const check = (await app.inject({ method: 'GET', url: '/v1/hosts/h2/ping' })).json();
+        expect(check).toMatchObject({ reachable: answers, setupWarning: ADVICE });
+        if (!answers) expect(check.error).toBe('not reached in this test'); // the probe's own words, apart
+        const added = await w.svc.hosts.add({ ownerId: OWNER, name: `Spare ${answers}`, dockerHost: `ssh://spare-${answers}.invalid` });
+        expect(added).toMatchObject({ ping: { ok: answers }, setupWarning: ADVICE });
+      }
+      // Check asks for a look only; Add sets the block up. This machine has no ssh side.
+      expect(sshBlocks.checked).toEqual(Array(3).fill('ssh://runner@10.0.0.9'));
+      expect(sshBlocks.setUp).toEqual(['ssh://spare-false.invalid', 'ssh://spare-true.invalid']);
+      expect((await app.inject({ method: 'GET', url: '/v1/hosts/h1/ping' })).json()).not.toHaveProperty('setupWarning');
+      expect(sshBlocks.checked).toHaveLength(3);
+      // A config Add could not read or write is said, not swallowed.
+      sshBlocks.fails = "EACCES: permission denied, open '/made-up/.ssh/config'";
+      expect(await w.svc.hosts.add({ ownerId: OWNER, name: 'Locked', dockerHost: 'ssh://locked.invalid' })).toMatchObject({
+        setupWarning: "Could not set this machine up to sign in to the runner over ssh: EACCES: permission denied, open '/made-up/.ssh/config'",
+      });
+      // A tcp runner has no ssh side to fail.
+      expect(await w.svc.hosts.add({ ownerId: OWNER, name: 'Tls', dockerHost: 'tcp://tls.invalid:2376' })).not.toHaveProperty('setupWarning');
+      // And the route sends it with the new row.
+      sshBlocks.fails = undefined;
+      const posted = await app.inject({ method: 'POST', url: '/v1/hosts', payload: { name: 'Shed', dockerHost: 'ssh://shed.invalid' } });
+      expect([posted.statusCode, posted.json().setupWarning]).toEqual([201, ADVICE]);
+    } finally { sshBlocks.advice = undefined; sshBlocks.fails = undefined; pings.answers = false; await app.close(); }
   });
 
   it('two adds of one address written two ways at once make one row: the second finds the first when its probe answers (HB-1119)', async () => {
@@ -432,7 +572,7 @@ describe('Install image', () => {
     const first = w.svc.installs.start(host(w, 'h2'), 'ssh://runner@10.0.0.9', OWNER);
     const again = w.svc.installs.start(host(w, 'h2'), 'ssh://runner@10.0.0.9', OWNER);
     expect(again).toBe(first);
-    await settle(); await settle();
+    await until('the copy to start', () => copies.calls.length > 0);
     expect(copies.calls).toEqual(['ssh://runner@10.0.0.9']);
     expect(w.svc.installs.status('h2')).toMatchObject({ done: false, bytes: 0 });
     copies.release!({ ok: false, error: 'made-up failure' });
@@ -441,7 +581,7 @@ describe('Install image', () => {
     expect(w.traced).toContain('host.image_copy_failed');
     const next = w.svc.installs.start(host(w, 'h2'), 'ssh://runner@10.0.0.9', OWNER);
     expect(next).not.toBe(first);
-    await settle(); await settle();
+    await until('the second copy to start', () => copies.calls.length > 1);
     copies.release!({ ok: true });
     expect(await next.finished).toMatchObject({ ok: true });
     copies.calls.length = 0;
@@ -459,19 +599,119 @@ describe('Install image', () => {
     w.machines.h1!.runs = { 'mock://l1': '2026.9.8' };
     const refused = await w.svc.installs.start(host(w, 'h2'), 'ssh://runner@10.0.0.9', OWNER).finished;
     expect(refused).toMatchObject({ done: true, ok: false });
-    expect(refused.error).toBe("This machine's image runs OpenClaw 2026.7.1-2, which cannot read the data of Laptop runner's agents already on 2026.8 or newer (Agent r1, Agent r2). Installed as that runner's default, their next rebuild would fail: make this machine's default 2026.8 or newer first (Settings → Advanced → Runtime images), then install it.");
+    expect(refused.error).toBe("This machine's image runs OpenClaw 2026.7.1-2, which cannot read the data of agents already on 2026.8 or newer that would run it as hatchabot-runtime:latest on Laptop runner's Docker (on Laptop runner: Agent r1, Agent r2). Installed as that runner's default, their next rebuild would fail: make this machine's default 2026.8 or newer first (Settings → Advanced → Runtime images), then install it.");
     expect(copies.calls).toEqual([]);
     expect(w.store.listMachineOperations(['h2'], 5).find((o) => o.kind === 'install-image')).toMatchObject({ status: 'failed', outcome: refused.error });
     // Upward is the normal path: a 2026.9 image goes in over them.
     w.machines.h1!.defaultRuns = '2026.9.8';
     const up = w.svc.installs.start(host(w, 'h2'), 'ssh://runner@10.0.0.9', OWNER);
-    for (let i = 0; i < 50 && !copies.calls.length; i++) await settle();
+    await until('the copy to start', () => copies.calls.length > 0);
     expect(copies.calls).toEqual(['ssh://runner@10.0.0.9']);
     expect(copies.opts[0]).toMatchObject({ unpublished: 'No release manifest in this test.' });
     copies.release!({ ok: true });
     expect(await up.finished).toMatchObject({ ok: true });
     copies.calls.length = 0;
     copies.opts.length = 0;
+  });
+
+  /** One Install to the laptop runner, let finish if its copy starts: how it ended, and whether it copied. */
+  const installOnce = async (w: World) => {
+    copies.calls.length = 0;
+    copies.opts.length = 0;
+    const copy = w.svc.installs.start(host(w, 'h2'), 'ssh://runner@10.0.0.9', OWNER);
+    await until('the copy to start or the install to end', () => copies.calls.length > 0 || copy.job.done);
+    const copied = copies.calls.length > 0;
+    if (copied) copies.release!({ ok: true });
+    const job = await copy.finished;
+    copies.calls.length = 0;
+    copies.opts.length = 0;
+    return { job, copied };
+  };
+
+  it('an image older than 2026.8 is not installed while a follower\'s OpenClaw version cannot be read: the runner keeps its image, and the answer names the agent (HB-2031)', async () => {
+    const w = world();
+    w.machines.h1!.defaultRuns = '2026.7.1-2';
+    agent(w, 'r1', { hostId: 'h2' });                                   // follows the runner's default, already on 2026.9
+    w.machines.h2!.runs = { 'mock://r1': '2026.9.6' };
+    // Docker there busy once: its inspect answers nothing, as the Docker provider's does for any failure.
+    w.machines.h2!.infoFails = { 'mock://r1': 1 };
+    const unread = "This machine's image runs OpenClaw 2026.7.1-2, which cannot read the data of agents already on 2026.8 or newer, and the OpenClaw version of Agent r1 on Laptop runner could not be read. Nothing was installed: Laptop runner keeps its image. Install it again once Docker there answers for that agent's container; if this repeats while it answers, rebuild that agent first, or pin it to an image of its own.";
+    // Taken as safe, the copy went in over an agent already migrated past it.
+    expect(await installOnce(w)).toMatchObject({ copied: false, job: { done: true, ok: false, error: unread } });
+    // The API's answer (GET /v1/hosts/:id/install-image) and the Activity record say it, with Install again.
+    expect(w.svc.installs.status('h2')).toMatchObject({ done: true, ok: false, error: unread });
+    expect(w.store.listMachineOperations(['h2'], 5).find((o) => o.kind === 'install-image')).toMatchObject({ status: 'failed', outcome: unread, recovery: { recommended: 'install-again' } });
+    expect(w.traced).toContain('host.image_copy_failed');
+    // An inspect that rejects is the same.
+    w.machines.h2!.infoFails = { 'mock://r1': 1 };
+    w.machines.h2!.infoRejects = true;
+    expect(await installOnce(w)).toMatchObject({ copied: false, job: { error: unread } });
+    // Read the next time: it is one the image would strand, and said so.
+    const again = await installOnce(w);
+    expect(again.copied).toBe(false);
+    expect(again.job.error).toContain("cannot read the data of agents already on 2026.8 or newer that would run it as hatchabot-runtime:latest on Laptop runner's Docker (on Laptop runner: Agent r1)");
+    // A label that reads but is no complete release still compares: 2026.9 is past 2026.8, and named as stranded.
+    w.machines.h2!.runs = { 'mock://r1': '2026.9' };
+    expect((await installOnce(w)).job.error).toContain('(on Laptop runner: Agent r1)');
+    // Upward is the normal path: a 2026.9 image needs no follower's version, and goes in.
+    w.machines.h1!.defaultRuns = '2026.9.8';
+    w.machines.h2!.infoFails = { 'mock://r1': 1 };
+    w.machines.h2!.infoRejects = false;
+    expect(await installOnce(w)).toMatchObject({ copied: true, job: { ok: true } });
+  });
+
+  it('Install asks for every follower\'s version when the image\'s label compares as older than 2026.8, a complete release or not; an image whose label does not compare is judged as before (HB-2031)', async () => {
+    const w = world();
+    agent(w, 'r1', { hostId: 'h2' });
+    w.machines.h2!.runs = { 'mock://r1': '2026.9.6' };
+    for (const older of ['2026.7', '2026.7.1+local', '2026.7.1-2']) {
+      w.machines.h1!.defaultRuns = older;
+      w.machines.h2!.infoFails = { 'mock://r1': 1 };
+      const r = await installOnce(w);
+      expect(r.copied, older).toBe(false);
+      expect(r.job.error, older).toContain(`runs OpenClaw ${older}, which cannot read the data of agents already on 2026.8 or newer, and the OpenClaw version of Agent r1 on Laptop runner could not be read`);
+    }
+    // No year and month to compare (the mock provider's "mock"): an unread follower is no refusal, installed as on main.
+    // Install asks twice (before the copy, and as the copy is named, HB-2032): unread both times.
+    w.machines.h1!.defaultRuns = 'mock';
+    w.machines.h2!.infoFails = { 'mock://r1': 2 };
+    { const r = await installOnce(w); expect(r, r.job.error).toMatchObject({ copied: true, job: { ok: true } }); }
+  });
+
+  it('Install over a follower with no container: none and no volume (a runner whose Docker was wiped) goes in as before; its data still there is refused, and Retry or a 2026.8 default is the way on (HB-2031)', async () => {
+    const w = world();
+    w.machines.h1!.defaultRuns = '2026.7.1-2';
+    agent(w, 'r1', { hostId: 'h2' });
+    agent(w, 'r2', { hostId: 'h2' }); w.store.setAgentState('r2', 'STOPPED');
+    // The runner's Docker reinstalled: no containers, no volumes (and no image). Nothing of theirs to strand:
+    // installed, as on main, and their Retry starts them afresh.
+    w.machines.h2!.gone = ['mock://r1', 'mock://r2'];
+    w.machines.h2!.noVolume = ['mock://r1', 'mock://r2'];
+    expect(await installOnce(w)).toMatchObject({ copied: true, job: { ok: true } });
+    // Its containers pruned and its volumes kept (docker system prune -a): what r2 last ran is not known.
+    w.machines.h2!.noVolume = ['mock://r1'];
+    const words = "This machine's image runs OpenClaw 2026.7.1-2, which cannot read the data of agents already on 2026.8 or newer, and Agent r2 on Laptop runner has no container while its data is still there, so the OpenClaw it last ran is not known. Nothing was installed: Laptop runner keeps its image. Make this machine's default 2026.8 or newer first (Settings → Advanced → Runtime images), then install it. Or, while Laptop runner still has an image, Retry that agent so that its container is made again (restore it first if it is archived), or delete it, then install again.";
+    expect(await installOnce(w)).toMatchObject({ copied: false, job: { ok: false, error: words } });
+    // Docker not answering for the volumes is no answer, for r1's too: refused as unread.
+    w.machines.h2!.volumesFail = true;
+    expect((await installOnce(w)).job.error).toContain('and the OpenClaw version of Agent r1 on Laptop runner could not be read.');
+    w.machines.h2!.volumesFail = false;
+    // The ways on it gives. Retried, its container is made again on the runner's image and read: installed.
+    w.machines.h2!.gone = ['mock://r1'];
+    w.machines.h2!.runs = { 'mock://r2': '2026.7.1-2' };
+    expect(await installOnce(w)).toMatchObject({ copied: true, job: { ok: true } });
+    // Retried onto 2026.9 data, it is one the image would strand: refused by name, as it should be.
+    w.machines.h2!.runs = { 'mock://r2': '2026.9.6' };
+    expect((await installOnce(w)).job.error).toContain('(on Laptop runner: Agent r2)');
+    // Gone again, with this machine's default made 2026.8 or newer: installed whatever its data is.
+    w.machines.h2!.gone = ['mock://r1', 'mock://r2'];
+    w.machines.h2!.runs = {};
+    w.machines.h1!.defaultRuns = '2026.9.8';
+    expect(await installOnce(w)).toMatchObject({ copied: true, job: { ok: true } });
+    // Deleted (being deleted): nothing of it to strand.
+    w.machines.h1!.defaultRuns = '2026.7.1-2';
+    w.store.setAgentState('r2', 'DELETING');
+    expect(await installOnce(w)).toMatchObject({ copied: true, job: { ok: true } });
   });
 
   it('with HATCHABOT_IMAGE pinned to a version tag, a runner agent pinned to that tag is asked too: the copy replaces what it runs (HB-1187)', async () => {
@@ -483,7 +723,7 @@ describe('Install image', () => {
       agent(w, 'r1', { hostId: 'h2', image: 'hatchabot-runtime:2026.9.4' });
       w.machines.h2!.runs = { 'mock://r1': '2026.9.6' };
       const refused = await w.svc.installs.start(host(w, 'h2'), 'ssh://runner@10.0.0.9', OWNER).finished;
-      expect(refused).toMatchObject({ done: true, ok: false, error: expect.stringContaining('(Agent r1)') });
+      expect(refused).toMatchObject({ done: true, ok: false, error: expect.stringContaining('as hatchabot-runtime:2026.9.4 on Laptop runner\'s Docker (on Laptop runner: Agent r1)') });
       expect(copies.calls).toEqual([]);
     } finally { if (had === undefined) delete process.env.HATCHABOT_IMAGE; else process.env.HATCHABOT_IMAGE = had; }
   });
@@ -523,7 +763,7 @@ describe('Install image', () => {
     const w = world();
     w.machines.h1!.tags = [{ tag: BASE, imageId: 'img1', size: '2GB', extraPackages: ['jq', 'ripgrep'] }];
     const copy = w.svc.installs.start(host(w, 'h2'), 'ssh://runner@10.0.0.9', OWNER);
-    await settle(); await settle();
+    await until('the copy to start', () => copies.calls.length > 0);
     expect(copies.opts[0]).toMatchObject({ image: BASE, total: 2e9, extraPackages: ['jq', 'ripgrep'] });
     copies.release!({ ok: true, pulled: 'registry.example.org/runtime:2026.9.8' });
     await copy.finished;
@@ -541,7 +781,7 @@ describe('Install image', () => {
     const w = world();
     w.machines.h1!.tags = [{ tag: BASE, imageId: 'img1', extraPackages: ['jq'], buildInputs: 'v1;made-up-label' }];
     const copy = w.svc.installs.start(host(w, 'h2'), 'ssh://runner@10.0.0.9', OWNER);
-    await settle(); await settle();
+    await until('the copy to start', () => copies.calls.length > 0);
     expect(copies.opts[0]).toMatchObject({ extraPackages: ['jq'], buildInputs: 'v1;made-up-label' });
     copies.release!({ ok: true, pulled: 'registry.example.org/runtime:2026.9.8', differs: "the published image has its own memory search engine, and this machine's image is engine-free" });
     const job = await copy.finished;
@@ -559,7 +799,7 @@ describe('Install image', () => {
   it('a runner is not removed while an image is being installed on it, nor when a copy began while it was asked; once the copy ends it is (HB-1025)', async () => {
     const w = world();
     const copy = w.svc.installs.start(host(w, 'h2'), 'ssh://runner@10.0.0.9', OWNER);
-    await settle(); await settle();
+    await until('the copy to start', () => copies.calls.length > 0);
     expect(copies.calls).toEqual(['ssh://runner@10.0.0.9']);
     const busy = 'The runtime image is being installed on this host — wait for Install image to finish (its row shows how far it has come), then remove it.';
     expect(await w.svc.hosts.remove(host(w, 'h2'))).toEqual({ refused: { error: busy, code: 'image_copy' } });
@@ -577,7 +817,7 @@ describe('Install image', () => {
     expect(await going).toEqual({ refused: { error: busy, code: 'image_copy' } });
     expect(w.store.getHost('h2')).toBeDefined();
     expect(w.forgotten).toEqual([]);
-    for (let i = 0; i < 50 && copies.calls.length < 2; i++) await settle();
+    await until('the second copy to start', () => copies.calls.length > 1);
     copies.release!({ ok: true });
     await late.finished;
     w.machines.h2!.reachableAnswer = undefined;
@@ -596,7 +836,7 @@ describe('Install image', () => {
     } as never);
     try {
       const copy = w.svc.installs.start(host(w, 'h2'), 'ssh://runner@10.0.0.9', OWNER);
-      await settle(); await settle();
+      await until('the copy to start', () => copies.calls.length > 0);
       expect(copies.calls).toEqual(['ssh://runner@10.0.0.9']);
       const signal = copies.opts[0]!.signal as AbortSignal;
       expect(signal.aborted).toBe(false);
@@ -661,15 +901,48 @@ describe('Install image', () => {
     await app.close();
   });
 
-  it('a listing that could not be read is not "no extra packages": the copy is told, so another CPU pulls nothing (HB-1062)', async () => {
+  it('the extra packages are read from the image itself, by its id: a listing that could not be read takes none of them away, and an image that cannot be read is not copied (HB-1062, HB-2032)', async () => {
     const w = world();
-    // The listing of this machine's images fails, as a `docker images` that timed out does.
+    w.machines.h1!.tags = [{ tag: BASE, imageId: 'img1', size: '2GB', extraPackages: ['jq'] }];
+    // The listing of this machine's images fails, as a `docker images` that timed out does: only its size is not known.
     w.machines.h1!.listFails = true;
     const copy = w.svc.installs.start(host(w, 'h2'), 'ssh://runner@10.0.0.9', OWNER);
-    await settle(); await settle();
-    expect(copies.opts[0]).toMatchObject({ image: BASE, extraPackages: [], extrasUnread: "this machine's images could not be read" });
+    await until('the copy to start', () => copies.calls.length > 0);
+    expect(copies.opts[0]).toMatchObject({ image: BASE, extraPackages: ['jq'], stage: expect.stringMatching(/^hatchabot-runtime-check:[0-9a-f-]{36}$/) });
+    expect(copies.opts[0]).not.toHaveProperty('extrasUnread');
+    expect(copies.opts[0]!.total).toBeUndefined();
     copies.release!({ ok: false, error: 'refused' });
     await copy.finished;
+    // The image cannot be read at all: nothing is copied, and the copy's stage is never made.
+    w.machines.h1!.listFails = false;
+    w.machines.h1!.inspectFails = true;
+    const { job, copied } = await installOnce(w);
+    expect(copied).toBe(false);
+    expect(job).toMatchObject({ ok: false, error: 'Docker on this machine did not say what hatchabot-runtime:latest is just now, so nothing was copied. Try again in a moment.' });
+    expect(Object.keys(w.machines.h1!.named ?? {}).filter((n) => n.includes('-check:'))).toEqual([]);
+    copies.calls.length = 0;
+    copies.opts.length = 0;
+  });
+
+  it('copies the image by its id under a stage of its own, names it on the runner only once checked there, and leaves no stage on either machine (HB-2032)', async () => {
+    const w = world();
+    w.machines.h1!.defaultRuns = '2026.9.8';
+    w.machines.h1!.tags = [{ tag: BASE, imageId: 'img-new', size: '2GB' }, { tag: 'hatchabot-runtime:2026.7.1-2', imageId: 'img-old' }];
+    const copy = w.svc.installs.start(host(w, 'h2'), 'ssh://runner@10.0.0.9', OWNER);
+    await until('the copy to start', () => copies.calls.length > 0);
+    const stage = String(copies.opts[0]!.stage);
+    expect(stage).toMatch(/^hatchabot-runtime-check:[0-9a-f-]{36}$/);
+    // The stage names the image read here, by its id; the runner's name is not written while it copies.
+    expect(w.machines.h1!.named![stage]).toBe('img-new');
+    expect(w.machines.h2!.named?.[BASE]).toBeUndefined();
+    // Promote here meanwhile: the runner still gets the image read.
+    w.machines.h1!.named![BASE] = 'img-old';
+    copies.release!({ ok: true });
+    expect(await copy.finished).toMatchObject({ ok: true });
+    expect(w.machines.h2!.named).toEqual({ [BASE]: 'img-new' });
+    expect(Object.keys(w.machines.h1!.named!).filter((n) => n.includes('-check:'))).toEqual([]);
+    const op = w.store.listMachineOperations(['h2'], 5).find((o) => o.kind === 'install-image')!;
+    expect(op.params).toMatchObject({ stage, stageRemoved: true });
     copies.calls.length = 0;
     copies.opts.length = 0;
   });
@@ -766,6 +1039,51 @@ describe('the resources', () => {
 });
 
 describe('the images', () => {
+  it('its stop refuses every wait for one of its install\'s image tag claims or turns, and every later take; built again on its store, it takes them (design S91)', async () => {
+    const w = world();
+    const tags = imageTagsOf(w.store);
+    const T = { daemon: 'daemon-house', tag: 'hatchabot-runtime:latest', hostId: 'h1' };
+    let open!: () => void;
+    const building = new Promise<void>((r) => { open = r; });
+    const held = Promise.all([tags.inTurns([T], () => building), tags.claimImage(T, { what: 'a base build', until: Date.now() + 60_000, rebuild: true }, () => building)]);
+    await until('the turn and the claim to be held', () => tags.turnBusy(T) && tags.claimOn(T) !== undefined);
+    const waiter = tags.inTurns([T], async () => 'never');
+    const claimWaiter = tags.claimImageWhenFree(T, { what: 'a recipe build', until: Date.now() + 60_000, rebuild: false }, async () => 'never');
+    await until('both to wait', () => tags.turnWaiting(T) === 1 && tags.claimWaiting(T) === 1);
+    w.svc.stop();
+    await expect(waiter).rejects.toBeInstanceOf(ImageTurnsStopped);
+    await expect(claimWaiter).rejects.toThrow('Hatchabot is stopping; nothing changed.');
+    await expect(tags.inTurns([{ ...T, tag: 'hatchabot-runtime:2026.9.8' }], async () => 'never')).rejects.toBeInstanceOf(ImageTurnsStopped);
+    open();
+    await held;
+    createMachines({
+      store: w.store, operations: quietOperations(w.store), providerFor: () => { throw new Error('unused'); }, trace: () => () => {}, disownPauseOnStop: () => {},
+      beginRemoval: () => () => {}, embedderOf: () => ({ remove: async () => ({}) }), forgetEmbedder: () => {}, forgetProviders: () => {},
+      defaultBase: BASE, dataDir: tmpdir(), notify: async () => {}, log: { info: () => {}, error: () => {} },
+    });
+    expect(await tags.inTurns([T], async () => 'taken again')).toBe('taken again');
+  });
+
+  it('two installs in one process (a peer move\'s two apps): one\'s stop refuses none of the other\'s image tag waits or takes', async () => {
+    const source = world(), destination = world();
+    const T = { daemon: 'daemon-house', tag: 'hatchabot-runtime:latest', hostId: 'h1' };
+    const mine = imageTagsOf(source.store), theirs = imageTagsOf(destination.store);
+    let open!: () => void;
+    const importing = new Promise<void>((r) => { open = r; });
+    const held = theirs.inTurns([T], () => importing);
+    await until('the destination\'s import to hold its turn', () => theirs.turnBusy(T));
+    const next = theirs.inTurns([T], async () => 'the destination\'s pin');
+    await until('its pin to wait', () => theirs.turnWaiting(T) === 1);
+    source.svc.stop();
+    await expect(mine.inTurns([T], async () => 'never')).rejects.toBeInstanceOf(ImageTurnsStopped);
+    expect(theirs.turnWaiting(T)).toBe(1);
+    expect(await theirs.inTurns([{ ...T, tag: 'hatchabot-runtime:2026.9.8' }], async () => 'taken')).toBe('taken');
+    open();
+    await held;
+    expect(await next).toBe('the destination\'s pin');
+    destination.svc.stop();
+  });
+
   it('a derived build cut off by a restart is failed as the service is built', () => {
     const store = new Store(new Database(':memory:'));
     store.upsertDerivedImage({ name: 'tools', tag: 'hatchabot-runtime:derived-tools', base: BASE, dockerfile: 'RUN true', createdBy: OWNER });
@@ -821,8 +1139,10 @@ describe('the images', () => {
     expect(w.svc.images.baseBuildNow()).toMatchObject({ running: false, ok: false, error: expect.stringContaining('(Agent l1)') });
     expect(w.machines.h1!.tagged).toBeUndefined();
     expect(w.told.at(-1)!.body).toBe('The base image default for OpenClaw 2026.7.1-2 finished building, but was not made the default: OpenClaw 2026.7.1-2 cannot read the data of agents that reached 2026.8 or newer while it built (Agent l1). It is kept as hatchabot-runtime:2026.7.1-2: pin those agents to their current image, then promote it.');
-    // Docker refusing the tag is said too.
+    // Docker refusing the tag is said too (l1's container and volume removed by hand: nothing of it to strand, HB-2031).
     w.machines.h1!.runs = {};
+    w.machines.h1!.gone = ['mock://l1'];
+    w.machines.h1!.noVolume = ['mock://l1'];
     w.machines.h1!.tagFails = true;
     build();
     w.base[1]!.finish({ ok: true });
@@ -847,6 +1167,74 @@ describe('the images', () => {
     w.base[4]!.finish({ ok: true });
     for (let i = 0; i < 20 && w.svc.images.baseBuildNow().running; i++) await settle();
     expect(w.told.at(-1)!.body).toBe("The base image default for OpenClaw 2026.7.1-2 finished building and is now the fleet default. Nothing restarts by itself: agents on this machine without a pin move onto it when they are rebuilt; agents on runners keep their runner's image.");
+    w.svc.stop();
+  });
+
+  it('a default build older than 2026.8 is not made the default while a follower\'s OpenClaw version cannot be read: the default stays, and the owner is told which agent (HB-2031)', async () => {
+    const w = world();
+    agent(w, 'l1', { hostId: 'h1' });
+    w.machines.h1!.runs = { 'mock://l1': '2026.9.8' };              // already migrated past 2026.8
+    const makeDefault = { hostId: 'h1', tag: 'hatchabot-runtime:2026.7.1-2', latest: BASE, version: '2026.7.1-2' };
+    const build = async (o: { version: string; makeDefault: typeof makeDefault }) => {
+      w.svc.images.startBaseBuild({ version: o.version, candidate: false, forOwner: OWNER, makeDefault: o.makeDefault });
+      w.base.at(-1)!.finish({ ok: true });
+      await until('the base build to end', () => !w.svc.images.baseBuildNow().running);
+    };
+    // Docker busy as it ends: l1's inspect fails once.
+    w.machines.h1!.infoFails = { 'mock://l1': 1 };
+    await build({ version: '2026.7.1-2', makeDefault });
+    const unread = 'the OpenClaw version of Agent l1 could not be read, and OpenClaw 2026.7.1-2 cannot read the data of agents already on 2026.8 or newer. It is kept as hatchabot-runtime:2026.7.1-2: check that Agent l1\'s container answers, or pin it to its current image, then promote it.';
+    expect(w.machines.h1!.tagged).toBeUndefined();
+    // GET /v1/runtime/build's answer, which the page shows, and the owner's message.
+    expect(w.svc.images.baseBuildNow()).toMatchObject({ running: false, ok: false, error: `Built, but not made the default: ${unread}` });
+    expect(w.told.at(-1)!.body).toBe(`The base image default for OpenClaw 2026.7.1-2 finished building, but was not made the default: ${unread}`);
+    // Read the next time: one the image would strand, and kept for that.
+    await build({ version: '2026.7.1-2', makeDefault });
+    expect(w.svc.images.baseBuildNow().error).toContain('reached 2026.8 or newer while it built (Agent l1)');
+    expect(w.machines.h1!.tagged).toBeUndefined();
+    // Upward needs no follower's version: a 2026.9 default is made the default.
+    w.machines.h1!.infoFails = { 'mock://l1': 1 };
+    await build({ version: '2026.9.9', makeDefault: { ...makeDefault, tag: 'hatchabot-runtime:2026.9.9', version: '2026.9.9' } });
+    expect(w.svc.images.baseBuildNow()).toMatchObject({ running: false, ok: true });
+    expect(w.machines.h1!.tagged).toEqual([['hatchabot-runtime:2026.9.9', BASE]]);
+    w.svc.stop();
+  });
+
+  it('a default build over a follower with no container: a failed first setup\'s purge or no volume strands nothing; its data still there keeps the default, and its Retry is the way on (HB-2031)', async () => {
+    const w = world();
+    const makeDefault = { hostId: 'h1', tag: 'hatchabot-runtime:2026.7.1-2', latest: BASE, version: '2026.7.1-2' };
+    const build = async () => {
+      w.svc.images.startBaseBuild({ version: '2026.7.1-2', candidate: false, forOwner: OWNER, makeDefault });
+      w.base.at(-1)!.finish({ ok: true });
+      await until('the base build to end', () => !w.svc.images.baseBuildNow().running);
+      return w.svc.images.baseBuildNow();
+    };
+    // l1's first setup failed at its health check: its container and volume purged, the mark kept, its ref too.
+    agent(w, 'l1', { hostId: 'h1' }); w.store.setAgentState('l1', 'FAILED', 'made-up setup failure');
+    w.store.setAgentHold('l1', SETUP_PURGED, 'now');
+    w.machines.h1!.gone = ['mock://l1'];
+    w.machines.h1!.noVolume = ['mock://l1'];
+    expect(await build()).toMatchObject({ running: false, ok: true });
+    expect(w.machines.h1!.tagged).toEqual([['hatchabot-runtime:2026.7.1-2', BASE]]);
+    // l2's container removed by hand, its volume kept: what it last ran is not known, and the default stays.
+    agent(w, 'l2', { hostId: 'h1' });
+    w.machines.h1!.gone = ['mock://l1', 'mock://l2'];
+    const words = "Agent l2 has no container while its data is still there, so the OpenClaw it last ran is not known, and OpenClaw 2026.7.1-2 cannot read the data of agents already on 2026.8 or newer. It is kept as hatchabot-runtime:2026.7.1-2: Retry Agent l2 so that its container is made again (restore it first if it is archived), or delete it, then promote it.";
+    expect(await build()).toMatchObject({ running: false, ok: false, error: `Built, but not made the default: ${words}` });
+    expect(w.told.at(-1)!.body).toBe(`The base image default for OpenClaw 2026.7.1-2 finished building, but was not made the default: ${words}`);
+    expect(w.machines.h1!.tagged).toHaveLength(1);
+    // Retried, its container is made again on the current default and read: on 2026.7, it is made the default.
+    w.machines.h1!.gone = ['mock://l1'];
+    w.machines.h1!.runs = { 'mock://l2': '2026.7.1-2' };
+    expect(await build()).toMatchObject({ running: false, ok: true });
+    expect(w.machines.h1!.tagged).toHaveLength(2);
+    // An image whose label compares as older but is no complete release is held the same (2026.7.1+local).
+    w.machines.h1!.infoFails = { 'mock://l2': 1 };
+    w.svc.images.startBaseBuild({ version: '2026.7.1-2', candidate: false, forOwner: OWNER, makeDefault: { ...makeDefault, version: '2026.7.1+local' } });
+    w.base.at(-1)!.finish({ ok: true });
+    await until('the base build to end', () => !w.svc.images.baseBuildNow().running);
+    expect(w.svc.images.baseBuildNow().error).toContain('the OpenClaw version of Agent l2 could not be read, and OpenClaw 2026.7.1+local cannot read');
+    expect(w.machines.h1!.tagged).toHaveLength(2);
     w.svc.stop();
   });
 
@@ -1085,7 +1473,7 @@ describe('the images', () => {
     agent(w, 'a1', { image: tag });
     agent(w, 'a2', { ownerId: MEMBER, image: tag, hostId: 'h2' });
     w.store.upsertAgentClass({ id: 'c1', ownerId: OWNER, name: 'Helpers', image: tag });
-    w.store.upsertDerivedImage({ name: 'tools', tag: 'hatchabot-runtime:derived-tools', base: tag, dockerfile: 'RUN true', createdBy: OWNER });
+    w.store.upsertDerivedImage({ name: 'tools', tag: 'hatchabot-runtime:derived-tools', base: tag, dockerfile: 'RUN true', createdBy: OWNER, machine: 'here' });
     agent(w, 'a3');
     const local = host(w, 'h1');
     const inUse = { tags: [{ tag, imageId: 'img1' }], containers: [{ name: 'a3', imageId: 'img1', state: 'running' }, { name: 'a1', imageId: 'img1', state: 'running' }, { name: 'stray', imageId: 'img1', state: 'exited' }] };
@@ -1103,6 +1491,13 @@ describe('the images', () => {
     expect(w.svc.images.imageBlockers(tag, OWNER, local, leftover).filter((x) => x.kind === 'container').map((x) => x.name)).toEqual(['Agent a3', 'stray']);
     expect(w.svc.images.imageBlockers('hatchabot-runtime:unused', OWNER, local, null)).toEqual([]);
     expect(blockedMessage(tag, b.slice(2, 3))).toBe(`${tag} is still in use. Helpers (class): Change the class's image.`);
+    // A record built on a runner is not built on this machine's tag of that name (HB-1572);
+    // one whose machine is not known is, only while its image is on this machine.
+    w.store.upsertDerivedImage({ name: 'shed', tag: 'hatchabot-runtime:derived-shed', base: tag, dockerfile: 'RUN true', createdBy: OWNER, machine: 'h2' });
+    w.store.upsertDerivedImage({ name: 'older', tag: 'hatchabot-runtime:derived-older', base: tag, dockerfile: 'RUN true', createdBy: OWNER });
+    const derivedOf = (u: typeof inUse) => w.svc.images.imageBlockers(tag, OWNER, local, u).filter((x) => x.kind === 'derived').map((x) => x.name);
+    expect(derivedOf(inUse)).toEqual(['tools']);
+    expect(derivedOf({ ...inUse, tags: [...inUse.tags, { tag: 'hatchabot-runtime:derived-older', imageId: 'img2' }, { tag: 'hatchabot-runtime:derived-shed', imageId: 'img3' }] })).toEqual(['older', 'tools']);
   });
 
   it('extra packages are apt names, eight at most', () => {

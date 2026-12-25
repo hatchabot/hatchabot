@@ -47,28 +47,32 @@ if [ "${HATCHABOT_IN_DOCKER_GROUP:-}" = 1 ] || ! command -v sg >/dev/null 2>&1; 
 # With neither DOCKER_HOST nor DOCKER_CONTEXT in the environment (a run by
 # hand: only the units load .env), the probe takes the Docker the install's
 # .env names first, read as the service reads it (env_named), with the rest
-# of the daemon settings it gets from there (DOCKER_TLS_VERIFY,
-# DOCKER_CERT_PATH, DOCKER_CONFIG), each one the environment does not set,
-# and a DOCKER_HOST over a DOCKER_CONTEXT, as candidate-gate.sh takes them:
-# a start that has DOCKER_HOST writes no record down, and the probe asked the
-# current context (HB-1759).
+# of the daemon settings it gets from there (DOCKER_TLS, DOCKER_TLS_VERIFY,
+# DOCKER_CERT_PATH, DOCKER_CONFIG; HB-1973), each one the environment does
+# not set (one it has empty is set: an empty DOCKER_TLS turns TLS off), and a
+# DOCKER_HOST over a DOCKER_CONTEXT, as candidate-gate.sh takes them: a start
+# that has DOCKER_HOST writes no record down, and the probe asked the current
+# context (HB-1759). With or without timeout or gtimeout: reading .env asks
+# no Docker, and the watcher below bounds the probe (review of HB-1973).
 TIMEOUT="$(command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null || true)"
 PROBE_CMD=(docker info)
-if [ -n "$TIMEOUT" ] && [ -r "$(dirname "$0")/service-env.sh" ]; then
+if [ -r "$(dirname "$0")/service-env.sh" ]; then
   INSTALL_DIR="$(cd "$(dirname "$0")/.." && pwd)"
   PROBE_ENV=()
   while IFS= read -r -d '' kv; do PROBE_ENV+=("$kv"); done < <( . "$(dirname "$0")/service-env.sh" >/dev/null 2>&1 && declare -F service_env_end >/dev/null || exit 0
     if [ -z "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}" ]; then
-      DAEMON_SETTINGS="DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONFIG"
+      DAEMON_SETTINGS="DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONFIG"
       from="$PWD"
       { cd "$INSTALL_DIR" && env_named $DAEMON_SETTINGS; } >/dev/null 2>&1 || true
       cd "$from" || exit 0
       for v in $DAEMON_SETTINGS; do
         [ "$v" != DOCKER_CONTEXT ] || [ -z "${DOCKER_HOST:-}" ] || continue
         set_in="ENVSET_$v"; val="ENV_$v"
-        if [ -z "${!v:-}" ] && [ -n "${!set_in:-}" ] && [ -n "${!val:-}" ]; then export "$v=${!val}"; printf '%s=%s\0' "$v" "${!val}"; fi
+        if [ -z "${!v+x}" ] && [ -n "${!set_in:-}" ] && [ -n "${!val:-}" ]; then export "$v=${!val}"; printf '%s=%s\0' "$v" "${!val}"; fi
       done
     fi
+    # The record only with a deadline for its ask, as said above.
+    [ -n "$TIMEOUT" ] || exit 0
     if [ -n "${HATCHABOT_DB:-}${AGENTCLAW_DB:-}" ]; then db="${HATCHABOT_DB:-$AGENTCLAW_DB}"
     else
       db="$(rolled_back_note "$INSTALL_DIR")"

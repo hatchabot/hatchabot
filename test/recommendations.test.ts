@@ -163,6 +163,17 @@ describe('the list: each check becomes an item, ranked', () => {
     expect(now.secondary.map((a) => a.kind)).toEqual(['context-cap']);
   });
 
+  it('a big conversation on Haiku 5.5: a call before and after the cap, each at its own tier, the difference × calls (review of HB-1922)', () => {
+    const w = world();
+    w.store.insertAIProfile({ id: 'hk', ownerId: OWNER, name: 'Small key', vendor: 'anthropic', kind: 'api_key', model: 'claude-haiku-5-5', secretRef: 'ai/hk', createdAt: 'now' } as never);
+    w.agent('notes', 'Garden Notes', { aiProfileId: 'hk' });
+    w.store.setTokenHealth('notes', health({ conv: { calls: 100, p50: 230_000, p90: 260_000, max: 300_000, over100k: 100 }, main: { notes: { ctx: 180_000, at: NOW - HOUR } } }), iso(NOW));
+    const it = w.list().items.find((x) => x.kind === 'big-conversation')!;
+    // 230K → 130K a call, both over 100,000: $0.05 per million cached (the long tier's) before and after,
+    // ($0.0115 − $0.0065) × 100 calls = $0.50; at the base tier's $0.01 it said $0.10.
+    expect(it.effect).toMatchObject({ usdPerMonth: 0.5, tokensPerMonth: 10_000_000 });
+  });
+
   it('a big conversation during a switch of source is judged by the source it still runs, as the cap route is (HB-1170)', () => {
     const w = world();
     w.store.insertAIProfile({ id: 'box', ownerId: OWNER, name: 'Ollama', vendor: 'local', kind: 'api_key', model: 'qwen3', secretRef: 'ai/box', createdAt: 'now' } as never);
@@ -265,6 +276,43 @@ describe('the list: each check becomes an item, ranked', () => {
     w.store.setBudget('machine', OWNER, 80, 'warn', iso(NOW));
     expect(w.list({ machineOwner: true }).items.find((x) => x.id === 'budget:machine')).toMatchObject({ machine: true, kind: 'budget-limit' });
     expect(w.list().items.some((x) => x.id === 'budget:machine')).toBe(false);
+  });
+
+  it("the machine's card names an agent with most of its month, its account too, and offers warn before a raise, and says what left alone does (HB-2025)", () => {
+    const w = world();
+    w.agent('a1', 'Garden Notes');
+    w.agent('x1', 'Theirs', {}, OTHER);
+    w.store.insertLocalAccount({ id: OTHER, username: 'second', displayName: 'Second Account', pwHash: 'unused', pwSalt: 'unused', hostOwner: false, disabled: false, createdAt: 'now' });
+    w.store.setBudget('machine', OWNER, 50, 'pause', iso(NOW));
+    w.store.setCostDays('a1', new Map([['2026-10-05', 10]]));
+    w.store.setCostDays('x1', new Map([['2026-10-05', 960]]));
+    const card = w.list({ machineOwner: true }).items.find((x) => x.id === 'budget:machine')!;
+    expect(card.concern).toContain('Most of it ($960) is one agent\'s: "Theirs" (owned by Second Account), whose usage is read from its own container.');
+    // Warn stays until it is set back: the button promises no month, and the effect says to set it back (release review B).
+    expect(card.action).toMatchObject({ kind: 'set-budget', label: 'Set it to warn', method: 'PUT', path: '/v1/budgets/machine', body: { usd: 50, atLimit: 'warn' } });
+    expect(card.secondary![0]).toMatchObject({ kind: 'set-budget', label: expect.stringMatching(/^Raise it to \$/), path: '/v1/budgets/machine' });
+    // Every agent but the manager is paused: not "it keeps working".
+    expect(card.effect!.text).toMatch(/^Left as it is, the agents it paused stay paused until November 1 \(about \d+ days\)\. /);
+    expect(card.effect!.text).toContain('. Set to warn, it starts what only it paused, and puts back what only it moved, now, and stays at warn until you set it back (to pause on November 1); raising it to $');
+    expect(card.effect!.text).toMatch(/raising it to \$\d+ starts them again now$/);
+    // A cheaper-model budget: the effect names the setting warn replaces.
+    w.store.setBudget('machine', OWNER, 50, 'cheaper', iso(NOW));
+    const cheaper = w.list({ machineOwner: true }).items.find((x) => x.id === 'budget:machine')!;
+    expect(cheaper.action).toMatchObject({ label: 'Set it to warn', body: { usd: 50, atLimit: 'warn' } });
+    expect(cheaper.effect!.text).toMatch(/^Left as it is, the agents it moved run on a cheaper model until November 1\. Set to warn, in place of "cheaper model", it starts what only it paused, and puts back what only it moved, now, and stays at warn until you set it back \(to "cheaper model" on November 1\); raising it to \$\d+ switches them back now$/);
+    w.store.setBudget('machine', OWNER, 50, 'pause', iso(NOW));
+    // Spread: nobody named, and the raise is its button, as before.
+    w.store.setCostDays('a1', new Map([['2026-10-05', 960]]));
+    const spread = w.list({ machineOwner: true }).items.find((x) => x.id === 'budget:machine')!;
+    expect(spread.concern).not.toContain('Most of it');
+    expect(spread.action).toMatchObject({ kind: 'set-budget', label: expect.stringMatching(/^Raise it to \$/) });
+    // A budget that only warns has nothing to undo: the raise stays its button, and the agent is named.
+    w.store.setCostDays('a1', new Map([['2026-10-05', 10]]));
+    w.store.setBudget('machine', OWNER, 50, 'warn', iso(NOW));
+    const warned = w.list({ machineOwner: true }).items.find((x) => x.id === 'budget:machine')!;
+    expect(warned.concern).toContain('"Theirs" (owned by Second Account)');
+    expect(warned.action).toMatchObject({ label: expect.stringMatching(/^Raise it to \$/) });
+    expect(warned.effect!.text).toMatch(/^Left as it is, it keeps working/);
   });
 
   it('a rate-limited source is ONE item for the source, naming its agents — not one per agent', () => {

@@ -223,6 +223,7 @@ describe('public route classification', () => {
       'DELETE /v1/second-factor/:id', 'POST /v1/second-factor/totp', 'POST /v1/second-factor/passkey', 'POST /v1/second-factor/backup-codes',
       'POST /v1/public-access/off', 'GET /v1/public-access', 'GET /v1/security/log', 'POST /v1/security/sign-out/:ownerId',
       'POST /v1/embedder/start', 'POST /v1/embedder/guests', 'POST /v1/pool', 'DELETE /v1/pool/:username', 'POST /v1/proposals/:id/:verb', 'GET /v1/agents/:id/fs', 'GET /v1/agents/:id/fs/file', 'PUT /v1/agents/:id/fs/file',
+      'GET /v1/agents/:id/params/originals', 'POST /v1/agents/:id/params/originals',
     ]) {
       expect(routes.has(line), `${line} is registered`).toBe(true);
       expect(classOf(line), line).toBe('step-up');

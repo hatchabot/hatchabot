@@ -11,12 +11,12 @@ import type { Agent } from '../../domain/types.js';
 import type { Security } from '../../orchestrator/accounts/security.js';
 import type { PublicAccessApi } from '../publicAccess.js';
 import { internalPrincipal } from '../principal.js';
-import { isPublic } from '../trust.js';
+import { isPublic, viaProxy } from '../trust.js';
 import { autoUpgradeStatus } from '../../ops/autoUpgrade.js';
-import { funnelOff, funnelOn, funnelPreflight, funnelStatus, type FunnelOffOptions, type ListenerBinding, mayReachPrivateListener, targetsPort, unsetEnvVar, writeEnvVar } from '../../ops/tailnet.js';
+import { funnelOff, funnelOn, funnelPreflight, funnelStatus, handlerLine, handlerOffCommand, probeListener, TAILSCALE_PLACES, type FunnelHandlerRef, type FunnelOffOptions, type ListenerBinding, type ListenerProbe, mayReachPrivateListener, targetsPort, unsetEnvVar, writeEnvVar } from '../../ops/tailnet.js';
 import { clearPublicIntent, keepCleanupRecord, readCleanupRecord, readPublicIntent, releaseCleanupRecord, writePublicIntent, switchErrorCode, switchTargets, type CleanupTarget, type PublicIntent, type SwitchTarget } from '../../ops/publicIntent.js';
 import type { PublicCleanupStore } from '../../store/publicCleanupStore.js';
-import { proxyListenerState, proxyPort } from '../proxyListener.js';
+import { forwardsReaching, forwardsToServe, holdProxy, proxyListenerState, proxyPort, releaseProxy, serveCommand } from '../proxyListener.js';
 import { clearUnkeptOffMarks, markUnkeptOff, offMarkPath, unkeptOffMarks } from '../../ops/publicOffMark.js';
 import { underWay } from '../../util/queues.js';
 import { remainingCleanupMs, type AppShutdown } from '../../util/appShutdown.js';
@@ -55,6 +55,8 @@ export interface ReachDeps {
 }
 
 const OWNER_ONLY = 'Only the owner of this machine decides whether it is reachable from the internet.';
+/** A start refused for a Funnel forward to a private listener: it cannot run hatchabot reach off, and the next start removes each one it can. */
+const HELD_START_FIX = 'Check tailscale funnel status and remove forwards to Hatchabot before restarting.';
 export const PUBLIC_CONFIRM_TEXT = 'This makes your sign-in page reachable from the internet.';
 export const GUESTS_CONFIRM_TEXT = 'This lets chat-only guests use the public address with their password alone. Anyone who learns, guesses or phishes a guest\'s password can then read and send in that guest\'s chats from the internet.';
 
@@ -63,8 +65,14 @@ export interface PublicRecovery {
   blockPrivate?: boolean;
   /** "On" had begun and never finished: all of it was taken back. */
   rolledBack?: boolean;
-  /** A Funnel entry pointed at the public port while public access was off: removed. */
+  /** A Funnel entry pointed at the public port while public access was off: removed (said only when one was). */
   leftoverRemoved?: boolean;
+  /**
+   * Funnel publishes another program that listens at Hatchabot's public port:
+   * that forward was left alone, and this says so with the command that
+   * removes it (HB-1862). Not a failure: nothing is pending for it.
+   */
+  notice?: string;
   /** An incomplete operation and the command that lets the owner finish it. */
   warning?: string;
   funnelError?: string;
@@ -94,7 +102,17 @@ async function inTime(work: Promise<boolean>, ms: number): Promise<boolean> {
   finally { clearTimeout(timer); }
 }
 
-export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | undefined, security: Security, records: PublicCleanupStore, shutdown?: AppShutdown, opsBinding?: () => ListenerBinding | undefined) {
+/** What a pass's removals took off and left alone: "removed" is said and recorded from `removed` alone (HB-1862). */
+interface FunnelTally { removed: number; notices: string[] }
+const tallied = (tally: FunnelTally): Pick<PublicRecovery, 'notice'> =>
+  tally.notices.length ? { notice: [...new Set(tally.notices)].join(' ') } : {};
+
+/**
+ * `probe`: who answers at an address this process does not hold (S99): the
+ * real connect unless a test hands in its own; under a test runner the
+ * default never connects.
+ */
+export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | undefined, security: Security, records: PublicCleanupStore, shutdown?: AppShutdown, opsBinding?: () => ListenerBinding | undefined, probe: ListenerProbe = probeListener) {
   if (!api) return;
   /**
    * An Off whose decision neither the note nor the store took while the saved
@@ -105,6 +123,17 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
    * no room for the targets.
    */
   let unkept: CleanupTarget[] | undefined;
+  /**
+   * A pass found a Funnel forward that may reach a private listener, and
+   * neither the note (`verifyPrivate`) nor the record could keep the check a
+   * start makes for it (S40 review 2, #1; design S99 §3.6): the mark keeps
+   * it, written before the listener for tailscale serve is held. A status
+   * look runs a pass while it is set; a pass that finds no such forward, or
+   * a successful On, clears it. `privateUnkept`: that forward, for the stop's
+   * log when not even the mark could be written.
+   */
+  let recheck = false;
+  let privateUnkept: string[] = [];
   const configuredDb = records.file();
   const offMark = configuredDb && records.canonicalFile;
   // The instance lock belongs to this start. A predecessor's mark holds Off
@@ -146,11 +175,14 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
     markWritten = false;
     inherited = [];
     maskedSettings = undefined;
+    // On's own checks found no forward to a private listener (funnelOn's after-check): nothing left to check at a start.
+    recheck = false;
+    privateUnkept = [];
   };
   const syncMark = () => {
     if (!offMark) return;
-    if (unkept && !markWritten && !inherited?.length) markWritten = markUnkeptOff(offMark);
-    else if (!unkept && markWritten) {
+    if ((unkept || recheck) && !markWritten && !inherited?.length) markWritten = markUnkeptOff(offMark);
+    else if (!unkept && !recheck && markWritten) {
       try { clearUnkeptOffMarks([offMarkPath(offMark)]); markWritten = false; }
       catch { /* Retry at the next Off or stop. */ }
     }
@@ -159,6 +191,8 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
     ? 'The mark beside the database means a restart keeps public access off.'
     : 'Until hatchabot reach off succeeds, a restart can turn public access back on.';
   const inTests = !!process.env.VITEST && !process.env.HATCHABOT_TAILSCALE_BIN?.trim();
+  /** What a start refused because Tailscale did not answer says: hatchabot reach off cannot run while it is refused. */
+  const tailscaleSilent = () => `Tailscale did not answer: check that tailscale funnel status --json answers, with the command at /usr/local/bin/tailscale or on the service's PATH (searched: ${TAILSCALE_PLACES}), then start Hatchabot again (each start checks again).`;
   const retry = 'hatchabot reach off';
   const incomplete = (operation: string, code: string, advice = '', command = retry): PublicRecovery => ({
     warning: `Public cleanup is incomplete. ${operation} (${code}). ${advice}Run ${command}.`, command,
@@ -180,32 +214,122 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
     ...incomplete('Remove Funnel entry', code, advice, command), funnelError: code,
   });
   type StartupPorts = { main: number; proxy: number };
-  const privateBindings = (startup?: StartupPorts, verifyingRefusal = false): ListenerBinding[] => {
+  /**
+   * Hatchabot's private listeners. A listener counts as Hatchabot's (a
+   * confirmed binding) only while this process holds it; for one it does not
+   * hold yet or could not open, whoever answers at its address decides
+   * (funnelOff's probe; HB-1862, HB-2057). The memory search door still
+   * counts by its configured address: it is a container Hatchabot runs, so a
+   * probe nearly always hears it answer, and judging it needs the embedder's
+   * own word on its door (HB-2057). Docker publishes it, so `::` there is
+   * IPv6 alone (`container`); the app's own `::` takes both families.
+   */
+  const privateBindings = (startup?: StartupPorts): ListenerBinding[] => {
     const ports = { ...api.privatePorts(), ...startup };
     const main = app.addresses().filter(address => typeof address !== 'string');
     const proxy = proxyListenerState();
-    const proxyBound = !startup && proxy?.listening;
-    const proxyFailed = proxy?.listening === false && proxy.port === ports.proxy;
+    const proxyBound = !startup && !!proxy?.listening;
     return [
       ...(main.length ? main : [{ port: ports.main, address: readSetting('HATCHABOT_BIND') }]),
-      opsBinding?.() ?? { port: ports.ops, address: readSetting('HATCHABOT_OPS_BIND') },
-      { port: ports.embed, address: envSettings.embedBind.read() ?? undefined },
-      { port: proxyBound ? proxy.port : ports.proxy, address: '127.0.0.1', unconfirmed: proxyFailed || (!!startup && verifyingRefusal) },
+      opsBinding?.() ?? { port: ports.ops, address: readSetting('HATCHABOT_OPS_BIND'), unconfirmed: true },
+      { port: ports.embed, address: envSettings.embedBind.read() ?? undefined, container: true },
+      { port: proxyBound ? proxy!.port : ports.proxy, address: '127.0.0.1', ...(proxyBound ? {} : { unconfirmed: true }) },
     ];
   };
-  const privateStillPublished = async (startup?: StartupPorts): Promise<boolean> => {
+  /** The listener for tailscale serve's port: a Funnel handler on 443 to it is never removed by a switch. */
+  const servePort = (startup?: StartupPorts): number => {
+    const proxy = proxyListenerState();
+    return startup?.proxy ?? (proxy?.listening ? proxy.port : api.privatePorts().proxy);
+  };
+  /** The last set of other programs' forwards the log named (once per change, HB-1862 review 1, #5). */
+  let foreignLogged = '';
+  /**
+   * A leftover look whose only finding was other programs' forwards: the listing it judged and what it said.
+   * While the listing is the same and something still answers at the public port, a look says it again
+   * without another pass under the switch lock.
+   */
+  let foreignOnly: { listing: string; notice: string } | undefined;
+  /** The public listener at `port`: Hatchabot's only while this process holds it there (HB-1862). */
+  const publicFor = (port: number): ListenerBinding => {
+    const bound = api.publicBinding();
+    return { port, address: '127.0.0.1', ...(bound?.port === port && bound.address === '127.0.0.1' ? {} : { unconfirmed: true }) };
+  };
+  /**
+   * Funnel's listing as a pass ends: whether a forward may still reach a
+   * private listener (one that cannot be read may), and, only from a listing
+   * that was read, the handlers that reach the listener for tailscale serve
+   * this process holds (`toProxy`, HB-1861): seen, not assumed, so a slow or
+   * absent Tailscale never closes the tailnet address (the owner's D1,
+   * 2026-12-23).
+   */
+  const privateForwards = async (startup?: StartupPorts): Promise<{ readable: boolean; left: boolean; toProxy: FunnelHandlerRef[]; toPrivate: FunnelHandlerRef[] }> => {
     const status = await funnelStatus().catch(() => ({ readable: false, entries: [] }));
     const binds = privateBindings(startup);
-    return !status.readable || status.entries.some(e => mayReachPrivateListener(e, binds));
+    const proxy = proxyListenerState();
+    const serving: ListenerBinding | undefined = !startup && proxy?.listening ? { port: proxy.port, address: '127.0.0.1' } : undefined;
+    const reaching = (to: ListenerBinding) => forwardsReaching(status.entries, to);
+    const toProxy = serving && status.readable ? forwardsToServe(status.entries, serving.port) : [];
+    return { readable: status.readable, left: !status.readable || status.entries.some(e => mayReachPrivateListener(e, binds)), toProxy,
+      toPrivate: [...new Map(binds.flatMap(reaching).map(h => [handlerLine(h), h])).values()] };
   };
-  /** A target never handed to Funnel loses only what lands on its public listener. */
-  const removeFunnel = async ({ port, funnelPort }: Ports, options: FunnelOffOptions): Promise<PublicRecovery> => {
+  /**
+   * A start refused for a private forward (HB-1861, release review B of wave 13, #2): hatchabot reach off needs the
+   * service, which this start does not open, so what a step asks of it waits for the start the check lets through.
+   */
+  const refusedStart = (rec: PublicRecovery): PublicRecovery => ({ ...rec, warning: rec.warning?.replaceAll(`Run ${retry}.`, `Run ${retry} once Hatchabot starts.`) });
+  /** The answering socket as the public listener knows it: a request's that came that way, not the proxy's. */
+  const publicSocket = (socket?: Socket): Socket | undefined => (socket && isPublic({ socket }) ? socket : undefined);
+  /** What Reach says while the listener for tailscale serve is held (design S99 §3.8): the forward, its command, and the way back in. */
+  const heldWords = (handlers: FunnelHandlerRef[], looks: boolean): string => {
+    const main = app.addresses().find(a => typeof a !== 'string')?.port ?? api.privatePorts().main;
+    const port = proxyListenerState()?.port;
+    // Funnel's handler on 443 is the tailnet address itself made public: removing it may take serve with it (design S99 §1, R16).
+    const restore = handlers.some(h => h.port === 443) && port ? `, then put the tailnet address back with ${serveCommand(port)}` : '';
+    return `Hatchabot closed its tailnet address (the listener for tailscale serve, 127.0.0.1:${port}) because Tailscale Funnel publishes it to the internet: ${handlers.map(handlerLine).join(', ')}. Remove it with ${[...new Set(handlers.map(handlerOffCommand))].join(' and ')}${restore}, then ${looks
+      ? `open Reach at this machine's own address (port ${main}) or run hatchabot reach status: the first look that finds no forward opens it again.`
+      // A look makes no pass while the note or the record cannot be read: only Off does (release review B of wave 13, #3).
+      : `choose Retry cleanup at Reach (this machine's own address, port ${main}) or run hatchabot reach off: while the switch note or the cleanup record cannot be read, a look does not check.`}`;
+  };
+  /**
+   * A target never handed to Funnel loses only what lands on its public
+   * listener. What was taken off and what was left alone as another
+   * program's go to `tally`: the log names each handler, and the answer
+   * carries a notice for the second (HB-1862).
+   */
+  const removeFunnel = async ({ port, funnelPort }: Ports, options: FunnelOffOptions, tally?: FunnelTally): Promise<PublicRecovery> => {
     let code = 'EIO';
     try {
-      const result = await funnelOff(port, funnelPort, options);
+      const result = await funnelOff(port, funnelPort, { probe, ...options });
+      const removed = result.removed ?? [], foreign = result.foreign ?? [], reachedOther = result.reachedOther ?? [];
+      if (removed.length) app.log.warn({ removed: removed.map(handlerLine), ...(reachedOther.length ? { reachedOther: reachedOther.map(handlerLine) } : {}) }, 'public.funnel_removed');
+      // Hatchabot's own forward, which another program had come to answer behind: removed, and said (design S99 R10).
+      if (reachedOther.length) {
+        const notice = `Hatchabot's own Tailscale Funnel forward to port ${port} reached another program that listens there now: Hatchabot removed it, so that program is no longer published.`;
+        tally?.notices.push(notice);
+        try { security.record('public.funnel_removed', undefined, { port, reachedOther: true, removed: true, notice }); } catch { /* best effort */ }
+      }
+      if (foreign.length) {
+        // Said in the log once for each set of forwards found, not at every look while it stays.
+        const seen = foreign.map(handlerLine).join('\n');
+        if (seen !== foreignLogged) app.log.warn({ foreign: foreign.map(handlerLine) }, 'public.funnel_foreign');
+        foreignLogged = seen;
+        const role = port === api.config().port ? 'Hatchabot\'s public port' : 'an earlier public port of Hatchabot\'s';
+        tally?.notices.push(`Another program on this machine listens on port ${port}, ${role}, and Tailscale Funnel publishes it: Hatchabot left that forward alone. If you did not publish it yourself, remove it with ${foreign.map(handlerOffCommand).join(' and ')}.`);
+      }
+      if (tally) tally.removed += removed.length;
       if (result.ok) return {};
       if (result.error) app.log.warn({ detail: result.error }, 'public.funnel_cleanup');
-      const advice = result.siblingLost ? 'Another mount is no longer published. Check the local service log and restore its publication. '
+      // Only Hatchabot's own forward of a target it handed to Funnel lands at this target's port with another program behind it
+      // (funnelOff's madeHere): any other such handler left pending is one at a private port, never tried.
+      const ownForward = (target: string) => !!options.handedToFunnel && targetsPort({ hostPort: '', port: 0, targets: [target] }, port);
+      const advice = result.noCommand ? `Tailscale is on this machine, or Hatchabot cannot rule it out, but no tailscale command answered, so nothing could be checked. Put the command at /usr/local/bin/tailscale or on the service's PATH (searched: ${TAILSCALE_PLACES}). `
+        : result.serveRestore ? 'Funnel publishes the tailnet address (tailscale serve on 443) to the internet. Hatchabot leaves that to you, since removing it can take tailscale serve with it. '
+        : result.pendingHandler?.whose === 'other' && ownForward(result.pendingHandler.target) ? `Hatchabot's own Funnel forward reaches another program that listens at ${result.pendingHandler.target} now, and could not be removed. `
+        // Something answers at a port of Hatchabot's that this process does not hold: never tried, and not known to be Hatchabot's.
+        // Whoever answers there, Hatchabot does not start or finish Off while it is published: said, with the one way on.
+        : result.pendingHandler?.whose === 'other' ? `Something listens at ${result.pendingHandler.target}, a port of Hatchabot's at an address this process does not hold, so Hatchabot cannot tell whether the Funnel forward to it is its own or another program's, and left it. While a Funnel forward reaches a port Hatchabot opens, whoever answers there, Hatchabot will not start or finish turning public access off: remove the forward. `
+        : result.pendingHandler ? `Hatchabot cannot tell whether the Funnel forward to ${result.pendingHandler.target} is its own or another program's, so it left it. If nothing of yours listens there, remove it. `
+        : result.siblingLost ? 'Another mount is no longer published. Check the local service log and restore its publication. '
         : result.mountLeft ? 'Tailscale could not remove a Funnel mount separately. Check tailscale funnel status. ' : '';
       const failure = funnelFailure(code, result.command, advice);
       const unverified = !options.onlyTargeting && result.error && !result.mountLeft && !result.siblingLost;
@@ -214,7 +338,7 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
     return funnelFailure(code);
   };
 
-  const undo = async (note: ReturnType<typeof readNote>, answering?: Socket, startup?: StartupPorts, explicitOff = false): Promise<PublicRecovery> => {
+  const undo = async (note: ReturnType<typeof readNote>, answering?: Socket, startup?: StartupPorts, tally: FunnelTally = { removed: 0, notices: [] }): Promise<PublicRecovery> => {
     maskedSettings = undefined;
     api.suspendAdmission();
     const { port, funnelPort } = api.config();
@@ -230,6 +354,16 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
     // Funnel, so whatever is at that HTTPS port is someone else's unless it
     // lands on the public listener.
     const untouched = saved?.beforeFunnel ? { port: saved.port, funnelPort: saved.funnelPort } : undefined;
+    // Evidence that Hatchabot handed a target to Funnel (R10 asks it: its own exact handler of such a target is
+    // removed even when another program answers behind it now, as main did): the note's target as On wrote it after
+    // its Funnel step, an Off the note could not keep (the record, or this process), or today's target while
+    // public access was on (or with a note that cannot be read, as before). An older port the note carries
+    // says only what to clean. Today's target with no evidence (Off on an install whose access is off, with no
+    // note) was never handed: it is journaled so (beforeFunnel), and another program's handler there is left
+    // alone (HB-1862 review 1, #2).
+    const wasOn = api.config().on;
+    const handed = (t: Ports): boolean => (!!saved && !saved.beforeFunnel && same(t, saved))
+      || held.some(h => same(h, t)) || unheld.some(h => same(h, t)) || ((wasOn || (!!note && !saved)) && same(t, today));
     const targets: CleanupTarget[] = saved ? switchTargets(saved) : [];
     const recorded = targets.length;
     // Verified gone by an earlier pass, as the note, the record or this process keeps it (HB-1707 review 2,
@@ -240,13 +374,17 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
     const addToday = !targets.some(t => t.port === port && t.funnelPort === funnelPort);
     if (addToday) targets.push(today);
     let expected: PublicIntent = saved ?? today;
+    let neverHanded: Ports | undefined;
     // Journal every target before the first removal. A second change of ports
     // or a crash between two commands must leave a complete retry record.
     let noteHoldsAll = !!saved && targets.length === recorded;
     let unjournaled: PublicRecovery | undefined;
     let journaled = false;
     if ((!note || saved) && targets.length > recorded) {
-      const next: PublicIntent = { ...marked(targets[0]!), additionalTargets: targets.slice(1).map(marked), ...(untouched ? { beforeFunnel: true } : {}) };
+      neverHanded = !saved && same(targets[0]!, today) && !handed(today) ? today : undefined;
+      // A never-handed target still has its private check if this pass dies before it: the next start runs the held-Off
+      // check and a later pass the private one, as main's full sweep did (release review B, #1).
+      const next: PublicIntent = { ...marked(targets[0]!), additionalTargets: targets.slice(1).map(marked), ...(untouched || neverHanded ? { beforeFunnel: true } : {}), ...(neverHanded ? { verifyPrivate: true } : {}) };
       try { writePublicIntent(next, envPath(), saved); expected = { ...saved, ...next }; noteHoldsAll = true; journaled = true; }
       catch (err) { unjournaled = incomplete('Write switch note', switchErrorCode(err)); }
     }
@@ -279,13 +417,14 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
     issue = {};
     let privateLeft = false;
     const remaining: Ports[] = [];
-    const binds = privateBindings(startup, !!saved?.verifyPrivate || !!record);
+    const binds = privateBindings(startup);
     for (const target of targets) {
       const flagged = !!untouched && same(target, untouched);
       const verified = gone.some(v => same(v, target));
-      const options = flagged || verified ? { onlyTargeting: true }
-        : { privatePorts: binds.map(b => b.port), bindings: [...binds, { port: target.port, address: '127.0.0.1' }] };
-      const left = await removeFunnel(target, options);
+      // A public listener counts as Hatchabot's only while this process holds it (HB-1862): one that never bound claims no address.
+      const options = flagged || verified ? { onlyTargeting: true, bindings: [publicFor(target.port)] }
+        : { privatePorts: binds.map(b => b.port), bindings: [...binds, publicFor(target.port)], servePort: servePort(startup), handedToFunnel: handed(target) };
+      const left = await removeFunnel(target, options, tally);
       if (left.warning) {
         privateLeft ||= !!left.blockPrivate;
         remaining.push(target);
@@ -293,11 +432,19 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
         else if (issue.funnelError && issue.command !== left.command) issue = funnelFailure(issue.funnelError);
       }
     }
-    // A database-only journal from any version may be the sole evidence of a private refusal.
-    if ((explicitOff || !untouched || saved?.verifyPrivate || record) && !privateLeft) {
-      privateLeft = await privateStillPublished(startup);
-      if (privateLeft && !issue.warning) issue = incomplete('Verify private listeners', 'EIO', 'Inspect tailscale funnel status. ');
+    // Every pass checks the private listeners, a rollback of an On that never reached Funnel too: funnelOn
+    // refuses before its Funnel step for a forward to one (S40 review 2, #2). A database-only journal from any
+    // version may be the sole evidence of a private refusal.
+    const forwards = await privateForwards(startup);
+    if (!privateLeft) {
+      privateLeft = forwards.left;
+      // A start that refuses for it cannot be told to run hatchabot reach off, which needs the service: it says what works.
+      if (privateLeft && !issue.warning) issue = startup
+        ? { warning: `Public cleanup is incomplete. Verify private listeners (EIO). ${forwards.readable ? HELD_START_FIX : tailscaleSilent()}` }
+        : incomplete('Verify private listeners', 'EIO', 'Inspect tailscale funnel status. ');
     }
+    // The same for a removal that failed because Tailscale did not answer: the start is refused, and says what works (review 1, #6).
+    if (startup && privateLeft && !forwards.readable) issue = { warning: `Public cleanup is incomplete. Cannot read Tailscale Funnel status. ${tailscaleSilent()}` };
     const funnelIssue = issue;
     if (settingsIssue.warning) issue = settingsIssue;
     // Left for the next attempt: the decision itself, the targets still published,
@@ -309,13 +456,16 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
     // published unmarked, those verified gone marked, so today's, added again at each pass, keeps its mark
     // (HB-1722 reviews 1 and 2). If this write fails the full list is still safe to retry.
     let needsPrivateRecord = false;
+    // Whether the note keeps the check a start makes for a private forward: one on disk that cannot be read, or one that says so.
+    let privateNoted = (!!note && !saved) || ((!!saved || journaled) && !!expected.verifyPrivate);
     if ((saved || journaled) && issue.warning) {
       const keep = next;
       const [target, ...additionalTargets] = keep;
       const first = { ...target!, ...(privateLeft ? { verifyPrivate: true as const } : {}) };
-      const flag = untouched && same(first!, untouched) ? { beforeFunnel: true as const } : {};
+      const unhanded = untouched ?? neverHanded;
+      const flag = unhanded && same(first!, unhanded) ? { beforeFunnel: true as const } : {};
       if ((privateLeft && !expected.verifyPrivate) || JSON.stringify(keep) !== JSON.stringify(switchTargets(expected))) {
-        try { writePublicIntent({ ...first!, additionalTargets, ...flag }, envPath(), expected); }
+        try { writePublicIntent({ ...first!, additionalTargets, ...flag }, envPath(), expected); privateNoted ||= privateLeft; }
         catch (err) {
           issue = incomplete('Update switch note', switchErrorCode(err));
           needsPrivateRecord = privateLeft && !expected.verifyPrivate && !record;
@@ -326,8 +476,20 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
       try { keepCleanupRecord(records, next); kept = next; }
       catch (err) { issue = incomplete('Update cleanup record', switchErrorCode(err)); }
     }
-    if (answering) await api.stopListener(answering);
-    else await api.stopListener();
+    // Neither the note nor the record keeps the check a start makes for a private forward: the mark does, written
+    // now, before the listener for tailscale serve is held (S40 review 2, #1; design S99 §3.6).
+    recheck = privateLeft && !privateNoted && !kept && !record;
+    privateUnkept = recheck ? forwards.toPrivate.map(handlerLine) : [];
+    if (recheck && offMark && !markWritten && !inherited?.length) markWritten = markUnkeptOff(offMark);
+    const recheckLost = recheck && !markWritten && !inherited?.length;
+    // The gate (HB-1861): held while a listing that was read shows a forward to the listener for tailscale serve,
+    // released by one that shows none. The answer through it keeps its socket.
+    let heldNow: FunnelHandlerRef[] = [];
+    if (!startup) {
+      if (forwards.toProxy.length) { holdProxy(answering); heldNow = forwards.toProxy; }
+      else if (forwards.readable) releaseProxy();
+    }
+    await api.stopListener(publicSocket(answering));
     if (!issue.warning) {
       try { clearPublicIntent(envPath(), expected); }
       catch (err) { issue = incomplete('Remove switch note', switchErrorCode(err)); }
@@ -343,13 +505,15 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
       unkept = next;
     }
     syncMark();
-    const extraFunnelWarning = issue !== funnelIssue && funnelIssue.warning?.replace(`Run ${funnelIssue.command}.`, `Run ${retry}.`);
-    if (unkept || extraFunnelWarning) {
+    // A start keeps a removal's own command: hatchabot reach off, which a look retries with, needs the service it does not open.
+    const extraFunnelWarning = issue !== funnelIssue && (startup ? funnelIssue.warning : funnelIssue.warning?.replace(`Run ${funnelIssue.command}.`, `Run ${retry}.`));
+    if (unkept || extraFunnelWarning || heldNow.length || recheckLost) {
       const warning = [issue.warning, unkept && 'Nothing could keep this decision in the settings or cleanup record.',
-        extraFunnelWarning, unkept && restartAdvice()].filter(Boolean).join(' ');
+        extraFunnelWarning, unkept && restartAdvice(), heldNow.length && heldWords(heldNow, !(note && !('port' in note)) && !(record && !Array.isArray(record))),
+        recheckLost && 'Nothing could keep the check a start makes for that forward (the note, the cleanup record and the mark beside the database all refused): a restart would not refuse while it is there.'].filter(Boolean).join(' ');
       issue = { ...issue, warning, ...(extraFunnelWarning ? { command: retry, funnelError: funnelIssue.funnelError } : {}) };
     }
-    return privateLeft ? { ...issue, blockPrivate: true } : issue;
+    return privateLeft ? { ...(startup ? refusedStart(issue) : issue), ...tallied(tally), blockPrivate: true } : { ...issue, ...tallied(tally) };
   };
 
   /**
@@ -386,29 +550,50 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
     let markedRecovery: PublicRecovery | undefined;
     const markedNote = intent && (!('port' in intent) || intent.verifyPrivate);
     if (when === 'startup' && (markIssue || inherited?.length || markedNote)) {
+      const tally: FunnelTally = { removed: 0, notices: [] };
       try {
-        const listeners = privateBindings(bindings, !!markedNote);
+        const listeners = privateBindings(bindings);
         // Its dedicated listener stays closed during an inconclusive listing. Preserve the saved forward.
-        if (!markIssue || !resumePublic() || intent || record) listeners.push({ port: api.config().port, address: '127.0.0.1' });
+        const publicPort = !markIssue || !resumePublic() || intent || record ? api.config().port : undefined;
         const status = await funnelStatus();
         if (!status.readable) throw new Error('Cannot read Tailscale Funnel status.');
         const published = [...new Set(listeners.filter(b => status.entries.some(e =>
           targetsPort(e, b.port) && mayReachPrivateListener(e, [b]))).map(b => b.port))];
+        // A forward to a listener this start has opened or will open refuses it, whoever answers there now (S99 review 1, #1).
         for (const port of published) {
           const left = await removeFunnel({ port, funnelPort: api.config().funnelPort }, {
-            onlyTargeting: true, bindings: listeners.filter(b => b.port === port),
-          });
+            onlyTargeting: true, bindings: listeners.filter(b => b.port === port), privateTarget: true, servePort: servePort(bindings),
+          }, tally);
           if (left.warning) throw new Error(left.warning);
         }
+        // The public listener's port is judged apart: it stays closed while Off is held, so another program's
+        // forward there gets a notice, and one that cannot be told or removed a warning; neither refuses the start.
+        const own = publicPort !== undefined ? publicFor(publicPort) : undefined;
+        const checkedPublic = !!own && status.entries.some(e => targetsPort(e, own.port) && mayReachPrivateListener(e, [own]));
+        const publicLeft = own && checkedPublic
+          ? await removeFunnel({ port: own.port, funnelPort: api.config().funnelPort }, { onlyTargeting: true, bindings: [own] }, tally) : {};
         // After several removals, judge the whole configuration together. A port
         // assigned later by the kernel cannot be ruled out while a forward remains.
-        const final = published.length ? await funnelStatus() : status;
+        const final = published.length || checkedPublic ? await funnelStatus() : status;
         if (!final.readable || final.entries.some(e => mayReachPrivateListener(e, listeners))) {
           throw new Error('Funnel may still forward to a Hatchabot listener.');
         }
-        markedRecovery = published.length ? { leftoverRemoved: true } : {};
+        // What the start removed goes on the record, as a look's removals do (HB-1862 review 1, #8).
+        if (tally.removed) {
+          try { security.record('public.funnel_leftover', undefined, { when, heldOff: true, removed: true }); } catch { /* best effort */ }
+        }
+        markedRecovery = { ...(tally.removed ? { leftoverRemoved: true } : {}), ...tallied(tally),
+          ...(publicLeft.warning ? { warning: publicLeft.warning, command: publicLeft.command, funnelError: publicLeft.funnelError } : {}) };
+        // A predecessor's marks hold nothing once the saved settings read back off and a listing that was read shows
+        // no forward to a private listener: let go, so a Tailscale that is slow at a later boot, or gone, does not
+        // refuse every start until an On (design S99 §3.6, review 1 #9). Anything left to judge at the public port keeps them.
+        if (inherited?.length && !markIssue && !publicLeft.warning) {
+          try { await verifyPublicSettingsOff(envPath()); clearUnkeptOffMarks(inherited); inherited = []; }
+          catch { /* the settings may still say on, or a mark would not go: they hold on */ }
+        }
       } catch (err) {
-        return { blockPrivate: true, warning: `Cannot verify held-Off startup. ${(err as Error).message} Check tailscale funnel status and remove forwards to Hatchabot before restarting.` };
+        return { blockPrivate: true, ...tallied(tally), warning: `Cannot verify held-Off startup. ${(err as Error).message} ${/^Cannot read Tailscale Funnel status/.test((err as Error).message)
+          ? tailscaleSilent() : HELD_START_FIX}` };
       }
     }
     // A directory that becomes readable and contains no predecessor's mark
@@ -430,23 +615,28 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
     }
     const cfg = api.config();
     // An Off nothing could keep is retried as a held one is (HB-1722): its first write that succeeds hands it to the note or the store.
-    if (intent || record || unkept) {
+    // So is a pass whose private check nothing on disk but the mark could keep (design S99 §3.6): until one finds the forward gone.
+    if (intent || record || unkept || recheck) {
       const held = switching.enter();
       try {
         const unreadable = intent && !('port' in intent) ? intent : record && !Array.isArray(record) ? record : undefined;
         if (unreadable) {
           api.suspendAdmission();
-          await api.stopListener(answering);
-          if (when === 'startup' && record && !Array.isArray(record) && await privateStillPublished(bindings)) {
-            return { ...unreadable, blockPrivate: true };
+          await api.stopListener(publicSocket(answering));
+          if (when === 'startup' && record && !Array.isArray(record)) {
+            const forwards = await privateForwards(bindings);
+            // Refused, it says why and what works with the service stopped, as undo's refusals do (release review B of wave 13, #2).
+            if (forwards.left) return { ...refusedStart(unreadable), warning: `${refusedStart(unreadable).warning} ${forwards.readable ? HELD_START_FIX : tailscaleSilent()}`, blockPrivate: true };
           }
           return unreadable;
         }
-        const left = await undo(intent, answering, bindings);
-        const detail = { when, ...(left.warning ? left : { funnelRemoved: true }) };
+        const tally: FunnelTally = { removed: 0, notices: [] };
+        const left = await undo(intent, answering, bindings, tally);
+        // "Removed" only for what was (HB-1862).
+        const detail = { when, ...(left.warning ? left : { ...(tally.removed ? { funnelRemoved: true } : {}), ...tallied(tally) }) };
         app.log.warn(detail, 'public.recovered');
         try { security.record('public.recovered', undefined, detail); } catch { /* best effort */ }
-        return left.warning ? left : { rolledBack: true };
+        return left.warning ? left : { rolledBack: true, ...tallied(tally) };
       } finally { held(); }
     }
     if (markIssue) return { warning: markIssue };
@@ -456,12 +646,22 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
     const release = switching.enter();
     try {
       const st = await funnelStatus().catch(() => ({ readable: false, entries: [] }));
-      if (!st.readable || !st.entries.some((e) => targetsPort(e, cfg.port))) return {};
+      if (!st.readable || !st.entries.some((e) => targetsPort(e, cfg.port))) { foreignOnly = undefined; return {}; }
+      // The same forwards, judged another program's at the last look, and something still answers there: said again, no pass.
+      const listing = JSON.stringify([cfg, st.entries.filter((e) => targetsPort(e, cfg.port))]);
+      if (foreignOnly?.listing === listing && await probe('127.0.0.1', cfg.port).catch(() => 'unknown') === 'answered') return { notice: foreignOnly.notice };
       // Only what lands on the public listener: whatever else Funnel publishes at Hatchabot's HTTPS port is someone else's (HB-1723).
-      const left = await removeFunnel(cfg, { onlyTargeting: true });
-      app.log.warn({ when, ...left }, 'public.funnel_leftover');
-      try { security.record('public.funnel_leftover', undefined, { when, port: cfg.port, removed: !left.warning }); } catch { /* best effort */ }
-      return left.warning ? left : { leftoverRemoved: true };
+      // And only a forward nobody answers behind: another program listening there keeps its own, with a notice (HB-1862).
+      const tally: FunnelTally = { removed: 0, notices: [] };
+      const left = await removeFunnel(cfg, { onlyTargeting: true, bindings: [publicFor(cfg.port)] }, tally);
+      const notice = tallied(tally).notice;
+      foreignOnly = !left.warning && !tally.removed && notice ? { listing, notice } : undefined;
+      // Said, logged and recorded as removed only when something was.
+      if (left.warning || tally.removed) {
+        app.log.warn({ when, ...left }, 'public.funnel_leftover');
+        try { security.record('public.funnel_leftover', undefined, { when, port: cfg.port, removed: tally.removed > 0 }); } catch { /* best effort */ }
+      }
+      return left.warning ? { ...left, ...tallied(tally) } : { ...(tally.removed ? { leftoverRemoved: true } : {}), ...tallied(tally) };
     } finally { release(); }
   };
 
@@ -506,15 +706,21 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
     app.log.error({ targets: unkept }, `public.off_unkept: could not finish turning public access off. ${restartAdvice()}`);
   });
   // After that last try (the disposals run in turn): its mark goes if it kept the Off, and stays if it did not.
-  if (shutdown) shutdown.onDispose('public access off mark', syncMark);
+  // A private check nothing could keep, not even the mark (design S99 §4, R7): the next start will not look for that forward, so the log names it.
+  if (shutdown) shutdown.onDispose('public access off mark', () => {
+    syncMark();
+    if (recheck && !markWritten && !inherited?.length) {
+      app.log.error({ forwards: privateUnkept }, 'public.private_unkept: nothing could keep the check a start makes for a Funnel forward to a private listener, so the next start will not refuse while it is there: remove it (tailscale funnel status shows it) before starting Hatchabot');
+    }
+  });
   /** An Off this process holds because nothing could keep it (HB-1722): On is refused while it is. */
   const unkeptOff = (): CleanupTarget[] | undefined => unkept;
-  return { api, inTests, recover, switching, undo, readNote, readRecord, unkeptOff, inspectMarks, heldOffReason, holdsOffMark, releaseInheritedOff };
+  return { api, inTests, recover, switching, undo, readNote, readRecord, unkeptOff, inspectMarks, heldOffReason, holdsOffMark, releaseInheritedOff, probe };
 }
 
 export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps, publicSwitch: ReturnType<typeof createPublicSwitch>): void {
   if (!publicSwitch) return;
-  const { api, inTests, recover, switching, undo, readNote, readRecord, unkeptOff, inspectMarks, heldOffReason, releaseInheritedOff } = publicSwitch;
+  const { api, inTests, recover, switching, undo, readNote, readRecord, unkeptOff, inspectMarks, heldOffReason, releaseInheritedOff, probe } = publicSwitch;
   const { store, secrets, security } = deps;
   const mainPort = deps.mainPort ?? envSettings.appPort.read;
 
@@ -594,10 +800,11 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps, publi
     const no = ownerOnly(req);
     if (no) return reply.code(403).send({ error: no });
     // Looking is also when leftovers are found: a Funnel entry on a closed port, a switch that died.
-    const answering = isPublic(req) ? req.raw.socket : undefined;
+    // Its own socket keeps its answer through the public listener's close and the proxy's hold (HB-1861).
+    const answering = isPublic(req) || viaProxy(req) ? req.raw.socket : undefined;
     if (answering) reply.header('connection', 'close');
     const recovered = await recover('status', answering);
-    return { ...(await statusBody({ preflight: req.query.preflight === '1' })), ...(recovered.rolledBack || recovered.leftoverRemoved || recovered.warning ? { recovered } : {}) };
+    return { ...(await statusBody({ preflight: req.query.preflight === '1' })), ...(recovered.rolledBack || recovered.leftoverRemoved || recovered.warning || recovered.notice ? { recovered } : {}) };
   });
 
   /**
@@ -652,6 +859,12 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps, publi
     const held = switching.tryEnter();
     if (!held) return reply.code(409).send({ error: 'Public access is being switched right now.' });
     let switchStarted = false;
+    // Every rollback below may hold the listener for tailscale serve (HB-1861): an On made through it keeps its answer, and closes after.
+    const answering = viaProxy(req) ? req.raw.socket : undefined;
+    const rollback = (): Promise<PublicRecovery> => {
+      if (answering) reply.header('connection', 'close');
+      return undo(readNote(), answering);
+    };
     try {
       const pending = readNote() ?? readRecord() ?? unkeptOff();
       if (pending) {
@@ -679,6 +892,11 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps, publi
       //    says so, and a cleanup from it leaves whatever Funnel publishes on
       //    that HTTPS port alone (HB-1707).
       const cfg = { port: api.config().port, funnelPort: api.config().funnelPort };
+      // Nothing else may answer at the public listener's address: Funnel would publish it, and on macOS the
+      // bind can succeed beside it (S99 review 1, #12). Refused before anything is written.
+      if (api.publicBinding()?.port !== cfg.port && await probe('127.0.0.1', cfg.port).catch(() => 'unknown') === 'answered') {
+        return reply.code(409).send({ error: `Something already listens on 127.0.0.1:${cfg.port}: choose another HATCHABOT_PUBLIC_PORT or stop it.` });
+      }
       const note: PublicIntent = { ...cfg, beforeFunnel: true, ...(publicSwitch.holdsOffMark() ? { verifyPrivate: true } : {}) };
       try { writePublicIntent(note, envPath()); }
       catch (err) { return reply.code(409).send({ error: `Write switch note (${switchErrorCode(err)}), so nothing was changed.` }); }
@@ -688,34 +906,36 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps, publi
       setLiveSetting('HATCHABOT_PUBLIC_ACCESS', 'funnel');
       const listen = await api.syncListener();
       if (!listen.listening) {
-        const left = await undo(readNote());
+        const left = await rollback();
         return reply.code(409).send({ error: listen.error ?? 'Open public listener (EIO)', ...left });
       }
       // funnelOn calls back only once its own checks pass, just before the
       // command: from then on the note says Funnel may have changed.
       const fun = await funnelOn(cfg.port, cfg.funnelPort, mainPort(), proxyPort(), () => writePublicIntent(cfg, envPath(), note));
       if (!fun.ok || !fun.url) {
-        return reply.code(409).send({ error: 'Turn on Funnel (EIO)', ...await undo(readNote()) });
+        return reply.code(409).send({ error: 'Turn on Funnel (EIO)', ...await rollback() });
       }
       // 5. Remember it, so a restart serves the same thing (and the doctor sees it).
       setLiveSetting('HATCHABOT_PUBLIC_ACCESS_URL', fun.url);
       const w1 = await writeEnvVar(envPath(), 'HATCHABOT_PUBLIC_ACCESS', 'funnel', () => true, 'Written by Hatchabot: public access (docs/public-access.md).');
       const w2 = w1.ok ? await writeEnvVar(envPath(), 'HATCHABOT_PUBLIC_ACCESS_URL', fun.url, () => true) : w1;
       if (!w2.ok) {
-        const left = await undo(readNote());
+        const left = await rollback();
         return reply.code(409).send({ error: 'Save public settings (EIO)', ...left });
       }
       // 6. Judged again with the public address known (a passkey counts only if it was made for this host).
       const after = (await api.evaluate()).filter((c) => !c.ok);
       if (after.length || !api.readyToServe()) {
-        const left = await undo(readNote());
+        const left = await rollback();
         return reply.code(409).send({ error: 'Public access failed its final safeguard check.', failing: after, ...left });
       }
       try { releaseInheritedOff(); }
       catch (err) {
-        const left = await undo(readNote());
+        const left = await rollback();
         return reply.code(409).send({ error: `Remove held-Off mark (${switchErrorCode(err)}). Check write access to the database folder, then turn public access on again.`, ...left });
       }
+      // funnelOn's own after-check found no forward to a private listener: the listener for tailscale serve opens again.
+      releaseProxy();
       const status = await statusBody({ evaluated: true });
       security.record('public.on', req.principal?.ownerId, { url: fun.url, provider: 'funnel' });
       deps.trace('public.on', { url: fun.url });
@@ -724,7 +944,7 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps, publi
       return { ...status, serving: api.status().serving, turnedOn: true };
     } catch (err) {
       // A step threw instead of answering: the same undo as a step that failed.
-      const left = switchStarted ? await undo(readNote()) : {};
+      const left = switchStarted ? await rollback() : {};
       return reply.code(500).send({ error: `Switch public access (${switchErrorCode(err)})`, ...left });
     } finally {
       held();
@@ -738,11 +958,12 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps, publi
     if (!held) return reply.code(409).send({ error: 'Public access is being switched right now.' });
     try {
       const was = api.config().on;
-      const answering = isPublic(req) ? req.raw.socket : undefined;
+      const answering = isPublic(req) || viaProxy(req) ? req.raw.socket : undefined;
       if (answering) reply.header('connection', 'close');
-      const out = await undo(readNote(), answering, undefined, true);
+      const tally: FunnelTally = { removed: 0, notices: [] };
+      const out = await undo(readNote(), answering, undefined, tally);
       const event = out.warning ? 'public.cleanup_incomplete' : 'public.off';
-      if (was || out.warning) security.record(event, req.principal?.ownerId, out.warning ? { ...out } : { funnelRemoved: true });
+      if (was || out.warning) security.record(event, req.principal?.ownerId, out.warning ? { ...out } : { ...(tally.removed ? { funnelRemoved: true } : {}), ...(out.notice ? { notice: out.notice } : {}) });
       deps.trace(event, { ...out });
       if (out.warning) reply.code(409);
       return { on: false, serving: false, ...out, ...(out.warning ? { error: out.warning } : {}) };

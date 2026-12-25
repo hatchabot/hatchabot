@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 /**
  * A start with sign-in off waits for Docker before it listens (HB-1720), and
@@ -39,7 +40,7 @@ console.log('known ' + known + ', asked ' + asks + ', remote ' + trust.remote())
 `;
   const r = await new Promise<{ code: number | null; stdout: string; stderr: string }>((done) => {
     const child = execFile(process.execPath, ['--import', pathToFileURL(resolve('node_modules/tsx/dist/loader.mjs')).href, '--input-type=module', '-e', code], {
-      cwd: home, encoding: 'utf8', timeout: 60_000, env: { HOME: home, PATH: bin },
+      cwd: home, encoding: 'utf8', timeout: 60_000, env: { HOME: home, PATH: pathEntry(bin) },
     }, (_err, stdout, stderr) => done({ code: child.exitCode, stdout: String(stdout), stderr: String(stderr) }));
   });
   expect({ code: r.code, stdout: r.stdout.trim() }, r.stderr).toEqual({ code: 0, stdout: 'known true, asked 3, remote false' });

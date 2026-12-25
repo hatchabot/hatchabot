@@ -600,7 +600,8 @@ export interface OpsJails {
   /** Take a management agent's jail down: the doorman and the network. */
   removeOpsJail(agentId: string): Promise<void>;
   /** The addresses this agent's doorman holds — the only peers the door may
-   *  accept. Empty when there is no doorman (or it is not running). */
+   *  accept. Empty when there is no doorman (or it is not running); throws
+   *  when it could not be read (Docker or its machine not answering). */
   doormanAddresses(agentId: string): Promise<string[]>;
 }
 
@@ -952,6 +953,21 @@ export function isDiskFull(err: unknown): boolean {
  * checking it failed, and the step that empties the volume never ran. There is
  * nothing to put back, and trying to could only fail for the same reason.
  */
+/**
+ * The ssh client on the machine Hatchabot runs on cannot forward to a socket
+ * (OpenSSH before 6.7, which knows neither a socket's `-L` nor
+ * StreamLocalBindMask): a runner agent's console cannot be opened from here.
+ * The runner's own ssh server needs nothing new. Said as it is, not as the
+ * runner being away (HB-0525 review).
+ */
+export class SshClientTooOldError extends ProviderError {
+  constructor(said: string) {
+    super(`ssh cannot forward a runner console to a socket: ${said.trim().slice(-300)}`,
+      "Its console can't be opened from here: the ssh client on the machine Hatchabot runs on is too old to forward it (OpenSSH 6.7 or later is needed). Update ssh there, then open the console again.");
+    this.name = 'SshClientTooOldError';
+  }
+}
+
 export class VolumeUntouchedError extends ProviderError {
   constructor(message: string, userMessage: string) {
     super(message, userMessage);

@@ -35,7 +35,10 @@ into a terminal *on the runner*. It does three idempotent things:
   (`~/.zshenv`, `~/.bashrc`) — on macOS, `docker -H ssh://…` otherwise fails
   with *"command not found"* because sshd's default PATH is `/usr/bin:/bin`.
   The line goes at the top of each file: most Linux `~/.bashrc` files stop
-  early for non-interactive shells, and a line below that never runs;
+  early for non-interactive shells, and a line below that never runs. A
+  `~/.bashrc` that has the line already is never rewritten: when it is not
+  the one pair at the top (a snippet before v2.171.0 appended it), the paste
+  prints a `NOTE:` saying what to move by hand;
 - self-checks that `docker` answers.
 
 ### 3. Add the address
@@ -58,7 +61,12 @@ supported. On add, the control plane automatically:
   everything you had there still applies to every host as before: ssh keeps
   the first value it reads, so a `Host *` of yours above it would win. The
   block names no user or port; those come from the address each time, so two
-  addresses for one machine on different ports each reach their own.
+  addresses for one machine on different ports each reach their own. A
+  block already there is left as it is. One that is not at the top, ended
+  by a `Host *` (a release before v2.171.0 appended it lower down) is said
+  on the runner's row, on Add and on **Check**, whether or not Docker
+  answers, with what to move by hand; nothing is moved for you. A user or
+  port line in it is yours to keep or drop: it is not said.
   (`HATCHABOT_SSH_DIR`, a setting for tests, writes the key and the block
   elsewhere; ssh reads only `~/.ssh/config`, so leave it unset.);
 - pings the daemon and checks for the runtime image.

@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
 // self-hosted runner CI shares the machine with other work, and vitest's 5 s was not
@@ -63,7 +63,7 @@ esac
 exit 0
 `, { mode: 0o755 });
     const r = spawnSync('bash', [join(w.work, 'scripts', 'upgrade-check.sh')], {
-      cwd: w.work, encoding: 'utf8', env: scriptEnv(join(w.work, '..', 'home'), `${bin}:/usr/bin:/bin`, { FAIL_TAGS: failTags.join(' ') }),
+      cwd: w.work, encoding: 'utf8', env: scriptEnv(join(w.work, '..', 'home'), `${pathEntry(bin)}:/usr/bin:/bin`, { FAIL_TAGS: failTags.join(' ') }),
     });
     const calls = () => { try { return readFileSync(log, 'utf8').trim().split('\n'); } catch { return []; } };
     return { r, calls: calls() };
@@ -106,6 +106,18 @@ describe('scripts/upgrade-check.sh upgrades from the release installs run now', 
 
   it('on a release tag itself: the one before it', () => {
     const w = repo();
+    expect(w.list()).toEqual(['v1.0.0', 'v2.0.0', 'v2.5.0']);
+  });
+
+  it('on a release tag itself that has a great many other tags beside it: still the one before it (HB-0502 review)', () => {
+    const w = repo();
+    // More names on this commit than a pipe holds (64 KiB), after its release's own: a check that
+    // printed them into `grep -q` died of SIGPIPE under pipefail once grep had found the first and
+    // gone, and read "not on this commit" every time here.
+    const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: w.work, env: w.env, encoding: 'utf8' }).stdout.trim();
+    const refs = Array.from({ length: 3000 }, (_, i) => `create refs/tags/w${String(i).padStart(4, '0')}-${'x'.repeat(60)} ${head}\n`).join('');
+    const made = spawnSync('git', ['update-ref', '--stdin'], { cwd: w.work, env: w.env, input: refs, encoding: 'utf8' });
+    expect(made.status, made.stderr).toBe(0);
     expect(w.list()).toEqual(['v1.0.0', 'v2.0.0', 'v2.5.0']);
   });
 

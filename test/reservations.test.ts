@@ -7,6 +7,7 @@ import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
 import { workspacePath } from '../src/orchestrator/files/snapshots.js';
 import { as, crashWorld, makeWorld, restartWorld, seedRunningAgent, type World } from './support/world.js';
 import { until } from './helpers/until.js';
+import { DOCS_SYNC_READ } from './helpers/agentsMdReads.js';
 
 /**
  * One reservation per agent (src/orchestrator/coordination/reservations.ts,
@@ -310,7 +311,7 @@ describe('a reservation held when the process ends', () => {
     w.store.setAgentHold(id, 'docs-sync', 'made-up-ask');
     w = await restartWorld(w);
     closers.push(() => w.f.close());
-    const SYNC_READ = /^cat "[^"]*\/AGENTS\.md" 2>\/dev\/null \|\| true$/;
+    const SYNC_READ = DOCS_SYNC_READ;
     const shell = w.provider.execShell.bind(w.provider);
     const reached = gate();
     // This process's sync never gets its read back.
@@ -336,12 +337,13 @@ describe('a reservation held when the process ends', () => {
     closers.push(() => w.f.close());
     const id = await seedRunningAgent(w);
     // The agent's files, as the read and the write in snapshots.ts see them:
-    // a read is `head -c` of the file, a write is base64 to a file of its own,
+    // a read is `head -c` of the file (or the checked read, `node - `, of a
+    // snapshot and the editor), a write is base64 to a file of its own,
     // then one rename over the file. Nothing else is modelled.
     const disk = new Map<string, string>();
     const soul = workspacePath(w.store.getAgent(id)!.slug, 'SOUL.md');
     disk.set(soul, 'You help cook.');
-    const READ = /^head -c \d+ "([^"]+)"/;
+    const READ = /^(?:head -c \d+|node -) "([^"]+)"/;
     const WRITE = /echo "([A-Za-z0-9+/=]*)" \| base64 -d >&3; ours "\$T"; mv -fT -- \S+ "([^"]+)"/;
     let cut: (() => void) | undefined;
     const shell = w.provider.execShell.bind(w.provider);

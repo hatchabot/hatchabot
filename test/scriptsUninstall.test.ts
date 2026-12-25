@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import childProcess, { execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import Database from 'better-sqlite3';
 import { cliScriptPath, fixtureBin, readerHome, scriptEnv, shellWord, systemTool } from './helpers/scriptEnv.js';
 
@@ -241,6 +241,31 @@ exit 0
     expect(r.stdout).toContain('removed 2 volumes');
     expect(r.stderr).not.toMatch(/docker context/);
     for (const f of [db, record, `${record}.4242.tmp`]) expect(existsSync(f), f).toBe(false);
+  });
+
+  it('DOCKER_TLS as the rest of the daemon settings, as upgrade.sh has it: this shell\'s is dropped, and said; the one .env sets reaches every docker call (HB-1973)', () => {
+    for (const [where, dotenv, shell, tls] of [
+      ['this shell', 'HATCHABOT_SECRET_KEY=x\nDOCKER_HOST=tcp://192.0.2.20:2376\n', { DOCKER_TLS: '1' }, 'unset'],
+      ['.env', 'HATCHABOT_SECRET_KEY=x\nDOCKER_HOST=tcp://192.0.2.20:2376\nDOCKER_TLS=1\n', {}, '1'],
+    ] as const) {
+      const { w } = twoDockers();
+      const log = join(w.repo, 'daemon.log');
+      writeFileSync(join(w.bin, 'docker'), `#!/usr/bin/env bash
+echo "host=\${DOCKER_HOST-unset} tls=\${DOCKER_TLS-unset}|$*" >> ${shellWord(log)}
+case "$1 $2" in
+  "volume ls") for a in "$@"; do case "$a" in name=*) n="\${a#name=^}"; echo "\${n%\$}" ;; esac; done ;;
+esac
+exit 0
+`, { mode: 0o755 });
+      writeFileSync(join(w.repo, '.env'), dotenv);
+      const r = run(w, ['--purge', '--yes'], shell);
+      expect(r.status, where + r.stdout + r.stderr).toBe(0);
+      if (where === 'this shell') expect(r.stdout).toMatch(/Note: not using.* DOCKER_TLS from this shell/);
+      const at = `host=tcp://192.0.2.20:2376 tls=${tls}|`;
+      const calls = readFileSync(log, 'utf8').split('\n').filter(Boolean);
+      expect(calls, where).toEqual(expect.arrayContaining([`${at}volume rm hatchabot-leaky-11111111-vol`]));
+      expect(calls.filter((c) => !c.startsWith(at)), where).toEqual([]);
+    }
   });
 
   it('DOCKER_CONTEXT in .env wins over the record, as it does for the service', () => {
@@ -488,6 +513,84 @@ exit 0
     expect(existsSync(join(w.repo, '.env'))).toBe(true);
     expect(existsSync(join(w.home, '.config', 'hatchabot', 'env'))).toBe(true);
     expect(readFileSync(w.log, 'utf8')).not.toMatch(/docker (stop|rm|volume rm)|npm unlink/);
+  });
+
+  it('a unit that will not stop: the refusal names the units it stopped that systemd said ran, with how to start each again; never one already stopped, and one whose state it would not give apart (HB-1964, and its review)', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    writeFileSync(join(w.bin, 'uname'), '#!/bin/sh\necho Linux\n', { mode: 0o755 });
+    const units = join(w.home, '.config', 'systemd', 'user'); mkdirSync(units, { recursive: true });
+    writeFileSync(join(units, 'hatchabot.service'), `[Service]\nWorkingDirectory=${w.repo}\n`);
+    const others = ['hatchabot-backup.timer', 'hatchabot-backup.service', 'hatchabot-mgmt-bot.service', 'hatchabot-follow-channel.timer'];
+    for (const u of others) writeFileSync(join(units, u), '[Unit]\n');
+    // Each unit's state, kept as systemd keeps it: the service runs; the
+    // backup's timer was stopped by hand before this run, and its service runs
+    // only when the timer starts it; the management bot runs and will not
+    // stop; for the release follower's timer systemd gives no state.
+    const state = join(w.home, 'unit-states'); mkdirSync(state);
+    for (const [u, st] of [['hatchabot.service', 'active'], ['hatchabot-backup.timer', 'inactive'], ['hatchabot-backup.service', 'inactive'], ['hatchabot-mgmt-bot.service', 'active'], ['hatchabot-follow-channel.timer', 'active']] as const) writeFileSync(join(state, u), st);
+    writeFileSync(join(w.bin, 'systemctl'), `#!/usr/bin/env bash
+echo "systemctl $*" >> ${shellWord(w.log)}
+S=${shellWord(state)}
+case "$2" in
+  is-active)
+    if [ "$3" = hatchabot-follow-channel.timer ]; then echo "Failed to connect to bus: No medium found" >&2; exit 1; fi
+    st="$(cat "$S/$3" 2>/dev/null || echo inactive)"; echo "$st"; [ "$st" = active ] && exit 0; exit 3 ;;
+  stop)
+    if [ "$3" = hatchabot-mgmt-bot.service ]; then echo "Failed to stop hatchabot-mgmt-bot.service: Transport endpoint is not connected" >&2; exit 1; fi
+    echo inactive > "$S/$3" ;;
+esac
+exit 0
+`, { mode: 0o755 });
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toContain('could NOT stop hatchabot-mgmt-bot.service');
+    expect(r.stdout).not.toContain('nothing else was touched');
+    const [ran, unsure = ''] = r.stdout.split('It also stopped these, which it could not tell were running before (systemd or launchd gave no state). Start each only if it was:\n');
+    expect(ran).toContain('It had already stopped these, and left them stopped. To start each again:\n  systemctl --user start hatchabot.service\n');
+    expect(ran).not.toMatch(/start hatchabot-(backup|mgmt-bot|follow-channel)/);
+    expect(unsure.split('\n')[0]).toBe('  systemctl --user start hatchabot-follow-channel.timer');
+    expect(r.stdout).not.toMatch(/start hatchabot-backup|start hatchabot-mgmt-bot/);
+    for (const u of ['hatchabot.service', ...others]) expect(existsSync(join(units, u)), u).toBe(true);
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(true);
+    expect(existsSync(join(w.repo, '.env'))).toBe(true);
+    expect(readFileSync(w.log, 'utf8')).not.toMatch(/systemctl --user disable|docker (stop|rm|volume rm)|npm unlink/);
+  });
+
+  it('on a Mac, a job that will not unload: the refusal names the job it unloaded that launchd had loaded, with the command to load it again, and not one unloaded before this run (HB-1964, and its review)', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    macPlistTools(w);
+    const agents = join(w.home, 'Library', 'LaunchAgents'); mkdirSync(agents, { recursive: true });
+    const plist = join(agents, 'com.hatchabot.control-plane.plist');
+    writeFileSync(plist, servicePlist(w, w.repo));
+    writeFileSync(join(agents, 'com.hatchabot.backup.plist'), servicePlist(w, w.repo, 'backup'));
+    writeFileSync(join(agents, 'com.agentclaw.backup.plist'), servicePlist(w, w.repo, 'backup'));
+    // launchd's jobs, kept as it keeps them: the service and the backup are
+    // loaded, the pre-rename backup was unloaded before this run, and the
+    // backup will not unload.
+    const loaded = join(w.home, 'loaded-jobs'); mkdirSync(loaded);
+    for (const l of ['com.hatchabot.control-plane', 'com.hatchabot.backup']) writeFileSync(join(loaded, l), '');
+    writeFileSync(join(w.bin, 'launchctl'), `#!/usr/bin/env bash
+echo "launchctl $*" >> ${shellWord(w.log)}
+S=${shellWord(loaded)}
+case "$1" in
+  list) [ -f "$S/$2" ] && exit 0; echo "Could not find service \\"$2\\" in domain for port" >&2; exit 113 ;;
+  unload) l="\${2##*/}"; l="\${l%.plist}"; [ "$l" = com.hatchabot.backup ] && exit 5; rm -f "$S/$l" ;;
+esac
+exit 0
+`, { mode: 0o755 });
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toContain('could NOT stop com.hatchabot.backup');
+    expect(r.stdout).not.toContain('nothing else was touched');
+    expect(r.stdout).toContain('It had already stopped these, and left them stopped. To start each again:');
+    expect(r.stdout).toMatch(/^ {2}launchctl load \S*com\.hatchabot\.control-plane\.plist$/m);
+    expect(r.stdout).not.toMatch(/launchctl load \S*com\.(hatchabot|agentclaw)\.backup\.plist/);
+    expect(r.stdout).not.toContain('could not tell');
+    expect(existsSync(plist)).toBe(true);
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(true);
+    expect(existsSync(join(w.repo, '.env'))).toBe(true);
   });
 
   it('a failed stop whose service is inactive all the same goes on as usual', () => {
@@ -1019,7 +1122,7 @@ describe('scripts/uninstall.sh and the backups (review, 2026-10-09)', () => {
       const r = run(w, ['--purge', '--yes'], { [`${p}DB`]: db });
       expect(r.status, p + r.stdout + r.stderr).toBe(2);
       expect(r.stdout).toContain(`This shell sets ${p}DB=${db}, a database that is there, but ${w.repo}/.env names none`);
-      expect(r.stdout).toContain(`add the line HATCHABOT_DB=${db} to ${w.repo}/.env`);
+      expect(r.stdout).toContain(`add the line HATCHABOT_DB="${db}" to ${w.repo}/.env`);
       expect(existsSync(join(w.repo, '.env')), p).toBe(true);
       expect(existsSync(db), p).toBe(true);
       expect(existsSync(w.log) ? readFileSync(w.log, 'utf8') : '', p).not.toMatch(/docker (rm|volume rm|rmi|stop)|systemctl/); // nothing stopped or removed
@@ -1028,7 +1131,7 @@ describe('scripts/uninstall.sh and the backups (review, 2026-10-09)', () => {
       const bare = run(w, ['--purge', '--yes'], { [`${p}DB`]: db });
       expect(bare.status, p + bare.stdout + bare.stderr).toBe(2);
       expect(bare.stdout).toContain(`but there is no ${w.repo}/.env and no database at`);
-      expect(bare.stdout).toContain(`put the line HATCHABOT_DB=${db} in ${w.repo}/.env, with the key it was started with (HATCHABOT_SECRET_KEY)`);
+      expect(bare.stdout).toContain(`put the line HATCHABOT_DB="${db}" in ${w.repo}/.env, with the key it was started with (HATCHABOT_SECRET_KEY)`);
       expect(bare.stdout).not.toContain('holds its key');
       // What a purge would do then, truly: no agent removed (it reads no database), not "remove its agents" (review of HB-1236).
       expect(bare.stdout).toContain('--purge would not read it: it would remove the service but none of its agents. Their containers and volumes would stay');
@@ -1676,8 +1779,10 @@ exec /bin/rm "$@"
     const copy = db + '.from-v1';
     mkdirSync(copy); // rm -f cannot remove this entry
     const r = run(w, ['--purge', '--yes']);
-    expect(r.status, r.stdout + r.stderr).toBe(0);
+    // A delete that failed is said, and ends 1, as a failed removal of what was kept for the key does (HB-2009 part 1).
+    expect(r.status, r.stdout + r.stderr).toBe(1);
     expect(r.stdout).toContain('could NOT remove ' + copy);
+    expect(r.stdout).toContain('But some of its files could not be removed');
     expect(existsSync(db)).toBe(false);
     expect(existsSync(copy)).toBe(true);
     expect(existsSync(join(w.repo, '.env'))).toBe(false);
@@ -2312,6 +2417,36 @@ case "\${2##*/}" in hatchabot.sqlite) /bin/mv ${shellWord(dirname(db))} ${shellW
     expect(readFileSync(join(w.repo, '.env'), 'utf8')).toContain('HATCHABOT_SECRET_KEY=x');
   });
 
+  it('a .env that is a link to a file in the data folder: that file, with the key, outlives the data step, kept with the database another disk holds, and removed only after a database that goes (review of HB-1957, point 1)', () => {
+    // The database on another disk, data/hatchabot.sqlite a link to it, and
+    // .env a link to data/service.env, which holds the key.
+    const { w, db, link } = linkedWorld(x => join(x.repo, 'data'));
+    const keyFile = join(w.repo, 'data', 'service.env');
+    writeFileSync(keyFile, readFileSync(join(w.repo, '.env')));
+    rmSync(join(w.repo, '.env')); symlinkSync(join('data', 'service.env'), join(w.repo, '.env'));
+    const key = readFileSync(keyFile);
+    const dbBytes = readFileSync(db);
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(readFileSync(keyFile)).toEqual(key);
+    expect(readFileSync(join(w.repo, '.env'))).toEqual(key);
+    expect(readFileSync(db)).toEqual(dbBytes);
+    expect(() => lstatSync(link)).toThrow();
+    expect(r.stdout).toContain(`kept ${w.repo}/data/service.env for now: it is or holds ${realpathSync(keyFile)}, the file ${w.repo}/.env is, with the database key`);
+    expect(r.stdout).toContain(`Kept ${w.repo}/.env for the database key`);
+    // A database in the data folder itself goes, and then the key with it, and the folder.
+    const plain = purgeWorld();
+    dockerShim(plain, VOLS);
+    const plainKey = join(plain.repo, 'data', 'service.env');
+    writeFileSync(plainKey, readFileSync(join(plain.repo, '.env')));
+    rmSync(join(plain.repo, '.env')); symlinkSync(join('data', 'service.env'), join(plain.repo, '.env'));
+    const p = run(plain, ['--purge', '--yes']);
+    expect(p.status, p.stdout + p.stderr).toBe(0);
+    expect(() => lstatSync(join(plain.repo, '.env'))).toThrow();
+    expect(existsSync(join(plain.repo, 'data'))).toBe(false);
+    expect(p.stdout).toContain(`removed ${realpathSync(plain.repo)}/data/service.env, kept until the database was gone`);
+  });
+
   it('the link goes and the database it leads to is named as kept, never said to be removed, in a folder of Hatchabot\'s or not', () => {
     for (const [where, linkDir] of [
       ['the install\'s data/', (w: ReturnType<typeof world>) => join(w.repo, 'data')],
@@ -2348,6 +2483,179 @@ case "\${2##*/}" in hatchabot.sqlite) /bin/mv ${shellWord(dirname(db))} ${shellW
   });
 });
 
+describe('scripts/uninstall.sh --purge and a data folder that is a link (HB-1957)', () => {
+  /**
+   * purgeWorld's database in a folder on another disk, reached through a link
+   * that is Hatchabot's data folder: `data` the install's own data/, the
+   * default path; `hatchabot-data` a folder of that name beside it, named by
+   * HATCHABOT_DB. The service's unit, its CLI launcher and channel are there
+   * (refusalFiles), and Docker has the agents' volumes and the recorded context.
+   */
+  function linkedData(layout: 'data' | 'hatchabot-data') {
+    const w = purgeWorld();
+    dockerShim(w, `${VOLS}\n"context inspect"*) echo "$5" ;;`);
+    writeFileSync(join(w.bin, 'uname'), '#!/bin/sh\necho Linux\n', { mode: 0o755 });
+    const real = join(dirname(w.repo), 'other-disk', layout === 'data' ? 'household-files' : 'hatchabot-data');
+    mkdirSync(dirname(real));
+    renameSync(join(w.repo, 'data'), real);
+    const link = layout === 'data' ? join(w.repo, 'data') : join(dirname(w.repo), 'hatchabot-data');
+    symlinkSync(real, link);
+    if (layout === 'hatchabot-data') {
+      mkdirSync(join(w.repo, 'data'));
+      writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_DB=${join(link, 'hatchabot.sqlite')}\n`);
+    }
+    return { w, link, real: realpathSync(real), db: join(link, 'hatchabot.sqlite') };
+  }
+  const touched = /systemctl --user (stop|disable)|launchctl unload|docker (stop|rm|volume rm|rmi|network rm)|npm unlink/;
+
+  it.each(['data', 'hatchabot-data'] as const)('a %s folder that links elsewhere and holds only this database: refused before anything is stopped or removed, and purged once .env names the database where the link leads', (layout) => {
+    const { w, link, real, db } = linkedData(layout);
+    const checkFiles = refusalFiles(w, db);
+    const bytes = readFileSync(db);
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(2);
+    expect(r.stdout).toContain(`The data folder ${link} is a link to ${real}.`);
+    expect(r.stdout).toContain('Refusing: nothing was stopped or removed.');
+    expect(r.stdout).toContain(`To purge it, name the database where it is: put this line in ${w.repo}/.env`);
+    expect(r.stdout.split('\n')).toContain(`    HATCHABOT_DB="${real}/hatchabot.sqlite"`);
+    expect(r.stdout).not.toContain('Could not confirm removal');
+    checkFiles();
+    expect(readFileSync(join(real, 'hatchabot.sqlite'))).toEqual(bytes);
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(existsSync(w.log) ? readFileSync(w.log, 'utf8') : '').not.toMatch(touched);
+    // As it says: the same database, named where the link leads. The key goes with it.
+    writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_DB=${real}/hatchabot.sqlite\n`);
+    const again = run(w, ['--purge', '--yes']);
+    expect(again.status, again.stdout + again.stderr).toBe(0);
+    expect(existsSync(join(real, 'hatchabot.sqlite'))).toBe(false);
+    expect(existsSync(join(w.repo, '.env'))).toBe(false);
+    expect(readFileSync(w.log, 'utf8')).toMatch(/docker volume rm hatchabot-leaky-11111111-vol/);
+  });
+
+  it('a linked data folder another database shares goes on as before: this database goes through the link, the other and the folder stay', () => {
+    const { w, real, link } = linkedData('data');
+    const other = join(real, 'other.sqlite');
+    const d = new Database(other); d.exec("CREATE TABLE settings (k TEXT, v TEXT); INSERT INTO settings VALUES ('household', 'the other made-up one')"); d.close();
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(existsSync(join(real, 'hatchabot.sqlite'))).toBe(false);
+    // The link and the other database, read through it, whole (review of HB-1957, point 17).
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    const through = new Database(join(link, 'other.sqlite'), { readonly: true, fileMustExist: true });
+    expect(through.prepare('SELECT v FROM settings WHERE k = ?').get('household')).toEqual({ v: 'the other made-up one' });
+    through.close();
+    expect(r.stdout).toContain(`kept ${w.repo}/data/other.sqlite: another database`);
+    expect(existsSync(join(w.repo, '.env'))).toBe(false);
+  });
+
+  it('backups inside a linked data folder: without --backups the purge goes on and keeps them; with --backups, which would empty that folder and leave the data folder to go whole, it is refused before anything is touched', () => {
+    for (const backups of [false, true]) {
+      const { w, real, db } = linkedData('data');
+      writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_BACKUP_DIR=${w.repo}/data/backups\n`);
+      const set = join(real, 'backups', '2026-10-01', 'backup-status.json');
+      mkdirSync(dirname(set), { recursive: true }); writeFileSync(set, '{}');
+      const r = run(w, ['--purge', '--yes', ...(backups ? ['--backups'] : [])]);
+      if (backups) {
+        expect(r.status, r.stdout + r.stderr).toBe(2);
+        expect(r.stdout).toContain('Refusing: nothing was stopped or removed.');
+        expect(readFileSync(set, 'utf8')).toBe('{}');
+        expect(existsSync(db)).toBe(true);
+        expect(existsSync(join(w.repo, '.env'))).toBe(true);
+        expect(existsSync(w.log) ? readFileSync(w.log, 'utf8') : '').not.toMatch(touched);
+      } else {
+        expect(r.status, r.stdout + r.stderr).toBe(0);
+        expect(r.stdout).toContain(`removed ${w.repo}/data, except backups/`);
+        expect(readFileSync(set, 'utf8')).toBe('{}');
+        expect(existsSync(join(real, 'hatchabot.sqlite'))).toBe(false);
+        expect(existsSync(join(w.repo, '.env'))).toBe(false);
+      }
+    }
+  });
+
+  it('--backups and a backup folder in the linked data folder that its clean-up keeps (another install\'s set, a file of the owner\'s): the purge goes on through the link, as before, and keeps them (review, point 10)', () => {
+    for (const keep of ['another install\'s set', 'a file of the owner\'s'] as const) {
+      const { w, real } = linkedData('data');
+      writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_BACKUP_DIR=${w.repo}/data/backups\n`);
+      const mine = join(real, 'backups', '2026-10-01');
+      mkdirSync(mine, { recursive: true }); writeFileSync(join(mine, 'backup-status.json'), '{}');
+      const kept = keep === 'another install\'s set' ? join(real, 'backups', '2026-10-02', 'backup-status.json') : join(real, 'backups', 'notes.txt');
+      mkdirSync(dirname(kept), { recursive: true }); writeFileSync(kept, '{"made-up":true}');
+      if (keep === 'another install\'s set') writeFileSync(join(dirname(kept), '.backup-owner'), '0123456789abcdef');
+      const r = run(w, ['--purge', '--yes', '--backups']);
+      expect(r.status, keep + r.stdout + r.stderr).toBe(0);
+      expect(r.stdout, keep).not.toContain('Refusing');
+      expect(r.stdout, keep).toContain(`removed ${w.repo}/data, except backups/`);
+      expect(readFileSync(kept, 'utf8'), keep).toBe('{"made-up":true}');
+      expect(existsSync(mine), keep).toBe(false);
+      expect(existsSync(join(real, 'hatchabot.sqlite')), keep).toBe(false);
+      expect(existsSync(join(w.repo, '.env')), keep).toBe(false);
+    }
+  });
+
+  it.skipIf(process.getuid?.() === 0)('a linked data folder whose only other entry is this database\'s own move copies, one file there unreadable: refused before anything is touched, as those copies go first and leave the folder to go whole (review, point 2)', () => {
+    const { w, link, real, db } = linkedData('data');
+    const checkFiles = refusalFiles(w, db);
+    const id = createHash('sha256').update('hatchabot.sqlite').digest('hex').slice(0, 16);
+    const archive = join(real, `move-copies-${id}`, 'agent-volume.tar');
+    mkdirSync(dirname(archive)); writeFileSync(archive, 'made-up archive'); chmodSync(archive, 0);
+    const r = run(w, ['--purge', '--yes']);
+    if (existsSync(archive)) chmodSync(archive, 0o600);
+    expect(r.status, r.stdout + r.stderr).toBe(2);
+    expect(r.stdout).toContain(`The data folder ${link} is a link to ${real}.`);
+    expect(r.stdout).toContain('Refusing: nothing was stopped or removed.');
+    checkFiles();
+    expect(readFileSync(archive, 'utf8')).toBe('made-up archive');
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(existsSync(w.log) ? readFileSync(w.log, 'utf8') : '').not.toMatch(touched);
+  });
+
+  it('a linked data folder with no database in it (the disk it is on not mounted): refused, the link kept, nothing touched (review, point 3)', () => {
+    const { w, link, real, db } = linkedData('data');
+    const checkFiles = refusalFiles(w, db);
+    rmSync(join(real, 'hatchabot.sqlite'));
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(2);
+    expect(r.stdout).toContain(`The data folder ${link} is a link to ${real}.`);
+    expect(r.stdout).toContain(`There is no database at ${db} now (is the disk the link leads to not mounted?)`);
+    expect(r.stdout).toContain('Refusing: nothing was stopped or removed.');
+    expect(r.stdout).toContain(`If it is gone for good, remove the link yourself (rm '${link}'), then run this again.`);
+    checkFiles();
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(existsSync(w.log) ? readFileSync(w.log, 'utf8') : '').not.toMatch(touched);
+  });
+
+  it('the advice when the database is a link too, on a drive with a space and a $ in its path: names the database itself, in a line systemd and the launchd job read alike, and the run it advises purges it (review, point 11)', () => {
+    const { w, link, real } = linkedData('data');
+    const drive = join(dirname(w.repo), 'External Drive', 'vault $HOME');
+    mkdirSync(drive, { recursive: true });
+    renameSync(join(real, 'hatchabot.sqlite'), join(drive, 'hatchabot.sqlite'));
+    symlinkSync(join(drive, 'hatchabot.sqlite'), join(real, 'hatchabot.sqlite'));
+    const target = join(realpathSync(drive), 'hatchabot.sqlite');
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(2);
+    const line = r.stdout.split('\n').find(l => l.startsWith('    HATCHABOT_DB='))?.trim() ?? '';
+    expect(line, r.stdout).not.toBe('');
+    expect(r.stdout).toContain('It removes the database there with what SQLite and Hatchabot keep beside it');
+    // As the launchd job reads .env: sourced by bash.
+    const envFile = join(w.home, 'advised.env');
+    writeFileSync(envFile, line + '\n');
+    const sourced = childProcess.spawnSync(systemTool('bash'), ['-c', 'set -a; . "$1"; printf %s "$HATCHABOT_DB"', 'advised', envFile], { encoding: 'utf8', env: {} });
+    expect(sourced.stdout).toBe(target);
+    // The link's removal, as a shell reads it.
+    const rmWord = r.stdout.split('\n').find(l => l.includes('The link stays, for you to remove after: rm '))?.split('remove after: rm ')[1] ?? '';
+    const word = childProcess.spawnSync(systemTool('bash'), ['-c', `printf %s ${rmWord}`], { encoding: 'utf8', env: {} });
+    expect(word.stdout).toBe(link);
+    // As the service reads it on Linux (systemd), in the run it advises.
+    writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\n${line}\n`);
+    const again = run(w, ['--purge', '--yes']);
+    expect(again.status, again.stdout + again.stderr).toBe(0);
+    expect(existsSync(target)).toBe(false);
+    expect(existsSync(join(w.repo, '.env'))).toBe(false);
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(readFileSync(w.log, 'utf8')).toMatch(/docker volume rm hatchabot-leaky-11111111-vol/);
+  });
+});
+
 describe('scripts/uninstall.sh refuses a database it cannot read', () => {
   it('a module that is installed but fails to open the database is "unknown", not "no agents"', () => {
     const parent = readerHome('hb-uninstall:temp-'); dirs.push(parent);
@@ -2367,5 +2675,1386 @@ describe('scripts/uninstall.sh refuses a database it cannot read', () => {
     }
     expect(existsSync(join(repo, 'data', 'hatchabot.sqlite'))).toBe(true);
     expect(existsSync(log)).toBe(false); // nothing stopped, nothing removed
+  });
+});
+
+describe('scripts/uninstall.sh --purge and the CLI\'s files when .env is a link to one of them (HB-1983)', () => {
+  const KEY = 'HATCHABOT_SECRET_KEY=x\nHATCHABOT_URL=http://127.0.0.1:8080\nHATCHABOT_TOKEN=fake-cli-token\n';
+  type Where = 'env' | 'env, a link in turn' | 'channel pin' | 'data/channel';
+  /**
+   * purgeWorld with .env a link to the CLI's file `where` names, which holds
+   * the database key. `env, a link in turn`: ~/.config/hatchabot/env is a
+   * link to a file of the household's.
+   */
+  function keyAt(where: Where) {
+    const w = purgeWorld();
+    const cli = where === 'channel pin' ? join(w.home, '.config/hatchabot/channel')
+      : where === 'data/channel' ? join(w.repo, 'data/channel') : join(w.home, '.config/hatchabot/env');
+    let keyFile = cli;
+    rmSync(cli, { force: true });
+    if (where === 'env, a link in turn') {
+      keyFile = join(dirname(w.home), 'household-files', 'hatchabot.env');
+      mkdirSync(dirname(keyFile)); writeFileSync(keyFile, KEY);
+      symlinkSync(keyFile, cli);
+    } else writeFileSync(cli, KEY);
+    rmSync(join(w.repo, '.env')); symlinkSync(cli, join(w.repo, '.env'));
+    return { w, cli, keyFile };
+  }
+  /** An rm that, asked to unlink the database, first notes in the file it returns whether .env still reads the key. */
+  function keyAtDatabaseUnlink(w: ReturnType<typeof world>) {
+    const seen = join(dirname(w.home), 'key-at-database-unlink');
+    writeFileSync(join(w.bin, 'rm'), `#!/bin/sh
+if [ "$1" = -f ] && [ "$2" = ./hatchabot.sqlite ]; then
+  if ${shellWord(systemTool('grep'))} -qx HATCHABOT_SECRET_KEY=x ${shellWord(join(w.repo, '.env'))}; then echo read >> ${shellWord(seen)}; else echo lost >> ${shellWord(seen)}; fi
+fi
+exec ${shellWord(systemTool('rm'))} "$@"
+`, { mode: 0o755 });
+    return seen;
+  }
+  const dockerStops = '"volume ls"*) echo "Cannot connect to the Docker daemon. Is the docker daemon running?" >&2; exit 1 ;;';
+
+  it.each<Where>(['env', 'env, a link in turn', 'channel pin', 'data/channel'])('%s: kept through a step after the CLI clean-up that fails, still read by .env when the database is unlinked, and unlinked after it (review, point 15)', (where) => {
+    const { w, cli, keyFile } = keyAt(where);
+    dockerShim(w, dockerStops);
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toContain('Docker stopped answering part-way');
+    expect(r.stdout).toContain(`for now: it ${where === 'env, a link in turn' ? 'leads to' : 'is'} ${realpathSync(keyFile)}, the file ${w.repo}/.env is, with the database key`);
+    expect(lstatSync(cli).isSymbolicLink()).toBe(where === 'env, a link in turn');
+    expect(readFileSync(join(w.repo, '.env'), 'utf8')).toBe(KEY);
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(true);
+    // Docker back: .env reads the key as the database goes, then .env and the CLI's file go.
+    dockerShim(w, VOLS);
+    const seen = keyAtDatabaseUnlink(w);
+    const cliDir = realpathSync(dirname(cli));
+    const again = run(w, ['--purge', '--yes']);
+    expect(again.status, again.stdout + again.stderr).toBe(0);
+    expect(readFileSync(seen, 'utf8')).toBe('read\n');
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(false);
+    for (const f of [join(w.repo, '.env'), cli]) expect(() => lstatSync(f), f).toThrow();
+    expect(again.stdout).toContain(`removed ${cliDir}/${basename(cli)}, kept until the database was gone`);
+    // The household's file it led to is not the purge's: only the link to it went.
+    if (where === 'env, a link in turn') expect(readFileSync(keyFile, 'utf8')).toBe(KEY);
+  });
+
+  it('~/.config/hatchabot a link to a folder whose name ends in a line break: the key there goes, and the entry of that name in the folder beside it, named without the line break, stays (review, point 1)', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const real = join(dirname(w.home), 'settings\n'), beside = join(dirname(w.home), 'settings');
+    mkdirSync(real); writeFileSync(join(real, 'env'), KEY);
+    mkdirSync(join(beside, 'env'), { recursive: true }); writeFileSync(join(beside, 'env', 'keep.txt'), 'made-up sentinel');
+    rmSync(join(w.home, '.config/hatchabot'), { recursive: true });
+    symlinkSync(real, join(w.home, '.config/hatchabot'));
+    rmSync(join(w.repo, '.env')); symlinkSync(join(w.home, '.config/hatchabot/env'), join(w.repo, '.env'));
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toContain(`for now: it is ${realpathSync(real)}/env, the file`);
+    expect(existsSync(join(real, 'env'))).toBe(false);
+    expect(readFileSync(join(beside, 'env', 'keep.txt'), 'utf8')).toBe('made-up sentinel');
+  });
+
+  it('the key in a folder of the data folder whose name ends in a line break, with the database kept (only its link goes): the folder is still known to hold the key, and stays (review, point 1)', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const db = join(dirname(w.repo), 'moved-data', 'hatchabot.sqlite');
+    mkdirSync(dirname(db)); renameSync(join(w.repo, 'data', 'hatchabot.sqlite'), db);
+    symlinkSync(db, join(w.repo, 'data', 'hatchabot.sqlite'));
+    const keys = join(w.repo, 'data', 'keys\n');
+    mkdirSync(keys); writeFileSync(join(keys, 'hatchabot.env'), KEY);
+    rmSync(join(w.repo, '.env')); symlinkSync(join(keys, 'hatchabot.env'), join(w.repo, '.env'));
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toContain('only the link was removed');
+    expect(existsSync(db)).toBe(true);
+    expect(readFileSync(join(w.repo, '.env'), 'utf8')).toBe(KEY);
+  });
+
+  /** purgeWorld whose backup folder (~/hatchabot-backups, a link) is the folder `name` beside its install, with a set there holding the key .env is a link to. */
+  function keyInBackupSet(name: string) {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const folder = join(dirname(w.repo), name);
+    const set = join(folder, '2026-12-01');
+    mkdirSync(set, { recursive: true });
+    writeFileSync(join(set, 'backup-status.json'), '{}'); writeFileSync(join(set, 'secret-key.env'), KEY);
+    symlinkSync(folder, join(w.home, 'hatchabot-backups'));
+    rmSync(join(w.repo, '.env')); symlinkSync(join(set, 'secret-key.env'), join(w.repo, '.env'));
+    return { w, set };
+  }
+
+  it('a backup folder whose name ends in a line break, with the key in one of its sets: the set goes once the database has, and the set of that name in the folder beside it stays (release review of wave 6)', () => {
+    const { w, set } = keyInBackupSet('backups\n');
+    const beside = join(dirname(w.repo), 'backups', '2026-12-01');
+    mkdirSync(beside, { recursive: true }); writeFileSync(join(beside, 'keep.txt'), 'made-up sentinel');
+    const real = realpathSync(set);
+    const r = run(w, ['--purge', '--backups', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toContain(`removed ${real}, kept until the database was gone`);
+    expect(existsSync(set)).toBe(false);
+    expect(readFileSync(join(beside, 'keep.txt'), 'utf8')).toBe('made-up sentinel');
+  });
+
+  it('a kept set whose folder is not the one its path leads to by the end (the backup folder\'s link moved): said, kept, and the purge ends 1 (release review of wave 6)', () => {
+    const { w, set } = keyInBackupSet('backups-a');
+    const other = join(dirname(w.repo), 'backups-b', '2026-12-01');
+    mkdirSync(other, { recursive: true }); writeFileSync(join(other, 'keep.txt'), 'made-up sentinel');
+    // The link moves while the data folder is emptied, after the backup step.
+    writeFileSync(join(w.repo, 'data', 'extra.txt'), 'made-up');
+    writeFileSync(join(w.bin, 'rm'), `#!/bin/sh
+if [ "$1" = -rf ] && [ "$2" = ./extra.txt ]; then ${shellWord(systemTool('ln'))} -sfn ${shellWord(dirname(other))} ${shellWord(join(w.home, 'hatchabot-backups'))}; fi
+exec ${shellWord(systemTool('rm'))} "$@"
+`, { mode: 0o755 });
+    const r = run(w, ['--purge', '--backups', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toContain(`kept ${w.home}/hatchabot-backups/2026-12-01: the folder it was kept in is not the one it is in now, or could not be read, so it was not removed`);
+    expect(readFileSync(join(set, 'secret-key.env'), 'utf8')).toBe(KEY);
+    expect(readFileSync(join(other, 'keep.txt'), 'utf8')).toBe('made-up sentinel');
+  });
+
+  it('by unlink only: a folder at one of its names is said and not entered, there at the start or put in place of the kept file during the run (review, point 2)', () => {
+    const a = purgeWorld();
+    dockerShim(a, VOLS);
+    const folder = join(a.home, '.config/hatchabot/env');
+    rmSync(folder); mkdirSync(folder); writeFileSync(join(folder, 'keep.txt'), 'made-up sentinel');
+    const r = run(a, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toContain(`kept ${folder}: it is a folder, not the file the hatchabot command keeps there, and it was not entered`);
+    expect(readFileSync(join(folder, 'keep.txt'), 'utf8')).toBe('made-up sentinel');
+    // A settings sync puts a folder where the kept key file was while Docker cleans up.
+    const { w, cli } = keyAt('env');
+    const swap = `${shellWord(systemTool('rm'))} -f ${shellWord(cli)}; ${shellWord(systemTool('mkdir'))} ${shellWord(cli)}; echo made-up > ${shellWord(join(cli, 'keep.txt'))}`;
+    dockerShim(w, `"volume rm"*) [ -d ${shellWord(cli)} ] || { ${swap}; } ;;\n${VOLS}`);
+    const cliDir = realpathSync(dirname(cli));
+    const s = run(w, ['--purge', '--yes']);
+    expect(s.status, s.stdout + s.stderr).toBe(1);
+    expect(s.stdout).toContain(`kept ${cliDir}/env: a folder is there now, not the file that was kept, and it was not entered`);
+    expect(readFileSync(join(cli, 'keep.txt'), 'utf8')).toBe('made-up\n');
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(false);
+  });
+
+  it('a run that finds no database keeps the key and what was kept for it, names the key file and ends 1; a link of the CLI\'s that leads nowhere is unlinked (review, point 10)', () => {
+    // The state a purge cut off just after its database unlink leaves.
+    const { w, cli } = keyAt('env');
+    rmSync(join(w.repo, 'data', 'hatchabot.sqlite'));
+    dockerShim(w, VOLS);
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toContain(`Kept the database key, ${realpathSync(cli)} (the file ${w.repo}/.env is), and what was kept for it above: no database was found at ${w.repo}/data/hatchabot.sqlite`);
+    expect(readFileSync(cli, 'utf8')).toBe(KEY);
+    expect(readFileSync(join(w.repo, '.env'), 'utf8')).toBe(KEY);
+    const d = purgeWorld();
+    dockerShim(d, VOLS);
+    const dangling = join(d.home, '.config/hatchabot/env');
+    rmSync(dangling); symlinkSync(join(dirname(d.home), 'gone', 'hatchabot.env'), dangling);
+    const g = run(d, ['--purge', '--yes']);
+    expect(g.status, g.stdout + g.stderr).toBe(0);
+    expect(g.stdout).toContain('removed ~/.config/hatchabot/env');
+    expect(() => lstatSync(dangling)).toThrow();
+  });
+});
+
+describe('scripts/uninstall.sh gives each command it prints with a path as one shell word: pasted, it runs on that path and nothing else (HB-1986)', () => {
+  /** A quote, $HOME, double quotes, a backtick and a literal backslash before a t. */
+  const ODD = `it's $HOME "q" \`echo\` back\\tslash`;
+  /** world() with its install folder (`repo`) or its HOME (`home`) moved to a name with `odd` in it. */
+  function oddWorld(which: 'repo' | 'home', odd = ODD, w = world()) {
+    const moved = join(dirname(w[which]), `${which} ${odd}`);
+    renameSync(w[which], moved);
+    return which === 'repo' ? { ...w, repo: moved } : { ...w, home: moved };
+  }
+  /** The script run by bash with xpg_echo on, where echo reads a backslash in its text as an escape (review, point 14). */
+  const runXpg = (w: ReturnType<typeof world>, args: string[]) =>
+    childProcess.spawnSync('bash', ['-O', 'xpg_echo', join(w.repo, 'scripts', 'uninstall.sh'), ...args], {
+      cwd: w.home, encoding: 'utf8', env: scriptEnv(w.home, w.path, { TMPDIR: w.home }),
+    });
+  /**
+   * `command` pasted into bash in the fixture's HOME and working folder, with
+   * a PATH of only shims (rm, launchctl, and `stubs` by path) that note each
+   * call: its status, its output, and each call as [name, count, ...arguments].
+   */
+  function pasted(w: ReturnType<typeof world>, command: string, stubs: string[] = []) {
+    const root = mkdtempSync(join(dirname(w.repo), 'paste-'));
+    const bin = fixtureBin(root, dirs);
+    const log = join(root, 'calls');
+    const shim = (name: string) => `#!${systemTool('bash')}\n{ printf '%s\\0%s\\0' ${shellWord(name)} "$#"; for a in "$@"; do printf '%s\\0' "$a"; done; } >> ${shellWord(log)}\n`;
+    for (const name of ['rm', 'launchctl']) writeFileSync(join(bin, name), shim(name), { mode: 0o755 });
+    for (const stub of stubs) writeFileSync(stub, shim(stub), { mode: 0o755 });
+    const r = childProcess.spawnSync(systemTool('bash'), ['-c', command], { cwd: w.home, encoding: 'utf8', env: scriptEnv(w.home, bin, { TMPDIR: w.home }) });
+    const words = existsSync(log) ? readFileSync(log, 'utf8').split('\0') : [];
+    const calls: string[][] = [];
+    for (let i = 0; i + 1 < words.length;) {
+      const n = Number(words[i + 1]);
+      calls.push(words.slice(i, i + 2 + n));
+      i += 2 + n;
+    }
+    return { status: r.status, stdout: r.stdout, stderr: r.stderr, calls };
+  }
+
+  it('the closing "remove the clone" command, after a purge that left nothing in the clone', () => {
+    // No database and no .env: node, which loads no module from a folder whose
+    // path has a backslash (ERR_INVALID_MODULE_SPECIFIER), is not needed here.
+    const w = oddWorld('repo');
+    rmSync(join(w.repo, 'data', 'hatchabot.sqlite')); rmSync(join(w.repo, '.env'));
+    const r = runXpg(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    const prefix = 'The clone itself is untouched. To remove it:  ';
+    const command = r.stdout.split('\n').find(l => l.startsWith(prefix))?.slice(prefix.length) ?? '';
+    expect(command, r.stdout).not.toBe('');
+    const p = pasted(w, command);
+    expect(p.status, p.stderr).toBe(0);
+    expect(p.calls).toEqual([['rm', '2', '-rf', w.repo]]);
+  });
+
+  it('no command to remove the clone while it keeps .env, the key, or the database: after an uninstall, and after a purge that found no database (review, point 9)', () => {
+    const w = world();
+    const r = run(w, ['--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).not.toContain('To remove it:');
+    expect(r.stdout).toContain(`The clone itself is untouched, and keeps what this run kept: ${w.repo}/.env and ${w.repo}/data/hatchabot.sqlite. Keep it while that may be needed.`);
+    const v = world();
+    rmSync(join(v.repo, 'data', 'hatchabot.sqlite'));
+    const s = run(v, ['--purge', '--yes']);
+    expect(s.status, s.stdout + s.stderr).toBe(0);
+    expect(s.stdout).not.toContain('To remove it:');
+    expect(s.stdout).toContain(`The clone itself is untouched, and keeps what this run kept: ${v.repo}/.env. Keep it while that may be needed.`);
+  });
+
+  it('run from a clone the service does not run: the two commands its refusal gives', () => {
+    const w = oddWorld('repo');
+    // A clone with nothing of its own to keep: one with a .env or a database is given no rm -rf (HB-2009 part 5).
+    rmSync(join(w.repo, '.env')); rmSync(join(w.repo, 'data', 'hatchabot.sqlite'));
+    writeFileSync(join(w.bin, 'uname'), '#!/bin/sh\necho Linux\n', { mode: 0o755 });
+    const prod = join(dirname(w.repo), `prod ${ODD}`); mkdirSync(join(prod, 'data'), { recursive: true }); mkdirSync(join(prod, 'scripts'));
+    writeFileSync(join(prod, '.env'), 'HATCHABOT_SECRET_KEY=y\n');
+    mkdirSync(join(w.home, '.config', 'systemd', 'user'), { recursive: true });
+    writeFileSync(join(w.home, '.config', 'systemd', 'user', 'hatchabot.service'), `[Service]\nWorkingDirectory=${prod}\n`);
+    const r = runXpg(w, ['--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(2);
+    expect(existsSync(w.log)).toBe(false);
+    const runs = /^ {2}To remove the install the service runs: {2}(.*) {3}\(or add --installed here\)$/m.exec(r.stdout)?.[1] ?? '';
+    const clone = /^ {2}To remove only this clone: +(rm -rf .*) {3}\(it has no service of its own\)$/m.exec(r.stdout)?.[1] ?? '';
+    const script = join(prod, 'scripts', 'uninstall.sh');
+    const p = pasted(w, runs, [script]);
+    expect(p.status, r.stdout + p.stderr).toBe(0);
+    expect(p.calls).toEqual([[script, '0']]);
+    const q = pasted(w, clone);
+    expect(q.status, r.stdout + q.stderr).toBe(0);
+    expect(q.calls).toEqual([['rm', '2', '-rf', w.repo]]);
+  });
+
+  it('on a Mac, a job that names no single checkout, in a HOME whose path has a line break: the commands to unload and remove it', () => {
+    const w = oddWorld('home', `${ODD}\nline two`);
+    macPlistTools(w);
+    const plist = join(w.home, 'Library/LaunchAgents/com.hatchabot.control-plane.plist');
+    mkdirSync(dirname(plist), { recursive: true }); writeFileSync(plist, '<plist>');
+    const r = runXpg(w, ['--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(2);
+    const command = /unload and remove it \((launchctl unload [\s\S]*?)\), then run this again\./.exec(r.stderr)?.[1] ?? '';
+    const p = pasted(w, command);
+    expect(p.status, r.stderr + p.stderr).toBe(0);
+    expect(p.calls).toEqual([['launchctl', '2', 'unload', plist], ['rm', '1', plist]]);
+    expect(existsSync(plist)).toBe(true);
+  });
+
+  it('a data folder that is a link: the HATCHABOT_DB line, as a shell reads it, and the rm of the link it gives (review, point 14)', () => {
+    const w = oddWorld('repo', ODD, purgeWorld());
+    writeFileSync(join(w.bin, 'uname'), '#!/bin/sh\necho Linux\n', { mode: 0o755 });
+    const real = join(dirname(w.repo), `other disk ${ODD}`);
+    renameSync(join(w.repo, 'data'), real); symlinkSync(real, join(w.repo, 'data'));
+    const r = runXpg(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(2);
+    const line = r.stdout.split('\n').find(l => l.startsWith('    HATCHABOT_DB='))?.trim() ?? '';
+    const envFile = join(dirname(w.repo), 'advised.env');
+    writeFileSync(envFile, line + '\n');
+    const sourced = pasted(w, `set -a; . ${shellWord(envFile)}; printf %s "$HATCHABOT_DB"`);
+    expect(sourced.stdout, r.stdout).toBe(join(realpathSync(real), 'hatchabot.sqlite'));
+    const command = /The link stays, for you to remove after: (rm .*)$/m.exec(r.stdout)?.[1] ?? '';
+    const p = pasted(w, command);
+    expect(p.status, r.stdout + p.stderr).toBe(0);
+    expect(p.calls).toEqual([['rm', '1', join(w.repo, 'data')]]);
+  });
+
+  it('the HATCHABOT_DB line its refusal gives for a database named only in the shell, with .env and without, as a shell reads it from .env (release review of wave 6)', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const elsewhere = join(dirname(w.repo), `by hand ${ODD}`); mkdirSync(elsewhere);
+    const db = join(elsewhere, 'hb.sqlite');
+    renameSync(join(w.repo, 'data', 'hatchabot.sqlite'), db);
+    writeFileSync(join(w.repo, '.env'), 'HATCHABOT_SECRET_KEY=x\n');
+    const envFile = join(dirname(w.repo), 'advised.env');
+    const readBack = (out: string, before: string, after: string) => {
+      const line = out.split('\n').find(l => l.includes(before)) ?? '';
+      writeFileSync(envFile, line.slice(line.indexOf(before) + before.length, line.indexOf(after)) + '\n');
+      return pasted(w, `set -a; . ${shellWord(envFile)}; printf %s "$HATCHABOT_DB"`).stdout;
+    };
+    const r = run(w, ['--purge', '--yes'], { HATCHABOT_DB: db });
+    expect(r.status, r.stdout + r.stderr).toBe(2);
+    expect(readBack(r.stdout, 'add the line ', ` to ${w.repo}/.env`), r.stdout).toBe(db);
+    rmSync(join(w.repo, '.env'));
+    const bare = run(w, ['--purge', '--yes'], { HATCHABOT_DB: db });
+    expect(bare.status, bare.stdout + bare.stderr).toBe(2);
+    expect(readBack(bare.stdout, 'put the line ', ` in ${w.repo}/.env`), bare.stdout).toBe(db);
+  });
+
+  it('a checkout whose path has a line break is refused before anything, so no command names it', () => {
+    const w = oddWorld('repo', 'line\nbreak');
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(2);
+    expect(r.stderr).toContain('The checkout path contains a newline. Nothing was removed.');
+    expect(existsSync(w.log)).toBe(false);
+  });
+});
+
+describe('scripts/uninstall.sh --purge keeps the key by what it is, and every entry on the way to it (HB-2010)', () => {
+  const KEY = 'HATCHABOT_SECRET_KEY=x\nHATCHABOT_URL=http://127.0.0.1:8080\nHATCHABOT_TOKEN=fake-cli-token\n';
+  const dockerStops = '"volume ls"*) echo "Cannot connect to the Docker daemon. Is the docker daemon running?" >&2; exit 1 ;;';
+  const touched = (w: ReturnType<typeof world>) => existsSync(w.log) ? readFileSync(w.log, 'utf8') : '';
+  /** purgeWorld whose database is a link in data/ to its file on another disk, which a purge keeps (only the link goes). */
+  function linkedDb() {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const moved = join(dirname(w.repo), 'moved-data', 'hatchabot.sqlite');
+    mkdirSync(dirname(moved)); renameSync(join(w.repo, 'data', 'hatchabot.sqlite'), moved);
+    symlinkSync(moved, join(w.repo, 'data', 'hatchabot.sqlite'));
+    return { w, moved };
+  }
+
+  it('the CLI\'s env and the file .env leads to are one file by two names (on a Mac volume, a name in another case; here, a second link of the same file): kept through a step that fails, unlinked once the database is gone', () => {
+    const w = purgeWorld();
+    const cli = join(w.home, '.config/hatchabot/env');
+    writeFileSync(cli, KEY);
+    const other = join(w.home, '.config/hatchabot/ENV');
+    try { linkSync(cli, other); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; } // case-insensitive: ENV is env already
+    rmSync(join(w.repo, '.env')); symlinkSync(other, join(w.repo, '.env'));
+    dockerShim(w, dockerStops);
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toContain('Docker stopped answering part-way');
+    expect(readFileSync(cli, 'utf8')).toBe(KEY);
+    expect(r.stdout).toContain(`kept ~/.config/hatchabot/env for now: it is ${realpathSync(dirname(other))}/ENV, the file ${w.repo}/.env is`);
+    dockerShim(w, VOLS);
+    const again = run(w, ['--purge', '--yes']);
+    expect(again.status, again.stdout + again.stderr).toBe(0);
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(false);
+    expect(() => lstatSync(cli)).toThrow();
+  });
+
+  it('the CLI\'s env and the file .env leads to are one file under an unrelated name: kept through a step that fails, unlinked once the database is gone, the other name kept (review of S79, point 19)', () => {
+    const w = purgeWorld();
+    const cli = join(w.home, '.config/hatchabot/env');
+    writeFileSync(cli, KEY);
+    const keys = join(w.home, 'keys'); mkdirSync(keys);
+    const other = join(keys, 'settings-copy');
+    linkSync(cli, other);
+    rmSync(join(w.repo, '.env')); symlinkSync(other, join(w.repo, '.env'));
+    dockerShim(w, dockerStops);
+    const r = run(w, ['--purge', '--yes']);
+    expect(readFileSync(cli, 'utf8'), r.stdout + r.stderr).toBe(KEY);
+    expect(r.status).toBe(1);
+    dockerShim(w, VOLS);
+    const again = run(w, ['--purge', '--yes']);
+    expect(again.status, again.stdout + again.stderr).toBe(0);
+    expect(() => lstatSync(cli)).toThrow();
+    expect(readFileSync(other, 'utf8')).toBe(KEY); // not a file of the CLI's: the purge does not take it
+  });
+
+  it('on a volume that tells case apart, ~/.config/hatchabot/ENV, the file .env leads to, is not the CLI\'s env: env goes with the CLI clean-up, ENV stays (review of S79, point 19)', (ctx) => {
+    const w = purgeWorld();
+    const cli = join(w.home, '.config/hatchabot/env'), upper = join(w.home, '.config/hatchabot/ENV');
+    writeFileSync(cli, 'HATCHABOT_URL=http://127.0.0.1:8080\nHATCHABOT_TOKEN=fake-cli-token\n');
+    writeFileSync(upper, KEY);
+    if (readFileSync(cli, 'utf8') === KEY) ctx.skip(); // a volume that ignores case: ENV is env (the test above)
+    rmSync(join(w.repo, '.env')); symlinkSync(upper, join(w.repo, '.env'));
+    dockerShim(w, dockerStops);
+    const r = run(w, ['--purge', '--yes']);
+    expect(() => lstatSync(cli), r.stdout + r.stderr).toThrow();
+    expect(readFileSync(upper, 'utf8')).toBe(KEY);
+    expect(r.status).toBe(1);
+    dockerShim(w, VOLS);
+    const again = run(w, ['--purge', '--yes']);
+    expect(again.status, again.stdout + again.stderr).toBe(0);
+    expect(readFileSync(upper, 'utf8')).toBe(KEY);
+  });
+
+  it('a link on the way from .env that readlink cannot read, while .env itself leads to a file: the purge stops before the service, the CLI\'s files, the database or Docker are touched (review of S79, point 20)', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const cli = join(w.home, '.config/hatchabot/env');
+    writeFileSync(cli, KEY);
+    symlinkSync(dirname(cli), join(w.repo, 'data', 'config'));
+    rmSync(join(w.repo, '.env')); symlinkSync(join('data', 'config', 'env'), join(w.repo, '.env'));
+    writeFileSync(join(w.bin, 'readlink'), `#!/bin/sh\ncase "$*" in */data/config) echo "readlink: Input/output error" >&2; exit 1 ;; esac\nexec ${shellWord(systemTool('readlink'))} "$@"\n`, { mode: 0o755 });
+    const pin = join(w.home, '.config/hatchabot/channel');
+    const r = run(w, ['--purge', '--yes']);
+    expect(touched(w), r.stdout + r.stderr).not.toMatch(/systemctl|docker (stop|rm|volume rm|rmi|network rm)/);
+    expect(readFileSync(cli, 'utf8')).toBe(KEY);
+    expect(readFileSync(pin, 'utf8')).toBe('stable\n');
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(true);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain(`Cannot follow ${w.repo}/.env to the file it is, every link on the way`);
+  });
+
+  it.each(['a link in a folder of the data folder', 'a link to a folder, in the data folder'])('%s on the way from .env to the key stays while the database it opens stays', (how) => {
+    const { w, moved } = linkedDb();
+    const cli = join(w.home, '.config/hatchabot/env');
+    writeFileSync(cli, KEY);
+    if (how === 'a link in a folder of the data folder') {
+      mkdirSync(join(w.repo, 'data', 'config'));
+      symlinkSync(cli, join(w.repo, 'data', 'config', 'env'));  // .env → data/config/env → ~/.config/hatchabot/env
+    } else symlinkSync(dirname(cli), join(w.repo, 'data', 'config')); // .env → data/config/env, data/config → ~/.config/hatchabot
+    rmSync(join(w.repo, '.env')); symlinkSync(join('data', 'config', 'env'), join(w.repo, '.env'));
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toContain('only the link was removed');
+    expect(readFileSync(join(w.repo, '.env'), 'utf8')).toBe(KEY);
+    expect(r.stdout).toContain(`kept ${w.repo}/data/config for now:`);
+    expect(existsSync(moved)).toBe(true);
+  });
+
+  it('a file by a schema copy\'s name that is the key: the single unlinks beside the database go by the key rule, and the database a link led to keeps its key', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const shared = join(dirname(w.repo), 'shared'); mkdirSync(shared);
+    const moved = join(dirname(w.repo), 'moved-data', 'one.sqlite');
+    mkdirSync(dirname(moved)); renameSync(join(w.repo, 'data', 'hatchabot.sqlite'), moved);
+    const link = join(shared, 'one.sqlite'); symlinkSync(moved, link);
+    const keyFile = `${link}.from-settings`;
+    writeFileSync(keyFile, `${KEY}HATCHABOT_DB=${link}\n`);
+    const cli = join(w.home, '.config/hatchabot/env');
+    rmSync(cli); symlinkSync(keyFile, cli); // the CLI's settings link leads to it
+    rmSync(join(w.repo, '.env')); symlinkSync(cli, join(w.repo, '.env'));
+    writeFileSync(`${link}-wal`, 'made-up wal');
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toContain(`kept ${keyFile} for now: it is ${realpathSync(keyFile)}, the file ${w.repo}/.env is`);
+    expect(existsSync(`${link}-wal`)).toBe(false);
+    expect(readFileSync(join(w.repo, '.env'), 'utf8')).toContain('HATCHABOT_SECRET_KEY=x');
+    expect(existsSync(moved)).toBe(true);
+  });
+
+  it('a database at data/channel is this install\'s database, never removed by the CLI clean-up as its channel: it outlives a step that fails, and goes with the data once Docker answers', () => {
+    const w = purgeWorld();
+    renameSync(join(w.repo, 'data', 'hatchabot.sqlite'), join(w.repo, 'data', 'channel'));
+    writeFileSync(join(w.repo, '.env'), 'HATCHABOT_SECRET_KEY=x\nHATCHABOT_DB=data/channel\n');
+    dockerShim(w, dockerStops);
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toContain('Docker stopped answering part-way');
+    expect(existsSync(join(w.repo, 'data', 'channel'))).toBe(true);
+    expect(r.stdout).not.toContain('removed this install\'s channel');
+    expect(r.stdout).toContain(`kept this install's channel (${w.repo}/data/channel): it is this install's database`);
+    dockerShim(w, VOLS);
+    const again = run(w, ['--purge', '--yes']);
+    expect(again.status, again.stdout + again.stderr).toBe(0);
+    expect(existsSync(join(w.repo, 'data'))).toBe(false);
+    expect(existsSync(join(w.repo, '.env'))).toBe(false);
+  });
+
+  it.each<[string, string, string]>([
+    ['data/pivot/../key.env, the database kept', 'data/pivot/../key.env', 'kept'],
+    ['data/pivot/../key.env, the database removed', 'data/pivot/../key.env', 'removed'],
+    ['data/../settings.env, the database kept', 'data/../settings.env', 'kept'],
+    ['data/../settings.env, the database removed', 'data/../settings.env', 'removed'],
+  ])('a .env that leads through a folder a .. then leaves (%s): the folder stays while the key does, and goes after it (review of S79, point 9)', (_how, target, db) => {
+    const { w, moved } = db === 'kept' ? linkedDb() : { w: purgeWorld(), moved: '' };
+    if (db === 'removed') dockerShim(w, VOLS);
+    if (target.includes('pivot')) mkdirSync(join(w.repo, 'data', 'pivot'));
+    const keyFile = join(w.repo, target.includes('pivot') ? join('data', 'key.env') : 'settings.env');
+    writeFileSync(keyFile, KEY);
+    rmSync(join(w.repo, '.env')); symlinkSync(target, join(w.repo, '.env')); // the link's text as it is, not joined: join would take the .. out
+    const r = run(w, ['--purge', '--yes']);
+    if (db === 'kept') {
+      expect(readFileSync(join(w.repo, '.env'), 'utf8'), r.stdout + r.stderr).toBe(KEY);
+      expect(existsSync(moved)).toBe(true);
+      expect(r.status).toBe(1);
+    } else {
+      expect(r.status, r.stdout + r.stderr).toBe(0);
+      expect(() => lstatSync(join(w.repo, '.env'))).toThrow();
+      expect(existsSync(join(w.repo, 'data'))).toBe(false);
+      if (!target.includes('pivot')) expect(readFileSync(keyFile, 'utf8')).toBe(KEY); // outside the data folder: not the purge's to take
+    }
+  });
+
+  it.each<[string, 'removed' | 'kept']>([
+    ['hatchabot.sqlite.from-settings', 'removed'], ['hatchabot.sqlite.rolled-back', 'removed'],
+    ['hatchabot.sqlite.from-settings', 'kept'], ['hatchabot.sqlite.rolled-back', 'kept'],
+  ])('%s beside the database, a link to the folder the key is in, the database %s: the link stays with it, or goes after it (review of S79, point 16)', (name, db) => {
+    const { w, moved } = db === 'kept' ? linkedDb() : { w: purgeWorld(), moved: '' };
+    if (db === 'removed') dockerShim(w, VOLS);
+    new Database(join(w.repo, 'data', 'other.sqlite')).close(); // another database keeps the folder: the files beside this one go one by one (rm_db)
+    const keys = join(dirname(w.repo), 'keys'); mkdirSync(keys);
+    writeFileSync(join(keys, 'hatchabot.env'), KEY);
+    const link = join(w.repo, 'data', name);
+    symlinkSync(keys, link);
+    rmSync(join(w.repo, '.env')); symlinkSync(join(link, 'hatchabot.env'), join(w.repo, '.env'));
+    const r = run(w, ['--purge', '--yes']);
+    expect(readFileSync(join(keys, 'hatchabot.env'), 'utf8'), r.stdout + r.stderr).toBe(KEY);
+    if (db === 'kept') {
+      expect(lstatSync(link).isSymbolicLink()).toBe(true);
+      expect(readFileSync(join(w.repo, '.env'), 'utf8')).toBe(KEY);
+      expect(existsSync(moved)).toBe(true);
+      expect(r.status).toBe(1);
+    } else {
+      expect(() => lstatSync(link)).toThrow();
+      expect(() => lstatSync(join(w.repo, '.env'))).toThrow();
+      expect(existsSync(join(w.repo, 'data', 'other.sqlite'))).toBe(true);
+      expect(r.stdout).toContain(`removed ${realpathSync(join(w.repo, 'data'))}/${name}, kept until the database was gone`);
+      expect(r.status).toBe(0);
+    }
+  });
+
+  it('a delete rm fails at, by any status (2 here, which read as kept), is said and ends 1: the unit file, this install\'s launcher, a file beside the database, an entry of the data folder (review of S79, point 17)', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const unit = join(w.home, '.config/systemd/user/hatchabot.service');
+    mkdirSync(dirname(unit), { recursive: true }); writeFileSync(unit, `[Service]\nWorkingDirectory=${w.repo}\n`);
+    const bin = join(w.home, '.local', 'bin'); mkdirSync(bin, { recursive: true });
+    const here = w.repo.replace(/[\\"$`]/g, (c) => '\\' + c);
+    const launcher = join(bin, 'hatchabot');
+    writeFileSync(launcher, `#!/usr/bin/env bash\n# Hatchabot (hatchabot) — written by scripts/link-cli.sh\nexec "${here}/.node/bin/node" "${here}/bin/hatchabot.mjs" "$@"\n`, { mode: 0o755 });
+    // Another database in the data folder keeps it, so the -wal goes by rm_db's unlink; one in a folder of it, by the sweep's rm -rf.
+    const other = join(w.repo, 'data', 'other.sqlite'); new Database(other).close();
+    writeFileSync(join(w.repo, 'data', 'hatchabot.sqlite-wal'), 'made-up wal');
+    writeFileSync(join(w.bin, 'rm'), `#!/bin/sh
+case "$*" in
+  *hatchabot.service) exit 1 ;;
+  *.local/bin/hatchabot) exit 1 ;;
+  *hatchabot.sqlite-wal) exit 2 ;;
+esac
+exec ${shellWord(systemTool('rm'))} "$@"
+`, { mode: 0o755 });
+    const r = run(w, ['--purge', '--yes']);
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite-wal')), r.stdout + r.stderr).toBe(true);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain(`could NOT remove the unit file ${unit}`);
+    expect(r.stdout).toContain(`could NOT remove hatchabot (${launcher})`);
+    expect(r.stdout).toContain(`could NOT remove ${w.repo}/data/hatchabot.sqlite-wal`);
+    expect(r.stdout).toContain('But some of its files could not be removed');
+    expect(existsSync(other)).toBe(true);
+  });
+
+  it('…and in a data folder that goes whole, an entry rm -rf ends 2 at is said, not taken for one kept for the key, and the run ends 1 (review of S79, point 17)', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const stuck = join(w.repo, 'data', 'imports'); mkdirSync(stuck); writeFileSync(join(stuck, 'notes.txt'), 'made-up notes');
+    writeFileSync(join(w.bin, 'rm'), `#!/bin/sh
+case "$*" in *imports) exit 2 ;; esac
+exec ${shellWord(systemTool('rm'))} "$@"
+`, { mode: 0o755 });
+    const r = run(w, ['--purge', '--yes']);
+    expect(existsSync(join(stuck, 'notes.txt')), r.stdout + r.stderr).toBe(true);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain(`could NOT remove all of ${w.repo}/data/imports`);
+    expect(r.stdout).toContain('But some of its files could not be removed');
+  });
+
+  it.each(['the file the database\'s link leads to', 'a second hard link of the database'])('the CLI\'s channel pin is %s: refused before anything is stopped, and the database outlives the run after it too (review of S79, point 5)', (how) => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const pin = join(w.home, '.config/hatchabot/channel');
+    rmSync(pin);
+    const db = join(w.repo, 'data', 'hatchabot.sqlite');
+    if (how === 'the file the database\'s link leads to') { renameSync(db, pin); symlinkSync(pin, db); } else linkSync(db, pin);
+    const rows = () => { const d = new Database(pin, { readonly: true }); try { return d.prepare('SELECT count(*) AS n FROM agents').get(); } finally { d.close(); } };
+    const first = run(w, ['--purge', '--yes']);
+    mkdirSync(join(w.repo, 'data'), { recursive: true }); // a purge that took the data folder whole cannot tell its database is absent
+    const second = run(w, ['--purge', '--yes']);
+    expect(rows(), first.stdout + second.stdout).toEqual({ n: 2 });
+    expect(touched(w)).not.toMatch(/systemctl|docker (stop|rm|volume rm|rmi|network rm)/);
+    expect(first.status).toBe(2);
+    expect(first.stdout).toContain(`${pin}, a file the hatchabot command keeps, is this install's database (${db}) by another name`);
+    expect(existsSync(db)).toBe(true);
+    expect(existsSync(join(w.repo, '.env'))).toBe(true);
+  });
+
+  it('a database at the CLI\'s channel pin with none at this install\'s path (left by a purge before): the CLI clean-up keeps it, and says why (review of S79, point 5)', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const pin = join(w.home, '.config/hatchabot/channel');
+    rmSync(pin); renameSync(join(w.repo, 'data', 'hatchabot.sqlite'), pin);
+    const r = run(w, ['--purge', '--yes']);
+    expect(existsSync(pin), r.stdout + r.stderr).toBe(true);
+    expect(r.stdout).toContain(`kept the channel pin (${pin}): it is an SQLite database, not the file the hatchabot command keeps there`);
+    expect(existsSync(join(w.home, '.config/hatchabot/env'))).toBe(false);
+  });
+
+  it.each(['leads nowhere', 'goes round in a loop'])('a .env that %s cannot be followed to its key: the purge stops before anything is stopped or removed', (how) => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    rmSync(join(w.repo, '.env'));
+    if (how === 'leads nowhere') symlinkSync(join(dirname(w.repo), 'unmounted', 'hatchabot.env'), join(w.repo, '.env'));
+    else { symlinkSync(join(w.repo, '.env-b'), join(w.repo, '.env')); symlinkSync(join(w.repo, '.env'), join(w.repo, '.env-b')); }
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(2);
+    expect(r.stderr).toContain(`${w.repo}/.env is there, but it cannot be followed to a file`);
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(true);
+    expect(lstatSync(join(w.repo, '.env')).isSymbolicLink()).toBe(true);
+    expect(touched(w)).not.toMatch(/systemctl|docker (stop|rm|volume rm|rmi|network rm)/);
+  });
+});
+
+describe('scripts/uninstall.sh --purge run again after one that removed .env: with no .env it cannot tell what the first kept, and refuses (HB-2011)', () => {
+  const touched = (w: ReturnType<typeof world>) => existsSync(w.log) ? readFileSync(w.log, 'utf8') : '';
+
+  it('the backup folder a purge without --backups kept inside the data folder: the second run, with no .env, refuses, and the set stays', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const set = join(w.repo, 'data', 'backups', '2026-10-01');
+    mkdirSync(set, { recursive: true }); writeFileSync(join(set, 'backup-status.json'), '{}'); // a set with no copy of the database in it
+    const cut = join(w.repo, 'data', 'backups', '2026-10-02');
+    mkdirSync(cut); writeFileSync(join(cut, 'agent.tgz'), 'made-up volume'); // and one a backup was cut off in, no status yet
+    writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_BACKUP_DIR=${join(w.repo, 'data', 'backups')}\n`);
+    const first = run(w, ['--purge', '--yes']);
+    expect(first.status, first.stdout + first.stderr).toBe(0);
+    expect(existsSync(join(w.repo, '.env'))).toBe(false);
+    rmSync(w.log, { force: true });
+    const again = run(w, ['--purge', '--yes']);
+    expect(again.status, again.stdout + again.stderr).toBe(2);
+    expect(again.stdout).toContain(`There is no ${w.repo}/.env, so this run cannot tell which database and which backup folder are this install's`);
+    expect(again.stdout).toContain(`  · ${join(w.repo, 'data', 'backups')}`);
+    expect(again.stdout).toContain('Refusing: nothing was stopped or removed.');
+    expect(readFileSync(join(set, 'backup-status.json'), 'utf8')).toBe('{}');
+    expect(readFileSync(join(cut, 'agent.tgz'), 'utf8')).toBe('made-up volume');
+    expect(touched(w)).not.toMatch(/systemctl|docker (stop|rm|volume rm|rmi|network rm)/);
+  });
+
+  it('a database at the default path that a purge of a database named elsewhere kept as another\'s: the second run does not take it, nor its agents', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    renameSync(join(w.repo, 'data', 'hatchabot.sqlite'), join(w.repo, 'data', 'custom.sqlite'));
+    const other = join(w.repo, 'data', 'hatchabot.sqlite');
+    const db = new Database(other);
+    db.exec('CREATE TABLE agents (id TEXT, runtime_ref TEXT, image TEXT)');
+    db.prepare('INSERT INTO agents VALUES (?, ?, NULL)').run('33333333-cccc', 'docker://hatchabot-other-33333333');
+    db.close();
+    writeFileSync(join(w.repo, '.env'), 'HATCHABOT_SECRET_KEY=x\nHATCHABOT_DB=data/custom.sqlite\n');
+    const first = run(w, ['--purge', '--yes']);
+    expect(first.status, first.stdout + first.stderr).toBe(0);
+    expect(first.stdout).toContain(`kept ${other}: another database`);
+    rmSync(w.log, { force: true });
+    const again = run(w, ['--purge', '--yes']);
+    expect(again.status, again.stdout + again.stderr).toBe(2);
+    expect(again.stdout).toContain(`  · ${other} (a database)`);
+    expect(existsSync(other)).toBe(true);
+    expect(touched(w)).not.toMatch(/systemctl|docker (stop|rm|volume rm|rmi|network rm)/);
+  });
+
+  it('with --backups and no .env, a set in the default backup folder that says nothing of whose it is stays: the run refuses; with a .env (one that names nothing) it goes, as before', () => {
+    const w = world();
+    rmSync(join(w.repo, 'data', 'hatchabot.sqlite')); rmSync(join(w.repo, '.env'));
+    const set = join(w.home, 'hatchabot-backups', '2026-10-02');
+    mkdirSync(set, { recursive: true }); writeFileSync(join(set, 'backup-status.json'), '{}');
+    const r = run(w, ['--purge', '--backups', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(2);
+    expect(r.stdout).toContain(`  · ${set}`);
+    expect(existsSync(join(set, 'backup-status.json'))).toBe(true);
+    // Without --backups the default backup folder is not touched, and the purge goes on.
+    const plain = run(w, ['--purge', '--yes']);
+    expect(plain.status, plain.stdout + plain.stderr).toBe(0);
+    expect(existsSync(join(set, 'backup-status.json'))).toBe(true);
+    writeFileSync(join(w.repo, '.env'), ''); mkdirSync(join(w.repo, 'data')); // the purge before removed the empty data folder
+    const named = run(w, ['--purge', '--backups', '--yes']);
+    expect(named.status, named.stdout + named.stderr).toBe(0);
+    expect(existsSync(set)).toBe(false);
+  });
+
+  const defaultCopies = `move-copies-${createHash('sha256').update('hatchabot.sqlite').digest('hex').slice(0, 16)}`;
+  const sqliteFile = (file: string) => { mkdirSync(dirname(file), { recursive: true }); const d = new Database(file); d.exec('CREATE TABLE t (x)'); d.close(); };
+  const madeUp = (file: string) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, 'made-up volume'); };
+  const customDb = 'HATCHABOT_SECRET_KEY=x\nHATCHABOT_DB=data/custom.sqlite\n', vault = 'HATCHABOT_SECRET_KEY=x\nHATCHABOT_BACKUP_DIR=data/vault\n';
+  it.each<[string, string, string, (file: string) => void]>([
+    ['the move copies of a database by the default name, which a purge of another kept as not its own', customDb, join('data', defaultCopies, 'copy.tgz.part'), madeUp],
+    ['a recovery copy of a database by the default name', customDb, join('data', 'hatchabot.sqlite.from-old'), sqliteFile],
+    ['a set renamed in the backup folder .env named in the data folder', vault, join('data', 'vault', 'before-the-move', 'agent.tgz'), madeUp],
+    ['a loose volume archive in that backup folder', vault, join('data', 'vault', 'agent.tgz'), madeUp],
+    ['only the restore drill records in that backup folder', vault, join('data', 'vault', 'drills', '2026-10-01T00-00-00Z.json'), madeUp],
+    ['only a restore\'s safety copies in that backup folder', vault, join('data', 'vault', 'restore-safety-feedfacefeedface', 'copy.tgz'), madeUp],
+  ])('%s: kept by a purge with .env, and by the run after it, with none, which refuses (review of S79, points 4 and 15)', (_what, env, rel, make) => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    if (env === customDb) renameSync(join(w.repo, 'data', 'hatchabot.sqlite'), join(w.repo, 'data', 'custom.sqlite'));
+    const file = join(w.repo, rel); make(file);
+    const before = readFileSync(file);
+    writeFileSync(join(w.repo, '.env'), env);
+    const first = run(w, ['--purge', '--yes']);
+    expect(first.status, first.stdout + first.stderr).toBe(0);
+    expect(existsSync(join(w.repo, '.env'))).toBe(false);
+    expect(readFileSync(file)).toEqual(before);
+    rmSync(w.log, { force: true });
+    const again = run(w, ['--purge', '--yes']);
+    expect(readFileSync(file), again.stdout + again.stderr).toEqual(before);
+    expect(touched(w)).not.toMatch(/systemctl|docker (stop|rm|volume rm|rmi|network rm)/);
+    expect(again.status).toBe(2);
+    expect(again.stdout).toContain(`  · ${join(w.repo, 'data', rel.split('/')[1] ?? rel)}`);
+    expect(again.stdout).toContain('Refusing: nothing was stopped or removed.');
+  });
+
+  it('a fresh install, no .env and an empty data folder: --backups goes on, and a set in the default backup folder that another install marked stays (review of S79, point 21)', () => {
+    const w = world();
+    rmSync(join(w.repo, 'data', 'hatchabot.sqlite')); rmSync(join(w.repo, '.env'));
+    const set = join(w.home, 'hatchabot-backups', '2026-10-02');
+    mkdirSync(set, { recursive: true }); writeFileSync(join(set, 'backup-status.json'), '{}'); writeFileSync(join(set, '.backup-owner'), 'feedfacefeedface\n');
+    const r = run(w, ['--purge', '--backups', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(readFileSync(join(set, '.backup-owner'), 'utf8')).toBe('feedfacefeedface\n');
+    expect(r.stdout).not.toContain('Refusing');
+  });
+
+  /** purgeWorld whose database is data/custom.sqlite, named in .env, beside another install's at the default path. */
+  function customAndDefault() {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const custom = join(w.repo, 'data', 'custom.sqlite');
+    renameSync(join(w.repo, 'data', 'hatchabot.sqlite'), custom);
+    const other = join(w.repo, 'data', 'hatchabot.sqlite');
+    const db = new Database(other);
+    db.exec('CREATE TABLE agents (id TEXT, runtime_ref TEXT, image TEXT)');
+    db.prepare('INSERT INTO agents VALUES (?, ?, NULL)').run('33333333-cccc', 'docker://hatchabot-other-33333333');
+    db.close();
+    writeFileSync(join(w.repo, '.env'), 'HATCHABOT_SECRET_KEY=x\nHATCHABOT_DB=data/custom.sqlite\n');
+    return { w, custom, other };
+  }
+
+  it.each([['every reader of it', true], ['the readers of its settings, Node\'s and the shell\'s', false]] as const)('a .env that is there but cannot be read (%s fails): refused before anything is stopped, as the defaults would take another install\'s database (review of S79, point 2)', (_how, catFails) => {
+    const { w, custom, other } = customAndDefault();
+    // The failures are put in the sandbox, not made with a file mode, which a runner as root reads anyway:
+    // Node's reader, the shell's (its file name, through BASH_ENV, made one that cannot be opened) and the cat the check reads with.
+    rmSync(join(w.bin, 'node'));
+    writeFileSync(join(w.bin, 'node'), `#!/bin/sh\ncase "$*" in *parseEnv*) exit 1 ;; esac\nexec ${shellWord(process.execPath)} "$@"\n`, { mode: 0o755 });
+    const bashEnv = join(w.home, 'bash-env');
+    writeFileSync(bashEnv, '[ "$0" != service-settings ] || set -- "$1.cannot-be-opened"\n');
+    if (catFails) writeFileSync(join(w.bin, 'cat'), `#!/bin/sh\ncase "$*" in */.env) exit 1 ;; esac\nexec ${shellWord(systemTool('cat'))} "$@"\n`, { mode: 0o755 });
+    const r = run(w, ['--purge', '--yes'], { BASH_ENV: bashEnv });
+    expect(existsSync(other), r.stdout + r.stderr).toBe(true);
+    expect(existsSync(custom)).toBe(true);
+    expect(touched(w)).not.toMatch(/systemctl|docker (stop|rm|volume rm|rmi|network rm)/);
+    expect(r.status, r.stdout + r.stderr).toBe(2);
+    expect(r.stderr).toContain(catFails ? `${w.repo}/.env is there, but it cannot be read` : `Could not read the service settings in ${w.repo}/.env`);
+  });
+
+  it('with no database named, data/hatchabot.sqlite and data/agentclaw.sqlite both there: refused before anything is stopped, as a run after one cut off once it had removed the first would take the second; named, the purge takes the one named and keeps the other, and run again with no .env refuses (review of S79, point 3)', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const modern = join(w.repo, 'data', 'hatchabot.sqlite'), legacy = join(w.repo, 'data', 'agentclaw.sqlite');
+    const db = new Database(legacy);
+    db.exec('CREATE TABLE agents (id TEXT, runtime_ref TEXT, image TEXT)');
+    db.prepare('INSERT INTO agents VALUES (?, ?, NULL)').run('33333333-cccc', 'docker://hatchabot-other-33333333');
+    db.close();
+    const r = run(w, ['--purge', '--yes']);
+    expect(existsSync(modern), r.stdout + r.stderr).toBe(true);
+    expect(existsSync(legacy)).toBe(true);
+    expect(touched(w)).not.toMatch(/systemctl|docker (stop|rm|volume rm|rmi|network rm)/);
+    expect(r.status).toBe(2);
+    expect(r.stdout).toContain(`Both ${modern} and ${legacy} are there, and ${w.repo}/.env names neither (HATCHABOT_DB)`);
+    writeFileSync(join(w.repo, '.env'), 'HATCHABOT_SECRET_KEY=x\nHATCHABOT_DB=data/hatchabot.sqlite\n');
+    const named = run(w, ['--purge', '--yes']);
+    expect(named.status, named.stdout + named.stderr).toBe(0);
+    expect(existsSync(modern)).toBe(false);
+    expect(existsSync(legacy)).toBe(true);
+    expect(named.stdout).toContain(`kept ${legacy}: another database`);
+    rmSync(w.log, { force: true });
+    const again = run(w, ['--purge', '--yes']);
+    expect(again.status, again.stdout + again.stderr).toBe(2);
+    expect(existsSync(legacy)).toBe(true);
+    expect(touched(w)).not.toMatch(/systemctl|docker (stop|rm|volume rm|rmi|network rm)/);
+  });
+
+  it('with --backups and no backup folder named, ~/hatchabot-backups and ~/agentclaw-backups both there: refused before anything is stopped, both sets kept; without --backups the purge goes on and keeps both (review of S79, point 3)', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const sets = ['hatchabot-backups', 'agentclaw-backups'].map(d => join(w.home, d, '2026-10-02'));
+    for (const set of sets) { mkdirSync(set, { recursive: true }); writeFileSync(join(set, 'backup-status.json'), '{}'); }
+    const r = run(w, ['--purge', '--backups', '--yes']);
+    for (const set of sets) expect(existsSync(join(set, 'backup-status.json')), r.stdout + r.stderr).toBe(true);
+    expect(touched(w)).not.toMatch(/systemctl|docker (stop|rm|volume rm|rmi|network rm)/);
+    expect(r.status).toBe(2);
+    expect(r.stdout).toContain(`Both ${w.home}/hatchabot-backups and ${w.home}/agentclaw-backups are there`);
+    const plain = run(w, ['--purge', '--yes']);
+    expect(plain.status, plain.stdout + plain.stderr).toBe(0);
+    for (const set of sets) expect(existsSync(join(set, 'backup-status.json'))).toBe(true);
+  });
+});
+
+describe('scripts/uninstall.sh --purge, its smaller leftovers (HB-2009)', () => {
+  const owner = (key: string) => createHash('sha256').update(`hatchabot-backup-owner\0${key}`).digest('hex').slice(0, 16);
+
+  it('the purge names its own copies as its own: a move copy it could not remove is said, exit 1, and never "cannot be attributed"; its restore safety copies kept without --backups are this install\'s', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const id = createHash('sha256').update('hatchabot.sqlite').digest('hex').slice(0, 16);
+    const copies = join(w.repo, 'data', `move-copies-${id}`);
+    mkdirSync(copies); writeFileSync(join(copies, 'copy.tgz.part'), 'made-up volume');
+    // Another install's database where the app keeps its models: other_databases does not look
+    // there, so only the move copies left keep the folder, as on main (review of S79, point 1).
+    const models = join(w.repo, 'data', 'models'); mkdirSync(models);
+    const theirsDb = new Database(join(models, 'other.sqlite')); theirsDb.exec('CREATE TABLE agents (id TEXT)'); theirsDb.close();
+    const backups = join(dirname(w.repo), 'backups');
+    const mine = join(backups, `restore-safety-${owner('x')}`), theirs = join(backups, 'restore-safety-feedfacefeedface');
+    for (const d of [mine, theirs]) { mkdirSync(d, { recursive: true }); writeFileSync(join(d, 'copy.tgz'), 'made-up volume'); }
+    writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_BACKUP_DIR=${backups}\n`);
+    writeFileSync(join(w.bin, 'rm'), `#!/bin/sh
+case "$2" in ./move-copies-*) exit 1 ;; esac
+exec ${shellWord(systemTool('rm'))} "$@"
+`, { mode: 0o755 });
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(existsSync(join(models, 'other.sqlite'))).toBe(true);
+    expect(existsSync(join(copies, 'copy.tgz.part'))).toBe(true);
+    expect(r.stdout).toContain(`could NOT remove all of ${w.repo}/data/move-copies-${id}, the copy a move of this install's that was cut off left`);
+    expect(r.stdout).toContain(`this install's move copies, ${w.repo}/data/move-copies-${id}, are still in it (above), so the folder stays`);
+    expect(r.stdout).not.toContain('cannot be attributed');
+    expect(r.stdout).toContain(`kept ${mine}: this install's restore safety copies`);
+    expect(r.stdout).toContain(`kept ${theirs}: a restore's safety copies, which may be another install's`);
+    expect(r.stdout).not.toContain(`kept ${mine}: a restore's safety copies, which may be another install's`);
+  });
+
+  it('once Docker stops answering at the volume list, nothing more is removed: neither the runtime images nor the networks', () => {
+    const w = purgeWorld();
+    dockerShim(w, `"volume ls"*) echo "Cannot connect to the Docker daemon. Is the docker daemon running?" >&2; exit 1 ;;
+  "image inspect --format {{.Id}} hatchabot-runtime:latest") echo sha256:dddd ;;`);
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toContain('Docker stopped answering part-way');
+    const calls = readFileSync(w.log, 'utf8');
+    expect(calls).not.toMatch(/docker network rm/);
+    expect(calls).not.toMatch(/docker rmi/);
+    expect(r.stdout).toContain('kept the runtime images and the networks: Docker stopped answering part-way (above)');
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(true);
+  });
+
+  it('Docker gone at a volume\'s removal, after a list it answered: nothing more is asked of it or removed, the images and networks kept though it answers some calls again; the database and .env kept (review of S79, point 14)', () => {
+    const w = purgeWorld();
+    const down = join(w.home, 'docker-down');
+    dockerShim(w, `${VOLS}
+  "volume rm"*) : > ${shellWord(down)}; echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2; exit 1 ;;
+  info*|"ps "*) [ ! -e ${shellWord(down)} ] || exit 1 ;;
+  "image inspect --format {{.Id}} hatchabot-runtime:latest") echo sha256:dddd ;;
+  "network ls"*) echo feedc0de0001 ;;`);
+    const r = run(w, ['--purge', '--yes']);
+    const calls = readFileSync(w.log, 'utf8');
+    expect(calls, r.stdout + r.stderr).not.toMatch(/docker (rmi|network rm)/);
+    expect(calls.match(/docker volume rm/g)).toHaveLength(1);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain('Docker stopped answering part-way');
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(true);
+    expect(existsSync(join(w.repo, '.env'))).toBe(true);
+  });
+
+  it('a question Docker did not answer about which containers are on it is no answer of none: the runtime images and the agents\' network are kept, said, and the run ends 1 (review of S79, point 14)', () => {
+    const w = purgeWorld();
+    dockerShim(w, `${VOLS}
+  "ps -aq --filter label=hatchabot.gen"*) echo "error during connect: EOF" >&2; exit 1 ;;
+  "image inspect --format {{.Id}} hatchabot-runtime:latest") echo sha256:dddd ;;`);
+    const r = run(w, ['--purge', '--yes']);
+    const calls = readFileSync(w.log, 'utf8');
+    expect(calls, r.stdout + r.stderr).not.toMatch(/docker (rmi|network rm)/);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain('kept the runtime images: Docker did not say which containers are on it');
+    expect(r.stdout).toContain('kept the hatchabot-agents network: Docker did not say which containers are on it');
+  });
+
+  it.each([false, true])('a service-container question Docker did not answer part-way: the doormen, browsers and memory search after it are still removed at the stop; a purge keeps the images and the network (release review of S79; purge %s)', (purge) => {
+    const w = purgeWorld();
+    dockerShim(w, `"ps -aq --filter label=hatchabot.role=doorman --filter label=hatchabot.agent=11111111-aaaa") echo "error during connect: EOF" >&2; exit 1 ;;
+  "ps -aq --filter label=hatchabot.role=doorman --filter label=hatchabot.agent=22222222-bbbb") echo d222 ;;
+  "ps -aq --filter label=hatchabot.role=browser --filter label=hatchabot.browser-of=hatchabot-stuck-22222222") echo b222 ;;
+  "ps -aq --filter name=^/hatchabot-embedder$ --filter name=^/hatchabot-embed-door$") echo e333 ;;
+  "image inspect --format {{.Id}} hatchabot-runtime:latest") echo sha256:dddd ;;
+  ${VOLS}`);
+    const r = run(w, purge ? ['--purge', '--yes'] : ['--yes']);
+    const calls = readFileSync(w.log, 'utf8');
+    expect(calls, r.stdout + r.stderr).toContain('docker rm -f b222 d222 e333');
+    expect(r.stdout).toContain('removed 3 service containers');
+    if (purge) {
+      expect(calls).not.toMatch(/docker (rmi|network rm)/);
+      expect(r.stdout).toContain('kept the runtime images: Docker did not say which containers are on it');
+      expect(r.status).toBe(1);
+    }
+  });
+
+  it('a volume list Docker did not finish is no list to remove from: none is removed, and the database and .env are kept (review of S79, point 14)', () => {
+    const w = purgeWorld();
+    const down = join(w.home, 'docker-down');
+    dockerShim(w, `"ps -aq --filter name=^/hatchabot-leaky-11111111$") echo c111 ;;
+  "rm -f c111") : > ${shellWord(down)} ;;
+  "volume ls -q --filter name=^hatchabot-stuck-22222222-vol$") [ ! -e ${shellWord(down)} ] || exit 1; echo hatchabot-stuck-22222222-vol ;;
+  ${VOLS}`);
+    const r = run(w, ['--purge', '--yes']);
+    const calls = readFileSync(w.log, 'utf8');
+    expect(calls, r.stdout + r.stderr).toContain('docker rm -f c111');
+    expect(calls).not.toMatch(/docker volume rm/);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain('could NOT ask Docker for them all, so none was removed');
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(true);
+  });
+
+  it.each<[string, (repo: string) => string]>([
+    ['its .env alone', (repo) => { writeFileSync(join(repo, '.env'), 'HATCHABOT_SECRET_KEY=x\n'); return `${repo}/.env`; }],
+    ['the pre-rename database alone', (repo) => { writeFileSync(join(repo, 'data', 'agentclaw.sqlite'), 'made-up database'); return `${repo}/data/agentclaw.sqlite`; }],
+    ['the backups folder a purge kept, its .env and database gone', (repo) => { mkdirSync(join(repo, 'backups', '2026-10-01'), { recursive: true }); writeFileSync(join(repo, 'backups', '2026-10-01', 'backup-status.json'), '{}'); return `${repo}/backups`; }],
+    ['something in its data folder', (repo) => { mkdirSync(join(repo, 'data', 'move-copies-feedfacefeedface')); writeFileSync(join(repo, 'data', 'move-copies-feedfacefeedface', 'copy.tgz.part'), 'made-up volume'); return `${repo}/data, which is not empty`; }],
+    ['a backup folder of another name, with a set in it', (repo) => { mkdirSync(join(repo, 'vault', '2026-10-01'), { recursive: true }); writeFileSync(join(repo, 'vault', '2026-10-01', 'backup-status.json'), '{}'); return `${repo}/vault/2026-10-01, which looks like backups`; }],
+  ])('run from a clone the service does not run (systemd): no command to remove the clone while it keeps %s (HB-2009 part 5; review of S79, points 12 and 18)', (_what, make) => {
+    const w = world();
+    writeFileSync(join(w.bin, 'uname'), '#!/bin/sh\necho Linux\n', { mode: 0o755 });
+    rmSync(join(w.repo, '.env')); rmSync(join(w.repo, 'data', 'hatchabot.sqlite'));
+    const prod = join(dirname(w.repo), 'prod'); mkdirSync(join(prod, 'data'), { recursive: true });
+    writeFileSync(join(prod, '.env'), 'HATCHABOT_SECRET_KEY=y\n');
+    mkdirSync(join(w.home, '.config', 'systemd', 'user'), { recursive: true });
+    writeFileSync(join(w.home, '.config', 'systemd', 'user', 'hatchabot.service'), `[Service]\nWorkingDirectory=${prod}\n`);
+    expect(run(w, ['--yes']).stdout).toContain('To remove only this clone:'); // nothing of its own yet
+    const kept = make(w.repo);
+    const r = run(w, ['--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(2);
+    expect(r.stdout).not.toContain('To remove only this clone');
+    expect(r.stdout).toContain(`This clone keeps ${kept}, which may be the key to a database, a database itself, or backups: look before you remove it`);
+  });
+});
+
+describe('scripts/uninstall.sh gives no command to remove the clone while it holds backups the run kept (HB-2021 part 3)', () => {
+  it.each(['data/backups', 'backups'])('a purge without --backups, its backup folder %s inside the clone', (dir) => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const set = join(w.repo, dir, '2026-10-01');
+    mkdirSync(set, { recursive: true }); writeFileSync(join(set, 'backup-status.json'), '{}');
+    writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_BACKUP_DIR=${dir}\n`);
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).not.toContain('To remove it:');
+    expect(r.stdout).toContain(`The clone itself is untouched, and keeps what this run kept: ${join(w.repo, dir)} (backups). Keep it while that may be needed.`);
+    expect(existsSync(join(set, 'backup-status.json'))).toBe(true);
+  });
+
+  it.each<[string, (w: ReturnType<typeof world>) => { env: string; args: string[]; keeps: string }]>([
+    ['a set in a backup folder outside it that is a link into it', (w) => {
+      const backups = join(dirname(w.repo), 'backups'); mkdirSync(backups);
+      const set = join(w.repo, 'old-sets', '2026-10-01'); mkdirSync(set, { recursive: true }); writeFileSync(join(set, 'backup-status.json'), '{}');
+      symlinkSync(set, join(backups, '2026-10-01'));
+      return { env: `HATCHABOT_BACKUP_DIR=${backups}\n`, args: [], keeps: `${backups}/2026-10-01 (backups, through a link in ${backups})` };
+    }],
+    ['a backup folder in it that leads nowhere (a disk not mounted)', (w) => {
+      symlinkSync(join(dirname(w.repo), 'unmounted', 'backups'), join(w.repo, 'backups'));
+      return { env: 'HATCHABOT_BACKUP_DIR=backups\n', args: [], keeps: `${w.repo}/backups (backups)` };
+    }],
+    ['another database the run kept in its data folder', (w) => {
+      new Database(join(w.repo, 'data', 'other.sqlite')).close();
+      return { env: '', args: [], keeps: `${w.repo}/data (what this run kept in it)` };
+    }],
+    ['a set another install made, which --backups kept, in its backup folder', (w) => {
+      const set = join(w.repo, 'backups', '2026-10-01'); mkdirSync(set, { recursive: true });
+      writeFileSync(join(set, 'backup-status.json'), '{}'); writeFileSync(join(set, '.backup-owner'), 'feedfacefeedface\n');
+      return { env: 'HATCHABOT_BACKUP_DIR=backups\n', args: ['--backups'], keeps: `${w.repo}/backups (backups)` };
+    }],
+  ])('a purge that keeps %s gives no command to remove the clone, and says what it keeps (review of S79, point 12)', (_what, make) => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const { env, args, keeps } = make(w);
+    writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\n${env}`);
+    const r = run(w, ['--purge', ...args, '--yes']);
+    expect(r.stdout, r.stdout + r.stderr).not.toContain('To remove it:');
+    expect(r.stdout).toContain(`The clone itself is untouched, and keeps what this run kept: ${keeps}`);
+    expect(r.status).toBe(0);
+  });
+});
+
+describe('scripts/uninstall.sh --purge and its older data-loss layouts (HB-2030)', () => {
+  const KEY = 'HATCHABOT_SECRET_KEY=x\nHATCHABOT_URL=http://127.0.0.1:8080\nHATCHABOT_TOKEN=fake-cli-token\n';
+  const dockerStops = '"volume ls"*) echo "Cannot connect to the Docker daemon. Is the docker daemon running?" >&2; exit 1 ;;';
+  const touched = (w: ReturnType<typeof world>) => existsSync(w.log) ? readFileSync(w.log, 'utf8') : '';
+  const agents = (file: string) => { const d = new Database(file, { readonly: true }); try { return d.prepare('SELECT count(*) AS n FROM agents').get(); } finally { d.close(); } };
+  const tool = (name: string) => shellWord(systemTool(name));
+
+  const SIDE = ['-wal', '-shm', '-journal', '.lock'];
+  it.each(['a folder of the household\'s', 'the install\'s data folder'] as const)('a database whose link leads to a file by its own schema copy\'s name, in %s: only the link goes; the database it led to and what SQLite keeps beside it stay, said as that, and the purge ends 1 (HB-2030 part 1)', (where) => {
+    const w = purgeWorld();
+    const own = where === 'the install\'s data folder';
+    const dir = own ? join(w.repo, 'data') : join(dirname(w.repo), 'shared');
+    const name = own ? 'hatchabot.sqlite' : 'one.sqlite';
+    const real = join(dir, `${name}.from-good`);
+    mkdirSync(dir, { recursive: true });
+    renameSync(join(w.repo, 'data', 'hatchabot.sqlite'), real);
+    symlinkSync(`${name}.from-good`, join(dir, name));
+    // What SQLite and the server keep beside the file it opened, by that
+    // file's name: made while the agents go, once the run has read the
+    // database (made up, SQLite would read them as its own).
+    dockerShim(w, `${VOLS}\n"volume rm"*) ${SIDE.map(s => `echo made-up${s} > ${shellWord(real + s)}`).join('; ')} ;;`);
+    if (!own) writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_DB=${join(dir, name)}\n`);
+    const r = run(w, ['--purge', '--yes']);
+    expect(existsSync(real), r.stdout + r.stderr).toBe(true);
+    for (const s of SIDE) expect(readFileSync(`${real}${s}`, 'utf8')).toBe(`made-up${s}\n`);
+    for (const s of SIDE) rmSync(`${real}${s}`);
+    expect(agents(real)).toEqual({ n: 2 });
+    expect(() => lstatSync(join(dir, name)), r.stdout + r.stderr).toThrow(); // only its link went
+    expect(r.stdout).toContain(`kept ${dir}/${name}.from-good: it is ${realpathSync(real)}, the database ${join(dir, name)} led to`);
+    expect(r.stdout).toContain(`: it is ${realpathSync(real)}-shm, what SQLite keeps beside ${realpathSync(real)}, the database ${join(dir, name)} led to`);
+    expect(r.stdout).toContain('only the link was removed');
+    expect(readFileSync(join(w.repo, '.env'), 'utf8')).toContain('HATCHABOT_SECRET_KEY=x');
+    expect(r.status).toBe(1);
+  });
+
+  it('a backup folder inside this database\'s move copies: a purge without --backups keeps it and its sets, says the move copies could not go, and ends 1; the database still goes (HB-2030 part 2)', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const id = createHash('sha256').update('hatchabot.sqlite').digest('hex').slice(0, 16);
+    const copies = join(w.repo, 'data', `move-copies-${id}`);
+    const set = join(copies, 'backups', '2026-12-01');
+    mkdirSync(set, { recursive: true }); writeFileSync(join(set, 'backup-status.json'), '{}'); writeFileSync(join(set, 'agent.tgz'), 'made-up sentinel');
+    writeFileSync(join(copies, 'copy.tgz.part'), 'made-up volume');
+    writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_BACKUP_DIR=data/move-copies-${id}/backups\n`);
+    const r = run(w, ['--purge', '--yes']);
+    expect(readFileSync(join(set, 'agent.tgz'), 'utf8'), r.stdout + r.stderr).toBe('made-up sentinel');
+    expect(r.stdout).toContain(`could NOT remove ${w.repo}/data/move-copies-${id}, the copy a move of this install's that was cut off left: the backup folder ${w.repo}/data/move-copies-${id}/backups is in it`);
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(false);
+    expect(existsSync(join(w.repo, '.env'))).toBe(false);
+    expect(r.status).toBe(1);
+  });
+
+  /** purgeWorld whose .env is a link to a key file outside the install, with a service unit for it. */
+  function keyOutside() {
+    const w = purgeWorld();
+    const keyFile = join(dirname(w.home), 'keys', 'hatchabot.env');
+    mkdirSync(dirname(keyFile)); writeFileSync(keyFile, KEY);
+    rmSync(join(w.repo, '.env')); symlinkSync(keyFile, join(w.repo, '.env'));
+    const unit = join(w.home, '.config/systemd/user/hatchabot.service');
+    mkdirSync(dirname(unit), { recursive: true }); writeFileSync(unit, `[Service]\nWorkingDirectory=${w.repo}\n`);
+    return { w, keyFile, unit };
+  }
+  /** systemctl, which says the service runs, and runs `during` as it stops it. */
+  function onStop(w: ReturnType<typeof world>, during: string) {
+    writeFileSync(join(w.bin, 'systemctl'), `#!/usr/bin/env bash
+echo "systemctl $*" >> ${shellWord(w.log)}
+case "$*" in
+  '--user is-active hatchabot.service') echo active ;;
+  '--user stop hatchabot.service') ${during} ;;
+esac
+exit 0
+`, { mode: 0o755 });
+  }
+
+  it.each(['.env repointed to the CLI\'s env, where the key was moved', 'the key moved to the CLI\'s env, and another file left at its name'] as const)('%s while the service stops: the purge stops before the CLI clean-up, the CLI\'s env, the database and .env as they were, and says how to start the service again (HB-2030 part 3)', (how) => {
+    const { w, keyFile, unit } = keyOutside();
+    const env = join(w.home, '.config/hatchabot/env');
+    onStop(w, how.startsWith('.env repointed')
+      ? `${tool('mv')} ${shellWord(keyFile)} ${shellWord(env)}; ${tool('ln')} -sfn ${shellWord(env)} ${shellWord(join(w.repo, '.env'))}`
+      : `${tool('mv')} ${shellWord(keyFile)} ${shellWord(env)}; echo HATCHABOT_URL=http://127.0.0.1:8080 > ${shellWord(keyFile)}`);
+    dockerShim(w, dockerStops);
+    const r = run(w, ['--purge', '--yes']);
+    expect(readFileSync(env, 'utf8'), r.stdout + r.stderr).toBe(KEY);
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(true);
+    expect(existsSync(unit)).toBe(true);
+    expect(readFileSync(join(w.home, '.config/hatchabot/channel'), 'utf8')).toBe('stable\n');
+    expect(touched(w)).not.toMatch(/docker (stop|rm|volume rm|rmi|network rm)|npm unlink|systemctl --user disable/);
+    expect(r.stdout).toContain(`${w.repo}/.env, or the way it leads to the file with the database key, has changed since this run started`);
+    expect(r.stdout).toContain('To start it again: systemctl --user start hatchabot.service');
+    expect(r.status).toBe(1);
+  });
+
+  it.each(['the global npm link', 'a unit file'] as const)('%s on the way from .env to the key: kept through a Docker step that fails, so .env still reads the key, and removed once the database is gone (HB-2030 part 4)', (what) => {
+    const w = purgeWorld();
+    let entry: string;
+    if (what === 'the global npm link') {
+      const global = join(dirname(w.repo), 'npm-global', 'lib', 'node_modules'); mkdirSync(global, { recursive: true });
+      entry = join(global, 'hatchabot');
+      symlinkSync(w.repo, entry); // npm link: the global package is a link to the install folder
+      mkdirSync(join(w.repo, 'keys')); writeFileSync(join(w.repo, 'keys', 'hatchabot.env'), KEY);
+      rmSync(join(w.repo, '.env')); symlinkSync(join(entry, 'keys', 'hatchabot.env'), join(w.repo, '.env'));
+      writeFileSync(join(w.bin, 'npm'), `#!/usr/bin/env bash
+echo "npm $*" >> ${shellWord(w.log)}
+case "$*" in
+  'root -g') echo ${shellWord(global)} ;;
+  'unlink -g hatchabot') ${tool('rm')} -f ${shellWord(entry)} ;;
+esac
+exit 0
+`, { mode: 0o755 });
+    } else {
+      // One folder of settings the household links from both places.
+      entry = join(w.home, '.config/systemd/user/hatchabot-backup.service');
+      const keyFile = join(dirname(w.home), 'dotfiles', 'hatchabot.env');
+      mkdirSync(dirname(entry), { recursive: true }); mkdirSync(dirname(keyFile)); writeFileSync(keyFile, KEY);
+      symlinkSync(keyFile, entry);
+      rmSync(join(w.repo, '.env')); symlinkSync(entry, join(w.repo, '.env'));
+    }
+    dockerShim(w, dockerStops);
+    const r = run(w, ['--purge', '--yes']);
+    expect(readFileSync(join(w.repo, '.env'), 'utf8'), r.stdout + r.stderr).toBe(KEY);
+    expect(lstatSync(entry).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(true);
+    expect(r.stdout).toMatch(/kept .* for now: /);
+    expect(r.status).toBe(1);
+    expect(touched(w)).not.toContain('systemctl --user disable hatchabot-backup.service');
+    dockerShim(w, VOLS);
+    const before = touched(w).length;
+    const again = run(w, ['--purge', '--yes']);
+    expect(again.status, again.stdout + again.stderr).toBe(0);
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(false);
+    expect(() => lstatSync(entry)).toThrow();
+    if (what === 'the global npm link') expect(again.stdout).toContain('unlinked the global hatchabot command, kept until the database was gone');
+    else {
+      // Disabled once the database is gone, then systemd reloaded (review of S88, point 7).
+      const log = touched(w).slice(before);
+      const disabled = log.indexOf('systemctl --user disable hatchabot-backup.service');
+      expect(disabled, log).toBeGreaterThan(log.lastIndexOf('docker ')); // after the Docker step, not in the unit step
+      expect(log.lastIndexOf('systemctl --user daemon-reload')).toBeGreaterThan(disabled);
+    }
+  });
+
+  /** An rm that, as .env is removed, puts a folder in place of `file`, as a settings sync can. */
+  function syncFolderAtEnvRemoval(w: ReturnType<typeof world>, file: string) {
+    writeFileSync(join(w.bin, 'rm'), `#!/bin/sh
+if [ "$1" = -f ] && [ "$2" = ${shellWord(join(w.repo, '.env'))} ]; then
+  ${tool('rm')} -f ${shellWord(file)}; ${tool('mkdir')} ${shellWord(file)}; echo made-up > ${shellWord(join(file, 'keep.txt'))}
+fi
+exec ${tool('rm')} "$@"
+`, { mode: 0o755 });
+  }
+
+  it('the key file in the data folder, held by its sweep: a folder a sync puts at its name before it is released is not entered, said, and the purge ends 1 (HB-2030 part 5)', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const keyFile = join(w.repo, 'data', 'key.env'); writeFileSync(keyFile, KEY);
+    rmSync(join(w.repo, '.env')); symlinkSync(join('data', 'key.env'), join(w.repo, '.env'));
+    syncFolderAtEnvRemoval(w, keyFile);
+    const r = run(w, ['--purge', '--yes']);
+    expect(readFileSync(join(keyFile, 'keep.txt'), 'utf8'), r.stdout + r.stderr).toBe('made-up\n');
+    expect(r.stdout).toContain(`kept ${realpathSync(join(w.repo, 'data'))}/key.env: a folder is there now, not the file that was kept, and it was not entered`);
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(false);
+    expect(r.status).toBe(1);
+  });
+
+  it('on a volume that ignores case, the key at data/Channel is this install\'s channel, data/channel: held by the CLI clean-up and by the sweep, it goes by unlink only, and a folder a sync puts there stays (HB-2030 part 5)', (ctx) => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const keyFile = join(w.repo, 'data', 'Channel'); writeFileSync(keyFile, KEY);
+    if (!existsSync(join(w.repo, 'data', 'channel'))) ctx.skip(); // a volume that tells case apart: data/channel is no name of it
+    rmSync(join(w.repo, '.env')); symlinkSync(join('data', 'Channel'), join(w.repo, '.env'));
+    syncFolderAtEnvRemoval(w, join(w.repo, 'data', 'channel'));
+    const r = run(w, ['--purge', '--yes']);
+    expect(readFileSync(join(keyFile, 'keep.txt'), 'utf8'), r.stdout + r.stderr).toBe('made-up\n');
+    expect(r.stdout).toContain('a folder is there now, not the file that was kept, and it was not entered');
+    expect(r.status).toBe(1);
+  });
+
+  it('a backup folder that is a link to a folder of the data folder whose name ends in a line break: a purge without --backups keeps it and its sets, the rest of the data folder goes (HB-2030 part 6)', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const real = join(w.repo, 'data', 'backups\n');
+    const set = join(real, '2026-12-01'); // a set with no copy of the database in it
+    mkdirSync(set, { recursive: true }); writeFileSync(join(set, 'backup-status.json'), '{}'); writeFileSync(join(set, 'agent.tgz'), 'made-up sentinel');
+    const link = join(w.home, 'backups-link'); symlinkSync(real, link);
+    writeFileSync(join(w.repo, 'data', 'server.log'), 'made-up log');
+    writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_BACKUP_DIR=${link}\n`);
+    const r = run(w, ['--purge', '--yes']);
+    expect(readFileSync(join(set, 'agent.tgz'), 'utf8'), r.stdout + r.stderr).toBe('made-up sentinel');
+    expect(existsSync(join(w.repo, 'data', 'server.log'))).toBe(false);
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(false);
+    expect(r.stdout).toContain('except backups\n/');
+    expect(r.status).toBe(0);
+  });
+  // Fix run 1 (review of S88): each guard the first tests left free.
+  const moveId = createHash('sha256').update('hatchabot.sqlite').digest('hex').slice(0, 16);
+  /** A set of backups with no copy of the database in it, as most are. */
+  function backupSet(dir: string) {
+    mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'backup-status.json'), '{}'); writeFileSync(join(dir, 'agent.tgz'), 'made-up sentinel');
+    return join(dir, 'agent.tgz');
+  }
+  /** A service unit for this install, so a stop runs. */
+  function serviceUnit(w: ReturnType<typeof world>) {
+    const unit = join(w.home, '.config/systemd/user/hatchabot.service');
+    mkdirSync(dirname(unit), { recursive: true }); writeFileSync(unit, `[Service]\nWorkingDirectory=${w.repo}\n`);
+    return unit;
+  }
+
+  it.each([['the data folder', 'data'], ['the install folder, which holds the data folder', '.']] as const)('the backup folder is %s: a purge without --backups takes only the database and keeps the rest of the data folder, a set in it too, and says why (HB-2030, review of S88 point 1)', (_, dir) => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const sentinel = backupSet(join(w.repo, 'data', '2026-12-01'));
+    writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_BACKUP_DIR=${dir}\n`);
+    const r = run(w, ['--purge', '--yes']);
+    expect(readFileSync(sentinel, 'utf8'), r.stdout + r.stderr).toBe('made-up sentinel');
+    expect(r.stdout).toContain('it is the backup folder too, so the folder stays');
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(false);
+    expect(r.status).toBe(0);
+  });
+
+  it('a database whose link leads into a folder of the data folder (models/): that folder stays, said, the database in it whole; the rest of the data folder goes (HB-2030 part 1, review of S88 point 4)', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const real = join(w.repo, 'data', 'models', 'hb.sqlite');
+    mkdirSync(dirname(real));
+    renameSync(join(w.repo, 'data', 'hatchabot.sqlite'), real);
+    symlinkSync(join('models', 'hb.sqlite'), join(w.repo, 'data', 'hatchabot.sqlite'));
+    writeFileSync(join(w.repo, 'data', 'server.log'), 'made-up log');
+    const r = run(w, ['--purge', '--yes']);
+    expect(existsSync(real), r.stdout + r.stderr).toBe(true);
+    expect(agents(real)).toEqual({ n: 2 });
+    expect(r.stdout).toContain(`/models: it holds ${realpathSync(real)}, the database ${join(w.repo, 'data', 'hatchabot.sqlite')} led to`);
+    expect(existsSync(join(w.repo, 'data', 'server.log'))).toBe(false);
+    expect(r.status).toBe(1);
+  });
+
+  it('a database whose link leads to a file whose name ends in a line break: that file and its -wal stay by that name, and the summary names it so (HB-2030 part 1, review of S88 point 4)', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const real = join(w.repo, 'data', 'hatchabot.sqlite.from-good\n');
+    const bytes = readFileSync(join(w.repo, 'data', 'hatchabot.sqlite'));
+    renameSync(join(w.repo, 'data', 'hatchabot.sqlite'), real);
+    symlinkSync('hatchabot.sqlite.from-good\n', join(w.repo, 'data', 'hatchabot.sqlite'));
+    writeFileSync(`${real}-wal`, 'made-up wal');
+    const r = run(w, ['--purge', '--yes']);
+    expect(existsSync(real), r.stdout + r.stderr).toBe(true);
+    expect(readFileSync(real).equals(bytes)).toBe(true);
+    expect(readFileSync(`${real}-wal`, 'utf8')).toBe('made-up wal');
+    expect(r.stdout).toContain(`kept ${realpathSync(real)}, the database ${join(w.repo, 'data', 'hatchabot.sqlite')} was a link to`);
+    expect(r.status).toBe(1);
+  });
+
+  it('the file a database\'s link led to, renamed as the link is removed: it is still the file the run holds open, and stays (HB-2030 part 1, review of S88 point 4)', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const real = join(w.repo, 'data', 'hatchabot.sqlite.from-good');
+    const later = join(w.repo, 'data', 'hatchabot.sqlite.from-later');
+    renameSync(join(w.repo, 'data', 'hatchabot.sqlite'), real);
+    symlinkSync('hatchabot.sqlite.from-good', join(w.repo, 'data', 'hatchabot.sqlite'));
+    // A sync renames it just as the link goes, after the last check of the database.
+    writeFileSync(join(w.bin, 'rm'), `#!/bin/sh
+if [ "$1" = -f ] && [ "$2" = ./hatchabot.sqlite ]; then ${tool('mv')} ${shellWord(real)} ${shellWord(later)}; fi
+exec ${tool('rm')} "$@"
+`, { mode: 0o755 });
+    const r = run(w, ['--purge', '--yes']);
+    expect(existsSync(later), r.stdout + r.stderr).toBe(true);
+    expect(agents(later)).toEqual({ n: 2 });
+    expect(r.stdout).toContain(`kept ${realpathSync(later)}: it is ${realpathSync(join(w.repo, 'data'))}/hatchabot.sqlite.from-good, the database`);
+    expect(r.status).toBe(1);
+  });
+
+  it.skipIf(process.getuid?.() === 0)('a backup folder elsewhere that this user cannot enter: this database\'s move copies still go, as before, and the purge ends 0 (HB-2030 part 2, review of S88 point 3)', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const copies = join(w.repo, 'data', `move-copies-${moveId}`);
+    mkdirSync(copies); writeFileSync(join(copies, 'copy.tgz.part'), 'made-up volume');
+    const locked = join(dirname(w.home), 'locked-backups'); mkdirSync(locked);
+    writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_BACKUP_DIR=${locked}\n`);
+    chmodSync(locked, 0o000);
+    try {
+      const r = run(w, ['--purge', '--yes']);
+      expect(existsSync(copies), r.stdout + r.stderr).toBe(false);
+      expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(false);
+      expect(r.status).toBe(0);
+    } finally { chmodSync(locked, 0o755); }
+  });
+
+  it.each(['this database\'s move copies', 'a folder of the app\'s'] as const)('a backup folder whose link cannot be read, the data folder holding %s: that folder and the rest of the data folder stay, and the run says why (HB-2030 part 2, review of S88 point 5)', (what) => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    const copies = what === 'a folder of the app\'s' ? join(w.repo, 'data', 'imports') : join(w.repo, 'data', `move-copies-${moveId}`);
+    mkdirSync(copies); writeFileSync(join(copies, 'copy.tgz.part'), 'made-up volume');
+    writeFileSync(join(w.repo, 'data', 'server.log'), 'made-up log');
+    const real = join(dirname(w.home), 'backups'); mkdirSync(real);
+    const link = join(w.home, 'backups-link'); symlinkSync(real, link);
+    writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_BACKUP_DIR=${link}\n`);
+    writeFileSync(join(w.bin, 'readlink'), `#!/bin/sh\ncase "$*" in */backups-link) echo "readlink: Input/output error" >&2; exit 1 ;; esac\nexec ${tool('readlink')} "$@"\n`, { mode: 0o755 });
+    const r = run(w, ['--purge', '--yes']);
+    expect(readFileSync(join(copies, 'copy.tgz.part'), 'utf8'), r.stdout + r.stderr).toBe('made-up volume');
+    expect(readFileSync(join(w.repo, 'data', 'server.log'), 'utf8')).toBe('made-up log');
+    if (what === 'a folder of the app\'s') expect(r.stdout).toContain(`where the backup folder ${link} is cannot be told, so the folder stays`);
+    else expect(r.stdout).toContain(`where the backup folder ${link} is cannot be told, and it may be in it`);
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(false);
+    expect(r.status).toBe(what === 'a folder of the app\'s' ? 0 : 1);
+  });
+
+  it('only a link on the way from .env to the key changes while the service stops, the key file the same: the purge stops before anything is removed, as for a key moved (HB-2030 part 3, review of S88 point 5)', () => {
+    const w = purgeWorld();
+    serviceUnit(w);
+    const keys = join(dirname(w.home), 'keys'); mkdirSync(keys); writeFileSync(join(keys, 'hatchabot.env'), KEY);
+    symlinkSync(keys, join(dirname(w.home), 'settings'));
+    rmSync(join(w.repo, '.env')); symlinkSync(join(dirname(w.home), 'settings', 'hatchabot.env'), join(w.repo, '.env'));
+    const moved = join(w.repo, 'data', 'settings'); // the same folder, by a link the data step takes
+    onStop(w, `${tool('ln')} -s ${shellWord(keys)} ${shellWord(moved)}; ${tool('ln')} -sfn ${shellWord(join(moved, 'hatchabot.env'))} ${shellWord(join(w.repo, '.env'))}`);
+    dockerShim(w, VOLS);
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.stdout, r.stdout + r.stderr).toContain(`${w.repo}/.env, or the way it leads to the file with the database key, has changed since this run started`);
+    expect(readFileSync(join(w.repo, '.env'), 'utf8')).toBe(KEY);
+    expect(lstatSync(moved).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(true);
+    expect(touched(w)).not.toMatch(/docker (stop|rm|volume rm|rmi|network rm)|npm unlink|systemctl --user disable/);
+    expect(r.status).toBe(1);
+  });
+
+  it.each(['at the start', 'once the service is stopped'] as const)('Node cannot compare the key file the run holds open %s: the purge stops, said, before anything is removed (HB-2030 part 3, review of S88 point 6)', (when) => {
+    const { w, keyFile, unit } = keyOutside();
+    const stopped = join(w.home, 'stopped');
+    onStop(w, `${tool('touch')} ${shellWord(stopped)}`);
+    rmSync(join(w.bin, 'node'));
+    writeFileSync(join(w.bin, 'node'), `#!/bin/sh
+case "$*" in *'fstatSync(7'*) ${when === 'at the start' ? '' : `[ -e ${shellWord(stopped)} ] && `}exit 3 ;; esac
+exec ${shellWord(process.execPath)} "$@"
+`, { mode: 0o755 });
+    dockerShim(w, VOLS);
+    const r = run(w, ['--purge', '--yes']);
+    expect(readFileSync(keyFile, 'utf8'), r.stdout + r.stderr).toBe(KEY);
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(true);
+    expect(existsSync(unit)).toBe(true);
+    expect(touched(w)).not.toMatch(/docker (stop|rm|volume rm|rmi|network rm)|npm unlink|systemctl --user disable/);
+    if (when === 'at the start') {
+      expect(r.stderr).toContain(`Cannot hold ${realpathSync(keyFile)}, the file ${w.repo}/.env is, and compare it later by what it is`);
+      expect(touched(w)).not.toContain('systemctl --user stop');
+      expect(r.status).toBe(2);
+    } else {
+      expect(r.stdout).toContain(`This run could not tell whether ${realpathSync(keyFile)}, the file ${w.repo}/.env leads to with the database key, is still the file it was at the start`);
+      expect(r.stdout).toContain('To start it again: systemctl --user start hatchabot.service');
+      expect(r.status).toBe(1);
+    }
+  });
+
+  it('without Node, no database found: the key moved to the CLI\'s env while the service stops, another file left at its name, still stops the purge, by the file the shell holds open (HB-2030 part 3, review of S88 point 6)', () => {
+    const w = world();
+    rmSync(join(w.bin, 'node'));
+    symlinkSync(systemTool('python3'), join(w.bin, 'python3')); // tells the database is absent without Node (HB-1888)
+    serviceUnit(w);
+    const keyFile = join(dirname(w.home), 'keys', 'hatchabot.env');
+    mkdirSync(dirname(keyFile)); writeFileSync(keyFile, `${KEY}HATCHABOT_DB=${join(w.home, 'absent.sqlite')}\n`);
+    rmSync(join(w.repo, '.env')); symlinkSync(keyFile, join(w.repo, '.env'));
+    const env = join(w.home, '.config/hatchabot/env');
+    onStop(w, `${tool('mv')} ${shellWord(keyFile)} ${shellWord(env)}; echo HATCHABOT_URL=http://127.0.0.1:8080 > ${shellWord(keyFile)}`);
+    const r = run(w, ['--purge', '--yes']);
+    expect(readFileSync(env, 'utf8'), r.stdout + r.stderr).toContain('HATCHABOT_SECRET_KEY=x');
+    expect(r.stdout).toContain(`${w.repo}/.env, or the way it leads to the file with the database key, has changed since this run started`);
+    expect(touched(w)).not.toMatch(/npm unlink|systemctl --user disable/);
+    expect(r.status).toBe(1);
+  });
+
+  it('the key file is not held open through the removals: a delete on a network volume would leave it there by a hidden name (HB-2030 part 3, review of S88 point 2)', () => {
+    const w = purgeWorld();
+    dockerShim(w, `${VOLS}\n"volume rm"*) { true <&7; } 2>/dev/null && echo "fd 7 open" >> ${shellWord(w.log)} ;;`);
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(touched(w)).toContain('docker volume rm');
+    expect(touched(w)).not.toContain('fd 7 open');
+  });
+
+  it('the global npm link held for the key, led to another install before it is released: it is kept, said, and not unlinked (HB-2030 part 4, review of S88 point 5)', () => {
+    const w = purgeWorld();
+    const global = join(dirname(w.repo), 'npm-global', 'lib', 'node_modules'); mkdirSync(global, { recursive: true });
+    const entry = join(global, 'hatchabot');
+    symlinkSync(w.repo, entry);
+    mkdirSync(join(w.repo, 'keys')); writeFileSync(join(w.repo, 'keys', 'hatchabot.env'), KEY);
+    rmSync(join(w.repo, '.env')); symlinkSync(join(entry, 'keys', 'hatchabot.env'), join(w.repo, '.env'));
+    const other = join(dirname(w.repo), 'other-install'); mkdirSync(other);
+    writeFileSync(join(w.bin, 'npm'), `#!/usr/bin/env bash
+echo "npm $*" >> ${shellWord(w.log)}
+case "$*" in
+  'root -g') echo ${shellWord(global)} ;;
+  'unlink -g hatchabot') ${tool('rm')} -f ${shellWord(entry)} ;;
+esac
+exit 0
+`, { mode: 0o755 });
+    // Another install's npm link, made while this one's agents go.
+    dockerShim(w, `${VOLS}\n"volume rm"*) ${tool('ln')} -sfn ${shellWord(other)} ${shellWord(entry)} ;;`);
+    const r = run(w, ['--purge', '--yes']);
+    expect(realpathSync(entry), r.stdout + r.stderr).toBe(realpathSync(other));
+    expect(r.stdout).toContain(`kept ${entry}: it no longer leads to this install, so it was not unlinked`);
+    expect(touched(w)).not.toContain('npm unlink');
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(false);
+    expect(r.status).toBe(1);
   });
 });

@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs';
-import { basename } from 'node:path';
 import type { ChannelProvisioner } from '../../channels/channel.js';
 import type { Agent, DataSource } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -8,9 +7,9 @@ import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { whileBusy } from '../coordination/busy.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
-import { folderMountNameProblem, MAX_DATA_SOURCES, MAX_MOUNT_NAME, RESERVED_GIT_MOUNT_NAMES } from './dataSourceLimits.js';
+import { MAX_DATA_SOURCES, MAX_MOUNT_NAME, RESERVED_GIT_MOUNT_NAMES } from './dataSourceLimits.js';
 import { generateDeployKey, isPublicGitUrl, normalizeGitUrl, probeGitSource, PUBLIC_REPO_READ_ONLY } from './gitSource.js';
-import { hostPathTargetProblem, sharePathProblem } from '../../domain/sharePaths.js';
+import { folderShare, sourceNamesTaken } from './folderShare.js';
 import { scrubRemovedDataSources, syncGitDataSources } from './gitDataSources.js';
 import { syncDataSourceDocs } from '../files/agentsMd.js';
 import { underWay } from '../../util/queues.js';
@@ -128,10 +127,7 @@ export function createDataSources(deps: DataSourcesDeps): DataSources {
     // Reject a mount-name clash across legacy folders + every data source,
     // and any being added this moment.
     const clashes = (name: string) =>
-      addingSources.has(addingName(agent.id, name)) || new Set([
-        ...(agent.sharedPaths ?? []).map((x) => basename(x.replace(/\/+$/, ''))),
-        ...store.listDataSources(agent.id).map((d) => d.mountName),
-      ]).has(name);
+      addingSources.has(addingName(agent.id, name)) || sourceNamesTaken(store, agent).has(name);
     // No more than a template or a full copy can carry: the agent's own export
     // must read back (audit #070).
     if (store.listDataSources(agent.id).length + addingSources.count(agent.id) >= MAX_DATA_SOURCES) {
@@ -151,14 +147,11 @@ export function createDataSources(deps: DataSourcesDeps): DataSources {
       if (store.getHost(agent.hostId)?.kind !== 'local') {
         return invalid(`"${agent.name}" runs on another machine, which cannot see this machine's folders. Move it here first, or give it a git repo instead.`);
       }
-      const problem = sharePathProblem(p);
-      if (problem) return invalid(problem);
-      if (!existsSync(p)) return invalid(`No such folder on this machine: ${p}`);
-      // A file was saved as a folder, and its own Check then said it was not one (HB-0361).
-      if (statSync(p, { throwIfNoEntry: false })?.isDirectory() === false) return invalid(`${p} is a file, not a folder. Give the folder it is in.`);
+      // The folder's own check, which an import's list and the Data tab's
+      // offer of the folders a copy asked for use too (HB-1999).
       const atHostPath = body.atHostPath === true;
-      const targetProblem = atHostPath ? hostPathTargetProblem(p) : undefined;
-      if (targetProblem) return invalid(targetProblem);
+      const share = folderShare(p, atHostPath);
+      if (share.problem !== undefined) return invalid(share.problem);
       // A host-path mount lives at its own path: it clashes only with the same
       // folder. Its name, flattened from the path, is just a label kept unique:
       // /a/b and /a-b both flatten to a-b, and the second was refused as
@@ -168,18 +161,7 @@ export function createDataSources(deps: DataSourcesDeps): DataSources {
       if (atHostPath && store.listDataSources(agent.id).some((d) => d.kind === 'folder' && d.mountAtHostPath && bare(d.hostPath ?? '') === bare(p))) {
         return conflict(`${p} is already shared with this agent.`);
       }
-      let mountName = atHostPath
-        ? p.replace(/^\/+|\/+$/g, '').replace(/[^\w.-]+/g, '-')
-        : basename(p.replace(/\/+$/, ''));
-      // No longer than a template or a full copy carries (HB-0320): a /data
-      // folder lives at its name, so a longer one is refused; a host-path
-      // label is only a label, so it is cut short, with room for a "-n".
-      if (!atHostPath && mountName.length > MAX_MOUNT_NAME) {
-        return invalid(`The folder's name is over ${MAX_MOUNT_NAME} characters, longer than a copy of the agent can carry. Rename it, or share a folder with a shorter name.`);
-      }
-      if (atHostPath && mountName.length > MAX_MOUNT_NAME) mountName = mountName.slice(0, MAX_MOUNT_NAME - 8);
-      const nameProblem = folderMountNameProblem(mountName);
-      if (nameProblem) return invalid(nameProblem);
+      let mountName = share.mountName;
       if (atHostPath) for (let n = 2, base = mountName.slice(0, MAX_MOUNT_NAME - 8); clashes(mountName); n++) mountName = `${base}-${n}`;
       if (clashes(mountName)) {
         return conflict(`Another source already lives at /data/${mountName}. Rename or remove it first.`);

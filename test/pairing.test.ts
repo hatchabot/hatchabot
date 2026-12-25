@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PAIRING_UNKNOWN, parsePendingPairing, pendingPairingShell } from '../src/orchestrator/console/pairing.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 describe('pending console-pairing requests across OpenClaw versions', () => {
   it('the shell reads the 2026.9 state database and the JSON file, else says it does not know', () => {
@@ -66,7 +67,7 @@ describe('a 2026.7 file left beside a 2026.9 database (HB-0935)', () => {
       }
       d.close();
     }
-    const out = execFileSync('/bin/sh', ['-c', pendingPairingShell()], { env: { HOME: home, PATH: bin }, encoding: 'utf8' });
+    const out = execFileSync('/bin/sh', ['-c', pendingPairingShell()], { env: { HOME: home, PATH: pathEntry(bin) }, encoding: 'utf8' });
     rmSync(home, { recursive: true, force: true });
     return parsePendingPairing(out);
   }

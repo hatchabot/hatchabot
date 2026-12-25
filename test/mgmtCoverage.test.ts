@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { COVERAGE } from '../src/mgmt/coverage.js';
 import { MANIFEST } from '../src/mgmt/tools.js';
+import { REST_TOOLS, type RestCtx } from '../src/mgmt/restTools.js';
 
 /**
  * The management chat must not quietly fall behind the app: every route that
@@ -58,6 +59,32 @@ describe('management chat coverage', () => {
       .filter(([, v]) => v.startsWith('app:'))
       .filter(([, v]) => !/^app: (secret|fleet-wide\/irreversible|browser|internal|later) — .{8,}/.test(v));
     expect(bad).toEqual([]);
+  });
+
+  it("no chat tool, and nothing the management agent's door runs, can vouch for an agent's saved instructions (HB-1948)", async () => {
+    // An agent's text must never vouch for itself: the look is a person's, in the page.
+    expect(COVERAGE['POST /v1/agents/:id/params/originals']).toMatch(/^app: browser — /);
+    // Neither the confirm nor the look is named in the code of the chat's tools (the menu, its REST tools, its API
+    // client, the broker) or of the management agent's door and routes, however a path is put together.
+    const dirs = ['src/mgmt', 'src/api/ops', 'src/orchestrator/ops'];
+    const files = dirs.flatMap((d) => readdirSync(d).filter((f) => f.endsWith('.ts')).map((f) => join(d, f))).filter((f) => f !== 'src/mgmt/coverage.ts');
+    expect(files).toContain('src/mgmt/restTools.ts');
+    expect(files).toContain('src/api/ops/mgmtChat.ts');
+    const naming = files.filter((f) => /params\/originals/.test(readFileSync(f, 'utf8').replace(/['"`+\s]/g, '').replace(/\/+/g, '/')));
+    expect(naming).toEqual([]);
+    // And no REST tool's call, built with whatever it is given, goes there.
+    const ctx: RestCtx = {
+      agent: { id: 'a1', name: 'Garden' },
+      input: new Proxy({}, { get: (_t, k) => (typeof k === 'string' ? 'garden' : undefined), has: () => true }),
+      resolve: async () => ({ id: 'a2', name: 'Shed' }),
+      get: async () => [],
+    };
+    const paths: string[] = [];
+    for (const tool of REST_TOOLS) {
+      try { paths.push((await tool.call(ctx)).path); } catch { /* a tool that wants other input: its source was scanned above */ }
+    }
+    expect(paths.length).toBeGreaterThan(20);
+    expect(paths.filter((p) => /\/params\/originals/.test(p))).toEqual([]);
   });
 
   it('the dangerous ones stay off the menu', () => {

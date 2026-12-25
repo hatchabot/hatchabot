@@ -7,7 +7,7 @@ import { embedEngine, inspectedEngine, pickPlugin, satisfies } from '../scripts/
 import { buildRelease } from '../src/openclaw/releaseLabel.mjs';
 import { expectedBuild, releaseLabels } from './fixtures/openclawReleases.js';
 import { copyCoreLiveHelpers, copyRuntimePins } from './helpers/runtimePinsFixture.js';
-import { fixtureBin, readerHome, sandboxedScript, scriptEnv, systemTool } from './helpers/scriptEnv.js';
+import { pathEntry, fixtureBin, readerHome, sandboxedScript, scriptEnv, systemTool } from './helpers/scriptEnv.js';
 
 it('chooses the candidate engine only for concrete build releases', () => {
   for (const { label, engine } of releaseLabels) expect(embedEngine(label), label).toBe(engine);
@@ -54,7 +54,7 @@ it('the pin tool and image build agree with the candidate route, and the gate re
     const ci = (asked: string, release: string) => {
       writeFileSync(output, '');
       return spawnSync('bash', ['-e', '-o', 'pipefail', '-c', step], { ...options, encoding: 'utf8',
-        env: { ...options.env, PATH: privateBin + ':' + bin, ASKED: asked, RELEASE: release, GITHUB_OUTPUT: output } });
+        env: { ...options.env, PATH: pathEntry(privateBin) + ':' + bin, ASKED: asked, RELEASE: release, GITHUB_OUTPUT: output } });
     };
     writeFileSync(join(bin, 'npm'), '#!/bin/sh\necho "[]"\n', { mode: 0o700 });
     const lookups = join(root, 'lookups');
@@ -103,5 +103,75 @@ esac
     }
     expect(ci('', '2.1.0').status).toBe(0);
     expect(readFileSync(output, 'utf8')).toContain('version=2026.9.8\n');
+  } finally { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); }
+}, 120_000);
+
+it('reads the candidate\'s version in a version line longer than a pipe holds, first or last, from a --version that succeeds (HB-2020)', () => {
+  // The line's words were piped to `grep -q`, which goes at its first match: under pipefail the sed
+  // still writing the rest died of SIGPIPE, and the gate said the container ran another OpenClaw.
+  const root = readerHome('hb-candidate-version-');
+  const dirs = [root];
+  try {
+    const bin = fixtureBin(root, dirs);
+    for (const tool of ['bash', 'dirname', 'od', 'date', 'grep', 'sed', 'sort', 'tail', 'head', 'cat']) {
+      symlinkSync(systemTool(tool), join(bin, tool));
+    }
+    // tr: with TR_FAILS, the split of the version line into words writes them and then fails.
+    writeFileSync(join(bin, 'tr'), `#!/bin/sh
+if [ "$1" = -s ] && [ -n "\${TR_FAILS:-}" ]; then ${systemTool('tr')} "$@"; exit 1; fi
+exec ${systemTool('tr')} "$@"
+`, { mode: 0o700 });
+    const options = { cwd: root, env: scriptEnv(root, bin, { TMPDIR: root }), timeout: 60_000 };
+    const scripts = join(root, 'scripts');
+    mkdirSync(scripts);
+    copyRuntimePins(root);
+    copyFileSync(join('scripts', 'candidate-gate.sh'), join(scripts, 'candidate-gate.sh'));
+    copyFileSync('scripts/gateway-tool.cjs', join(scripts, 'gateway-tool.cjs'));
+    copyCoreLiveHelpers(root);
+    const privateBin = join(root, '.node', 'bin');
+    mkdirSync(privateBin, { recursive: true });
+    symlinkSync(process.execPath, join(privateBin, 'node'));
+    const line = join(root, 'version-line');
+    // docker: the image and its agent's container; `openclaw --version` in it prints the test's line.
+    writeFileSync(join(bin, 'docker'), `#!/bin/sh
+case "$1 $2" in
+  "image inspect") case "$*" in *openclaw-version*) echo 2026.9.8;; *embed-engine*) echo none;; esac ;;
+  "ps --format") echo hatchabot-fixture-fixture1 ;;
+  "inspect hatchabot-fixture-fixture1") echo fixture:candidate ;;
+  "exec hatchabot-fixture-fixture1") case "$5" in
+    *"openclaw --version"*) cat "$VERSION_LINE"; exit "\${VERSION_STATUS:-0}" ;;
+    *) echo '{}' ;;
+  esac ;;
+esac
+`, { mode: 0o700 });
+    writeFileSync(join(bin, 'hatchabot'), `#!/bin/sh
+case "$1" in
+  embedder) echo 'embedding: an external server is used — http://search.example.invalid' ;;
+  create) echo 'created-id fixture1' ;;
+  list) echo '[{"id":"fixture1","slug":"fixture"}]' ;;
+  image) echo 'already runs that image' ;;
+esac
+`, { mode: 0o700 });
+    const STEP = '▸ the container runs the candidate image, and openclaw --version agrees … ';
+    const gate = (versionLine: string, extra: Record<string, string> = {}) => {
+      writeFileSync(line, versionLine);
+      const r = spawnSync('bash', [sandboxedScript(join(scripts, 'candidate-gate.sh')), 'fixture:candidate'], {
+        ...options, encoding: 'utf8', env: { ...options.env, VERSION_LINE: line, ...extra },
+      });
+      return r.stdout.split('\n').find((l) => l.startsWith(STEP))?.slice(STEP.length, STEP.length + 120) ?? `no such step: ${r.stdout.slice(-400)}${r.stderr.slice(-400)}`;
+    };
+    const tail = 'made-up-word '.repeat(20_000);
+    expect(gate(`OpenClaw 2026.9.8 ${tail}\n`)).toMatch(/^ok \(\d+s\)$/);
+    expect(gate(`OpenClaw ${tail}2026.9.8\n`)).toMatch(/^ok \(\d+s\)$/);
+    expect(gate('OpenClaw 2026.9.8\n')).toMatch(/^ok \(\d+s\)$/);
+    // A login shell that says something first (inagent runs bash -l): every line is looked in, as
+    // on main; the first line alone read as no version (release review).
+    expect(gate('Welcome to a made-up profile 2026\nOpenClaw 2026.9.8\n')).toMatch(/^ok \(\d+s\)$/);
+    // A --version that prints the version and fails: its status was lost to the sed it was piped to.
+    expect(gate('OpenClaw 2026.9.8\n', { VERSION_STATUS: '3' })).toBe("FAILED — image fixture:candidate, runs 'OpenClaw 2026.9.8' (openclaw --version exited 3)");
+    // Its words split by a tr that writes them and then fails: the gate has no set -e, and found them anyway.
+    expect(gate('OpenClaw 2026.9.8\n', { TR_FAILS: '1' })).toBe("FAILED — image fixture:candidate, runs 'OpenClaw 2026.9.8'");
+    // One that does not name it, however long, is still refused.
+    expect(gate(`OpenClaw 2026.9.80 ${tail}\n`)).toMatch(/^FAILED — image fixture:candidate, runs 'OpenClaw 2026\.9\.80 /);
   } finally { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); }
 }, 120_000);

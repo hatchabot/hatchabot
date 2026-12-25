@@ -11,6 +11,7 @@ import { isBusy } from '../coordination/busy.js';
 import { publicOperation } from '../coordination/operations.js';
 import { dockerHoldOf } from '../coordination/dockerHold.js';
 import { effectiveModel } from '../../domain/modelRefs.js';
+import { foldersToOffer } from '../apps/folderShare.js';
 
 /**
  * The agent as it leaves this process (HB-1619): the one shape the routes,
@@ -69,7 +70,7 @@ const ownerExtras = [
   'imageTrial', 'telegramSkipped', 'contextReset', 'stuck', 'budget', 'budgetPaused',
   'budgetSwitch', 'budgetCheaper', 'handoverCutOff', 'spendStep', 'spike', 'accessAlert',
   'machineStep', 'machineBudget', 'botDisplayName', 'botPooled', 'botNamePending', 'botNamedAt',
-  'searchTrouble', 'capabilityAlerts', 'modelWarm', 'imageIsDefault', 'progress',
+  'searchTrouble', 'capabilityAlerts', 'instructionSize', 'modelWarm', 'imageIsDefault', 'progress',
 ] as const;
 type AgentViewExtras = Partial<Record<(typeof sharedExtras)[number] | (typeof ownerExtras)[number], unknown>>
   & { role?: 'owner' | 'admin' | 'user'; otherChannels?: { kind: string; deepLink?: string; displayName?: string }[] };
@@ -177,6 +178,7 @@ export function createAgentView(deps: AgentViewDeps): AgentView {
       pendingModel: switched ? desiredModel : undefined,
       rebuildWaits: switched ? !!(agent.appliedProfileId && agent.appliedProfileId !== agent.aiProfileId) || !!agent.rebuildOnStart || (!!desiredModel && deps.modelWaitingForImage(agent.id) === desiredModel) : undefined,
       peersPending: peersNotInstalled(agent.id),
+      foldersAsked: foldersAskedFor(agent),
       className: cls?.ownerId === viewerId ? cls?.name : undefined,
       profileModels: desired && desired.vendor !== 'local'
         ? [desired.model, ...(desired.models ?? [])].filter((m, i, a) => a.indexOf(m) === i)
@@ -220,6 +222,17 @@ export function createAgentView(deps: AgentViewDeps): AgentView {
       legacy: false,
     })),
   ];
+
+  /**
+   * The folders of this machine its imported copy asked for and was not given
+   * (HB-1999), those its owner can add now (apps/folderShare.ts,
+   * foldersToOffer: the add route's own folder check, and none while it runs
+   * on another machine). Undefined when none is left. Its owner's view only.
+   */
+  const foldersAskedFor = (agent: Agent) => {
+    const asked = foldersToOffer(store, agent);
+    return asked.length ? asked : undefined;
+  };
 
   /** One-line "reads 2 folders · 1 writable folder" for the card. */
   const dataSummaryFor = (all: ReturnType<typeof dataSourcesFor>): string | undefined => {

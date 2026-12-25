@@ -68,3 +68,27 @@ export function duckDuckGoTurnedAway(status: number, html: string): boolean {
   if (html.includes('result__a')) return false;
   return status === 202 || /complete the following challenge|anomaly-modal|bots use DuckDuckGo too|captcha/i.test(html);
 }
+
+/**
+ * What OpenClaw's DuckDuckGo plugin said when it failed (HB-0506), from the
+ * whole of one diagnostic, never from text around it: its words are
+ * `@openclaw/duckduckgo-plugin` 2026.9.8's (ddg-client, read in its npm
+ * package; OpenClaw 2026.6.11's built-in client says the same). A page that
+ * came back 200 with a challenge and no result is "DuckDuckGo returned a
+ * bot-detection challenge."; any other status is "DuckDuckGo search error
+ * (<status>): <the page, or the status text>". Of a quoted page, only its own
+ * challenge form says it was turned away, by the plugin's own test
+ * (isBotChallenge, with the anomaly page's form beside it): a page with a
+ * result in it is not one, whatever its words say; any other is only its
+ * status. A diagnostic that starts any other way says nothing of DuckDuckGo:
+ * a provider can quote anything.
+ */
+export function duckDuckGoDiagnostic(message: string): { turnedAway: true } | { status: number } | undefined {
+  const m = message.trim();
+  if (m === 'DuckDuckGo returned a bot-detection challenge.') return { turnedAway: true };
+  const q = /^DuckDuckGo search error \((\d{3})\): ([\s\S]*)$/.exec(m);
+  if (!q) return undefined;
+  const page = q[2]!;
+  const challenge = !/class="[^"]*\bresult__a\b[^"]*"/i.test(page) && /g-recaptcha|are you a human|id="challenge-form"|name="challenge"|class="[^"]*\banomaly-modal/i.test(page);
+  return challenge ? { turnedAway: true } : { status: Number(q[1]) };
+}

@@ -1,10 +1,10 @@
-import { readerHome, scriptEnv, shellWord, systemTool } from './helpers/scriptEnv.js';
+import { fixtureBin, fixtureToolPath, pathEntry, readerHome, scriptEnv, shellWord, systemTool } from './helpers/scriptEnv.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import childProcess, { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve, sep } from 'node:path';
 import { until } from './helpers/until.js';
 
 // These run upgrade.sh several times a test: 1-3 s alone, past vitest's 5 s
@@ -24,6 +24,34 @@ afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, f
 
 const driver = resolve('node_modules/better-sqlite3');
 const REAL_RM = systemTool('rm');
+const REAL_CURL = systemTool('curl');
+/**
+ * The system's commands the upgrade and its helpers run, and no other: no
+ * npm, docker or systemctl of the machine's, and curl the fixture's own
+ * (fixtureCurl). Node is the fixture's link to this one.
+ */
+const BUNDLE_TOOLS = ['awk', 'bash', 'cat', 'chmod', 'cksum', 'cp', 'cut', 'date', 'df', 'dirname', 'env', 'find', 'git', 'grep', 'gzip',
+  'head', 'ln', 'ls', 'mkdir', 'mktemp', 'mv', 'node', 'ps', 'readlink', 'rm', 'rmdir', 'sed', 'sh', 'sha256sum', 'sleep', 'sort', 'stat',
+  'tail', 'tar', 'tee', 'timeout', 'touch', 'tr', 'true', 'uname', 'wc'];
+
+/**
+ * A curl that fetches the releases under the fixture's own file:// base and
+ * nothing else (HB-1915 review, 2): any other URL, or one that climbs out of
+ * the base, is written down in `refused-urls` and refused as a connection
+ * curl could not make (7). The real curl never sees a network address.
+ */
+function fixtureCurl(root: string, baseURL: string): string {
+  return `#!/usr/bin/env bash
+url="\${@: -1}"
+case "$url" in
+  *..*) ;;
+  ${shellWord(baseURL)}/*) exec ${shellWord(REAL_CURL)} "$@" ;;
+esac
+printf '%s\\n' "$url" >> ${shellWord(join(root, 'refused-urls'))}
+echo "curl: (7) The fixture serves only its own releases: $url" >&2
+exit 7
+`;
+}
 
 /** A fake bundle tree for `tag`: its restart.sh exits with `restartRc` (or is `restart`, given). */
 function bundleTree(root: string, tag: string, restartRc = 0, docs = false, restart?: string): string {
@@ -75,7 +103,12 @@ function world(prefix = 'hb-bundle-up-') {
   writeFileSync(join(install, '.env'), 'HATCHABOT_SECRET_KEY=made-up\n');
   mkdirSync(join(install, 'data'));
   writeFileSync(join(install, 'data', 'hatchabot.sqlite'), 'not really a database');
-  return { root, home, base, baseURL: pathToFileURL(base).href, install };
+  const baseURL = pathToFileURL(base).href;
+  // The fixture's commands (HB-1915 review, 2): its curl, and the system's that the scripts use, in folders of its own.
+  const bin = fixtureBin(root);
+  writeFileSync(join(bin, 'curl'), fixtureCurl(root, baseURL), { mode: 0o755 });
+  const path = fixtureToolPath(bin, BUNDLE_TOOLS);
+  return { root, home, base, baseURL, install, bin, path };
 }
 /**
  * The time a test that runs upgrade.sh `runs` times is given: 12 s a run. One
@@ -86,7 +119,7 @@ const upgradesAllowance = (runs: number) => Math.max(30_000, runs * 12_000);
 function upgrade(w: ReturnType<typeof world>, arg: string, shims = '', extra: Record<string, string> = {}) {
   return spawnSync('bash', [join(w.install, 'scripts', 'upgrade.sh'), arg], {
     encoding: 'utf8', timeout: 60_000,
-    env: { PATH: `${shims ? `${shims}:` : ''}${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0', ...extra },
+    env: { PATH: `${shims ? `${pathEntry(shims)}:` : ''}${w.path}`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0', ...extra },
   });
 }
 const read = (p: string) => readFileSync(p, 'utf8');
@@ -112,6 +145,31 @@ describe('scripts/upgrade.sh on a bundle install', () => {
     expect(read(join(w.install, 'data', 'hatchabot.sqlite'))).toBe('not really a database');
     expect(existsSync(join(w.install, '.prev-release'))).toBe(false);
     expect(read(join(w.home, '.config', 'hatchabot', 'channel')).trim()).toBe('v2.0.1'); // named by hand: a pin
+  });
+
+  it('is kept to the fixture: each PATH entry the script has is in it, and its curl fetches only the fixture\'s releases (HB-1915 review, 2)', () => {
+    const w = world();
+    expect(w.install).not.toContain(':');
+    // The new release's restart.sh, run by the upgrade, writes down the PATH it was given and where curl is on it.
+    const seen = join(w.root, 'restart-path'), curl = join(w.root, 'restart-curl');
+    publish(w.base, 'v2.0.1', { restart: `#!/usr/bin/env bash\nprintf '%s\\n' "$PATH" > ${shellWord(seen)}\ncommand -v curl > ${shellWord(curl)}\nexit 0\n` });
+    const r = upgrade(w, 'v2.0.1');
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    const root = realpathSync(w.root);
+    const entries = read(seen).trim().split(':');
+    expect(entries.length).toBeGreaterThan(1);
+    for (const entry of entries) expect(realpathSync(entry).startsWith(root + sep), entry).toBe(true);
+    expect(read(curl).trim()).toBe(join(w.bin, 'curl'));
+    expect(existsSync(join(w.root, 'refused-urls'))).toBe(false);
+    // Asked for anything but its releases, the fixture's curl refuses, and writes down what it was asked.
+    const ask = (url: string) => spawnSync('curl', ['-fsSL', url], { env: { PATH: w.path }, encoding: 'utf8' });
+    const outside = ask('https://example.invalid/hatchabot.tar.gz');
+    expect(outside.status).toBe(7);
+    expect(outside.stderr).toContain('serves only its own releases');
+    const climbing = ask(`${w.baseURL}/../srv/hatchabot/.env`);
+    expect(climbing.status).toBe(7);
+    expect(read(join(w.root, 'refused-urls')).trim().split('\n')).toEqual(['https://example.invalid/hatchabot.tar.gz', `${w.baseURL}/../srv/hatchabot/.env`]);
+    expect(ask(`${w.baseURL}/v2.0.1/hatchabot-v2.0.1-linux-arm64.tar.gz.sha256`).status).toBe(0);
   });
 
   it('a release that does not come up is rolled back, the old one restored', () => {
@@ -266,11 +324,10 @@ describe('scripts/upgrade.sh on a bundle install', () => {
   /** The channel timer's tick, its channel naming `stable` (raw.githubusercontent answered for it; the API never). */
   const channelTick = (w: ReturnType<typeof world>, stable: string) => {
     const bin = join(w.root, 'channels-curl'); mkdirSync(bin, { recursive: true });
-    const curl = systemTool('curl');
-    writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\ncase "$*" in *raw.githubusercontent*) echo '{"stable":"${stable}"}'; exit 0 ;; *api.github*) exit 7 ;; esac\nexec ${shellWord(curl)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\ncase "$*" in *raw.githubusercontent*) echo '{"stable":"${stable}"}'; exit 0 ;; *api.github*) exit 7 ;; esac\nexec ${shellWord(join(w.bin, 'curl'))} "$@"\n`, { mode: 0o755 });
     return () => spawnSync('bash', [join(w.install, 'scripts', 'follow-channel.sh'), 'stable'], {
       encoding: 'utf8', timeout: 60_000,
-      env: { PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0' },
+      env: { PATH: `${pathEntry(bin)}:${w.path}`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0' },
     });
   };
 
@@ -394,7 +451,7 @@ describe('scripts/upgrade.sh on a bundle install', () => {
     writeFileSync(join(shims, 'sleep'), `#!/usr/bin/env bash\n[ "$*" != 1 ] || echo look >> ${shellWord(looks)}\nexec /bin/sleep "$@"\n`, { mode: 0o755 });
     const lookedAt = () => (existsSync(looks) ? readFileSync(looks, 'utf8').split('\n').filter(Boolean).length : 0);
     const p = spawn('bash', [join(w.install, 'scripts', 'upgrade.sh'), 'v2.0.1'], {
-      env: { PATH: `${shims}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0' },
+      env: { PATH: `${pathEntry(shims)}:${w.path}`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0' },
     });
     let out = '', ended = false;
     p.stdout.on('data', (d) => { out += d; }); p.stderr.on('data', (d) => { out += d; });
@@ -431,7 +488,7 @@ describe('scripts/upgrade.sh on a bundle install', () => {
     // Its own timeout: the half-hour of waits, instant, still takes some 50 s.
     const r = spawnSync('bash', [join(w.install, 'scripts', 'upgrade.sh'), 'v2.0.1'], {
       encoding: 'utf8', timeout: 180_000,
-      env: { PATH: `${fast}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_DEPS_WAIT_SECS: '3' },
+      env: { PATH: `${pathEntry(fast)}:${w.path}`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_DEPS_WAIT_SECS: '3' },
     });
     expect(r.status, r.stdout + r.stderr).toBe(1);
     expect(r.stdout).toContain("for half an hour, so v2.0.0's files were left in");
@@ -610,14 +667,13 @@ describe('the channel timer and the upgrade\'s state folder (ninth review)', () 
     const w = world();
     publish(w.base, 'v2.0.1');
     const bin = join(w.root, 'channels-curl'); mkdirSync(bin);
-    const curl = systemTool('curl');
-    writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\ncase "$*" in *raw.githubusercontent*) echo '{"stable":"v2.0.1"}'; exit 0 ;; *api.github*) exit 7 ;; esac\nexec ${shellWord(curl)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\ncase "$*" in *raw.githubusercontent*) echo '{"stable":"v2.0.1"}'; exit 0 ;; *api.github*) exit 7 ;; esac\nexec ${shellWord(join(w.bin, 'curl'))} "$@"\n`, { mode: 0o755 });
     const state = join(w.home, '.local', 'state', 'hatchabot'); mkdirSync(state, { recursive: true });
     chmodSync(state, 0o555);
     try {
       const r = spawnSync('bash', [join(w.install, 'scripts', 'follow-channel.sh'), 'stable'], {
         encoding: 'utf8', timeout: 60_000,
-        env: { PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0' },
+        env: { PATH: `${pathEntry(bin)}:${w.path}`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0' },
       });
       expect(r.stdout).toContain('Could not take the upgrade lock');
       expect(r.stdout).toContain('does not count against v2.0.1');
@@ -637,14 +693,13 @@ describe('a pin left by a kill, on a bundle install (HB-0428)', () => {
   /** A curl that answers for the channels file (never the network) and goes on for the file:// releases. */
   const offlineCurl = (w: ReturnType<typeof world>) => {
     const bin = join(w.root, 'curl-bin'); mkdirSync(bin, { recursive: true });
-    const curl = systemTool('curl');
-    writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\ncase "$*" in *raw.githubusercontent*) echo asked >> ${shellWord(join(w.root, 'asked.log'))}; echo '{"stable":"v2.0.0"}'; exit 0 ;; *api.github*) exit 7 ;; esac\nexec ${shellWord(curl)} "$@"\n`, { mode: 0o755 });
-    return bin;
+    writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\ncase "$*" in *raw.githubusercontent*) echo asked >> ${shellWord(join(w.root, 'asked.log'))}; echo '{"stable":"v2.0.0"}'; exit 0 ;; *api.github*) exit 7 ;; esac\nexec ${shellWord(join(w.bin, 'curl'))} "$@"\n`, { mode: 0o755 });
+    return pathEntry(bin);
   };
   const asked = (w: ReturnType<typeof world>) => (existsSync(join(w.root, 'asked.log')) ? read(join(w.root, 'asked.log')).trim().split('\n').length : 0);
   const tick = (w: ReturnType<typeof world>) => spawnSync('bash', [join(w.install, 'scripts', 'follow-channel.sh'), 'stable'], {
     encoding: 'utf8', timeout: 60_000,
-    env: { PATH: `${offlineCurl(w)}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0' },
+    env: { PATH: `${offlineCurl(w)}:${w.path}`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0' },
   });
   /** `hatchabot upgrade <pin>` SIGKILLed: in the swap, or (`at: 'pin'`) with the pin written and nothing moved yet. */
   const cut = (w: ReturnType<typeof world>, pin = PIN, at: 'swap' | 'pin' = 'swap') => {
@@ -995,7 +1050,7 @@ case "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac
       expect(existsSync(join(w.install, '.rollback-scripts', 'upgrade.sh'))).toBe(true);
       const r = spawnSync('bash', [join(w.install, '.rollback-aside', 'upgrade.sh'), 'v2.0.9'], {
         encoding: 'utf8', timeout: 60_000,
-        env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0' },
+        env: { PATH: w.path, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0' },
       });
       expect(r.stdout).toContain('was cut off part-way — putting v2.0.0 back first');
       expect(r.status, r.stdout + r.stderr).toBe(2);
@@ -1046,7 +1101,7 @@ case "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac
     writeFileSync(join(lock, 'owner'), String(process.pid)); // a holder that is alive
     const byHand = () => spawnSync('bash', [join(w.install, '.rollback-aside', 'upgrade.sh'), 'v2.0.9'], {
       encoding: 'utf8', timeout: 60_000,
-      env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0' },
+      env: { PATH: w.path, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0' },
     });
     const held = byHand();
     expect(held.status, held.stdout + held.stderr).toBe(4);

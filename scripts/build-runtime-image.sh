@@ -42,9 +42,24 @@ PLUS=""   # the tag's -plus-… part, when the packages named it
 if [ -n "${EXTRA_PACKAGES:-}" ]; then
   # Never a "-" at the end of a name: that is apt's remove operator ("curl-"
   # removes curl). The app's rule (imageRecipe.ts APT_PACKAGE_NAME), HB-0972.
-  if ! printf '%s' "${EXTRA_PACKAGES}" | grep -qE '^[a-z0-9]([a-z0-9+.-]*[a-z0-9+])?( [a-z0-9]([a-z0-9+.-]*[a-z0-9+])?)*$'; then
-    echo "EXTRA_PACKAGES must be space-separated apt package names (none ending in -, which removes a package)." >&2; exit 1
-  fi
+  # Each name judged, by bash's own match: grep judged the value a line at a
+  # time and passed it when any line did, so a good first line let any second
+  # one through ("jq", then "curl-"), and it was a printf piped to grep -q
+  # under pipefail (HB-2020). Names on lines of their own are names still, as
+  # an install's EXTRA_PACKAGES may hold them (they built, with an IMAGE_TAG
+  # given): spaces, tabs and newlines all part names, and the list goes on
+  # as one line, a space between names, as the app writes it. The app's
+  # baseBuildTag reads the list the same way.
+  APT_NAME='^[a-z0-9]([a-z0-9+.-]*[a-z0-9+])?$'
+  PKGS=()
+  while IFS=$' \t\n' read -r -a WORDS; do PKGS+=(${WORDS[@]+"${WORDS[@]}"}); done <<<"${EXTRA_PACKAGES}"
+  [ "${#PKGS[@]}" -gt 0 ] || PKGS=("")
+  for NAME in "${PKGS[@]}"; do
+    if ! [[ "$NAME" =~ $APT_NAME ]]; then
+      echo "EXTRA_PACKAGES must be space-separated apt package names (none ending in -, which removes a package)." >&2; exit 1
+    fi
+  done
+  EXTRA_PACKAGES="${PKGS[*]}"
   EXTRA_ARG=(--build-arg "EXTRA_PACKAGES=${EXTRA_PACKAGES}")
   if [ "${IMAGE_TAG}" = "${OPENCLAW_VERSION}" ]; then
     # A + is no character of a tag (g++, libstdc++6): written p. The tag
@@ -366,8 +381,21 @@ not_used() {
 # Trust, but verify: the image must actually run the version it is named for —
 # one word of its version line, exactly. Found anywhere in the line, OpenClaw
 # 2026.9.80 passed for 2026.9.8 (audit, 2026-10-29).
-RUNS="$(docker run --rm --network none --entrypoint openclaw "${REPO}:${IMAGE_TAG}" --version 2>/dev/null | sed -n 1p || true)"
-if ! printf '%s\n' "$RUNS" | tr -s ' \t' '\n\n' | sed -e 's/^[(v]*//' -e 's/[),;:]*$//' | grep -qxF -- "${OPENCLAW_VERSION}"; then
+# Its own exit status kept: `| sed -n 1p || true` took the version line of a
+# --version that failed for one that passed (HB-2020).
+RUNS_STATUS=0
+RUNS="$(docker run --rm --network none --entrypoint openclaw "${REPO}:${IMAGE_TAG}" --version 2>/dev/null)" || RUNS_STATUS=$?
+RUNS="$(sed -n 1p <<<"$RUNS")" || RUNS=""
+# Its words read whole, then looked in: piped to grep -q, which goes at its
+# first match, the sed still writing a long line's rest died of SIGPIPE under
+# pipefail, and the image read as running another version (HB-2020; HB-0502
+# in promote.sh).
+# A read that fails is no version, as before: the image is not used (not an
+# exit under set -e that left it).
+RUN_WORDS="$(tr -s ' \t' '\n\n' <<<"$RUNS" | sed -e 's/^[(v]*//' -e 's/[),;:]*$//')" || RUN_WORDS=""
+if [ "$RUNS_STATUS" -ne 0 ]; then
+  not_used "${REPO}:${IMAGE_TAG} runs '${RUNS:-nothing}', and its openclaw --version exited ${RUNS_STATUS}: not a working OpenClaw ${OPENCLAW_VERSION}."
+elif ! grep -qxF -- "${OPENCLAW_VERSION}" <<<"$RUN_WORDS"; then
   not_used "${REPO}:${IMAGE_TAG} runs '${RUNS:-nothing}', not OpenClaw ${OPENCLAW_VERSION}."
 fi
 # And as a derived image's and a recipe's build are checked (useBuiltImage,

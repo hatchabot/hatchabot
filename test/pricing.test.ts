@@ -13,8 +13,8 @@ describe('estimateCost', () => {
     expect(estimateCost([{ model: 'anthropic/claude-opus-5-5', ...mix }]).low).toBeCloseTo(estimateCost([{ model: 'claude-opus-5-5', ...mix }]).low, 9);
     expect(estimateCost([{ model: 'constructor', tokens: 1_000_000 }])).toEqual({ low: 0, high: 0, partial: true });
   });
-  it('brackets combined-token cost as [all-input, all-output] per model', () => {
-    // 1M fable-5 tokens: low = $10 (all input), high = $50 (all output).
+  it('a combined-token total runs from all fresh input (an estimate, not a bound) to all output (a bound) per model', () => {
+    // 1M fable-5 tokens: low = $10 (all fresh input; cache reads would cost less), high = $50 (all output).
     const c = estimateCost([{ model: 'claude-fable-5', tokens: 1_000_000 }]);
     expect(c.low).toBeCloseTo(10, 6);
     expect(c.high).toBeCloseTo(50, 6);
@@ -50,9 +50,20 @@ describe('estimateCost', () => {
       expect(estimateCost([{ model, tokens: 1_000_000 }]).partial).toBe(false);
     }
   });
-  it('estimates a long Haiku 5.5 prompt at its documented base rate', () => {
+  it('prices a long Haiku 5.5 call at its long-prompt rate when the reading says which tokens were long, or is of that one call; a reading of more calls from before that, at the base rate (HB-1922)', () => {
     const call = { model: 'claude-haiku-5-5', calls: 1, tokens: 200000, input: 200000, output: 0 };
-    expect(estimateCost([call])).toMatchObject({ low: 0.02, high: 0.02 });
+    expect(estimateCost([{ ...call, long: { input: 200000, output: 0, cacheRead: 0, cacheWrite: 0 } }])).toMatchObject({ low: 0.1, high: 0.1 });
+    // One call, from before the long counts: its own prompt says its tier (review point 11).
+    expect(estimateCost([call]).low).toBeCloseTo(0.1, 9);
+    expect(estimateCost([{ ...call, input: 100_000, tokens: 100_000 }]).low).toBeCloseTo(0.01, 9);
+    // Two calls: which of them was long is not known; the stated estimate, at the base rate.
+    expect(estimateCost([{ ...call, calls: 2 }]).low).toBeCloseTo(0.02, 9);
+    expect(estimateCost([{ ...call, calls: undefined }]).low).toBeCloseTo(0.02, 9);
+  });
+  it('lists Haiku 5.5\'s long-prompt rate, the whole call, cache at the same shares; no other model has one (HB-1922)', () => {
+    const rows = priceList();
+    expect(rows.find((r) => r.id === 'claude-haiku-5-5')!.long).toEqual({ over: 100_000, input: 0.5, output: 2.5, cacheRead: 0.05, cacheWrite: 0.625, cacheWrite1h: 1 });
+    expect(rows.filter((r) => r.long).map((r) => r.id)).toEqual(['claude-haiku-5-5']);
   });
   it('prices a cache read at the model\'s own share of input', () => {
     const call = { tokens: 1_000_000, input: 0, output: 0, cacheRead: 1_000_000 };

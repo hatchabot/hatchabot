@@ -517,11 +517,13 @@ describe('delete is 404 the second time, not a 500', () => {
 });
 
 describe('POST /v1/agents/preflight', () => {
-  it('carries sharedPaths through to the folder check', async () => {
+  it('carries sharedPaths through to the folder check, which names a missing folder and no longer refuses for it (HB-1999)', async () => {
     const { f } = await world();
     // Zod strips unknown keys: before sharedPaths joined the schema, the
     // sender's folder list was silently discarded and the documented
-    // missing-folders refusal could never fire over HTTP.
+    // missing-folders check could never fire over HTTP. Since HB-1999 an
+    // agent arrives with none of its folders, so a missing one is named for
+    // the move's outcome, not refused.
     const res = await f.inject({
       method: 'POST', url: '/v1/agents/preflight', headers: as,
       payload: {
@@ -532,9 +534,10 @@ describe('POST /v1/agents/preflight', () => {
     });
     expect(res.statusCode).toBe(200);
     const answer = res.json();
-    expect(answer.ok).toBe(false);
+    expect(answer.ok).toBe(true);
     expect(answer.warnings).toContain('missing-shared-paths');
-    expect(answer.reasons.join(' ')).toContain('/definitely/not/a/real/folder');
+    expect(answer.listsFolders).toBe(true);
+    expect(answer.missingFolders).toEqual(['/definitely/not/a/real/folder']);
   });
 });
 

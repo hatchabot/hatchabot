@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv } from './helpers/scriptEnv.js';
 // @ts-expect-error — a plain .mjs script, no types
 import { checkWorkflow } from '../scripts/workflow-pins.mjs';
 
@@ -21,11 +21,13 @@ const CHECK = join(ROOT, 'scripts', 'privacy-check.mjs');
 const CI = join(ROOT, 'scripts', 'privacy-ci.mjs');
 const MADE_UP = 'made-up-secret-value-0002';
 let dir: string, repo: string, db: string, env: string, bin: string;
-const PATH = () => `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`;
+const PATH = () => `${pathEntry(bin)}:${dirname(process.execPath)}:/usr/bin:/bin`;
 const ZERO = '0'.repeat(40);
 
+// git's ceiling, the test's temp folder's parent: the key is made only outside a Git working tree
+// (HB-2034), and a checkout the temp folder may be in does not count.
 const check = (args: string[], extra: Record<string, string> = {}) => spawnSync('node', [CHECK, ...args, '--db', db, '--env', env, '--no-machine'], {
-  cwd: repo, encoding: 'utf8', env: scriptEnv(dir, PATH(), extra),
+  cwd: repo, encoding: 'utf8', env: scriptEnv(dir, PATH(), { GIT_CEILING_DIRECTORIES: dirname(dir), ...extra }),
 });
 /** The blob --export-digests makes for the made-up household. */
 const exportBlob = () => {

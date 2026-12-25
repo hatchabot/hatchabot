@@ -13,7 +13,7 @@ vi.mock('./helpers/ports.js', async (orig) => {
   return { ...real, freePort: vi.fn(async () => { const p = taken.port; taken.port = undefined; return p ?? real.freePort(); }) };
 });
 
-const { ephemeralRange, freePort: realFreePort, listenOnFreePort, onFreePort, TAKEN } = await vi.importActual<typeof import('./helpers/ports.js')>('./helpers/ports.js');
+const { bandPorts, ephemeralRange, freePort: realFreePort, GATEWAYS_FROM, listenOnFreePort, onFreePort, TAKEN } = await vi.importActual<typeof import('./helpers/ports.js')>('./helpers/ports.js');
 const { publicApp } = await import('./helpers/publicApp.js');
 const { closeAfterEach, ctx, world } = await import('./helpers/publicWorld.js');
 
@@ -64,6 +64,21 @@ describe('ports the test helpers choose', () => {
     expect(fixed.length).toBeGreaterThan(0);
     // Below every one of them (the gateways count up from theirs), and above the agents' own gateways (19100 up).
     for (let i = 0; i < 50; i++) { const p = await realFreePort(); expect(p).toBeLessThan(Math.min(...fixed)); expect(p).toBeGreaterThanOrEqual(20_000); }
+  });
+
+  it("a scenario's own band gives ports in it only, below the agents' gateways, and throws when it has none free rather than choose elsewhere (HB-0530)", async () => {
+    expect(() => bandPorts(18_000, GATEWAYS_FROM)).toThrow(/below the agents' gateway ports/);
+    expect(() => bandPorts(GATEWAYS_FROM, GATEWAYS_FROM + 10)).toThrow(/below the agents' gateway ports/);
+    expect(() => bandPorts(80, 90)).toThrow(/from 1024 up/);
+    const [lo, hi] = ephemeralRange();
+    if (lo < GATEWAYS_FROM) expect(() => bandPorts(lo, Math.min(hi, GATEWAYS_FROM - 1))).toThrow(/ephemeral range/);
+    const choose = bandPorts(17_800, 17_819);
+    for (let i = 0; i < 20; i++) { const p = await choose(); expect(p >= 17_800 && p <= 17_819, `port ${p}`).toBe(true); }
+    // A band of one port, held: no port, and no other one instead.
+    const s = createServer();
+    const one = await listenOnFreePort(s, { choose: bandPorts(17_820, 17_839) });
+    held.push(s);
+    await expect(bandPorts(one, one)()).rejects.toThrow(`No free port in ${one}-${one}`);
   });
 
   it('publicApp chooses again when its port was taken before the listener opened', async () => {

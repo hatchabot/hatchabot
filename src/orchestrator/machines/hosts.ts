@@ -53,7 +53,7 @@ export interface Hosts {
    * Add a runner (its key and ssh block first, best-effort), probed once; saved whether it answered or not.
    * `already`: the same address, however written, was added while this one was probed (HB-1119).
    */
-  add(o: { ownerId: string; name: string; dockerHost: string }): Promise<{ host: Host; ping: RunnerPing; twins: Host[] } | { already: Host }>;
+  add(o: { ownerId: string; name: string; dockerHost: string }): Promise<{ host: Host; ping: RunnerPing; twins: Host[]; setupWarning?: string } | { already: Host }>;
   /** Stop running agents and cancel owed starts on the host; busy agents are skipped and named. */
   drain(host: Host): Promise<{ stopped: number; skipped: string[] }>;
   /** Why the host cannot be removed now, or undefined. */
@@ -179,12 +179,16 @@ export function createHosts(deps: HostsDeps, installs?: { underWay(hostId: strin
     // For ssh:// endpoints, pin our dedicated key + accept-new in ~/.ssh/config
     // BEFORE the first probe — this is what makes the headless service (no
     // ssh-agent) authenticate deterministically. Best-effort: a config we
-    // can't write just means the ping reports whatever ssh can do without it.
+    // can't write just means the ping reports whatever ssh can do without it,
+    // and is said beside it, as an ssh block of an older layout is, whether or
+    // not the runner answers (HB-0371): a block that sends it to an old port
+    // can reach another, healthy daemon.
+    let setupWarning: string | undefined;
     try {
       await ensureRunnerKey();
-      await ensureSshConfigBlock(dockerHost);
-    } catch {
-      /* surfaced by the ping below if it actually matters */
+      setupWarning = await ensureSshConfigBlock(dockerHost);
+    } catch (err) {
+      if (parseSshEndpoint(dockerHost)) setupWarning = `Could not set this machine up to sign in to the runner over ssh: ${String(err instanceof Error ? err.message : err).slice(0, 300)}`;
     }
     // The image its agents would run, as Install image copies it: the probe
     // looked for hatchabot-runtime:latest whatever HATCHABOT_IMAGE said (HB-1108).
@@ -205,7 +209,7 @@ export function createHosts(deps: HostsDeps, installs?: { underWay(hostId: strin
     // Another address for a machine already here (a hostname and a tailnet address).
     // Said rather than refused: cloned machines can share a daemon's ID.
     const twins = ping.ok ? await rowsOnSameDaemon(host, { withLocal: true }) : [];
-    return { host, ping, twins };
+    return { host, ping, twins, ...(setupWarning ? { setupWarning } : {}) };
   };
 
   const drain: Hosts['drain'] = async (host) => {

@@ -65,8 +65,16 @@ export function supportsSessionMemoryHook(label) {
 export function needsSharedEmbedder(label) {
   return atLeast(label, FIRST_ENGINELESS_OPENCLAW, 'patch');
 }
+/**
+ * Whether a release is at or past the memory port (2026.8), as far as its
+ * label reads: true, false, or undefined when it cannot be compared (no year
+ * and month, as `mock`). `2026.7` and `2026.7.1+local` compare (HB-2031).
+ */
+export function pastMemoryPort(label) {
+  return atLeast(label, MEMORY_PORT, 'month');
+}
 export function needsPortHeal(label) {
-  return atLeast(label, MEMORY_PORT, 'month') === true;
+  return pastMemoryPort(label) === true;
 }
 export function moveMemoryPort(label) {
   const release = moveRelease(label);

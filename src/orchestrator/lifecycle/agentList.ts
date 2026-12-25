@@ -4,6 +4,7 @@ import type { AgentView } from './agentView.js';
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
 import { savedCapabilityAlerts } from '../health/capabilities.js';
 import { searchTroubleOf } from '../settings/searchUsage.js';
+import { instructionAlertOf } from '../usage/tokenHealth.js';
 import { formatMemoryCap, memoryCapFor } from '../../domain/memoryCap.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeInfo, RuntimeProvider } from '../../providers/provider.js';
@@ -150,6 +151,11 @@ export function createAgentList(deps: AgentListDeps): AgentList {
     const disks = store.agentDiskBytes();
     const capabilityAlerts = new Map(store.agentHolds('capability-alerts').map(row => [row.agentId, row.value]));
     const diskWarn = diskWarnBytes();
+    // Its instruction files near or past what OpenClaw puts in every turn (HB-0518): the usage
+    // pass's last reading of their sizes, for the owner's own agents (tokenHealth.ts instructionAlertOf),
+    // and what its trail last said, held down to 80% as the pass holds it (HB-1977).
+    const instructionReadings = store.usage.instructionSizes(visible.filter((a) => a.ownerId === viewer).map((a) => a.id));
+    const instructionSaid = new Map(store.agentHolds('instruction-alert').map((row) => [row.agentId, row.value]));
     // Loops Hatchabot's watcher found (tokenWatch.ts): a "Alerts" line each, for the owner.
     const stuckBy = new Map<string, Array<{ id: string; kind: string; text: string; fix?: string; since?: string }>>();
     for (const i of store.listTokenIncidents({ ownerId: viewer, open: true })) {
@@ -163,7 +169,7 @@ export function createAgentList(deps: AgentListDeps): AgentList {
     const budgetRows = new Map(store.listBudgets().map((b) => [b.scope, b]));
     const budgetSpend = budgetRows.size ? monthSpend(store, budgetMonth) : new Map<string, number>();
     const budgetOf = (a: Agent) => { const b = budgetRows.get(a.id); return b ? budgetView(store, b, budgetSpend.get(a.id) ?? 0, budgetNow, budgetTz, a.id) : undefined; };
-    const machineBudget = budgetRows.has(MACHINE) && machine ? machineBudgetView(budgetNow).budget : undefined;
+    const machineBudget = budgetRows.has(MACHINE) && machine ? machineBudgetView(budgetNow, viewer).budget : undefined;
     // "Tell me every $X": the month so far against the step, and its Alerts line once a multiple is passed.
     const stepRows = new Map(store.listSpendAlerts().map((x) => [x.scope, x]));
     const stepSpend = stepRows.size ? (budgetSpend.size ? budgetSpend : monthSpend(store, budgetMonth)) : new Map<string, number>();
@@ -260,6 +266,8 @@ export function createAgentList(deps: AgentListDeps): AgentList {
         ...(own && (disks.get(a.id)?.bytes ?? 0) > diskWarn
           ? { diskOver: { bytes: disks.get(a.id)!.bytes, warnBytes: diskWarn, measuredAt: disks.get(a.id)!.measuredAt } }
           : {}),
+        /** Its instruction files near or past what OpenClaw takes of them (owner only, not archived): Alerts. */
+        ...(own && a.state !== 'ARCHIVED' ? (() => { const al = instructionAlertOf(instructionReadings.get(a.id), a.slug, instructionSaid.get(a.id)); return al ? { instructionSize: al } : {}; })() : {}),
         peersPending: peersPendingSet.has(a.id),
         // Pinned to an image its class doesn't prescribe → a trial (🧪 in the legend).
         // A pin to the tag that IS the fleet default's image (the candidate just

@@ -98,7 +98,7 @@ describe('the rebuild hook says when it failed (audit #088)', () => {
     const provider = new MockProvider();
     mkdirSync(join(root, '.openclaw'));
     writeFileSync(join(root, '.openclaw/openclaw.json'), JSON.stringify({ memorySearch: { remote: { apiKey: embed } } }));
-    const shell = fixtureShell(resolve(root), ['bash', 'timeout', 'tail', 'node', 'sleep']);
+    const shell = fixtureShell(resolve(root), ['bash', 'timeout', 'tail', 'node', 'sleep'], '/', dirs);
     shell.env.PATH = './bin';
     onShell(provider, async (_ref, script) => {
       let command = script.replaceAll('/home/node/.openclaw/on-rebuild.sh', './on-rebuild.sh');

@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { redactConsoleIdentities, redactConsoleRecord } from '../../domain/consoleIdentityShape.js';
-import { credentialValuesFromEnv, redactSecrets } from '../../domain/redact.js';
+import { credentialValuesFromEnv } from '../../domain/redact.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
@@ -13,7 +13,7 @@ import type { ProblemReportStore } from '../../store/problemReportStore.js';
 import type { Store } from '../../store/store.js';
 import { backupsDir } from '../backups/backupFiles.js';
 import {
-  boundInput, buildReport, endpointIdentity, issueUrl, knownProblems, localContext, matchKnownProblems, readSource, redactForPublic, searchSource,
+  boundInput, buildReport, endpointIdentity, issueUrl, knownProblems, lastPass, localContext, matchKnownProblems, readSource, redactForPublic, redactForView, redactReportSecrets, searchSource,
   type PublicRedactContext, type ReportFacts, type ReportInput,
 } from './problemReport.js';
 
@@ -161,7 +161,7 @@ export function createProblemReports(deps: ProblemReportsDeps): ProblemReports {
       if (!FAILURE_EVENT.test(e.event) || Date.parse(e.at) < since) continue;
       const detail = e.detail ? Object.fromEntries(Object.entries(e.detail).filter(([k]) => !PERSON_KEYS.has(k))) : undefined;
       // Bounded, not clipped to show: a report masks it whole, then clips it (#210).
-      const text = detail && Object.keys(detail).length ? boundInput(redactSecrets(redactConsoleIdentities(JSON.stringify(detail))), 1000) : undefined;
+      const text = detail && Object.keys(detail).length ? boundInput(redactReportSecrets(redactConsoleIdentities(JSON.stringify(detail))), 1000) : undefined;
       const key = `${e.agentId} ${e.event} ${text ?? ''}`;
       const had = seen.get(key);
       if (had) { had.n++; continue; }
@@ -178,7 +178,7 @@ export function createProblemReports(deps: ProblemReportsDeps): ProblemReports {
           try { logs = await waitAtMost(() => providerFor(a.hostId).logs(a.runtimeRef!, 60), 15_000); } catch { /* no logs */ }
         }
         facts.agent = { name: a.name, state: a.state, ...(a.stateReason ? { reason: a.stateReason } : {}), ...(a.model ? { model: a.model } : {}),
-          ...(a.image ? { image: a.image } : {}), ...(host && host.kind !== 'local' ? { onRunner: true } : {}), ...(logs ? { logs: redactSecrets(redactConsoleIdentities(logs)) } : {}) };
+          ...(a.image ? { image: a.image } : {}), ...(host && host.kind !== 'local' ? { onRunner: true } : {}), ...(logs ? { logs: redactReportSecrets(redactConsoleIdentities(logs)) } : {}) };
       }
     }
     return redactConsoleRecord(facts);
@@ -235,8 +235,10 @@ export function createProblemReports(deps: ProblemReportsDeps): ProblemReports {
     return { ...localContext(), names, hosts, users, people, ids, paths, secrets: secretValues };
   };
   // Masked again as it leaves — the link, the file, a person's edit — so a draft made before a rule, or an edit, is held to it too.
+  // The last passes (lastPass: HB-1996's ***, then the paths the rules passed over, {path}) only here: a draft as built is
+  // redactForPublic's text, so its passes never read what they wrote; a person's edit is kept as they saw it, *** and {path} included (a value learned later may then leave the rest of it showing, HB-1996).
   const reportView = (raw: ReportRow, ctx: PublicRedactContext) => {
-    const r = { ...raw, title: redactForPublic(raw.title, ctx), body: redactForPublic(raw.body, ctx) };
+    const r = { ...raw, title: redactForView(raw.title, ctx), body: redactForView(raw.body, ctx) };
     const fileName = `hatchabot-report-${r.createdAt.slice(0, 10)}-${r.id.slice(0, 6)}.md`;
     const link = issueUrl(r.title, r.body, { file: fileName });
     // What the person (or agent) wrote, not the facts below it: doctor's lines would match entries by accident.
@@ -252,7 +254,8 @@ export function createProblemReports(deps: ProblemReportsDeps): ProblemReports {
     read: (path, from, to) => readSource(appDir, path, from, to),
     // Plain text unless regex=1; bounded in a worker either way (problemReport.ts SEARCH_LIMITS, 2026-10-09).
     search: (query, under, regex, callerId) => searchSource(appDir, query, under, 40, 15, { regex, caller: callerId }),
-    list: (ownerId) => drafts.listProblemReports(ownerId).map(({ body: _b, ...r }) => r),
+    // A title as it was kept, with the last passes as it leaves (lastPass), which need no one's names.
+    list: (ownerId) => drafts.listProblemReports(ownerId).map(({ body: _b, ...r }) => ({ ...r, title: lastPass(r.title) })),
     get: async (caller, id) => {
       const r = drafts.getProblemReport(caller.ownerId, id);
       return r ? reportView(r, await reportRedaction(caller, r.agentId)) : undefined;

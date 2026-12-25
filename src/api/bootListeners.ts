@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { switchErrorCode } from '../ops/publicIntent.js';
-import { listenerDownWords, repointServe, serveStatus, type ServeHandler } from '../ops/tailnet.js';
+import { listenerDownWords, otherProgramWords, repointServe, serveCommand, serveElsewhereCommand, serveStatus, takesTailnetRoot, type ServeHandler } from '../ops/tailnet.js';
 import type { AppShutdown } from '../util/appShutdown.js';
 import { runStartPhases, type StartPhase, type StartPlan } from '../util/startPhases.js';
 import { openProxyListener, proxyPort, serveOffAppPort } from './proxyListener.js';
@@ -77,7 +77,10 @@ export function listenerPhase(plan: StartPlan, inputs: () => BootListeners): Sta
     // where Tailscale refuses (a Linux user who is not its operator), the log,
     // hatchabot doctor and the setup guide say what to run. Never onto a
     // listener that did not open: then serve is left as it is, and moved back
-    // by nothing (the owner's call, 2026-11-24).
+    // by nothing (the owner's call, 2026-11-24). Only an entry that reaches an
+    // address the private port holds now is moved, or said (HB-2057): with
+    // HATCHABOT_BIND a LAN address, 127.0.0.1:PORT is another program's, left
+    // to it, and the log says how to reach Hatchabot beside it.
     async function openTailnetProxy() {
       const { app, env, shutdown, ports, appPortWatch } = deps;
       if (shutdown.stopping) return;
@@ -85,10 +88,11 @@ export function listenerPhase(plan: StartPlan, inputs: () => BootListeners): Sta
       if (shutdown.stopping) return;
       if (!proxy.listening) {
         // What that means for the tailnet depends on where serve sends it: said as it is.
-        const say = (handlers: ServeHandler[]) => app.log.error({ error: proxy.error }, listenerDownWords(handlers, ports.main, proxy.port, proxy.error));
+        const say = (handlers: ServeHandler[]) => app.log.error({ error: proxy.error }, listenerDownWords(handlers, ports.main, proxy.port, proxy.error, app.addresses()));
         void serveStatus().then((st) => say(st.handlers)).catch(() => say([]));
       } else {
-        void repointServe(ports.main, proxy).then((r) => {
+        void repointServe(ports.main, proxy, app.addresses()).then((r) => {
+          if (r.others?.length && !r.moved.length) app.log.info({ others: r.others, command: r.others.some(takesTailnetRoot) ? serveElsewhereCommand(proxy.port) : serveCommand(proxy.port) }, `tailscale.serve_other_program: ${otherProgramWords(r.others, app.addresses())}`);
           if (r.moved.length) app.log.warn({ moved: r.moved, port: proxy.port }, 'tailscale.serve_repointed: tailscale serve now sends the tailnet to the listener for it');
           if (r.left.length) app.log.error({ left: r.left, error: r.error }, `Tailscale serve still sends your tailnet to port ${ports.main}, where every device on it shares one sign-in limit: run the command shown`);
           else if (r.error) app.log.warn({ error: r.error }, `tailscale.serve_repoint_failed: ${r.error}`);

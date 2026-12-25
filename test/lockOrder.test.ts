@@ -11,6 +11,14 @@ import { reserve } from '../src/orchestrator/coordination/reservations.js';
 import { busyDone, busyWaiters, freedWithin, markBusy, whileBusy } from '../src/orchestrator/coordination/busy.js';
 import { as, makeWorld, seedRunningAgent } from './support/world.js';
 import { checkLocks, heldLocks } from './helpers/checkLocks.js';
+import Database from 'better-sqlite3';
+import { Store } from '../src/store/store.js';
+import { MockProvider } from '../src/providers/mockProvider.js';
+import { MemSecrets } from './helpers/memSecrets.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import type { ChannelProvisioner } from '../src/channels/channel.js';
+import { exportAgent, importAgent } from '../src/orchestrator/transfer/transfer.js';
+import { imageTagTurn } from '../src/orchestrator/machines/imageRecipe.js';
 
 vi.mock('../src/util/queues.js', async importOriginal => {
   const queues = await importOriginal<typeof import('../src/util/queues.js')>();
@@ -263,5 +271,63 @@ describe('documented lock nesting', () => {
       expect(handoff).toEqual(['Another operation is already running on this agent.']);
       expect(w.store.getOperation('move')?.outcome).toContain('started here again');
     } finally { await w.f.close(); }
+  });
+});
+
+/**
+ * An import onto a runner takes a tag's turn here, then the runner's
+ * (HB-1962). Both are `recipeBuilds` turns, keyed by a machine's number,
+ * which is given at its first use: the order of the keys says nothing of
+ * which machine is which, so the nesting is judged by role (the lock's
+ * `nests`), whichever was seen first (HB-1962 review).
+ */
+describe('an image tag’s turns on two machines', () => {
+  const TAG = 'hatchabot-runtime:derived-media';
+  async function machine() {
+    const store = new Store(new Database(':memory:'));
+    const secrets = new MemSecrets();
+    const provider = new MockProvider();
+    store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+    store.insertAIProfile({ id: 'p1', ownerId: 'o', name: 'Claude', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
+    await secrets.put('ai/p1', 'sk-test');
+    const channel = { kind: 'telegram' } as unknown as ChannelProvisioner;
+    return { store, provider, deps: { store, operations: quietOperations(store), secrets, provider, channel, sleep: async () => {} } };
+  }
+  /** A web-only agent pinned to the tag, downloaded. */
+  async function copy() {
+    const src = await machine();
+    src.store.insertAgent({ id: 'a1', ownerId: 'o', name: 'Kitchen', slug: 'kitchen', state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' });
+    src.store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'o', role: 'owner', status: 'active' });
+    const { runtimeRef } = await src.provider.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} });
+    src.store.setAgentRuntimeRef('a1', runtimeRef);
+    src.store.setAgentState('a1', 'RUNNING');
+    src.store.setAgentImage('a1', TAG);
+    src.store.upsertDerivedImage({ name: 'media', tag: TAG, base: 'hatchabot-runtime:2026.7.1-2', dockerfile: 'RUN apt-get update && apt-get install -y ffmpeg', createdBy: 'o' });
+    src.store.setDerivedImageStatus('media', 'READY');
+    return (await exportAgent(src.deps as never, 'a1')).data;
+  }
+
+  it.each(['runner', 'this machine'])('the import’s turns, here then the runner’s, pass the check whichever machine was numbered first (%s first)', async (first) => {
+    const dst = await machine();
+    const runner = new MockProvider();
+    runner.tags.push({ tag: TAG, imageId: 'on-runner' });
+    dst.store.insertHost({ id: 'runner', ownerId: 'o', kind: 'cloud', provider: 'mock-runner', name: 'Runner', settings: {}, createdAt: 'now' });
+    // The runner's image is its record's own build, so the import pins it (HB-1572: with no record, a runner's image of a derived name is never pinned by its name).
+    dst.store.upsertDerivedImage({ name: 'media', tag: TAG, base: 'hatchabot-runtime:2026.7.1-2', dockerfile: 'RUN apt-get update && apt-get install -y ffmpeg', createdBy: 'o', machine: 'runner' });
+    dst.store.setDerivedImageStatus('media', 'READY');
+    // Numbered in this order, by their first turn asked for.
+    for (const m of first === 'runner' ? [runner, dst.provider] : [dst.provider, runner]) imageTagTurn(m, TAG).busy();
+    const file = await copy();
+    const paths = await checkLocks(async () => {
+      const agent = await importAgent({ ...dst.deps, provider: runner } as never, file, {
+        ownerId: 'o', hostId: 'runner', localImageProvider: () => dst.provider, mayBuild: true, afterStart() {},
+      });
+      expect(dst.store.getAgent(agent.id)).toMatchObject({ hostId: 'runner', image: TAG });
+    });
+    expect(paths).toContain('recipeBuilds > recipeBuilds');
+    // The other way round, the runner's turn and then this machine's, is refused before it waits, in either order.
+    await expect(checkLocks(() => imageTagTurn(runner, TAG).run(() => imageTagTurn(dst.provider, TAG, { here: true }).run(async () => {}))))
+      .rejects.toThrow('Lock order: recipeBuilds already held while taking recipeBuilds');
+    expect(heldLocks()).toEqual([]);
   });
 });

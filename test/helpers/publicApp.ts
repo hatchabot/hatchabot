@@ -144,11 +144,16 @@ export async function publicApp(opts: PublicAppOptions = {}): Promise<PublicApp>
     if (o.owner && !store.localHostId()) store.insertHost({ id: 'host-local', ownerId: id, kind: 'local', provider: 'mock', name: 'This machine', settings: {}, createdAt: 'now' });
     let totpSecret: Buffer | undefined;
     if (o.totp ?? o.owner) {
-      // Enrol through the real routes, at the private address.
+      // Enrol through the real routes, at the private address. Each step's answer is checked where it is
+      // given, its status and body said: a sign-in that failed was lost in a decode of no secret (HB-0802).
       const login = await app.inject({ method: 'POST', url: '/v1/login', payload: { username, password } });
+      if (login.statusCode !== 200) throw new Error(`totp enrol: the sign-in answered ${login.statusCode}: ${login.body}`);
       const cookie = String(login.headers['set-cookie']).split(';')[0]!;
+      if (!/^hatchabot_session=./.test(cookie)) throw new Error(`totp enrol: the sign-in set no session: ${String(login.headers['set-cookie'])}`);
       const start = await app.inject({ method: 'POST', url: '/v1/second-factor/totp', headers: { cookie }, payload: { current: password } });
-      const body = start.json() as { id: string; secret: string };
+      if (start.statusCode !== 200) throw new Error(`totp enrol: its start answered ${start.statusCode}: ${start.body}`);
+      const body = start.json() as { id?: string; secret?: string };
+      if (!body.id || !body.secret) throw new Error(`totp enrol: its start gave no secret: ${start.body}`);
       totpSecret = base32Decode(body.secret);
       const confirm = await app.inject({ method: 'POST', url: '/v1/second-factor/totp/confirm', headers: { cookie }, payload: { id: body.id, code: totp(totpSecret) } });
       if (confirm.statusCode !== 200) throw new Error(`totp enrol failed: ${confirm.body}`);

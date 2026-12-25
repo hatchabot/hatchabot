@@ -40,9 +40,13 @@ export interface ConsoleGate {
   /**
    * A console request or handshake under way for a browser session (its
    * cookie's signed value, or none): `revoked` once that session signs out.
-   * `done` when it has answered or closed.
+   * `done` when it has answered or closed. A handshake gives `end`, which
+   * closes its browser's socket: the gate's `stop` ends it with the sockets
+   * open, and revokes it, so a handshake whose wait returns after a stop
+   * lets nothing in (HB-1698). No handshake begins after the stop: the
+   * upgrade is refused once Hatchabot is stopping (onConsoleUpgrade).
    */
-  pendingSession(session: string | undefined): { revoked(): boolean; done(): void };
+  pendingSession(session: string | undefined, end?: () => void): { revoked(): boolean; done(): void };
   /** That browser session signed out: its handshakes under way end, and so do its open sockets. */
   signedOut(ended: string): void;
   /** Remember an open console socket, with what let it in. Returns the function that forgets it. */
@@ -53,7 +57,13 @@ export interface ConsoleGate {
   closeSocketsFor(ownerId: string, opts?: { publicOnly?: boolean }): number;
   /** How many console sockets are open. */
   socketCount(): number;
-  /** End the 30-second sweep: at shutdown. */
+  /**
+   * The gate has stopped (`stop` ran): a console request still being
+   * prepared opens nothing at the gateway, and is refused (HB-1698). One
+   * whose gateway is already answering finishes in the stop's drain.
+   */
+  stopped(): boolean;
+  /** At shutdown: end the 30-second sweep, the handshakes under way and the sockets open. */
   stop(): void;
 }
 
@@ -117,9 +127,16 @@ export function createConsoleGate(deps: ConsoleGateDeps): ConsoleGate {
     return !!now && now.role === caller.role && now.agent.state === 'RUNNING' && consoleContext(now.agent) === context;
   };
   /** Console requests and handshakes under way, each with the browser session it came with (watchConsoleSession). */
-  const pendingConsoleSessions = new Set<{ session: string | undefined; revoked: boolean }>();
-  const pendingSession = (session: string | undefined) => {
-    const pending = { session, revoked: false };
+  const pendingConsoleSessions = new Set<{ session: string | undefined; revoked: boolean; end?: () => void }>();
+  /** Set by `stop`, once. */
+  let stopped = false;
+  /** A handshake ended by the stop: revoked, so it lets nothing in when its wait returns, and its browser's socket closed. */
+  const endHandshake = (pending: { revoked: boolean; end?: () => void }) => {
+    pending.revoked = true;
+    try { pending.end?.(); } catch { /* already gone */ }
+  };
+  const pendingSession = (session: string | undefined, end?: () => void) => {
+    const pending = { session, revoked: false, end };
     pendingConsoleSessions.add(pending);
     return { revoked: () => pending.revoked, done: () => { pendingConsoleSessions.delete(pending); } };
   };
@@ -172,6 +189,20 @@ export function createConsoleGate(deps: ConsoleGateDeps): ConsoleGate {
       consoleSockets.sweep((s) => (s.ownerId === ownerId && (!opts.publicOnly || s.public) ? 'second factor changed' : undefined),
         (s, why) => deps.warn({ agent: s.agentId, ownerId: s.ownerId, public: s.public, why }, 'console.socket_closed')),
     socketCount: () => consoleSockets.size(),
-    stop: () => { clearInterval(consoleSweep); consoleSockets.sweep(() => 'shutdown'); consoleAccess.stop(); },
+    stopped: () => stopped,
+    // A handshake under way ends with the sockets open (HB-1698): until then
+    // one whose wait returned after the stop opened its gateway connection,
+    // and a guest's started its time to connect and the guests' sweep again,
+    // and its console stayed open until the stop's deadline. A request over
+    // HTTP is not ended: one still being prepared sees `stopped` and is
+    // refused before it asks the gateway; one the gateway is answering
+    // finishes in the stop's drain.
+    stop: () => {
+      stopped = true;
+      clearInterval(consoleSweep);
+      for (const pending of pendingConsoleSessions) if (pending.end) endHandshake(pending);
+      consoleSockets.sweep(() => 'shutdown');
+      consoleAccess.stop();
+    },
   };
 }

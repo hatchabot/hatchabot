@@ -622,3 +622,12 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Use plain digits in the client offer, or upgrade to the release containing HB-1859. The fixed parser accepts escaped digits in either offered window limit. Use only spaces or tabs around parameters and plain digits in the gateway selection.
 - **Fixed in:** — unreleased (HB-1859).
 - **Code:** `src/api/console/consoleHandshake.ts` — `deflateParameters`, `validConsoleHandshake`.
+
+### A console opened as Hatchabot stopped connected, then closed, and the stop took its whole ten seconds
+
+- **Symptom:** an OpenClaw console or a guest's chat opened just as Hatchabot restarted connects for a moment and then closes; the service log shows `shutdown deadline reached` (service `drain`) for that stop. Or a console page, its settings or a voice offer asked at that moment reached the agent's gateway after the stop had begun.
+- **Check:** the console was opened during the stop, while its agent was waking or its gateway getting ready.
+- **Cause:** a stop closed the consoles open, but not one still being let in. When its wait ended it went on: it brought the gateway's list of people in step (a write in the container) and opened its gateway connection, and a guest's started its time to connect and the guests' sweep again, after the stop had ended them; its socket then held the stop to its deadline. A console request over HTTP in the same wait asked the gateway after the stop too.
+- **Fix:** upgrade. The stop now ends the consoles still being let in with those open, the browser's side and the request to the gateway both; getting the gateway ready stops at its next step, writing nothing; a console request still being prepared is answered 503 "Hatchabot is stopping. Try again in a moment." without asking the gateway, and one the gateway is already answering finishes. The browser opens the console again once Hatchabot is back. The same clean-up now closes the request to the gateway when the browser leaves while the gateway has not answered (HB-1995). On an older release, nothing is lost: open the console again after the restart.
+- **Fixed in:** `v2.211.0` (HB-1698).
+- **Code:** `src/orchestrator/console/consoleGate.ts` — `pendingSession`, `createConsoleGate`; `src/orchestrator/console/consoleAccess.ts` — `ensureReady`; `src/api/console/consoleRoutes.ts` — `consoleSessionWatch`, `registerConsoleRoutes`.

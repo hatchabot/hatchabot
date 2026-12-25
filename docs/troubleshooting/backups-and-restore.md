@@ -726,3 +726,21 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** restore it again with the current README steps, which detect the layout as the app does, or restore it from the app. By hand: move the archive's top entries into `.openclaw/` and create the empty file `.openclaw/.agentclaw-home-v2`, with the agent stopped.
 - **Fixed in:** — (unreleased, HB-1917).
 - **Code:** `README.md`; `src/providers/localDockerProvider.ts` — `.agentclaw-home-v2`
+
+### Restore refused: "A rebuild of this agent is not over yet"
+
+- **Symptom:** restoring an agent from a backup set answers "A rebuild of this agent is not over yet. Restore it once that is done." (code `rebuild_waiting`), or restoring a snapshot answers "A rebuild of this agent is not over yet. Restore the snapshot once that is done.", and nothing is stopped or changed.
+- **Check:** its tile reads "Waiting its turn to rebuild", or another rebuild in the fleet is holding the queue, or the agent's Activity shows a rebuild queued before Hatchabot restarted that a budget's pause holds back (its row in `operations`, kind `rebuild`, still `queued`).
+- **Cause:** a rebuild carries a change that only a new container picks up. Before the fix a restore could begin under it: the restore stopped the agent, the rebuild was called off at its turn and owed to the next start, the restore's re-apply of current settings cleared that, and a restore undone after that put back the volume from before with nothing owed, so the change was lost. A snapshot restore of a running agent made the rebuild call itself off with nothing owed at all. A rebuild queued before a restart and held by a budget pause has no worker until the pause settles, only its record, and the first check looked at the workers alone.
+- **Fix:** wait for the rebuild, then restore it. One held by a budget pause runs once the pause settles (the next budget pass), or ask for it again from the agent's page. A rebuild asked for while a restore runs is refused as before.
+- **Fixed in:** `v2.211.0` (HB-0489).
+- **Code:** `src/orchestrator/backups/backupFiles.ts` — `restoreAgentFromBackup`, `rebuildWaiting`; `src/orchestrator/backups/backupSets.ts` — `rebuildPending`; `src/orchestrator/backups/agentSnapshots.ts` — `restore`, `rebuildPending`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `rebuildPending`, `kickRebuild`, `stoppedWhileQueued`
+
+### A stop after a backup or restore drill ran out of time waits its whole ten seconds
+
+- **Symptom:** a backup or a restore drill was stopped at its time limit (its summary says it "took longer than" its limit "and was stopped"), and a later stop or upgrade of Hatchabot took ten seconds, with `shutdown deadline reached` under `drain` in the service log. Or Hatchabot was stopped during a backup or a drill, and the stop took ten seconds the same way.
+- **Check:** `ps` shows a process from that run still alive, one its script started that keeps its output open (a `tar` or `docker` on a disk that hangs).
+- **Cause:** a run ended at its hard limit was recorded, but kept its place in the stop's drain, and its stop, until its output closed, which a process still holding it open never let happen. A run the stop itself killed waited for its output to close to record how it ended, so the store closed with it still running.
+- **Fix:** kill that process by its PID. After upgrading, a run ended at its hard limit lets go of both as it is recorded, and a run the stop killed is recorded as stopped before the store closes if its output has not closed by then.
+- **Fixed in:** `v2.211.0` (HB-1698).
+- **Code:** `src/orchestrator/backups/backupFiles.ts` — `scriptDeadline`, `startBackup`; `src/orchestrator/backups/drills.ts` — `startDrill`

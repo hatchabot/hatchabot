@@ -255,12 +255,20 @@ function renderAudit(evs) {
 }
 
 // ---- Model prices (Settings → AI sources) ---------------------------------------
-// Per-1M-token list price [input, output], USD — only used to show API-key
+// Per-1M-token list price [input, output, long?], USD — only used to show API-key
 // agents the model's rate so they can judge; never multiplied into a fake total.
+// `long`: { over, input, output }, what a call over `over` prompt tokens pays, the
+// whole call (Haiku 5.5's, HB-1922), so its rate is never shown as the base one alone.
 const MODEL_PRICES = {
   'claude-opus-5-5': [4, 20], 'claude-opus-5': [5, 25], 'claude-opus-4-8': [5, 25], 'claude-opus-4-7': [5, 25], 'claude-opus-4-6': [5, 25],
-  'claude-sonnet-5-5': [2, 10], 'claude-sonnet-5': [2, 10], 'claude-sonnet-4-6': [3, 15], 'claude-haiku-4-5': [1, 5], 'claude-fable-5-2': [8, 40], 'claude-fable-5-1': [10, 50], 'claude-fable-5': [10, 50],
+  'claude-sonnet-5-5': [2, 10], 'claude-sonnet-5': [2, 10], 'claude-sonnet-4-6': [3, 15], 'claude-haiku-5-5': [0.1, 0.5, { over: 100000, input: 0.5, output: 2.5 }], 'claude-haiku-4-5': [1, 5],
+  'claude-fable-5-2': [8, 40], 'claude-fable-5-1': [10, 50], 'claude-fable-5': [10, 50],
 };
+/** A model's list price as words: "$0.1/$0.5 per 1M in/out", with its long-prompt rate when it has one. */
+function modelRateText(p) {
+  const base = `$${p[0]}/$${p[1]} per 1M in/out`;
+  return p[2] ? `${base}, $${p[2].input}/$${p[2].output} for a call over ${p[2].over.toLocaleString('en-US')} prompt tokens` : base;
+}
 // GET /v1/model-prices: the server's own price list (pricing.ts), so the panel
 // and every cost the app shows can never disagree. Opening it also refreshes
 // MODEL_PRICES above from the server.
@@ -268,7 +276,7 @@ async function loadModelPrices() {
   const el = $('modelPrices'); if (!el) return;
   try {
     const d = await api('/v1/model-prices');
-    for (const m of d.models || []) MODEL_PRICES[m.id] = [m.input, m.output];
+    for (const m of d.models || []) MODEL_PRICES[m.id] = m.long ? [m.input, m.output, { over: m.long.over, input: m.long.input, output: m.long.output }] : [m.input, m.output];
     el.innerHTML = html`${renderModelPrices(d)}`;
   } catch (e) { el.innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
@@ -311,18 +319,25 @@ function renderModelPrices(d) {
   const conv = 300_000, answer = 1_000;
   const c2 = (x) => '$' + x.toFixed(2);
   const example = ex ? html`<p class="sub mp-note">For example, on ${ex.label} with a 300,000-token conversation: the part read from the cache costs about <b>${c2(conv * ex.cacheRead / 1e6)}</b> a message;
-    written again after a pause, about <b>${c2(conv * ex.cacheWrite / 1e6)}</b>; an answer of 1,000 tokens about <b>${c2(answer * ex.output / 1e6)}</b>.</p>` : '';
+    written again after a pause, about <b>${c2(conv * ex.cacheWrite / 1e6)}</b>${d.cacheWrite1h ? html` to the 5-minute cache, or <b>${c2(conv * ex.input * d.cacheWrite1h / 1e6)}</b> to the one-hour cache` : ''}; an answer of 1,000 tokens about <b>${c2(answer * ex.output / 1e6)}</b>.</p>` : '';
+  // A model with a long-prompt rate (Haiku 5.5's): the whole of a call over its limit costs that (HB-1922).
+  const longRates = (d.models || []).filter((m) => m.long && !m.legacy).map((m) => html`<p class="sub mp-note">${m.label}: a call whose prompt is over ${m.long.over.toLocaleString('en-US')} tokens,
+    cached input included, costs ${mpUsd(m.long.input)} input, ${mpUsd(m.long.output)} output, ${mpUsd(m.long.cacheRead)} cache read and ${mpUsd(m.long.cacheWrite)} cache write (the 5-minute cache's${m.long.cacheWrite1h ? `; ${mpUsd(m.long.cacheWrite1h)} to the one-hour cache` : ''}), for the whole call; Hatchabot prices each call so.</p>`);
   const unpriced = (d.unpriced || []).length
     ? html`<p class="sub mp-note">No price known: ${d.unpriced.map((m, i) => html`${i ? ', ' : ''}<code>${m}</code>`)} — their use shows as "no price known", never as $0.</p>`
     : html`<p class="sub mp-note">A model not on this list has no price known: its use shows as "no price known", never as $0.</p>`;
   return html`<div class="mp-wrap"><table class="mp-tbl">${mpHead(cols)}<tbody>${rows}</tbody></table></div>
-    <p class="sub mp-note">US dollars per million tokens. Cache read = ${mpShare(d.cacheReadDefault)} the input price${odd.length ? ` (${odd.join(', ')})` : ''}; cache write = ${mpShare(d.cacheWrite)} input.
+    <p class="sub mp-note">US dollars per million tokens. Cache read = ${mpShare(d.cacheReadDefault)} the input price${odd.length ? ` (${odd.join(', ')})` : ''}; cache write = ${mpShare(d.cacheWrite)} input${d.cacheWrite1h
+      ? ` to the 5-minute cache and ${mpShare(d.cacheWrite1h)} to the one-hour cache (each write at its cache's rate where the agent's transcripts say which; else the 5-minute rate)` : ''}.
       Checked against ${link} on ${when}. Every cost in Hatchabot (Usage, the home screen's $/wk badges, Right-size) is figured from this list.</p>
+    ${longRates}
     <h4 class="v2sec" style="margin:12px 0 4px">How caching changes the price</h4>
-    <p class="sub mp-note">Every message re-sends the whole conversation to the model. Within about 5 minutes of the last one, the part it has already seen is
+    <p class="sub mp-note">Every message re-sends the whole conversation to the model. While the cache still holds it — about 5 minutes after the last message,
+      or about an hour for an agent set to use the one-hour cache — the part it has already seen is
       <b>read from Anthropic's cache</b> at a tenth of the input price (less on the models above). After a longer pause — or when the start of the prompt changes —
-      the whole conversation is <b>written to the cache again</b>, at 1.25× the input price. So quick back-and-forth is cheap, a message after a long pause in a
-      very long conversation is the expensive moment, and long conversations cost more on every turn.</p>
+      the whole conversation is <b>written to the cache again</b>, at ${mpShare(d.cacheWrite)} the input price${d.cacheWrite1h ? ` (${mpShare(d.cacheWrite1h)} to the one-hour cache)` : ''}.
+      So quick back-and-forth is cheap, a message after a long pause in a very long conversation is the expensive moment, and long conversations cost more on every turn.
+      The one-hour cache costs more for each write and needs fewer of them: an agent that is messaged every 10 to 50 minutes is read back from it where the 5-minute cache would be written again.</p>
     ${example}
     <p class="sub mp-note">Local models${(d.local || []).length ? html` (${d.local.map((m, i) => html`${i ? ', ' : ''}<code>${m}</code>`)})` : ''}: $0 — their calls run on your own machine.</p>
     ${unpriced}`;
@@ -442,7 +457,7 @@ function renderBudgets(d) {
       <div class="sub" style="flex-basis:100%">Here "pause it" pauses, and "cheaper model" moves, every agent but your Hatchabot agent when the machine reaches its budget.</div>${m.priceNote ? html`<div class="sub bg-hi" style="flex-basis:100%;font-weight:400">${m.priceNote}</div>` : ''}${m.chatNote && (m.budget || m.alertEvery) ? html`<div class="sub bg-hi" style="flex-basis:100%;font-weight:400">${m.chatNote}</div>` : ''}</div>` : '';
   return html`${machine}<div class="mp-wrap"><table class="mp-tbl bg-tbl">${mpHead(cols)}
     <tbody>${rows.length ? rows : html`<tr><td colspan="6" class="sub">No agents yet.</td></tr>`}</tbody></table></div>
-    <p class="sub mp-note">US dollars at API list prices, the same as the cost badges — on a Claude plan it is an equivalent, not a bill. <b>Tell me every $…</b>: a message (at most one an hour per agent) and a line under Alerts each time this month's spend passes another step — at $100, $200, $300 … for 100; it counts from when you set it, and starts again each month. A model with no known price shows "no price known", not $0, and a limit cannot be enforced on what it costs. <b>Monthly limit</b>: you hear at 80% and at 100% (under Alerts, and once on your Hatchabot agent's chat). <b>Cheaper model</b> moves it at 100% to the cheapest model its AI source offers until the 1st — it keeps answering; raise the budget to switch it back sooner (change its model yourself and the budget leaves it alone). <b>Pause it</b> stops the agent at 100% until the 1st — raise the budget or start it to bring it back sooner (started by hand, it runs on until the 1st); anyone who writes to it on Telegram gets one reply saying so. Empty a box and Save to remove a budget.</p>`;
+    <p class="sub mp-note">US dollars at API list prices, the same as the cost badges — on a Claude plan it is an equivalent, not a bill. <b>Tell me every $…</b>: a message each time this month's spend passes another step — at $100, $200, $300 … for 100 — and its tile's tooltip shows the next one; at most one an hour per agent, so steps passed within the hour come as one message with the latest total. It counts from when you set it, and starts again each month. A model with no known price shows "no price known", not $0, and a limit cannot be enforced on what it costs. <b>Monthly limit</b>: a message at 80% and another at 100%, on your Hatchabot agent's chat; spend that passes both between two checks gets the 100% message alone. At 100% it is under Alerts too; past 80%, it is under Usage → Recommended until mid-month. <b>Cheaper model</b> moves it at 100% to the cheapest model its AI source offers until the 1st — it keeps answering; raise the budget to switch it back sooner (change its model yourself and the budget leaves it alone). <b>Pause it</b> stops the agent at 100% until the 1st — raise the budget or start it to bring it back sooner (started by hand, it runs on until the 1st); anyone who writes to it on Telegram gets one reply saying so. Empty a box and Save to remove a budget.</p>`;
 }
 async function saveBudget(key, btn) {
   const session = btn?.closest?.('#v2Pane') ? sheetSession : null;
@@ -524,7 +539,7 @@ function billingLine(agentId, models) {
   if (p.kind === 'subscription') return `included (${p.name})`;
   // By the model's own id, as the server prices it (modelKey): a transcript's
   // "anthropic/…" prefix or dated id found no price (HB-0067).
-  const priced = models.map(m => MODEL_PRICES[modelKeyOf(m)] ? `${m} at $${MODEL_PRICES[modelKeyOf(m)][0]}/$${MODEL_PRICES[modelKeyOf(m)][1]} per 1M in/out` : null).filter(Boolean);
+  const priced = models.map(m => MODEL_PRICES[modelKeyOf(m)] ? `${m} at ${modelRateText(MODEL_PRICES[modelKeyOf(m)])}` : null).filter(Boolean);
   return priced.length ? priced.join(' · ') : 'API key';
 }
 /**

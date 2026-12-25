@@ -439,7 +439,8 @@ web/app/home.js.
 
 - *The measure*: the tokens each model actually used in the last 7 days
   (rolling) — input, output, cache reads at the model's share, cache writes
-  at 1.25× — priced at the model's list price, as everywhere else in the app
+  at 1.25× (2× those the transcripts say went to the one-hour cache) —
+  priced at the model's list price, as everywhere else in the app
   (Usage, Right-size). A local model is $0 and gets no chip; a model with no
   known price gets no chip, and the tooltip says "no price known".
 - *The tooltip*, in every view: "≈ $18/wk at API prices (≈ $77/mo)" (another
@@ -492,15 +493,21 @@ figured from, per model and per million tokens — input, output, cache read,
 cache write (5-minute cache) — older models dimmed, with the date the prices
 were checked against [Anthropic's pricing page](https://platform.claude.com/docs/en/about-claude/pricing)
 (`PRICES_CHECKED` in src/orchestrator/usage/pricing.ts) and the multipliers (cache
-read 0.1× input, 0.05× on Opus 5.5, 0.025× on Fable 5.1; cache write 1.25×).
+read 0.1× input, 0.05× on Opus 5.5, 0.025× on Fable 5.1; cache write 1.25×,
+or 2× to the one-hour cache, the rate of a write an agent's transcripts say
+went there).
 Under it, what caching means in a conversation: every message re-sends the
-whole conversation; within about five minutes the part the model has seen is
-read from the cache at a tenth of the input price; after a longer pause (or
-when the start of the prompt changes) the whole conversation is written again
-at 1.25×. So quick back-and-forth is cheap, a message after a long pause in a
-very long conversation is the expensive moment, and long conversations cost
-more on every turn. Worked example, Opus 4.8 and a 300,000-token
-conversation: read from the cache ≈ $0.15, written again ≈ $1.88, an answer of
+whole conversation; while the cache holds it (about five minutes after the
+last message, or about an hour for an agent set to the one-hour cache) the
+part the model has seen is read from the cache at a tenth of the input price;
+after a longer pause (or when the start of the prompt changes) the whole
+conversation is written again at 1.25×, or 2× to the one-hour cache. So quick
+back-and-forth is cheap, a message after a long pause in a very long
+conversation is the expensive moment, and long conversations cost more on
+every turn; the one-hour cache costs more for each write and needs fewer of
+them, so it pays for an agent messaged every 10 to 50 minutes. Worked
+example, Opus 4.8 and a 300,000-token conversation: read from the cache ≈
+$0.15, written again ≈ $1.88 (≈ $3.00 to the one-hour cache), an answer of
 1,000 tokens ≈ $0.03. Local models are $0; a model in use here with no price
 is named as "no price known". The panel reads `GET /v1/model-prices` (the
 server's own table), so the page and the server cannot disagree; a test
@@ -666,7 +673,16 @@ the Alerts line and the tile's tooltip are what you have.
 - **The whole machine**: the machine owner can give this Hatchabot one
   budget (every agent's spend, everyone's) in the same panel; "pause it" there
   pauses every agent but the Hatchabot agent. Its line is on the Hatchabot
-  agent's tile. An agent it moved to a cheaper model says so under Alerts on
+  agent's tile. An agent's usage is read from its own container, so one
+  agent's figures can reach this budget: once it is reached, its message, that
+  line and its card in Usage → Recommended name any agent with more than half
+  of the month's spend, with its account when it is another's, and say how to
+  undo it: set the budget to warn (the card's first button), or raise it, and
+  look at that agent on the Usage page and in its Activity, or ask its account
+  to (only an agent's owner can open them, or stop it). Warn stays until you
+  set it back, nothing does on the 1st, so set it to pause again then (or to
+  cheaper model, if that is what warn replaced). An agent its own pause budget
+  also holds stays paused. An agent it moved to a cheaper model says so under Alerts on
   its own tile, to its owner: "On claude-haiku-4-5 until December 1: this
   Hatchabot's monthly budget moved it — raise that budget to switch back now"
   ("ask the machine's owner" to an owner who is not the machine's).
@@ -946,7 +962,7 @@ is woken for it.
   |---|---|---|
   | `conversation` | context per call (input + cache) on its conversations — median, 90th percentile, largest, in thousands; the share over 100K; the main conversation (Telegram DM and console share it) at its last call; the largest one; compactions in 30 days | the transcripts |
   | `contextCap` | the cap Hatchabot stored, whether it is in the agent's settings, and what it compacts at | Hatchabot |
-  | `cache` | cache reads ÷ everything carried in, on a turn's first call within 5 minutes of the previous call, and inside a turn (0% after a longer pause is normal: the cache lasts 5 minutes) | the transcripts |
+  | `cache` | cache reads ÷ everything carried in, on a turn's first call within 5 minutes of the previous call, and inside a turn (0% after a longer pause is normal on the 5-minute cache, Anthropic's default; an agent set to the one-hour cache reads it back for about an hour, at 2× input for each write) | the transcripts |
   | `cost30d` | 30 days at API list prices, split by what started the work: a person's turn (`chat`), a follow-up (a command finished, a sub-agent settled, restart recovery), scheduled (its own runs, a task delivered into the conversation, heartbeats) | the transcripts × pricing.ts |
   | `scheduled` | tasks, runs in 30 days, failures, re-runs; per task runs a day, cost a run, failures, the failing streak, re-runs | OpenClaw's run receipts + the transcripts |
   | `instructions` | the size of each file OpenClaw puts into every turn (AGENTS, SOUL, IDENTITY, USER, MEMORY, TOOLS), what it actually injects (20,000 characters a file, 60,000 in all), about how many tokens, and which are truncated | file sizes |
@@ -978,6 +994,7 @@ All in `THRESHOLDS` (src/orchestrator/usage/tokenHealth.ts), tested.
 | Suggested cap | 150,000 (compacts at about 130,000); caps from 50,000 to 1,000,000 |
 | Cache break | a turn's first call within 5 min hits < 50%, over ≥ 10 such calls |
 | Big instructions | ≥ 40,000 characters injected a turn, or any file truncated |
+| Instruction file near its limit (the agent's Alerts, owner only) | a file at 85% of what OpenClaw puts of it in every turn (17,000 of 20,000; USER.md 3,400 of 4,000 from OpenClaw 2026.9.7), or all of them, each counted at most at its own limit, at 51,000 of 60,000; the limits set in `openclaw.json` (`bootstrapMaxChars`, `bootstrapTotalMaxChars`) instead when there are; characters as OpenClaw counts them, trailing blanks left out; read only, said on the trail once per change |
 | Thinking-heavy | thinking in > 50% of ≥ 10 conversation calls |
 
 ### Loop signals
@@ -1346,7 +1363,12 @@ Five distinct verbs, for five intents:
   and people.
 - **Import** (New agent → *open a .hatchabot file*) — opens any `.hatchabot` file and auto-detects it: a
   full backup is restored as the *same* agent; a template becomes a *fresh*
-  one.
+  one. A full copy's folders of this machine are confirmed after the import,
+  never given by it: its Data tab lists the ones its copy asked for, with the
+  access asked, each with **Add read-only** (and **Add writable** where it
+  asked to write). The same goes for a move from another Hatchabot (whose
+  outcome, on the machine it left, says how many wait there) and a backup
+  restored where it was made.
 - **Download copy** (the agent's Advanced tab) saves a private file with the
   agent's members and memory. Both
   choices leave the agent stopped here.
@@ -1506,7 +1528,9 @@ new bot slot.
   files. A folder shared when an OpenClaw agent was adopted is mounted at
   its **own path** instead (shown as "(same path)"), so the agent's existing
   references to it still work; paths the agent itself runs from are refused
-  there ([data-sources.md](data-sources.md)).
+  there ([data-sources.md](data-sources.md)). An imported, moved or restored
+  agent gets none of its folders by itself: they are listed here, under
+  "Its copy asked for these folders of this machine", to add one by one.
 - **Git repos** — first-class: Hatchabot generates a repo-scoped **deploy
   key** (shown above the repo list the moment the repo is added, and again
   from the 🔑 Deploy key button; add it on GitHub), then clones the repo to
@@ -2415,8 +2439,9 @@ now; **Spend over time** is the longer view. Cost is honest about its limits —
 agents have a per-token price (subscription and local agents show
 "included" / "local", both $0). Each agent is priced at its own measured mix
 (cache reads, usually most of the tokens, cost a tenth of input); before an
-agent's first reading the figure is a *range* (low = all input, high = all
-output). A
+agent's first reading the figure is a *range* (low = every token as fresh
+input, an estimate rather than a floor, as cached input costs less; high =
+every token as output). A
 trailing `+` means a model had no known price and was left out. On the CLI,
 `hatchabot usage` (no agent name) prints the lifetime ranked table with cost;
 `hatchabot usage <agent>` shows one agent's breakdown by model. Lifetime

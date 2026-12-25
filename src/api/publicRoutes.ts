@@ -140,6 +140,9 @@ export const PUBLIC_RULES: readonly PublicRule[] = [
   r(['POST', 'DELETE', 'PUT'], /^\/v1\/backups(\/.*)?$/, 'step-up', 'Backups (run, restore, delete, restore drills) and downloads of an agent'),
   r(READ, /^\/v1\/agents\/:id\/(backup|export|fs\/archive)$/, 'step-up', 'Backups (run, restore, delete, restore drills) and downloads of an agent'),
   r(['POST'], /^\/v1\/agents\/(import|:id\/restore|:id\/snapshots\/:snapId\/restore)$/, 'step-up', 'Backups (run, restore, delete, restore drills) and downloads of an agent'),
+  // What setup saved of SOUL.md and AGENTS.md, whole (HB-1948): one saved before links were checked may be
+  // whatever its link led to, the agent's settings and tokens among them. Confirming one lets it out in a Download or Send.
+  r([...READ, 'POST'], /^\/v1\/agents\/:id\/params\/originals$/, 'step-up', "An agent's saved instructions from setup: reading them whole, and confirming them for a Download or Send (one may hold another file's text)"),
   r(['POST', 'DELETE'], /^\/v1\/agents\/:id\/env(\/:envId)?$/, 'step-up', 'An agent\'s environment variables'),
   // The Files tab reads and writes the agent's whole home: its config and tokens are there.
   r('*', /^\/v1\/agents\/:id\/fs(\/file)?$/, 'step-up', 'An agent\'s Files tab (its home holds its config and tokens)'),

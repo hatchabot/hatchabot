@@ -55,6 +55,12 @@ export interface MigrateDeps extends ProvisionDeps {
    * among it (HB-1756).
    */
   afterStart: (agentId: string) => void;
+  /**
+   * A rebuild of the agent pending, in flight here or kept queued in its
+   * record (the rebuild queue's rebuildPending): the move does not begin
+   * under it, as a move to another machine does not (HB-0489).
+   */
+  rebuildWaiting?: () => boolean;
 }
 
 export class MigrateError extends Error {
@@ -86,8 +92,16 @@ export interface PreflightAnswer {
   ok: boolean;
   /** Why not, in words the owner can act on. */
   reasons: string[];
-  /** Machine-readable tags for refusals the owner may want to override. */
+  /** Machine-readable tags for refusals the owner may want to override, and for what the move's outcome should name. */
   warnings?: string[];
+  /**
+   * Since HB-1999: an agent arrives here with none of its folders, those this
+   * machine has listed on its Data tab for its owner to add. Absent from an
+   * older release, which mounts them (and refuses a move with one missing).
+   */
+  listsFolders?: true;
+  /** The agent's folders this machine does not have (at most 8): the move goes on, and its outcome names them. */
+  missingFolders?: string[];
   /** What the destination would use, so the owner can sanity-check it. */
   hostName?: string;
   aiProfileName?: string;
@@ -205,17 +219,12 @@ export function preflight(
     warnings.push('vendor-mismatch');
   }
 
-  // Folder shares are host paths. Say so rather than let the agent arrive
-  // quietly blind to the data it was built around.
+  // Folder shares are host paths, and since HB-1999 an agent arrives with
+  // none of them: those here are listed on its Data tab for its owner to
+  // add, and those not here are named in the move's outcome on the machine it
+  // left (missingFolders), so a missing one no longer stops the move.
   const missingPaths = (req.sharedPaths ?? []).filter((p) => !existsSync(p));
-  if (missingPaths.length) {
-    reasons.push(
-      `It reads ${missingPaths.length} folder(s) that do not exist here (${missingPaths
-        .slice(0, 2)
-        .join(', ')}). Create them, or re-share different folders after the move.`,
-    );
-    warnings.push('missing-shared-paths');
-  }
+  if (missingPaths.length) warnings.push('missing-shared-paths');
 
   return {
     ok: reasons.length === 0,
@@ -223,6 +232,8 @@ export function preflight(
     ownerId,
     reasons,
     warnings,
+    listsFolders: true,
+    ...(missingPaths.length ? { missingFolders: missingPaths.slice(0, 8).map((p) => p.slice(0, 512)) } : {}),
     hostName: host?.name,
     aiProfileName: profile?.name,
     aiModel: profile?.model,
@@ -596,6 +607,42 @@ interface MigrateParams {
   /** The destination's worded refusal, kept across a restart or another poll. */
   refusal?: string;
   undoAuthority?: MoveClosure | 'isolated';
+  /**
+   * Its folders when it left, and those the destination said it does not
+   * have (its preflight's missingFolders): what a move that arrived says of
+   * them on this machine (HB-1999). Absent on an older release's move.
+   */
+  folders?: { count: number; missing: string[] };
+}
+
+/**
+ * What a move that arrived says, on the machine it left, of its folders
+ * (HB-1999): it arrives with none, so those the destination has wait on its
+ * Data tab there, and those it does not have are named. `waiting` is the
+ * destination's own list (its restore answer's foldersAsked) when there is
+ * one; else (a restart's resume) the folders it left with, less those the
+ * destination said it does not have. Nothing for a destination from before,
+ * which mounts them.
+ */
+function foldersWords(peerName: string, p: MigrateParams, waiting?: number): string {
+  if (!p.folders) return '';
+  const missing = p.folders.missing;
+  const n = waiting ?? Math.max(0, p.folders.count - missing.length);
+  const words: string[] = [];
+  if (n) words.push(`${n} of its folders ${n === 1 ? 'waits' : 'wait'} on ${peerName}: add ${n === 1 ? 'it' : 'them'} on its Data tab there.`);
+  if (missing.length) {
+    const named: string[] = [];
+    let used = 0;
+    for (const m of missing) {
+      if (used + m.length > 160) break;
+      named.push(m);
+      used += m.length + 2;
+    }
+    const more = missing.length - named.length;
+    const which = named.length ? ` (${named.join(', ')}${more ? `, and ${more} more` : ''})` : '';
+    words.push(`${missing.length} ${n ? '' : 'of its folders '}${missing.length === 1 ? 'is' : 'are'} not on ${peerName}${which}.`);
+  }
+  return words.length ? ` ${words.join(' ')}` : '';
 }
 
 function peerDetail(p: MigrateParams): string {
@@ -769,6 +816,12 @@ async function migrateAgentInner(
     exportedBefore: agent.exportedAt ?? null,
     moveId: randomUUID(),
   };
+  // Not under a rebuild waiting its turn (HB-0489): at its turn the move had
+  // stopped the agent, so it was called off and owed to its next start, and
+  // an undo started the old container again with the change still owed,
+  // not applied while it ran. No new one is queued once the move's operation
+  // has begun (kickRebuild). Asked in the tick the operation begins.
+  if (deps.rebuildWaiting?.()) throw new MigrateError('A rebuild of this agent is not over yet. Move it once that is done.');
   const op = beginOperation(deps.operations, 'migrate', agentId, { ...p }, { requestedBy: opts.requestedBy });
   opts.onOperation?.(op.id);
   try {
@@ -809,6 +862,10 @@ async function migrateSteps(
   const image = await exportImage(deps, agent);
 
   // 1. Preflight — nothing has changed yet, so a refusal is free.
+  // Every folder it reads: the legacy shares AND the Data tab's folders. The
+  // latter were left out, so the folders were not checked at all for every
+  // folder added since Slice A (audit, 2026-10-23); the outcome names them now.
+  const folderPaths = [...new Set([...(agent.sharedPaths ?? []), ...deps.store.listDataSources(agent.id).filter((d) => d.kind === 'folder' && d.hostPath).map((d) => d.hostPath!)])];
   let answer: PreflightAnswer;
   try {
     const res = await peerFetch(deps, peer, '/v1/agents/preflight', {
@@ -819,10 +876,7 @@ async function migrateSteps(
         slug: agent.slug,
         accountId,
         vendor,
-        // Every folder it reads: the legacy shares AND the Data tab's folders. The
-        // latter were left out, so the documented refusal ("the agent never arrives
-        // blind") was dead for every folder added since Slice A (audit, 2026-10-23).
-        sharedPaths: [...new Set([...(agent.sharedPaths ?? []), ...deps.store.listDataSources(agent.id).filter((d) => d.kind === 'folder' && d.hostPath).map((d) => d.hostPath!)])],
+        sharedPaths: folderPaths,
         openclawVersion: sourceVersion, image, imageChoice,
         ...(aiProfileId ? { aiProfileId } : {}),
       }),
@@ -843,9 +897,13 @@ async function migrateSteps(
   const probe = await askAboutMove(deps, peer, p.moveId!, p.destinationOwnerId);
   if (probe === undefined || probe === 'mismatch') throw new MigrateError(`Couldn't check move receipts on ${peer.name}. This agent stays here.`);
   p.noReceipts = probe === 'unsupported';
+  if (answer.listsFolders === true) {
+    const missing = Array.isArray(answer.missingFolders) ? answer.missingFolders.filter((m): m is string => typeof m === 'string').slice(0, 8).map((m) => m.slice(0, 512)) : [];
+    p.folders = { count: folderPaths.length, missing };
+  }
   log('migrate.preflight_ok', { agentId, peer: peer.name });
   if (!isOfferedMoveId(p.moveId)) p.legacySend = { bootId: currentBootId(), started: performance.now() };
-  op.step('preflight-ok', { moveId: p.moveId, legacySend: p.legacySend, noReceipts: p.noReceipts, destinationOwnerId: p.destinationOwnerId });
+  op.step('preflight-ok', { moveId: p.moveId, legacySend: p.legacySend, noReceipts: p.noReceipts, destinationOwnerId: p.destinationOwnerId, ...(p.folders ? { folders: p.folders } : {}) });
 
   // 2. Export — this STOPS the source, so from here nothing is polling the bot.
   const { data } = await exportAgent(deps, agentId, { source: { version: sourceVersion, image }, machineOwner, purpose: 'run-elsewhere' });
@@ -973,7 +1031,8 @@ async function migrateSteps(
 
   await settleArrived(deps, agentId, peer.name, accountId);
   log('migrate.done', { agentId, peer: peer.name, remoteAgentId: remote.id });
-  op.done(`Moved to ${peer.name}. This copy stays stopped, marked as moved.`);
+  const waiting = Array.isArray((body as { foldersAsked?: unknown }).foldersAsked) ? (body as { foldersAsked: unknown[] }).foldersAsked.length : 0;
+  op.done(`Moved to ${peer.name}. This copy stays stopped, marked as moved.${foldersWords(peer.name, p, waiting)}`);
   return {
     movedTo: peer.name,
     remoteAgentId: remote.id,
@@ -1044,7 +1103,7 @@ export async function resumeMigrate(deps: MigrateDeps, opId: string, attempts = 
   if (landed === 'yes') {
     await settleArrived(deps, agent.id, name, p.accountId);
     deps.log?.('migrate.done', { agentId: agent.id, peer: name, afterRestart });
-    op.done(`Moved to ${name} (${name} says it is running there). This copy stays stopped, marked as moved.`);
+    op.done(`Moved to ${name} (${name} says it is running there). This copy stays stopped, marked as moved.${foldersWords(name, p)}`);
     return;
   }
   if (landed === 'isolated' || typeof landed === 'object') {
@@ -1077,7 +1136,7 @@ export async function recoverMigrate(deps: MigrateDeps, opId: string, action: st
   await stopProvisionalStart(deps, op, agentId, p);
   if (action === 'arrived') {
     await settleArrived(deps, agentId, p.peerName, p.accountId);
-    op.done(`Marked as moved to ${p.peerName} (you said it is running there). This copy stays stopped.`);
+    op.done(`Marked as moved to ${p.peerName} (you said it is running there). This copy stays stopped.${foldersWords(p.peerName, p)}`);
     return;
   }
   if (action === 'start-here' || action === 'delivery-blocked') {
@@ -1088,7 +1147,7 @@ export async function recoverMigrate(deps: MigrateDeps, opId: string, action: st
         ? await askAboutMove(deps, peer, p.moveId, p.destinationOwnerId, true) : undefined;
       if (state === 'landed') {
         await settleArrived(deps, agentId, p.peerName, p.accountId);
-        op.done(`Moved to ${p.peerName}. This copy stays stopped.`);
+        op.done(`Moved to ${p.peerName}. This copy stays stopped.${foldersWords(p.peerName, p)}`);
         return;
       }
       if (typeof state !== 'object') {

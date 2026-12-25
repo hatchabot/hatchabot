@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv } from './helpers/scriptEnv.js';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -51,7 +51,7 @@ describe('the test beds keep the test credential out of /tmp (HB-0042)', () => {
     shim('bash', `test ! -e "$HOME/created" || exit 2\n: > "$HOME/created"\nprintf '%s\\n' '${result}'`);
     shim('cat', 'exec /bin/cat "$@"');
     const run = (fail: string) => spawnSync('/bin/bash', [resolve('scripts/shared-host-owner.sh'), 'http://fixture'], {
-      cwd: dir, env: scriptEnv(dir, dir, { FAIL: fail }), encoding: 'utf8',
+      cwd: dir, env: scriptEnv(dir, pathEntry(dir), { FAIL: fail }), encoding: 'utf8',
     });
     try {
       const first = run(failure);

@@ -105,13 +105,6 @@ jobs:
           timeout --signal=KILL "${remaining}s" $CONTAINER_CLI pull docker.io/zenika/alpine-chrome@sha256:eb3378c1ed0079f94db054a5fe1aaa790a254ec0d6bbc67eda052420d86a179d # latest
       - run: npm run test:ui
 
-  # Can a database written by an OLDER release be opened by this one?
-  #
-  # Every unit test starts from a fresh :memory: database, where CREATE TABLE
-  # runs in full — so a column added to an existing table with no ALTER passes
-  # the whole suite and then throws on every real install. v2.14.0 shipped that
-  # and took the Telegram approve flow down. This builds a database with the old
-  # tag's own code and opens it with this one.
   # gitleaks on the commits a push or pull request adds: generic secrets in
   # anyone's change, pull requests included, which never pass the maintainer's
   # own hooks (docs/releasing.md, "The privacy check"); then the whole tree
@@ -196,6 +189,13 @@ jobs:
           if [ -n "$BASE" ] && git show "$BASE:scripts/privacy-ci.mjs" > "$SCANNER" 2>/dev/null; then echo "scanner: from $BASE"; else cp scripts/privacy-ci.mjs "$SCANNER"; echo "scanner: from this change (the base has none)"; fi
           node "$SCANNER" --dir "$GITHUB_WORKSPACE"
 
+  # Can a database written by an OLDER release be opened by this one?
+  #
+  # Every unit test starts from a fresh :memory: database, where CREATE TABLE
+  # runs in full — so a column added to an existing table with no ALTER passes
+  # the whole suite and then throws on every real install. v2.14.0 shipped that
+  # and took the Telegram approve flow down. This builds a database with the old
+  # tag's own code and opens it with this one (scripts/upgrade-check.sh).
   upgrade:
     runs-on: ${{ github.repository == 'hatchabot/hatchabot' && 'ubuntu-latest' || 'hatchabot-dev' }}
     timeout-minutes: 10

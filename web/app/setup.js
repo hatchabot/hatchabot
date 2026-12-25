@@ -206,6 +206,13 @@ function tailnetStepBody() {
         <div style="margin-top:6px"><button id="tsRememberBtn" ${onAction('click', 'rememberPublicUrl', [{ $: 'el' }])}>Use this address for links</button>
           <span class="sub" id="tsRememberMsg"></span></div></div>`}`;
   }
+  // Serve's entry at the app's own port is another program's: Hatchabot listens elsewhere (HB-2057). No Turn on,
+  // which would take that program's address: the command serves Hatchabot on another HTTPS port beside it.
+  if (tailnet?.othersWhy && !tailnet.serving) {
+    return html`<p class="sub" style="margin:4px 0 6px"><b style="color:var(--warn)">Not on your tailnet yet.</b> ${tailnet.othersWhy}</p>
+      <p class="sub" style="margin:6px 0 0">Run: <code>${cmd}</code>
+        <button ${onAction('click', 'copyAndSay', [`${cmd ?? ''}`, "Command copied", "Copy it by hand"])}>Copy</button></p>`;
+  }
   if (tailnet?.dns) {
     return html`<p class="sub" style="margin:4px 0 6px">This machine is on your tailnet as <b>${tailnet.dns}</b>, but nothing is served over HTTPS yet —
         and the agent consoles need a secure page. Hatchabot can turn it on for you:</p>

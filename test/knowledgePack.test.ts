@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { fixtureShell, readerHome } from './helpers/scriptEnv.js';
 import { ARCHITECTURE_MAP, PLAYBOOK, mapAreas, mapText, playbookAreas, playbookText } from '../src/orchestrator/diagnostics/playbook.js';
 import { entryChunks } from '../src/orchestrator/diagnostics/headings.mjs';
+import { entriesOf, fillLine, pendingClauses } from '../scripts/fixed-in.mjs';
 
 /**
  * The knowledge pack (docs/troubleshooting.md, docs/architecture-map.md):
@@ -296,6 +297,27 @@ describe('docs/troubleshooting.md', () => {
       checkRefs(title, code, bad);
     }
     expect(bad).toEqual([]);
+  });
+
+  // A fix not released yet says so (`— (unreleased, HB-NNNN)`), and the release that ships it writes
+  // its version there with scripts/fixed-in.mjs (HB-1925): a marker in words it cannot place would stop
+  // that release's version commit at scripts/release.sh, so it is refused here, when it is written.
+  // Which fields say so is found here by words listed by hand, not by the script's MARKER (review point 5:
+  // "awaiting release" passed both): a new way of saying it fails here until the script knows it.
+  const NOT_OUT = /\b(?:unreleased|not (?:yet )?released|pending|awaiting|next release|upcoming|branch)\b/i;
+  it('every "Fixed in" that says a fix is unreleased is one scripts/fixed-in.mjs knows and can fill', () => {
+    const stuck: string[] = [];
+    let seen = 0;
+    for (const f of ['docs/troubleshooting.md', ...readdirSync('docs/troubleshooting').filter((n) => n.endsWith('.md')).map((n) => `docs/troubleshooting/${n}`)]) {
+      for (const e of entriesOf(read(f))) {
+        const field = e.field?.text ?? '';
+        if (!NOT_OUT.test(field)) continue;
+        seen++;
+        if (!pendingClauses(field).length || fillLine(field, '9.9.9') === null) stuck.push(`${f}: ${e.title.slice(0, 70)}: ${field}`);
+      }
+    }
+    expect(seen).toBeGreaterThan(0);
+    expect(stuck, 'Write it as `- **Fixed in:** — (unreleased, HB-NNNN)`').toEqual([]);
   });
 
   // The index lists areas, not entries (HB-1632): a pointer names the area file, and the entry is there, its

@@ -797,6 +797,49 @@ it('keeps the owner watch when setup completes during stop and drains its detach
   expect(closed).toHaveBeenCalledOnce();
 });
 
+// HB-1698 (5): what follows a Start (its accounts, pins and browser; its
+// memory budget's words) and a rebuilt agent's browser sweep were dropped
+// promises: a stop closed the database and disposed of the providers under them.
+it.each(['clearPinsWhenUp', 'tellMemoryBudget'] as const)("keeps what follows a Start in the stop's drain until it ends: %s (HB-1698)", async (held) => {
+  const shutdown = new AppShutdown(vi.fn());
+  const after = gate();
+  const hold = async () => { after.reach(); await after.held; };
+  const w = world({ [held]: hold });
+  const a = w.agent('started', { state: 'STOPPED' });
+  // As its request runs it: the request has answered once this resolves.
+  expect(await shutdown.run(() => w.life.power.startStopped(a, { ownerAsked: true }))).toMatchObject({ ok: true });
+  await after.reached;
+  const closed = vi.fn();
+  shutdown.last('database', closed);
+  const stop = shutdown.stop();
+  try {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(closed).not.toHaveBeenCalled();
+  } finally { after.open(); await stop; }
+  expect(closed).toHaveBeenCalledOnce();
+});
+
+it("keeps a rebuilt agent's browser sweep in the stop's drain until it ends (HB-1698)", async () => {
+  const shutdown = new AppShutdown(vi.fn());
+  const sweep = gate();
+  const w = world({ browsersNow: async () => { sweep.reach(); await sweep.held; } });
+  const a = w.agent('browsing');
+  w.store.setAgentBrowser(a.id, true);
+  vi.spyOn(rebuild, 'rebuildAgent').mockImplementation(async (_deps, id) => w.store.getAgent(id)!);
+  shutdown.during(() => w.life.queue.kickRebuild(a.id));
+  await sweep.reached;
+  // The rebuild is over; its sweep is not.
+  await w.life.queue.inFlight(a.id);
+  const closed = vi.fn();
+  shutdown.last('database', closed);
+  const stop = shutdown.stop();
+  try {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(closed).not.toHaveBeenCalled();
+  } finally { sweep.open(); await stop; }
+  expect(closed).toHaveBeenCalledOnce();
+});
+
 it('hands list and capacity only their declared inputs', () => {
   const list = vi.spyOn(listModule, 'createAgentList');
   const capacity = vi.spyOn(capacityModule, 'createCapacity');

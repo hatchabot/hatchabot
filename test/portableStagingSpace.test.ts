@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { portableArchiveArgs, portableArchiveProblem } from '../src/providers/portableConfig.js';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv } from './helpers/scriptEnv.js';
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { force: true, recursive: true }); });
@@ -44,7 +44,7 @@ it.each([
   };`);
   const args = portableArchiveArgs(volume, { purpose: 'keep', slug: 'kitchen', registrationOnly: false }, measure);
   const result = spawnSync(process.execPath, ['--require', shim, ...args], {
-    cwd: dir, env: scriptEnv(dir, bin, { TMPDIR: dir }), encoding: 'utf8',
+    cwd: dir, env: scriptEnv(dir, pathEntry(bin), { TMPDIR: dir }), encoding: 'utf8',
   });
   if (result.error) throw result.error;
   expect(result.status).toBe(1);

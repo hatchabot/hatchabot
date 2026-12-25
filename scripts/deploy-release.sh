@@ -56,7 +56,7 @@ CDPATH= cd -- "$PROD"
 # put_line, put_dir, put_failed (the records); proc_start, proc_start_utc,
 # started_as, lock_left_over, take_lock, lock_short, lock_in_way (the lock);
 # deps_holder_gone, deps_take, deps_lock, deps_unlock, restore_deps;
-# kept_tries, kept_record; checkout_recorded; git_running_here,
+# kept_tries, kept_record; checkout_recorded, release_ref; git_running_here,
 # clear_own_index_lock, save_other_edits, repair_tree (a run cut off
 # part-way); repair_failed (a repair that stopped, 7); older_release,
 # left_ran, unmark_rolled_back (the rollback's note).
@@ -65,7 +65,7 @@ CDPATH= cd -- "$PROD"
 # (HB-1634): mark_rolled_back, rolled_back_note (the rollback's note),
 # systemd_major, env_named (.env as the service reads it), service_port
 # (the listener's port), schema_work_wait (a start busy with the database).
-HELPERS_BLOB=681586d3410441866f73ff2b74495c3e73645964
+HELPERS_BLOB=916f0bad8f13aa09b3dc522f30b285c5020ef5f4
 SERVICE_ENV_BLOB=b29487697d4feed52ad370824b3445f5e08a9f36
 # Read once, to the byte (the x keeps the newlines a $(…) drops at its end),
 # and those bytes judged by their id before they are run.

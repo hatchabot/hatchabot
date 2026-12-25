@@ -343,7 +343,8 @@ async function fleetIdentity(metaPass, request, turn) {
   if (!metaPass) {
     who = await api('/v1/account', { requestSession: request });
     if (!turn.ok() || !request.ok() || !who?.ownerId || $('loginDlg').open) return;
-    if (who.ownerId === pagePerson && !pagePersonAway) return request;
+    // The same person: codes still waiting for them are theirs now, though the read made for those failed (HB-1971).
+    if (who.ownerId === pagePerson && !pagePersonAway) { pageSecretsServe(who.ownerId); return request; }
   }
   const account = await loadMyAccount(turn.ok, true, request);
   if (account?.ownerId && account.ownerId === pagePerson && !pagePersonAway && (!who || account.ownerId === who.ownerId)) return pageRequest();

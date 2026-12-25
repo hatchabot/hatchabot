@@ -27,7 +27,7 @@ import { dayKey, machineTz, monthKey, MACHINE } from '../src/orchestrator/usage/
 import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
-import { as, MemSecrets, makeWorld, seedRunningAgent, type World } from './support/world.js';
+import { answerSnapshotRead, as, MemSecrets, makeWorld, restartWorld, seedRunningAgent, type World } from './support/world.js';
 import { dirs, worlds, world } from './helpers/trackedWorlds.js';
 import { quietOperations } from './helpers/quietOperations.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
@@ -170,7 +170,8 @@ async function snapshotWorld() {
   const files: Record<string, string> = { ...OLD };
   (provider as any).execShell = async (_ref: string, script: string) => {
     const name = script.match(/agents\/[^/]+\/agent\/([A-Za-z.]+)/)?.[1] ?? '';
-    if (script.startsWith('head -c')) return { code: 0, stdout: files[name] ?? '', stderr: '' };
+    // A snapshot reads through the checked descriptor (`node - …`, HB-2041); `head -c` before.
+    if (script.startsWith('head -c') || script.startsWith('node - ')) return { code: 0, stdout: files[name] ?? '', stderr: '' };
     const b64 = script.match(/echo "([^"]*)"/)?.[1] ?? '';
     files[name] = Buffer.from(b64, 'base64').toString('utf8');
     return { code: 0, stdout: '', stderr: '' };
@@ -382,6 +383,66 @@ describe('the rebuild queue survives a restart', () => {
     await vi.waitFor(() => expect(w.store.getOperation(op.id)!.status).toBe('succeeded'));
     expect(w.store.listEvents([id], 50).some((e) => e.event === 'runtime.rebuilt')).toBe(true);
     expect(w.store.getAgent(id)!.state).toBe('RUNNING');
+  });
+
+  // A previous boot's queued rebuild a budget pause holds back has no worker
+  // here, only its row: a restore, a snapshot restore or a move that began
+  // meanwhile made it roll itself back once the pause settled, the change it
+  // carried lost. None begins under it (HB-0489 review, 7).
+  it('a rebuild a budget pause holds back after a restart keeps a restore and a move from beginning, then applies its change', async () => {
+    const CHANGED = 'claude-sonnet-5', date = '2026-09-28';
+    const peerFetch = vi.fn(async () => { throw new Error('the other server is made up'); });
+    let w = await makeWorld(undefined, 0, { peerFetch: peerFetch as never });
+    const id = await seedRunningAgent(w);
+    const ref = w.store.getAgent(id)!.runtimeRef!;
+    w.store.insertPeer({ id: 'peer', ownerId: w.owner, name: 'Other', url: 'https://example.invalid', secretRef: 'peer/other', createdAt: 'now' });
+    await w.secrets.put('peer/other', 'made-up-peer-key');
+    w.store.insertHost({ id: 'h2', ownerId: w.owner, kind: 'cloud', provider: 'mock2', name: 'Spare Box', settings: {}, createdAt: 'now' });
+    w.providers.set('mock2', new MockProvider());
+    mkdirSync(join(bdir, date), { recursive: true });
+    writeFileSync(join(bdir, date, agentArchiveName(ref)), 'that-night');
+    answerSnapshotRead(w.provider);
+    const snap = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/snapshots`, headers: as(), payload: { label: 'before the change' } });
+    expect(snap.statusCode, snap.body).toBe(201);
+    // The change the rebuild carries, and the rebuild queued for it.
+    w.store.setAIProfileModels('p1', [CHANGED]);
+    w.store.setAgentModel(id, CHANGED);
+    const op = beginOperation(quietOperations(w.store), 'rebuild', id, { checkpoint: false, was: { state: 'RUNNING', hostId: 'h1', runtimeRef: ref, migratedTo: null } }, { queued: true });
+    // A budget's stop under way as the service stopped: its pause holds the rebuild back after the restart.
+    const now = Date.now();
+    w.store.setAgentHold(id, 'budget-pause', JSON.stringify({ month: monthKey(now, machineTz()), scope: MACHINE, at: new Date(now).toISOString() }));
+    w = await restartWorld(w);
+    newBootForTests();
+    await w.routes!.resumeOperations();
+    const queue = w.routes!.services.lifecycle.queue;
+    expect(w.store.getOperation(op.id)!.status).toBe('queued');
+    expect(queue.isInFlight(id)).toBe(false);
+    const stops = vi.spyOn(w.provider, 'stop');
+    const asks = {
+      restore: () => w.f.inject({ method: 'POST', url: '/v1/backups/restore?wait=1', headers: as(), payload: { agentId: id, date } }),
+      snapshot: () => w.f.inject({ method: 'POST', url: `/v1/agents/${id}/snapshots/${snap.json().id}/restore?wait=1`, headers: as() }),
+      rehost: () => w.f.inject({ method: 'POST', url: `/v1/agents/${id}/rehost?wait=1`, headers: as(), payload: { peerId: 'peer' } }),
+      moveHost: () => w.f.inject({ method: 'POST', url: `/v1/agents/${id}/move-host?wait=1`, headers: as(), payload: { hostId: 'h2' } }),
+    };
+    for (const [what, ask] of Object.entries(asks)) {
+      const r = await ask();
+      expect([r.statusCode, r.json().error], what).toEqual([what === 'snapshot' ? 409 : 400, expect.stringMatching(/^A rebuild of this agent is not over yet\./)]);
+    }
+    expect(peerFetch).not.toHaveBeenCalled();
+    expect(stops).not.toHaveBeenCalled();
+    expect(w.store.listOperations([id], 20).map((o) => o.kind)).toEqual(['rebuild']);
+    expect(w.store.getAgent(id)!.appliedModel).not.toBe(CHANGED);
+    // The budget pass finds it running, so the pause never took: the hold
+    // goes, and the rebuild runs, with the change it carried.
+    await w.routes!.services.usage.budgets.runPass({ record: false });
+    expect(w.store.agentHold(id, 'budget-pause')).toBeUndefined();
+    const timer = w.routes!.startOperationRetryLoop(5);
+    try {
+      await vi.waitFor(() => expect(w.store.getOperation(op.id)!.status).toBe('succeeded'));
+      await vi.waitFor(() => expect(w.store.getAgent(id)).toMatchObject({ state: 'RUNNING', appliedModel: CHANGED }));
+    } finally { clearInterval(timer); }
+    // Then a restore begins.
+    expect((await asks.restore()).statusCode).toBe(200);
   });
 
   it.each([false, true])('retries a previous boot’s queued rebuild when its hold settles (paused=%s)', async paused => {

@@ -1,4 +1,4 @@
-import type { DockerClient } from './dockerClient.js';
+import { NO_SUCH_CONTAINER, type DockerClient } from './dockerClient.js';
 import { DOORMAN_ALIAS, DOORMAN_CONSOLE_PORT, DOORMAN_DOOR_PORT, doormanRoutes, doormanScript, HOST_ALIAS } from './doorman.js';
 import { ProviderError, type ExecResult, type OpsJails } from './provider.js';
 
@@ -105,7 +105,13 @@ export class DockerOpsJails implements OpsJails {
 
   async doormanAddresses(agentId: string): Promise<string[]> {
     const res = await this.client.run(['inspect', this.#doormanName(agentId), '--format', '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}']);
-    if (res.code !== 0) return [];
+    if (res.code !== 0) {
+      // Docker says it is not there: no doorman. Any other failure (the
+      // daemon or the runner not answering) says nothing of it, and the door
+      // tells a peer only that doorman could name to try again (HB-1980 review).
+      if (NO_SUCH_CONTAINER.test(res.stderr)) return [];
+      throw new ProviderError(`doorman read failed: ${res.stderr.slice(-500)}`, 'Could not read the management agent’s doorman.');
+    }
     return res.stdout.trim().split(/\s+/).filter((ip) => /^\d{1,3}(\.\d{1,3}){3}$/.test(ip));
   }
 

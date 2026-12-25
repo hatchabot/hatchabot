@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { HANDOVER_POST_BOUND_MS, STEP_GRACE_MS, botOf, gatewayRestartCommand, noAnswer, otherBotLine, tokenTurnedDown } from '../src/cli.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 /**
  * The deep audit of v2.177.0 (2026-11-07): what `hatchabot login` saves, and
@@ -23,11 +24,11 @@ import { HANDOVER_POST_BOUND_MS, STEP_GRACE_MS, botOf, gatewayRestartCommand, no
  */
 
 const sandbox = mkdtempSync(join(tmpdir(), 'hb-cli-login-'));
-const emptyPath = mkdtempSync(join(sandbox, 'bin-'));
+const emptyPath = pathEntry(mkdtempSync(join(sandbox, 'bin-')));
 const work = mkdtempSync(join(sandbox, 'work-'));
 afterAll(() => rmSync(sandbox, { recursive: true, force: true }));
 
-interface Route { path: string; method?: string; status?: number; reply?: unknown; replies?: Array<{ status?: number; reply?: unknown; reject?: string }> }
+interface Route { path: string; method?: string; status?: number; reply?: unknown; refusePin?: string; replies?: Array<{ status?: number; reply?: unknown; reject?: string; refusePin?: string }> }
 interface Seen { path: string; method: string; body?: any; origin: string; search?: string; authorization?: string; at?: number }
 
 function newHome(config?: string): { home: string; config: string } {
@@ -131,6 +132,17 @@ describe('an email sign-in replaces the saved access token (HB-0541)', () => {
     writeFileSync(join(home, '.config', 'agentclaw', 'env'), 'AGENTCLAW_REFRESH_TOKEN=made-up-older-refresh\n', { mode: 0o600 });
     expect(cli(home, [accounts, list], ['login', '--token', 'hatchabot_made-up-value']).status).toBe(0);
     expect(readFileSync(config, 'utf8')).toBe('HATCHABOT_TOKEN=hatchabot_made-up-value\nHATCHABOT_REFRESH_TOKEN=\n');
+  }, 60_000);
+});
+
+describe('a certificate the CLI cannot use for its install is said, never taken for an older server (HB-1974)', () => {
+  it('login --email names the certificate file, and says nothing of a shared password', () => {
+    const pin = '/made-up/install/own.pem';
+    const r = cli(newHome().home, [{ path: '/v1/config', refusePin: pin }], ['login', '--email', 'member@example.org'], { HATCHABOT_URL: 'http://fixture.invalid' }, 'made-up-password\n');
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(`error: the install's certificate, HATCHABOT_TLS_CERT=${pin}, cannot be used: this user may not read it.`);
+    expect(r.stderr).not.toMatch(/shared password|HATCHABOT_PASSWORD/);
+    expect(r.requests.map((x) => x.path)).toEqual(['/v1/config']);
   }, 60_000);
 });
 
@@ -708,6 +720,24 @@ describe('adopt (HB-0542, HB-0543, HB-0544)', () => {
     expect(r.stderr.slice(r.stderr.indexOf('error: '))).toBe('error: "Kitchen Helper" was kept, and nothing was adopted: an earlier hand-over of its bot may have gone through '
       + '(sent again after no answer, it was refused: This agent is not waiting for a bot token.), and it could not be read after that (Bad gateway, for the test.), '
       + 'so whether it has its bot is not known.\n' + later + notOn);
+  }, 120_000);
+
+  // HB-1974 review: a post with no answer may have been taken; sent again, the CLI refused it (an install
+  // certificate it could not use), and that refusal went on to the adopt's clean-up, which removed the agent.
+  it('no answer, then the post refused by the CLI itself (a certificate it cannot use), and the agent not read after: kept, said as not known, nothing removed', () => {
+    const pin = '/made-up/install/own.pem';
+    const r = cli(newHome().home, [saying, ...base(true),
+      { path: `/v1/agents/${agent.id}/channel-token`, method: 'POST', replies: [{ reject: 'ECONNRESET' }, { refusePin: pin }] },
+      { path: `/v1/agents/${agent.id}`, method: 'GET', replies: [{ reply: waiting }, { refusePin: pin }] }],
+    ['adopt', '/made-up/workspace', 'Kitchen Helper', '--reuse-bot'], env, '', 90_000);
+    expect(r.status).toBe(1);
+    expect(posts(r)).toBe(2);
+    expect(r.requests.filter((x) => x.method === 'DELETE')).toEqual([]);
+    expect(r.requests.some((x) => x.path.endsWith('/adopt-workspace'))).toBe(false);
+    const said = r.stderr.slice(r.stderr.indexOf('error: '));
+    expect(said.startsWith('error: "Kitchen Helper" was kept, and nothing was adopted: the hand-over of its bot may not have gone through (fetch failed (ECONNRESET)), '
+      + `and it could not be read after that (the install's certificate, HATCHABOT_TLS_CERT=${pin}, cannot be used: this user may not read it.`), said).toBe(true);
+    expect(said.endsWith('so whether it has its bot is not known.\n' + later + notOn)).toBe(true);
   }, 120_000);
 
   // Review of HB-1277's CLI side: a 404 at that read was said as "was kept", with a delete to run. It is gone.

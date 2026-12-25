@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 
 // Every test here runs real shell scripts in a sandbox; vitest's 5 s was not
@@ -31,7 +31,7 @@ function install() {
   writeFileSync(join(app, 'package-lock.json'), '{"name":"made-up-app","lockfileVersion":3}\n');
   const sum = spawnSync('cksum', [join(app, 'package-lock.json')], { encoding: 'utf8' }).stdout.split(' ')[0]!;
   writeFileSync(join(app, 'node_modules', '.hatchabot-lock-stamp'), `${sum}\n`);
-  const run = () => spawnSync('bash', [join(app, 'scripts', 'ensure-deps.sh')], { encoding: 'utf8', env: scriptEnv(home, `${bin}:/usr/bin:/bin`) });
+  const run = () => spawnSync('bash', [join(app, 'scripts', 'ensure-deps.sh')], { encoding: 'utf8', env: scriptEnv(home, `${pathEntry(bin)}:/usr/bin:/bin`) });
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
   return { app, run, calls, abiStamp: join(app, 'node_modules', '.hatchabot-node-abi'), lockStamp: join(app, 'node_modules', '.hatchabot-lock-stamp'), sum };
 }
@@ -94,7 +94,7 @@ echo "npm $* done" >> '${join(i.app, '..', 'calls.log')}'
     writeFileSync(join(i.app, '..', 'bin', 'sleep'), `#!/usr/bin/env bash\n[ "$*" != 1 ] || echo look >> '${looks}'\nexec /bin/sleep "$@"\n`, { mode: 0o755 });
     const lookedAt = () => (existsSync(looks) ? readFileSync(looks, 'utf8').split('\n').filter(Boolean).length : 0);
     const start = (extra: Record<string, string> = {}) => {
-      const p = spawn('bash', [join(i.app, 'scripts', 'ensure-deps.sh')], { env: scriptEnv(join(i.app, '..', 'home'), `${join(i.app, '..', 'bin')}:/usr/bin:/bin`, extra) });
+      const p = spawn('bash', [join(i.app, 'scripts', 'ensure-deps.sh')], { env: scriptEnv(join(i.app, '..', 'home'), `${pathEntry(join(i.app, '..', 'bin'))}:/usr/bin:/bin`, extra) });
       let out = '';
       p.stdout.on('data', (d) => { out += d; }); p.stderr.on('data', (d) => { out += d; });
       const done = new Promise<number | null>((r) => p.on('close', (code) => r(code)));
@@ -137,7 +137,7 @@ echo "npm $* done" >> '${join(i.app, '..', 'calls.log')}'
   const fastRun = (app: string, script: string) => {
     const fast = join(app, '..', 'fast'); mkdirSync(fast, { recursive: true });
     writeFileSync(join(fast, 'sleep'), '#!/bin/bash\n[ "$1" = 1 ] && exit 0\nexec /bin/sleep "$@"\n', { mode: 0o755 });
-    return spawnSync('bash', [script], { encoding: 'utf8', env: scriptEnv(join(app, '..', 'home'), `${fast}:${join(app, '..', 'bin')}:/usr/bin:/bin`, { HATCHABOT_DEPS_WAIT_SECS: '3' }) });
+    return spawnSync('bash', [script], { encoding: 'utf8', env: scriptEnv(join(app, '..', 'home'), `${pathEntry(fast)}:${pathEntry(join(app, '..', 'bin'))}:/usr/bin:/bin`, { HATCHABOT_DEPS_WAIT_SECS: '3' }) });
   };
   it('a run through a link to the folder waits for the install holding it by the folder\'s own path (HB-1377)', () => {
     const i = install();

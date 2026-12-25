@@ -4,6 +4,8 @@ const { writeFileSync } = require('node:fs');
 const current = '2026.9.8';
 let runnerVersion = process.env.FIXTURE_SKIP === 'A' ? current : '2026.7.1';
 const agents = [];
+// The runner's docker reads its image's version from here from the first call (the copy check asks it first).
+writeFileSync('runner-version', runnerVersion + '\n');
 
 function updateKeys() {
   for (const [host, path] of [['local', 'hatchabot-data/embed/keys.json'], ['runner', 'runner-keys']]) {
@@ -17,9 +19,13 @@ global.fetch = async (url, options = {}) => {
   if (path === '/v1/diagnostics') return json({ version: 'v2.209.0' });
   if (path === '/v1/security/posture') return json({ report: { limits: { remainingAgents: 3 } } });
   if (path === '/v1/hosts') return json([{ id: 'local', kind: 'local' }, { id: 'runner', kind: 'cloud', settings: { dockerHost: 'fixture' } }]);
+  // The name Install image publishes, as the install answers it.
+  if (path === '/v1/runtime/images') return json({ default: 'hatchabot-runtime:latest' });
   if (path === '/v1/hosts/runner/ping') return json({ reachable: true, hasImage: true, currentVersion: current, imageVersion: runnerVersion });
   if (path === '/v1/hosts/runner/install-image') {
     runnerVersion = current;
+    // The runner's default image is this machine's now, as its docker answers it.
+    writeFileSync('runner-version', runnerVersion + '\n');
     return json({ done: true, ok: true }, { status: 202 });
   }
   if (path === '/v1/ai-profiles') return json([{ id: 'profile' }]);

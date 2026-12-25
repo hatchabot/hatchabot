@@ -2,7 +2,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { readerHome } from './helpers/scriptEnv.js';
+import { pathEntry, readerHome } from './helpers/scriptEnv.js';
 import { agentsFilter, appSourceArg, pairingTargets, pickProfile } from '../src/cli.js';
 
 /**
@@ -15,7 +15,7 @@ import { agentsFilter, appSourceArg, pairingTargets, pickProfile } from '../src/
  */
 
 const sandbox = readerHome('hb-cli-audit-');
-const emptyPath = mkdtempSync(join(sandbox, 'bin-'));
+const emptyPath = pathEntry(mkdtempSync(join(sandbox, 'bin-')));
 const work = mkdtempSync(join(sandbox, 'work-'));
 afterAll(() => rmSync(sandbox, { recursive: true, force: true }));
 
@@ -99,6 +99,28 @@ describe('app inspect, install and create keep a git address as typed (audit #05
     expect(r.requests.find((x) => x.path === '/v1/apps/inspect')?.body.source).toBe(join(work, 'meal-plan'));
   }, 120_000);
 });
+
+it.each([
+  ['--ref main', ['--ref', 'main'], 'main'],
+  ['no --ref (HEAD)', [], undefined],
+])('app create installs the commit its inspection read, with the ref it was given for later updates: %s (HB-1939)', (_case, refArgs, ref) => {
+  const read = 'c0ffee0123456789c0ffee0123456789c0ffee01';
+  const manifest = { app: 'garden-log', name: 'Garden log', chat: 'Release A: log the garden each evening.', tasks: [] };
+  const r = cli([
+    { path: '/v1/apps/inspect', reply: { sha: read, manifest, ask: [], connections: [], chat: manifest.chat } },
+    { path: '/v1/ai-profiles', reply: profiles },
+    { path: '/v1/hosts', reply: [{ id: 'local', kind: 'local' }] },
+    { path: '/v1/agents', method: 'POST', reply: { id: 'fixture-id' } },
+    { path: '/v1/agents/fixture-id', reply: { id: 'fixture-id', state: 'RUNNING' } },
+    { path: '/v1/agents/fixture-id/app', method: 'POST', reply: { app: { app: 'garden-log', name: 'Garden log', sha: read, source: 'x', ref: ref ?? 'HEAD', tasks: [] } } },
+  ], ['app', 'create', 'Garden Notes', 'https://example.org/fixture/garden-log.git', ...refArgs, '--no-telegram']);
+  expect(r.status, r.stderr).toBe(0);
+  expect(r.requests.find((x) => x.path === '/v1/apps/inspect')?.body.ref).toBe(ref);
+  const made = r.requests.find((x) => x.method === 'POST' && x.path === '/v1/agents');
+  expect(made?.body.persona).toBe(manifest.chat);
+  const install = r.requests.find((x) => x.method === 'POST' && x.path === '/v1/agents/fixture-id/app');
+  expect(install?.body).toEqual({ source: 'https://example.org/fixture/garden-log.git', ...(ref ? { ref } : {}), commit: read, values: {}, fromCreation: true });
+}, 60_000);
 
 describe('a bare `hatchabot pairing` asks only agents on a chat app (audit #058)', () => {
   it('helper: running agents of yours with a bot or another chat app', () => {

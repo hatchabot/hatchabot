@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
 import type { PracticeSpent } from '../../domain/practiceSpent.js';
 import type { PracticeUsageRow, Store } from '../../store/store.js';
-import { LOCAL_MODEL, priceMix, type TokenMix } from '../../domain/modelOptions.js';
+import { LOCAL_MODEL, oneHourWrites, priceMix, type TokenMix } from '../../domain/modelOptions.js';
 import { dayKey, MACHINE, machineTz, monthKey, monthName, nextMonth, pauseDue } from './budgets.js';
 
 /**
@@ -43,10 +43,12 @@ export function recordPracticeUsage(store: Store, agent: Agent, skill: string, s
     if (!(tokens > 0) && !(refused > 0)) continue;
     total += tokens;
     const usd = tokens > 0 ? priceMix(s.model, s) : 0;
+    // Its one-hour cache writes kept apart and priced at that cache's rate, as an agent's own calls are (HB-1984).
+    const hour = oneHourWrites(s);
     rows.push({
       agentId: agent.id, run, model: s.model, ...(profileId ? { profileId } : {}), at, day, skill, status,
-      calls: s.calls, input: s.input, output: s.output, cacheRead: s.cacheRead, cacheWrite: s.cacheWrite,
-      ...(refused > 0 ? { refused } : {}),
+      calls: s.calls, input: s.input, output: s.output, cacheRead: s.cacheRead, cacheWrite: s.cacheWrite, ...(hour > 0 ? { cacheWrite1h: hour } : {}),
+      ...(refused > 0 ? { refused } : {}), ...(s.long ? { long: s.long } : {}),
       usd: usd ?? 0,
       // No price known is not $0: kept apart, as a cost day's are (budgets.ts dailyCosts).
       unpricedTokens: usd === undefined && !local && !LOCAL_MODEL.test(s.model) ? tokens : 0,
@@ -73,7 +75,9 @@ export function practiceMixes(store: PracticeMixStore, agentIds: Iterable<string
     const at = Date.parse(r.at);
     if (!(at > fromMs) || at > nowMs) continue;
     const list = out.get(r.agentId) ?? [];
-    list.push({ model: r.model, at, calls: r.calls, mix: { input: r.input, output: r.output, cacheRead: r.cacheRead, cacheWrite: r.cacheWrite }, ...(r.profileId ? { profileId: r.profileId } : {}) });
+    list.push({ model: r.model, at, calls: r.calls, mix: { input: r.input, output: r.output, cacheRead: r.cacheRead, cacheWrite: r.cacheWrite,
+      ...(r.cacheWrite1h ? { cacheWrite1h: r.cacheWrite1h } : {}), ...(r.long ? { long: r.long } : {}) },
+      ...(r.profileId ? { profileId: r.profileId } : {}) });
     out.set(r.agentId, list);
   }
   return out;
@@ -87,6 +91,8 @@ export interface PracticeSummary {
   output: number;
   cacheRead: number;
   cacheWrite: number;
+  /** Of `cacheWrite`, the writes to the one-hour cache (HB-1984); absent when none. */
+  cacheWrite1h?: number;
   /** At API prices, as the budgets count it. */
   usd: number;
   /** When the newest run was. */
@@ -108,6 +114,7 @@ export function practiceSummary(store: Store, agentId: string, now = Date.now())
     runs.add(r.run);
     s.calls += r.calls; s.tokens += tokens; s.usd += r.usd;
     s.input += r.input; s.output += r.output; s.cacheRead += r.cacheRead; s.cacheWrite += r.cacheWrite;
+    if (r.cacheWrite1h) s.cacheWrite1h = (s.cacheWrite1h ?? 0) + r.cacheWrite1h;
     if (r.at > s.last) s.last = r.at;
     if (r.at >= dayAgo) { s.lastDay.calls += r.calls; s.lastDay.tokens += tokens; }
     const m = byModel.get(r.model) ?? { model: r.model, runs: new Set<string>(), calls: 0, tokens: 0 };
@@ -125,13 +132,15 @@ export function practiceSummary(store: Store, agentId: string, now = Date.now())
  * added, which those transcripts do not hold. `practice` says how much of it
  * all was practice.
  */
-export function foldPractice<U extends { totalTokens: number; calls: number; input: number; output: number; cacheRead: number; cacheWrite: number; lastDay?: { calls: number; tokens: number } }>(u: U, p: PracticeSummary | undefined): U & { practice?: PracticeSummary } {
+export function foldPractice<U extends { totalTokens: number; calls: number; input: number; output: number; cacheRead: number; cacheWrite: number; cacheWrite1h?: number; lastDay?: { calls: number; tokens: number } }>(u: U, p: PracticeSummary | undefined): U & { practice?: PracticeSummary } {
   if (!p) return u;
   const lastDay = u.lastDay || p.lastDay.tokens ? { calls: (u.lastDay?.calls ?? 0) + p.lastDay.calls, tokens: (u.lastDay?.tokens ?? 0) + p.lastDay.tokens } : undefined;
+  // Its one-hour writes with the rest of its writes (HB-1984).
+  const hour = (u.cacheWrite1h ?? 0) + (p.cacheWrite1h ?? 0);
   return {
     ...u, totalTokens: u.totalTokens + p.tokens, calls: u.calls + p.calls,
     input: u.input + p.input, output: u.output + p.output, cacheRead: u.cacheRead + p.cacheRead, cacheWrite: u.cacheWrite + p.cacheWrite,
-    ...(lastDay ? { lastDay } : {}), practice: p,
+    ...(hour > 0 ? { cacheWrite1h: hour } : {}), ...(lastDay ? { lastDay } : {}), practice: p,
   };
 }
 

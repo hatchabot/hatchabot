@@ -43,14 +43,18 @@ function lockName(name: string): OrderedLock {
 function holds(): Hold[] { return contexts.getStore()?.holds.filter(h => h.active()) ?? []; }
 export function heldLocks(): OrderedLock[] { return holds().map(h => h.name); }
 
+/** A lock's own judge of its turns taken inside one another (keyedLock's `nests`); without one, keys in ascending order. */
+type Nests = (outer: string, inner: string) => boolean;
+
 /** Check before joining the queue, while a reversed wait can still be refused. */
-function check(name: OrderedLock, key?: string, mode: 'take' | 'wait' = 'take') {
+function check(name: OrderedLock, key?: string, mode: 'take' | 'wait' = 'take', nests?: Nests) {
   const context = contexts.getStore();
   if (!context) return;
   for (const outer of holds()) {
     if (mode === 'take' && reverseTry(outer.name, name)) continue;
     if (outer.name === name && name === 'reservation' && (mode === 'take' || outer.key !== key)) continue; // Real take either refuses or takes a different agent.
-    const inverted = outer.name === name ? key === undefined || outer.key === undefined || outer.key >= key
+    const inverted = outer.name === name
+      ? key === undefined || outer.key === undefined || (nests ? !nests(outer.key, key) : outer.key >= key)
       : precedes(name, outer.name);
     if (inverted) {
       const message = `Lock order: ${outer.name} already held while taking ${name}`;
@@ -84,9 +88,16 @@ export function checkedKeyedLock(make: typeof queues.keyedLock): typeof queues.k
     if (!opts?.name) return lock;
     const name = lockName(opts.name);
     const run = lock.run.bind(lock);
-    lock.run = (key, fn, limit) => {
-      check(name, key);
-      return run(key, () => scoped(name, key, fn), limit);
+    lock.run = (key, fn, limit, signal) => {
+      check(name, key, 'take', opts.nests);
+      return run(key, () => scoped(name, key, fn), limit, signal);
+    };
+    // A try never waits, but it is held to the same order: a take out of
+    // order, or a second take of a key this context holds, fails here.
+    const tryRun = lock.tryRun.bind(lock);
+    lock.tryRun = (key, fn) => {
+      check(name, key, 'take', opts.nests);
+      return tryRun(key, () => scoped(name, key, fn));
     };
     return lock;
   };

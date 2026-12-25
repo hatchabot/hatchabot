@@ -171,8 +171,8 @@ export async function openChrome(cli, image, port, inode, signal) {
 }
 
 /** A --dump-dom run needs a host deadline: Chrome's virtual clock can stop inside a body read. */
-export async function runChrome(cli, args, { label, timeoutMs, signal, cwd, env = process.env }) {
-  let running = '(page load)', bytes = 0, timer;
+export async function runChrome(cli, args, { label, timeoutMs, signal, cwd, env = process.env, requireMarkers = false }) {
+  let running = '(page load)', bytes = 0, markers = 0, timer;
   const stop = new AbortController();
   const interrupt = () => stop.abort(new Error(`${label} stopped on ${running} (${signal.reason.message})`));
   signal?.throwIfAborted();
@@ -190,7 +190,7 @@ export async function runChrome(cli, args, { label, timeoutMs, signal, cwd, env 
     const log = createInterface({ input: child.stderr });
     log.on('line', line => {
       const marker = /\] "data-ui-running=(\w+)"/.exec(line);
-      if (marker) { running = marker[1]; arm(); }
+      if (marker) { running = marker[1]; markers++; arm(); }
       else process.stderr.write(line + '\n');
     });
     try {
@@ -207,7 +207,15 @@ export async function runChrome(cli, args, { label, timeoutMs, signal, cwd, env 
           else stop.abort(new Error(`${label} DOM dump exceeded 64 MiB on ${running}`));
         });
       });
-      return Buffer.concat(output).toString('utf8');
+      const dom = Buffer.concat(output).toString('utf8');
+      // A page that finished and reported scenarios, none of whose markers
+      // came: its stall limit timed the whole window, not each scenario, and a
+      // slow runner fails it at "(page load)" (HB-2088). Said, so it is never
+      // silent again. A page that ran none is the click-through's to name.
+      if (requireMarkers && !markers && /data-ui-done="/.test(dom) && !/data-ui-results="\[\]"/.test(dom)) {
+        throw new Error(`${label}: Chrome logged none of the page's scenario markers, so its stall limit timed the whole window, not each scenario (the known cause: a headless Chrome with no profile folder of its own runs off the record, and logs no console message)`);
+      }
+      return dom;
     } catch (err) {
       try { await remove(); }
       catch (cleanup) { throw new Error(`${err.message}; removing Chrome failed: ${cleanup.message}`); }

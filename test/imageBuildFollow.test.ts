@@ -286,6 +286,31 @@ it.each(['ECONNREFUSED', 'ECONNRESET'])('retries %s and reads the interrupted ou
   expect(result.code).toBe(1);
 });
 
+it("a Rebuild here of a record built elsewhere that a restart cuts off is said to have changed nothing, not to be another build's (HB-1572)", async () => {
+  const { w, open } = await controlled(new Database(join(dir, 'db')));
+  // A record from before the upgrade: no machine named, so a Rebuild here writes it only as it succeeds.
+  w.store.upsertDerivedImage({ name: 'media', tag, base: recipe.base, dockerfile: recipe.dockerfile, createdBy: headers['x-hatchabot-owner'] });
+  w.store.setDerivedImageStatus('media', 'READY');
+  let restarting = false;
+  const result = await cli(w, 'rebuild', async (_url, poll) => {
+    if (!poll) { await write(await open(0), 'before restart\n'); return; }
+    if (!restarting) {
+      restarting = true;
+      await w.f.close();
+      w.db.close();
+      throw new TypeError('fetch failed', { cause: Object.assign(new Error('ECONNREFUSED'), { code: 'ECONNREFUSED' }) });
+    }
+    const restarted = testWorld({ db: new Database(join(dir, 'db')) });
+    await restarted.register();
+    Object.assign(w, restarted);
+  });
+  expect(result.pages.at(-1)).toMatchObject({ status: 'READY', error: 'interrupted by a restart — press Rebuild', done: true });
+  expect(result.errors).toContain('This Rebuild of media did not finish: interrupted by a restart — press Rebuild. Nothing changed: the image is as it was.');
+  expect(result.errors).not.toMatch(/newer build/i);
+  expect(result.code).toBe(1);
+  expect(w.store.getDerivedImage('media')).toMatchObject({ status: 'READY', dockerfile: recipe.dockerfile, machine: null });
+});
+
 it('ends the named follow at its deadline when the server still refuses the connection', async () => {
   const { w } = await controlled();
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });

@@ -6,7 +6,8 @@
 #   scripts/follow-channel.sh --uninstall
 #
 # Channels as everywhere else: stable and beta are named in channels.json on
-# main (promote.sh moves them), latest is the newest tag. The upgrade itself
+# main (promote.sh moves them), latest is the newest release GitHub has
+# published (scripts/release-target.sh). The upgrade itself
 # is upgrade.sh's: forward only, and the previous release restored if the new
 # one does not come up. A release that failed is remembered and not retried;
 # the channel naming a newer one clears it.
@@ -166,18 +167,32 @@ if valid "$REMEMBERED"; then CHANNEL="$REMEMBERED"; fi
 # What the channel names now — the same resolution as upgrade.sh, needed here
 # only to remember a failure and not retry it every ten minutes.
 # (A bundle install has no clone: release-target.sh asks GitHub instead.)
-TARGET="$("$DIR/scripts/release-target.sh" "$CHANNEL" 2>/dev/null)" || TARGET=""
+# Its words are said only when it refused (1: latest with an origin that is
+# not a GitHub repository, or a repository with no published release), which
+# needs the owner, and the tick then ends 1, a failed unit to see; when it
+# could not find out (3, no network as a rule) the tick stays quiet. Until
+# HB-1958 every word went, a refusal too.
+# A checkout passes the release it runs (--above): latest, and a beta naming
+# none, ask GitHub only when origin has a tag above it, so an up-to-date
+# tick makes no request (each one would use one of the 60 an hour GitHub
+# allows an address without a token); a bundle has no tags, and asks.
+RUNNING=""
+if ! { [ -f BUNDLE.json ] && [ ! -d .git ]; }; then RUNNING="$(git describe --tags --exact-match 2>/dev/null || true)"; fi
+TRC=0; RT_WORDS=""; WORDS_FILE="$(mktemp 2>/dev/null)" || WORDS_FILE=/dev/null
+TARGET="$(HATCHABOT_RELEASE_CHECKOUT= "$DIR/scripts/release-target.sh" "$CHANNEL" ${RUNNING:+--above "$RUNNING"} 2>"$WORDS_FILE")" || { TRC=$?; TARGET=""; }
+if [ "$WORDS_FILE" != /dev/null ]; then RT_WORDS="$(head -c 2000 "$WORDS_FILE" 2>/dev/null || true)"; rm -f "$WORDS_FILE"; fi
 if [ -z "$TARGET" ]; then
+  [ "$TRC" != 1 ] || echo "Could not follow $CHANNEL: ${RT_WORDS:-release-target.sh refused it, and said nothing more.}"
   # Not found (no network, as a rule). An upgrade cut off part-way is still
   # repaired from what is on this machine: it used to wait for the network,
   # with the service half changed meanwhile (HB-0547). The release waits for
   # a tick that can find it, and no try is counted against it.
-  repair_due || exit 0
+  if ! repair_due; then [ "$TRC" != 1 ] || exit 1; exit 0; fi
   # A repair that failed (7) waits on its own clock, which needs no release (HB-1431).
   { [ -r scripts/follow-tries.sh ] && . scripts/follow-tries.sh; } 2>/dev/null || true
   mkdir -p "$STATE" 2>/dev/null || true
   repair_clock
-  ! repair_waiting || exit 0
+  if repair_waiting; then [ "$TRC" != 1 ] || exit 1; exit 0; fi
   if kept_record "$(cut_rec)"; then echo "Could not find which release $CHANNEL names now, so only $(put_back 'the release put back'), which was not up, is looked at again."
   else echo "Could not find which release $CHANNEL names now, so only the upgrade that was cut off is repaired."; fi
   # As below: 4 (another upgrade holds the lock, and repairs it) is routine,
@@ -185,7 +200,7 @@ if [ -z "$TARGET" ]; then
   # see. Nothing is counted against a release here (ninth review).
   rc=0; HATCHABOT_UPGRADE_BY_TIMER=1 HATCHABOT_UPGRADE_REPAIR_ONLY=1 HATCHABOT_FOLLOW_KNOWS_7=1 bash "$DIR/scripts/upgrade.sh" "$CHANNEL" || rc=$?
   repair_ended "$rc"
-  case "$rc" in 0|4) exit 0 ;; *) exit 1 ;; esac
+  case "$rc" in 0|4) [ "$TRC" != 1 ] || exit 1; exit 0 ;; *) exit 1 ;; esac
 fi
 fi
 if [ -f BUNDLE.json ] && [ ! -d .git ]; then CUR="$(sed -nE 's/.*"tag":"([^"]+)".*/\1/p' BUNDLE.json)"

@@ -8,6 +8,7 @@ import { provisionRunning } from './helpers/provisionRunning.js';
 import { describe, expect, it, vi } from 'vitest';
 import { SecretNotFoundError } from '../src/secrets/secretStore.js';
 import { testWorld } from './helpers/testWorld.js';
+import { answerSnapshotRead } from './support/world.js';
 
 /**
  * HTTP tests for the highest-blast-radius routes the 2026-09-03 audit found
@@ -41,10 +42,6 @@ async function liveWorld() {
 
   await register();
   return { store, f, provider, secrets };
-}
-
-function answerSnapshotRead(provider: MockProvider) {
-  provider.shellAnswers.set('readSnapshot', { code: 0, stdout: 'soul text', stderr: '' });
 }
 
 const PAIRING_FILE = JSON.stringify([

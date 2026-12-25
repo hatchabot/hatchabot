@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { testWorld } from './helpers/testWorld.js';
 import { AdoptError, applyWorkspace } from '../src/orchestrator/transfer/adopt.js';
 import { AdmitError, denyPairing, grantChannelAccess, RevokeError, revokeMember } from '../src/orchestrator/members/members.js';
-import { readCoreFile, removeCoreFile, SnapshotError, writeCoreFile } from '../src/orchestrator/files/snapshots.js';
+import { readCoreFile, recoverSnapshotRestore, SnapshotError } from '../src/orchestrator/files/snapshots.js';
+import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { quietOperations } from './helpers/quietOperations.js';
 
 /**
@@ -48,18 +49,22 @@ describe('a volume that is gone (HB-0373)', () => {
 
   it('reading, writing or removing a core file says so', async () => {
     const { provider, runtimeRef } = await goneAgent();
-    const via = { onVolume: true };
-    for (const p of [
-      readCoreFile(provider, runtimeRef, 'kitchen', 'SOUL.md', via),
-      writeCoreFile(provider, runtimeRef, 'kitchen', 'SOUL.md', 'x', via),
-      writeCoreFile(provider, runtimeRef, 'kitchen', 'MEMORY.md', 'x'.repeat(200 * 1024), via),
-      removeCoreFile(provider, runtimeRef, 'kitchen', 'SOUL.md', via),
-    ]) {
-      const err = await p.catch((e) => e);
+    const read = await readCoreFile(provider, runtimeRef, 'kitchen', 'SOUL.md', { onVolume: true }).catch((e) => e);
+    expect(read).toBeInstanceOf(SnapshotError);
+    expect(read.message).toMatch(/volume is gone/);
+    // A held restore's Finish writes a stopped agent's files on its volume, and
+    // removes one the snapshot lacks: a small file, a big one (on stdin), none.
+    for (const files of [{ 'SOUL.md': 'x' }, { 'MEMORY.md': 'x'.repeat(200 * 1024) }, {}] as Array<Record<string, string>>) {
+      const w = await goneAgent();
+      w.store.insertSnapshot({ id: 'snap', agentId: 'a1', label: 'made up', reason: 'manual', createdAt: 'now', files, params: null });
+      const operations = quietOperations(w.store);
+      const op = beginOperation(operations, 'restore-snapshot', 'a1', { snapshotId: 'snap', label: 'made up' });
+      op.hold('Interrupted by a restart (made up).', { actions: [{ action: 'finish', label: 'Finish' }], recommended: 'finish' });
+      const err = await recoverSnapshotRestore({ store: w.store, operations, provider: w.provider }, op.id, 'finish').catch((e) => e);
       expect(err).toBeInstanceOf(SnapshotError);
       expect(err.message).toMatch(/volume is gone/);
+      expect(w.provider.written).toEqual([]);
     }
-    expect(provider.written).toEqual([]);
   });
 
   /** The real routes over the same agent, with an AI source and a Discord app. */

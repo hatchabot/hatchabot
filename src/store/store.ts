@@ -1,4 +1,4 @@
-import { readDerivedImage, readDerivedImages } from './derivedImageReads.js';
+import { failInterruptedDerivedRows, finishDerivedRow, forgetDerivedMachine, noteDerivedRebuildRow, readDerivedImage, readDerivedImages, setDerivedStatusRow, upsertDerivedRow, type DerivedBuildDone, type DerivedImageWrite } from './derivedImageReads.js';
 import { forgetClassesOfOwner } from './classMembership.js';
 import { fenceServingWrites } from '../util/servingWriteFence.js';
 import type { SecretStore } from '../secrets/secretStore.js';
@@ -123,9 +123,9 @@ export { lastOkFrom, tokenRise, type PracticeUsageRow, type TokenIncidentRow } f
  *    agents, its state then, as JSON (coordination/dockerHold.ts, HB-1733);
  *  - `setup-purged`: its own failed first setup purged its volume, until a
  *    provision makes it or a sweep finds it (dockerHold.ts `SETUP_PURGED`);
- *  - `judged-image`: what a source switch's check judged its rebuild on, as JSON (coordination/judgedImage.ts, HB-1772).
+ *  - `judged-image`: what a source switch's check judged its rebuild on, as JSON (coordination/judgedImage.ts, HB-1772); `pending-image`: the tag an import or move brings it onto, before its container, with that operation's id, as JSON (machines/tagPublish.ts, design S91).
  */
-export type AgentHoldKind = 'app-stop' | 'class-detach' | 'class-limits' | 'model-waits-image' | 'model-apply' | 'embed-reindex' | 'skip-pool' | 'pending-joins' | 'budget-pause' | 'docs-sync' | 'first-contact' | 'download-stop' | 'knock-door' | 'ops-tools-restart' | 'ops-tools-listed' | 'bot-handover' | 'owner-start' | 'docker-elsewhere' | 'setup-purged' | 'judged-image' | 'capability-alerts' | 'owed-hook-attempt';
+export type AgentHoldKind = 'app-stop' | 'class-detach' | 'class-limits' | 'model-waits-image' | 'model-apply' | 'embed-reindex' | 'skip-pool' | 'pending-joins' | 'budget-pause' | 'docs-sync' | 'first-contact' | 'download-stop' | 'knock-door' | 'ops-tools-restart' | 'ops-tools-listed' | 'bot-handover' | 'owner-start' | 'docker-elsewhere' | 'setup-purged' | 'judged-image' | 'capability-alerts' | 'owed-hook-attempt' | 'instruction-alert' | 'pending-image';
 
 /** How a group section sorts itself: A→Z by name, or newest first. */
 export type SectionSort = 'name' | 'time' | 'activity';
@@ -1671,8 +1671,9 @@ export class Store {
     return (this.db.prepare(`SELECT id FROM hosts WHERE kind != 'local' ORDER BY created_at`).all() as { id: string }[]).map((r) => r.id);
   }
 
+  /** With its row, its derived image records' machine goes: unknown (HB-1572). */
   deleteHost(id: string): void {
-    this.db.prepare(`DELETE FROM hosts WHERE id = ?`).run(id);
+    this.db.transaction(() => { forgetDerivedMachine(this.db, id); this.db.prepare(`DELETE FROM hosts WHERE id = ?`).run(id); })();
   }
 
   getHost(id: string): Host | undefined {
@@ -3403,17 +3404,17 @@ export class Store {
   }
 
   /** Keep the newest `keep` automatic snapshots; named ones are never pruned. */
-  /** `spare`: ids an operation still needs (a restore's target), never pruned. */
-  pruneAutoSnapshots(agentId: string, keep: number, spare: string[] = []): number {
+  /** `spare`: ids an operation still needs (a restore's target), never pruned; nor (`holding`, HB-2062) the newest one holding each core file a newer one left out. */
+  pruneAutoSnapshots(agentId: string, keep: number, spare: string[] = [], holding: readonly string[] = []): number {
     const marks = spare.map(() => '?').join(',');
     return this.db
       .prepare(
         `DELETE FROM snapshots WHERE agent_id = ? AND reason != 'manual' AND id NOT IN (
            SELECT id FROM snapshots WHERE agent_id = ? AND reason != 'manual'
            ORDER BY created_at DESC LIMIT ?
-         )${spare.length ? ` AND id NOT IN (${marks})` : ''}`,
+         )${spare.length ? ` AND id NOT IN (${marks})` : ''}${holding.map(() => ' AND id NOT IN (SELECT id FROM snapshots WHERE agent_id = ? AND json_type(files, ?) IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT 1)').join('')}`,
       )
-      .run(agentId, agentId, keep, ...spare).changes;
+      .run(agentId, agentId, keep, ...spare, ...holding.flatMap((name) => [agentId, `$.${JSON.stringify(name)}`])).changes;
   }
 
   deleteSnapshotsFor(agentId: string): void {
@@ -4794,62 +4795,27 @@ export class Store {
     this.db.prepare(`UPDATE agents SET migrated_to = ? WHERE id = ?`).run(note, id);
   }
 
-  // --- Derived runtime images (docs/embedding-and-images.md → derived images) ---
+  // --- Derived runtime images (docs/embedding-and-images.md → derived images; their rows: derivedImageReads.ts) ---
 
-  /**
-   * Create or replace a derived image record, resetting it to BUILDING. Same
-   * name = same tag, so a re-derive under an existing name rebuilds in place
-   * (and the agents pinned to that tag pick up the new build on next rebuild).
-   * `basePackages` left out: a new record has none, a replaced one keeps its own.
-   */
-  upsertDerivedImage(rec: {
-    buildId?: string;
-    name: string;
-    tag: string;
-    base: string;
-    basePackages?: string[];
-    dockerfile: string;
-    createdBy: string;
-  }): void {
-    this.db
-      .prepare(
-        `INSERT INTO derived_images (name, build_id, tag, base, base_packages, dockerfile, status, error, created_by, created_at, built_at)
-         VALUES (@name, @buildId, @tag, @base, COALESCE(@basePackages, ''), @dockerfile, 'BUILDING', NULL, @createdBy, @now, NULL)
-         ON CONFLICT(name) DO UPDATE SET
-           build_id = excluded.build_id, tag = excluded.tag, base = excluded.base, dockerfile = excluded.dockerfile,
-           base_packages = COALESCE(@basePackages, derived_images.base_packages),
-           status = 'BUILDING', error = NULL`,
-      )
-      .run({ ...rec, buildId: rec.buildId ?? null, basePackages: rec.basePackages ? rec.basePackages.join(' ') : null, now: new Date().toISOString() });
-  }
+  /** Create or replace a record, BUILDING; `basePackages` left out, a replaced one keeps its own (upsertDerivedRow). */
+  upsertDerivedImage(rec: DerivedImageWrite): void { upsertDerivedRow(this.db, rec); }
 
-  /** The image a derived image was built on here, and the packages laid on it before its lines (an import's build, HB-0986). */
-  setDerivedImageBase(name: string, base: string, basePackages: readonly string[]): void {
-    this.db.prepare(`UPDATE derived_images SET base = ?, base_packages = ? WHERE name = ?`).run(base, basePackages.join(' '), name);
-  }
+  /** An own build's end, in one statement: base, base packages, machine, READY (HB-1572, finishDerivedRow). */
+  finishDerivedBuild(name: string, done: DerivedBuildDone): boolean { return finishDerivedRow(this.db, name, done); }
 
-  getDerivedImage(name: string): DerivedImage | undefined {
-    return readDerivedImage(this.db, name);
-  }
+  getDerivedImage(name: string): DerivedImage | undefined { return readDerivedImage(this.db, name); }
 
   /** At service start: a build that was running when the process ended never finishes. */
-  failInterruptedImageBuilds(): number {
-    return this.db.prepare(`UPDATE derived_images SET status = 'FAILED', error = 'interrupted by a restart — press Rebuild' WHERE status = 'BUILDING'`).run().changes;
-  }
+  failInterruptedImageBuilds(): number { return failInterruptedDerivedRows(this.db); }
 
-  listDerivedImages(): DerivedImage[] {
-    return readDerivedImages(this.db);
-  }
+  listDerivedImages(): DerivedImage[] { return readDerivedImages(this.db); }
+
+  /** How a Rebuild here of a record built elsewhere ended when it did not succeed, in its error alone (HB-1572, noteDerivedRebuildRow). */
+  noteDerivedRebuild(name: string, error: string, since: string | null): boolean { return noteDerivedRebuildRow(this.db, name, error, since); }
 
   /** BUILDING claims an existing image for an import. A late outcome from a named build only updates its own row. */
   setDerivedImageStatus(name: string, status: DerivedImageStatus, error?: string | null, expectedBuild?: string): boolean {
-    return this.db
-      .prepare(
-        `UPDATE derived_images SET status = @status, error = @error,
-         build_id = CASE WHEN @status = 'BUILDING' THEN NULL ELSE build_id END,
-         built_at = CASE WHEN @status = 'READY' THEN @now ELSE built_at END WHERE name = @name AND (@expectedBuild IS NULL OR build_id = @expectedBuild)`,
-      )
-      .run({ status, error: error ?? null, now: new Date().toISOString(), name, expectedBuild: expectedBuild ?? null }).changes > 0;
+    return setDerivedStatusRow(this.db, name, status, error, expectedBuild);
   }
 
   deleteDerivedImage(name: string): boolean {

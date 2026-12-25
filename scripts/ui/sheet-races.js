@@ -69,6 +69,10 @@
       { fn: 'saveSetupFields', answer: body => ({ ...v2Find('a1'), ...body }), tab: 'personality', req: ['PATCH', '/v1/agents/a1'], press: () => saveSetupFields(), draft: 'spv-team', btn: 'paramSaveBtn' },
       { fn: 'saveSetupValues', answer: { applied: true, values: { city: 'Made-up town' } }, tab: 'personality', prep: () => type('spv-city', 'Made-up town'), req: ['PUT', '/v1/agents/a1/params'], sent: { values: { city: 'Made-up town' } }, press: () => saveSetupValues(), draft: 'spv-team' },
       { fn: 'resetSetupValues', answer: { applied: true, values: { city: '' } }, tab: 'personality', req: ['PUT', '/v1/agents/a1/params'], press: () => resetSetupValues(), draft: 'spv-team' },
+      // HB-1948: a confirm of A's saved instruction, answered once B's sheet is open, draws nothing in B's look.
+      { fn: 'confirmSavedOriginal', tab: 'personality', req: ['POST', '/v1/agents/a1/params/originals'], sent: { confirm: { soul: 'a'.repeat(64) } },
+        answer: { originals: [{ name: 'SOUL.md', key: 'soul', text: 'Late Example', sha256: 'a'.repeat(64), state: 'checked' }] },
+        press: () => confirmSavedOriginal('soul', 'SOUL.md', 'a'.repeat(64)), draft: 'editContent' },
       { fn: 'takeSnapshot', answer: snapshot, status: 201, tab: 'personality', prep: () => { window.__promptAnswer = 'Made-up point'; }, req: ['POST', '/v1/agents/a1/snapshots'], press: () => takeSnapshot(), draft: 'editContent', btn: 'snapBtn' },
       { fn: 'deleteSnapshot', answer: { deleted: true }, tab: 'personality', req: ['DELETE', '/v1/agents/a1/snapshots/snap-a'], press: () => deleteSnapshot('snap-a', 'Made-up point'), draft: 'editContent' },
       { fn: 'revertSnapshot', tab: 'personality', req: ['POST', '/v1/agents/a1/snapshots/snap-a/restore'], answer: { restored: ['SOUL.md'] },
@@ -92,6 +96,10 @@
         answer: { dataSources: [folder('kept', { legacy: true })] }, sent: { removeSharedPath: '/srv/made-up/old' }, press: () => removeDataSource('old'), forB: () => renderDataList([folder('b-old', { legacy: true })]), draft: 'pathNew' },
       { fn: 'checkDataSource', tab: 'knowledge', prep: () => { renderDataList([folder('a-notes')]); return $('dataList').querySelector('[data-ds="a-notes"] button[data-on-click="checkDataSource"]'); },
         req: ['POST', '/v1/agents/a1/data-sources/a-notes/check'], answer: { ok: true, message: 'The folder is there and readable.' }, press: (btn) => checkDataSource('a-notes', btn), forB: () => renderDataList([folder('a-notes')]) },
+      // HB-1999: a folder its imported copy asked for, added from its row of the list.
+      { fn: 'addAskedFolder', tab: 'knowledge', prep: () => { renderDataList([], [{ path: '/srv/made-up/a-notes', access: 'rw' }]); return $('dataList').querySelector('[data-asked="0"] button'); },
+        req: ['POST', '/v1/agents/a1/data-sources'], answer: { dataSources: [folder('a-notes')] }, sent: { kind: 'folder', access: 'ro', path: '/srv/made-up/a-notes' },
+        press: (btn) => addAskedFolder(0, 'ro', btn), forB: () => renderDataList([folder('b-notes')], [{ path: '/srv/made-up/b-notes', access: 'ro' }]), draft: 'pathNew' },
       { fn: 'addGitSource', tab: 'knowledge', prep: () => type('repoUrl', 'git@example.com:made-up/notes.git'), req: ['POST', '/v1/agents/a1/data-sources'],
         answer: { state: 'RUNNING', dataSources: [{ id: 'r-notes', kind: 'git', repoUrl: 'git@example.com:made-up/notes.git', mountName: 'notes', access: 'ro', pubKey: 'made-up-public-key' }] },
         press: () => addGitSource(), draft: 'repoUrl', btn: 'repoAddBtn' },
@@ -146,6 +154,10 @@
         again: () => loadWebChatPeople('a1') },
       { fn: 'showBotToken', tab: 'messaging', key: 'GET /v1/agents/a1/bot-token', late: { botToken: 'Late Example' }, press: () => showBotToken(), again: () => showBotToken() },
       { fn: 'loadEditFile', tab: 'personality', key: 'GET /v1/agents/a1/files/SOUL.md', late: { content: 'Late Example' }, again: () => loadEditFile() },
+      // HB-1948: Saved instructions, asked by its button.
+      { fn: 'lookAtSavedOriginals', tab: 'personality', key: 'GET /v1/agents/a1/params/originals',
+        late: { originals: [{ name: 'SOUL.md', key: 'soul', text: 'Late Example', sha256: 'a'.repeat(64), state: 'not-checked' }] },
+        press: () => lookAtSavedOriginals(), again: () => lookAtSavedOriginals() },
       { fn: 'populateImagePicker', tab: 'advanced', key: 'GET /v1/runtime/images', late: { default: 'hatchabot/runtime:2026.9.8', tags: [{ tag: 'hatchabot/runtime:late-example', exists: true, relation: 'newer' }] },
         lateText: 'late-example', again: () => populateImagePicker('') },
     ];
@@ -538,6 +550,7 @@
         '/v1/agents/a1/known-people': [{ userId: 'u-known', name: 'Jordan Example' }],
         '/v1/agents/a2/known-people': [{ userId: 'u-known-b', name: 'Casey Example' }],
         '/v1/agents/a1/bot-token': { botToken: 'made-up-bot-token-a' },
+        '/v1/agents/a1/params/originals': { originals: [{ name: 'SOUL.md', key: 'soul', text: 'A made-up soul, as saved', sha256: 'a'.repeat(64), state: 'checked' }] },
         '/v1/agents/a1/files/SOUL.md': { content: 'A made-up soul, as saved' },
         '/v1/agents/a2/files/SOUL.md': { content: 'B made-up soul, as saved' },
       });
@@ -666,6 +679,111 @@
       } finally {
         await loose(); window.__reply = real;
         await tidy();
+      }
+    },
+    sheetSwitchRereadsItsChoice: async () => {
+      // HB-2017 (made-up data): with an edit unsaved, choosing another agent asks to discard it first. The roster changes while
+      // that question is open: the chosen agent moved, archived, deleted or gone. Yes then leaves the sheet open on the agent it
+      // is on, its edit kept on its tab, and the sheet says why under its header, where a phone sees it; nothing of the chosen
+      // one's is read from the choice on. Only renamed, Yes switches as before. Shut natively, then Yes in the same task: it stays shut.
+      const list = await (await fetch('/v1/agents')).json();
+      const here = list.find((a) => a.id === 'a1'), own = list.find((a) => a.id === 'a2');
+      const shared = { ...own, id: 'a2-shared', name: 'Shared Garden Notes', role: 'user' };
+      const roster = async (target, patch) => {
+        const base = [...list, shared];
+        window.__override['/v1/agents'] = patch === null ? base.filter((a) => a.id !== target.id) : base.map((a) => a.id === target.id ? { ...a, ...patch } : a);
+        await refresh(false);
+      };
+      const offered = () => [...$('v2AgentSwitch').options].map((o) => o.value);
+      const seen = (el) => {
+        const r = el.getBoundingClientRect();
+        return !el.hidden && r.height > 0 && r.top >= 0 && r.bottom <= innerHeight && el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+      };
+      const read = (target, mark) => window.__calls.slice(mark).filter((c) => c.path === '/v1/agents/' + target.id || c.path.startsWith('/v1/agents/' + target.id + '/')).map((c) => c.method + ' ' + c.path);
+      const kept = ' Your unsaved changes are still here.', stays = ' The sheet stays on ' + here.name + '.';
+      const rows = [
+        { label: 'moved (shared with you)', patch: { movedAway: true }, said: 'Shared Garden Notes was moved to another machine.' + kept },
+        { label: 'its own, moved to a machine it names', target: own, patch: { migratedTo: 'made-up-laptop' }, said: own.name + ' was moved to made-up-laptop.' + kept },
+        { label: 'archived', patch: { state: 'ARCHIVED' }, said: 'Shared Garden Notes was archived.' + kept },
+        { label: 'renamed, then deleted', patch: { state: 'DELETED', name: 'Shared Garden Notes, renamed' }, said: 'Shared Garden Notes, renamed is no longer in your list.' + kept },
+        { label: 'moved, its row nameless', patch: { movedAway: true, name: '' }, said: 'Shared Garden Notes was moved to another machine.' + kept },
+        { label: 'gone from the list', patch: null, said: 'Shared Garden Notes is no longer in your list.' + kept },
+        { label: 'moved, the menu not redrawn, chosen in the menu', patch: { movedAway: true }, inPlace: true, menu: true, said: 'Shared Garden Notes was moved to another machine.' + kept },
+        { label: 'moved, the edit saved while the question was open', patch: { movedAway: true }, onTab: true, said: 'Shared Garden Notes was moved to another machine.' + stays },
+        { label: 'renamed only', patch: { name: 'Shared Garden Notes, renamed' } },
+        { label: 'shut natively, then Yes', patch: {}, shut: true },
+      ];
+      const type = (v) => { $('editName').value = v; $('editName').dispatchEvent(new Event('input', { bubbles: true })); };
+      window.__confirmByHand = true;
+      try {
+        for (const row of rows) {
+          const { label } = row, target = row.target ?? shared, tab = row.onTab ? 'personality' : 'ai';
+          await roster(target, {});
+          openV2Agent('a1', 'personality');
+          await until(() => sheetSession?.id === 'a1' && $('v2Pane').contains($('editName')));
+          type('Unsaved draft');
+          // The edit left on its tab (Personality), the switch made from another (AI); or made from its own, then saved.
+          if (!row.onTab) {
+            openV2Agent('a1', 'ai');
+            await until(() => sheetSession?.tab === 'ai' && $('v2Pane').contains($('editProfile')));
+          }
+          ok(label + ': the chosen agent is offered before the question', offered().includes(target.id));
+          const mark = window.__calls.length;
+          $('v2AgentSwitch').value = target.id;
+          let switching = null;
+          if (row.menu) $('v2AgentSwitch').dispatchEvent(new Event('change', { bubbles: true }));
+          else switching = v2SwitchAgent(target.id);
+          await until(() => $('confirmDlg').open && $('confirmDlg').textContent.includes('Discard unsaved changes'));
+          // The roster changes: refreshed, or (the menu row) changed with the menu left as it was drawn, the choice still in it.
+          if (row.inPlace) agents = agents.map((a) => a.id === target.id ? { ...a, ...row.patch } : a);
+          else await roster(target, row.patch);
+          if (row.onTab) { type(here.name); ok(label + ': nothing is left unsaved', !v2SheetUnsaved()); }
+          if (row.inPlace) eq(label + ': the menu still shows the choice', [$('confirmDlg').open, $('v2AgentSwitch').value], [true, target.id]);
+          else eq(label + ': the refresh landed while the question was open', [$('confirmDlg').open, offered().includes(target.id)], [true, !row.said]);
+          if (row.shut) {
+            const closed = new Promise((resolve) => v2AgentDlg.addEventListener('close', resolve, { once: true }));
+            v2AgentDlg.close(); $('confirmYes').click();
+            await switching; await closed;
+            eq(label + ': the sheet stays shut', [v2AgentDlg.open, v2AgentId, sheetSession?.id ?? null], [false, null, null]);
+            eq(label + ': nothing of the chosen agent is read', read(target, mark), []);
+            continue;
+          }
+          $('confirmYes').click();
+          if (switching) await switching;
+          else await until(() => !$('confirmDlg').open && (!$('v2SheetNote').hidden || sheetSession?.id !== 'a1'));
+          if (!row.said) {
+            await until(() => sheetSession?.id === target.id);
+            eq(label + ': Yes switches to the agent as it is now', [v2AgentId, $('v2AgentSwitch').value, v2AgentDlg.getAttribute('aria-label'), $('v2SheetNote').hidden],
+              [target.id, target.id, row.patch.name + ' — settings', true]);
+            v2Close();
+            continue;
+          }
+          eq(label + ': the sheet stays open on its agent and tab', [v2AgentDlg.open, v2AgentId, sheetSession?.id, $('v2AgentSwitch').value, v2Tab], [true, 'a1', 'a1', 'a1', tab]);
+          eq(label + ': it says why, under its header', $('v2SheetNote').textContent, 'Not switched: ' + row.said);
+          ok(label + ': where it is seen', seen($('v2SheetNote')));
+          eq(label + ': nothing of the chosen agent is read', read(target, mark), []);
+          if (!row.onTab) openV2Agent('a1', 'personality');
+          await until(() => sheetSession?.tab === 'personality' && $('v2Pane').contains($('editName')));
+          eq(label + ': the edit on its tab', [$('editName').value, v2SheetUnsaved()], row.onTab ? [here.name, false] : ['Unsaved draft', true]);
+          v2Close();
+        }
+        // One the list never had: "That agent", the menu put back. And an agent archived is still opened from the archive.
+        await roster(own, { state: 'ARCHIVED' });
+        openV2Agent('a1', 'overview');
+        await until(() => sheetSession?.id === 'a1');
+        ok('an archived agent is not offered', !offered().includes(own.id));
+        $('v2AgentSwitch').value = 'a-made-up-none';
+        await v2SwitchAgent('a-made-up-none');
+        eq('one never listed', [v2AgentId, $('v2AgentSwitch').value, $('v2SheetNote').textContent], ['a1', 'a1', 'Not switched: That agent is no longer in your list.' + stays]);
+        v2Close();
+        openV2Agent(own.id, 'overview');
+        await until(() => sheetSession?.id === own.id);
+        eq('the archive still opens its sheet, offered as the one shown', [v2AgentDlg.open, $('v2AgentSwitch').value, $('v2SheetNote').hidden], [true, own.id, true]);
+      } finally {
+        window.__confirmByHand = false;
+        if ($('confirmDlg').open) $('confirmNo').click();
+        v2Close();
+        delete window.__override['/v1/agents']; await refresh(false);
       }
     },
   });

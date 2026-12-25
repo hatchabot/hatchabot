@@ -239,8 +239,13 @@ export interface Agent {
    *  SOUL/AGENTS text + persona, kept so values can be changed LATER without
    *  a re-import. Absent on agents that aren't configured template copies. */
   paramFiles?: { soul?: string; agents?: string; persona?: string };
-  /** Absent before setup. Afterwards only matching originals can travel between accounts. */
-  templateFileHashes?: { soul?: string; agents?: string };
+  /** Absent before setup. Afterwards only matching originals can travel between accounts.
+   *  `checked` (HB-1948): the hash of each original known not to have come
+   *  through a link (captured since v2.209.0, imported from a file, or looked
+   *  at by its owner). One saved before has none: a Download or Send leaves it
+   *  out until its owner looks. Bound to the text: it counts only while it
+   *  equals the original's hash. */
+  templateFileHashes?: { soul?: string; agents?: string; checked?: { soul?: string; agents?: string } };
   /** Telegram group-chat access; absent = OpenClaw's default (members-only). */
   groupAccess?: GroupAccess;
   /** Telegram rich-message formatting. Absent = Hatchabot's managed default
@@ -435,7 +440,21 @@ export interface DerivedImage {
   createdAt: string;
   /** Last successful build, or null if never built. */
   builtAt: string | null;
+  /**
+   * The machine of the record's own build, whose image `base` names
+   * (HB-1572): DERIVED_HERE for this machine, a runner's host id, or null
+   * when it is not known (a record from before v2.211.0, one an older
+   * release has written since, or one of a runner since removed). Absent
+   * reads as null.
+   */
+  machine?: string | null;
 }
+
+/** This machine, as a derived image's record names the machine of its own build (never the local host row's id). */
+export const DERIVED_HERE = 'here';
+
+/** What a derived image's build cut off by a restart says, where a Rebuild here is what repairs it (failInterruptedDerivedRows, and a Rebuild here of a record built elsewhere, HB-1572). */
+export const INTERRUPTED_REBUILD = 'interrupted by a restart — press Rebuild';
 
 export type ChannelKind = 'telegram' | 'slack' | 'discord';
 

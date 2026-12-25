@@ -93,13 +93,43 @@ export async function listenOnFreePort(server: Server | import('node:http').Serv
 }
 
 /**
- * A port from freePort held open on `host` until `release`, for a test that
- * shows its listener chooses again: the first port it is given is this one.
+ * A port from freePort (or `choose`) held open on `host` until `release`, for
+ * a test that shows its listener chooses again: the first port it is given is
+ * this one. It accepts and says nothing, or with `says`, says that and ends.
  */
-export async function heldPort(host = '127.0.0.1'): Promise<{ port: number; release: () => Promise<void> }> {
-  const s = createServer();
-  const port = await listenOnFreePort(s, { host });
+export async function heldPort(host = '127.0.0.1', { choose = freePort, says }: { choose?: () => Promise<number>; says?: string } = {}): Promise<{ port: number; release: () => Promise<void> }> {
+  const s = says === undefined ? createServer() : createServer((c) => { c.on('error', () => {}); c.end(says); });
+  const port = await listenOnFreePort(s, { host, choose });
   return { port, release: () => new Promise<void>((r) => s.close(() => r())) };
 }
-/** A chooser that gives `first` and then free ports. */
-export const firstThen = (first: number) => { let used = false; return async () => (used ? freePort() : (used = true, first)); };
+/** A chooser that gives `first` (one port or more, in order) and then free ports. */
+export const firstThen = (...first: number[]) => firstThenFrom(freePort, ...first);
+/** A chooser that gives `first` (one port or more, in order) and then what `then` chooses. */
+export const firstThenFrom = (then: () => Promise<number>, ...first: number[]) => { const left = [...first]; return async () => left.shift() ?? then(); };
+
+/** The agents' gateway ports on this machine start here (HATCHABOT_GATEWAY_PORT_BASE): no test listens on one, or chooses one. */
+export const GATEWAYS_FROM = 19_100;
+
+/**
+ * A chooser of free ports in a band of a scenario's own, `first` to `last`,
+ * and only there: a scenario that must never meet another test's listener on
+ * a port it chooses again (the doorman's, HB-0530) takes every port it uses
+ * from a band no other test draws from, below the agents' gateway ports
+ * (GATEWAYS_FROM) and outside the kernel's ephemeral range. A band that is not
+ * so is refused; with no free port in it, it throws, and never falls back to
+ * the shared band or the kernel's choice.
+ */
+export function bandPorts(first: number, last: number): () => Promise<number> {
+  if (!Number.isInteger(first) || !Number.isInteger(last) || first < 1024 || last < first || last >= GATEWAYS_FROM) {
+    throw new Error(`A scenario's band is from 1024 up and below the agents' gateway ports (${GATEWAYS_FROM}): ${first}-${last}`);
+  }
+  const [lo, hi] = ephemeralRange();
+  if (first <= hi && last >= lo) throw new Error(`A scenario's band is outside the kernel's ephemeral range (${lo}-${hi}): ${first}-${last}`);
+  return async () => {
+    for (let i = 0; i < 100; i++) {
+      const p = randomInt(first, last + 1);
+      if (await opens(p)) return p;
+    }
+    throw new Error(`No free port in ${first}-${last}`);
+  };
+}

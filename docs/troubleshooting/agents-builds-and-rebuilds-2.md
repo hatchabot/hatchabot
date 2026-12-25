@@ -879,3 +879,21 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** For an existing agent, remove that sentence from its AGENTS.md. After upgrading, newly generated notes omit the claim. Existing files keep the owner’s edits.
 - **Fixed in:** — (unreleased, HB-1882).
 - **Code:** `src/openclaw/workspace.ts` — `buildWorkspaceSeed`. `src/orchestrator/provisioning/runtimeSpec.ts` — `buildRuntimeSpec`.
+
+### An agent unarchived just before Hatchabot stopped shows "Setup was interrupted — tap Retry"
+
+- **Symptom:** an agent was unarchived moments before Hatchabot was stopped or upgraded. Unarchive answered as usual, and after the start the agent is FAILED with "Setup was interrupted — tap Retry".
+- **Check:** its Activity has no setup after the Unarchive. It had a Discord or Slack bot kept for it at its archive, which Unarchive checks with the platform first.
+- **Cause:** the Unarchive asked for the agent's setup once the stop had begun, and the stopping queue dropped the request without a trace. The next start found an agent setting up with nothing running, and failed it as interrupted.
+- **Fix:** tap Retry. After upgrading, Unarchive queues the setup on the record with the agent's state, in one step, and the next start runs it once the start's own clean-up of the agent lets go. If the setup cannot be queued, Unarchive changes nothing and says "Couldn't bring the agent back from the archive — try again in a moment."
+- **Fixed in:** `v2.211.0` (HB-1698).
+- **Code:** `src/orchestrator/lifecycle/agentRecords.ts` — `restore`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `kickProvision`, `inItsTurn`, `resumeAnsweredSteps`
+
+### A stop right after a Start or a Rebuild cuts off what follows it
+
+- **Symptom:** an agent was started, or rebuilt with its browser on, moments before Hatchabot was stopped or upgraded. The service log has errors from just after the stop began (a closed database), and the agent's browser, accounts or memory budget words were not brought up to date until its next start.
+- **Check:** the Start's or the Rebuild's time against the service's stop in the service log.
+- **Cause:** what follows a Start (its accounts, pins, browser and console guests, its memory budget's words) and a rebuilt agent's browser sweep ran unawaited, and were nobody's for the stop to wait for.
+- **Fix:** start or rebuild the agent again. After upgrading, the stop waits for them, within its ten seconds. Their waits for the agent's gateway (its stale pins, its console guests), five seconds at a time, end as the stop begins, so a gateway that stays unhealthy no longer holds the stop to its deadline.
+- **Fixed in:** `v2.211.0` (HB-1698).
+- **Code:** `src/orchestrator/lifecycle/power.ts` — `startStopped`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `kickRebuild`; `src/orchestrator/lifecycle/afterStart.ts` — `clearPinsWhenUp`; `src/orchestrator/sources/runtimePins.ts` — `clearStaleRuntimePinsWhenUp`; `src/orchestrator/console/consoleAccess.ts` — `syncWhenUp`

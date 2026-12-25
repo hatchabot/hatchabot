@@ -371,13 +371,25 @@ it.each(['supplier', 'receiver', 'pending supplier', 'legacy supplier'] as const
   h.store.bindMemberIdentity('bridge', 'member-b', 'discord', DISCORD_ID);
   const target = { ...h.store.getAgent('target')!, runtimeRef: h.ref };
   if (who === 'legacy supplier') {
-    // The schema just before this feature's steps (HB-1921/HB-1933, the last ones). Add known copied the sender to
-    // the receiving seat and volume. Steps of other features stay as they are: a step is never run twice.
+    // The schema just before this feature's steps (HB-1921/HB-1933). Add known copied the sender to the receiving
+    // seat and volume. The boot runs every step after user_version once, so a later feature's step is undone too:
+    // each must be a plain added column (wave 4: step 156 came after these) or a trigger (wave 12: step 161), undone
+    // newest first, so a trigger goes before the columns it reads.
     const db = h.store.rawDb();
+    const mine = (s: { sql: string }) => /admission_generation|source_user_id/.test(s.sql);
     const first = SCHEMA_STEPS.find(s => /ADD COLUMN admission_generation/.test(s.sql))!.n;
-    expect(SCHEMA_STEPS.slice(first - 1).every(s => /admission_generation|source_user_id/.test(s.sql))).toBe(true);
+    const last = SCHEMA_STEPS.filter(mine).at(-1)!.n;
+    expect(SCHEMA_STEPS.slice(first - 1, last).every(mine)).toBe(true);
+    const later = SCHEMA_STEPS.slice(last).map(s => {
+      const column = /^ALTER TABLE (\w+) ADD COLUMN (\w+)/.exec(s.sql);
+      if (column) return `ALTER TABLE ${column[1]} DROP COLUMN ${column[2]};`;
+      const trigger = /^CREATE TRIGGER (?:IF NOT EXISTS )?(\w+)/.exec(s.sql);
+      return trigger ? `DROP TRIGGER ${trigger[1]};` : undefined;
+    });
+    expect(later.every(Boolean)).toBe(true);
+    const undoLater = later.reverse().join(' ');
     h.store.insertMembership({ id: 'received', agentId: 'target', userId: 'member-a', role: 'user', status: 'active', channelUserId: '41001' });
-    db.exec(`DROP TRIGGER memberships_legacy_reactivation; ALTER TABLE member_identities DROP COLUMN source_user_id;
+    db.exec(`${undoLater} DROP TRIGGER memberships_legacy_reactivation; ALTER TABLE member_identities DROP COLUMN source_user_id;
       ALTER TABLE memberships DROP COLUMN admission_generation;
       DROP TABLE member_access_intents; DROP TABLE member_unlink_epochs;
       DELETE FROM schema_steps WHERE step >= ${first}; PRAGMA user_version = ${first - 1};`);

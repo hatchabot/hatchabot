@@ -109,11 +109,21 @@ new agent shows up under the old one's name.
 
 Folder shares are *host paths*, and a path on one machine rarely exists on
 another. They are therefore carried in the archive as a **declaration**, never
-auto-applied: preflight refuses the move if the destination lacks those
-folders, telling you which. Create them there (or re-share different ones
-after the move) and it proceeds. The agent never silently arrives blind to
-the data it was built around, and never silently reads a same-named folder
-that happens to hold something else.
+auto-applied, and since HB-1999 the agent arrives with none of them. Those the
+destination has, and may share, wait on the agent's Data tab there for its
+owner to add (read-only first); those it does not have are left out. The
+move's outcome on the machine it left says both: how many wait on the other
+server's Data tab, and which are not there. A missing folder no longer stops
+the move (an older destination still refuses it). The agent never silently
+reads a same-named folder that happens to hold something else.
+
+The list of folders waiting is read from the agent's timeline, which keeps its
+newest 200 lines: an agent left a long time with much going on loses it. Then
+add its folders by hand on its Data tab. A folder still waiting travels on
+with the agent's next move or Download in a list of its own, never as a folder
+the agent has, so a machine on this release lists it again. A Hatchabot from
+before HB-1999 (v2.210.0 and older) does not see that list at all: it neither
+lists nor mounts those folders.
 
 ## One-step move between servers
 
@@ -301,11 +311,28 @@ line and the Hatchabot agent can read them: `hatchabot ops`, `GET
   next agent here while the copy talks on it); `?recycleBot=1` on the delete
   parks it anyway. Starting the source again makes it an ordinary agent.
 - **Data sources travel.** Since v2.165.0 the file carries the agent's repos
-  with their deploy keys, and its folders as declarations: a folder comes back
-  only on a machine that has the same path and may share it, and only when the
-  importer is the machine's owner (the one who may share folders at all); the
-  others are listed in the import's log (`import.folders_not_here`). A move to another
-  Hatchabot checks every folder in its preflight.
+  with their deploy keys, and its folders as declarations. The repos come
+  back. A folder is never mounted by the import (HB-1999): the file is not
+  signed, so a copy from another household, or one passed around, could ask
+  for a household folder by its usual path, with write access. The folders
+  that pass the checks of adding one (the importer is the machine's owner, the
+  agent lands on this machine, the path is here and a folder, and may be
+  shared) are listed to the owner with the access the copy asked for: on the
+  agent's Data tab, each with **Add read-only** (and **Add writable** where the
+  copy asked to write), in the import's answer when it is waited for, in its
+  outcome (its row in Activity, and the page's toast at its end), and by
+  `hatchabot restore` and `import`. Each is added through the ordinary add
+  route and its checks, and mounted at the next Rebuild. The same holds for a
+  backup restored on the machine it was made on: one press per folder. The
+  others are listed in the import's log (`import.folders_not_here`), as
+  before. The copy's legacy folders are listed read-only the same way. A move
+  to another Hatchabot names, on the machine it left, how many folders wait
+  on the other one and which are not there; a missing folder no longer stops
+  it. The list lives in the agent's timeline, which keeps its newest 200 lines
+  ("What happens to shared folders when an agent moves" above), and a folder
+  not added yet travels on with the next move or Download, in a list of its
+  own that an older release (v2.210.0 and before) does not read: there it is
+  neither listed nor mounted.
 - **AI doesn't travel.** The import binds the agent to an AI profile on the
   target (vendor-matched by default, `--profile <id>` to choose). Model
   config is re-applied from the target's profile; memory is untouched.

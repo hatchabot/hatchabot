@@ -22,6 +22,7 @@ import { DISCORD_ID } from './support/fixtures.js';
 import { quietOperations } from './helpers/quietOperations.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 import { MemSecrets } from './helpers/memSecrets.js';
+import { WHOLE_TEXT_READ } from './helpers/agentsMdReads.js';
 
 /** Channel stub: succeeds by default; can park once; records releases. */
 function stubChannel(secrets: MemSecrets, opts: { parkFirst?: boolean } = {}) {
@@ -1157,7 +1158,8 @@ describe('AGENTS.md carries the install conventions, not TOOLS.md (HB-0397)', ()
       const name = /\/agent\/(AGENTS|TOOLS)\.md"/.exec(script)?.[1];
       if (!name) return real(ref, script, opts);
       const file = `${name}.md`;
-      if (script.startsWith('cat ')) {
+      // The docs syncs' reads of AGENTS.md and TOOLS.md (readWholeCoreFile, HB-2061).
+      if (WHOLE_TEXT_READ.test(script)) {
         if (file === 'AGENTS.md' && init.agentsUnreadable) return { code: 1, stdout: '', stderr: 'timed out' };
         return { code: 0, stdout: fs.get(file) ?? '', stderr: '' };
       }

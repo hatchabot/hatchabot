@@ -6,7 +6,7 @@ import { Store } from '../src/store/store.js';
 import type { ExecResult, RuntimeProvider } from '../src/providers/provider.js';
 import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { createHatchabotAgent, OPS_NO_LOCAL, type HatchabotAgent } from '../src/orchestrator/ops/hatchabotAgent.js';
-import { opsDoorCandidates } from '../src/ops/opsServer.js';
+import { opsDoorCandidates, OpsPeerUnread } from '../src/ops/opsServer.js';
 import type { Agent } from '../src/domain/types.js';
 import { IMAGE_TAG_RE } from '../src/api/routeContext.js';
 
@@ -42,7 +42,7 @@ interface World {
 }
 
 /** `base`: the fleet's default; `tags`: this machine's images (the default and a version of the same image, unless given); `tagOk`: the pin rule (IMAGE_TAG_RE's, unless given). */
-function world(opts: { store?: Store; jail?: boolean; driftEveryMs?: number; base?: string; tags?: Array<{ tag: string; imageId: string }>; tagOk?: (tag: string) => boolean } = {}): World {
+function world(opts: { store?: Store; jail?: boolean; unjailedOk?: boolean; driftEveryMs?: number; base?: string; tags?: Array<{ tag: string; imageId: string }>; tagOk?: (tag: string) => boolean } = {}): World {
   const store = opts.store ?? new Store(new Database(':memory:'));
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   const w = { store, execs: [], forgot: [], traced: [], synced: [], kicked: [], warned: [], tagged: [], doormen: undefined, doorAsked: [],
@@ -70,7 +70,7 @@ function world(opts: { store?: Store; jail?: boolean; driftEveryMs?: number; bas
     // The door's own read of the machine it is handed (src/ops/opsServer.ts), as its `open` makes it.
     openDoor: async (machine) => { w.doorAsked.push(await opsDoorCandidates(machine)); if (w.doorFails) throw w.doorFails; return { host: '127.0.0.1', port: 1 }; },
     loopbackDoorman: () => false,
-    unjailedOk: () => false,
+    unjailedOk: () => opts.unjailedOk ?? false,
     defaultBase: opts.base ?? 'hatchabot-runtime:latest',
     imageTagOk: opts.tagOk ?? ((tag) => IMAGE_TAG_RE.test(tag)),
     kickProvision: (id) => { w.kicked.push(id); },
@@ -290,15 +290,36 @@ describe('who may use the door', () => {
     expect(await w.svc.peerOk('172.30.0.9')).toBe(false);
   });
 
-  it('a lookup that fails is logged and counts as no doormen', async () => {
+  it('a lookup that fails is logged, and a knock nobody named is told to try again, not turned away (HB-1641)', async () => {
     const w = world();
     w.agent('ops1', { ops: true });
-    expect(await w.svc.peerOk('172.30.0.5')).toBe(false);
+    await expect(w.svc.peerOk('172.30.0.5')).rejects.toBeInstanceOf(OpsPeerUnread);
     expect(w.warned).toEqual(['ops.doorman_lookup_failed']);
   });
 
-  it('with no manager to ask, a runtime that cannot say keeps the old behaviour', async () => {
+  it('with no manager at all nobody is let in, and a manager on a runtime with no jail lets anyone in only where that is allowed (HB-1641)', async () => {
+    expect(await world().svc.peerOk('172.30.0.5')).toBe(false);
+    const unjailed = world({ jail: false });
+    unjailed.agent('ops1', { ops: true });
+    expect(await unjailed.svc.peerOk('172.30.0.5')).toBe(false); // this world does not allow it
+    const allowed = world({ jail: false, unjailedOk: true });
+    allowed.agent('ops1', { ops: true });
+    expect(await allowed.svc.peerOk('172.30.0.5')).toBe(true);
+  });
+
+  it('a first look that fails tells nothing: every knock is told to try again, never let in, until a look has ended (HB-1641)', async () => {
     const w = world();
+    w.agent('ops1', { ops: true });
+    w.doormen = ['172.30.0.5'];
+    // The looks go by the monotonic clock (HB-1980): a faked one, moved by the test.
+    vi.useFakeTimers({ toFake: ['performance'] });
+    const read = w.store.listOpsAgents.bind(w.store);
+    w.store.listOpsAgents = () => { throw new Error('database is locked'); };
+    await expect(w.svc.peerOk('172.30.0.9')).rejects.toBeInstanceOf(OpsPeerUnread);
+    await expect(w.svc.peerOk('172.30.0.8')).rejects.toBeInstanceOf(OpsPeerUnread); // within the second: no look of its own
+    w.store.listOpsAgents = read;
+    vi.advanceTimersByTime(1100);
+    expect(await w.svc.peerOk('172.30.0.9')).toBe(false);
     expect(await w.svc.peerOk('172.30.0.5')).toBe(true);
   });
 });

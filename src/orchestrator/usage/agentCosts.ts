@@ -1,9 +1,11 @@
 import { envSettings } from '../../config/envCatalog.js';
 import type { Agent } from '../../domain/types.js';
 import type { Store } from '../../store/store.js';
-import { HOUR_FIELDS } from './usage.js';
+import { hourMix } from './usage.js';
 import { coverageDays, type StoredProfile } from './modelScorecard.js';
-import { LOCAL_MODEL, modelOption, priceMix, type TokenMix } from '../../domain/modelOptions.js';
+import { addMix, LOCAL_MODEL, modelOption, priceMix, priceParts, type CostParts, type TokenMix } from '../../domain/modelOptions.js';
+// Where they were; modelOptions.ts has them now, with the long-prompt rate (HB-1922).
+export { priceParts, type CostParts };
 import { practiceMixes, type PracticeMix, type PracticeMixStore } from './practiceUsage.js';
 
 /**
@@ -147,7 +149,7 @@ export function agentCost(
           if (!(start + HOUR > from) || start > now) continue;
           const span = Math.max(1, Math.min(HOUR, now - start));
           const w = start >= from ? 1 : Math.max(0, Math.min(1, (start + span - from) / span));
-          HOUR_FIELDS.forEach((f, i) => { if (f in mix) mix[f as keyof TokenMix] += (Number(v[i]) || 0) * w; });
+          addMix(mix, hourMix(v, w));
         }
       } else {
         // A profile from before v2.118 has the 30 days' totals only: its daily
@@ -155,7 +157,7 @@ export function agentCost(
         // ago than the window knows nothing of it (an agent asleep since).
         if (readAt < now - days * DAY) continue;
         const k = Math.min(1, days / coverageDays(p, readAt, agent.createdAt));
-        mix = { input: s.input * k, output: s.output * k, cacheRead: s.cacheRead * k, cacheWrite: s.cacheWrite * k };
+        mix = addMix({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, s, k);
         if (mix.input + mix.output + mix.cacheRead + mix.cacheWrite > 0) approx = true;
       }
       add(model, mix);
@@ -243,7 +245,7 @@ export function mixesInWindow(p: StoredProfile | undefined, hours: number, now: 
   if (!p?.models) return out;
   for (const [model, s] of Object.entries(p.models)) {
     const mix: TokenMix = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-    for (const [, m] of hourMixes(s, now - hours * HOUR, now)) (Object.keys(mix) as Array<keyof TokenMix>).forEach((k) => { mix[k] += m[k]; });
+    for (const [, m] of hourMixes(s, now - hours * HOUR, now)) addMix(mix, m);
     if (mix.input + mix.output + mix.cacheRead + mix.cacheWrite > 0) out.set(model, mix);
   }
   return out;
@@ -257,23 +259,14 @@ function hourMixes(s: { h?: Record<string, unknown[]> }, from: number, now: numb
     if (!(start + HOUR > from) || start > now) continue;
     const span = Math.max(1, Math.min(HOUR, now - start));
     const w = start >= from ? 1 : Math.max(0, Math.min(1, (start + span - from) / span));
-    const mix: TokenMix = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-    HOUR_FIELDS.forEach((f, i) => { if (f in mix) mix[f as keyof TokenMix] += (Number(v[i]) || 0) * w; });
+    const mix = hourMix(v, w);
     // An hour of calls that carried no tokens (all failed) prices nothing and leaves nothing out.
     if (mix.input + mix.output + mix.cacheRead + mix.cacheWrite > 0) out.push([start, mix]);
   }
   return out;
 }
 
-/** A cost split by what it paid for, USD. */
-export interface CostParts { input: number; cacheWrite: number; cacheRead: number; output: number }
 const noParts = (): CostParts => ({ input: 0, cacheWrite: 0, cacheRead: 0, output: 0 });
-/** One model's token mix priced part by part (the same arithmetic as priceMix); undefined when the model has no price. */
-export function priceParts(model: string, t: TokenMix): CostParts | undefined {
-  const m = modelOption(model);
-  if (!m) return undefined;
-  return { input: (t.input * m.input) / 1e6, cacheWrite: (1.25 * t.cacheWrite * m.input) / 1e6, cacheRead: (m.cacheRead * t.cacheRead * m.input) / 1e6, output: (t.output * m.output) / 1e6 };
-}
 
 export interface WindowPricing {
   hours: number;
@@ -286,8 +279,8 @@ export interface WindowPricing {
   billing: { api: number; plan: number };
   /** Per model, dearest first. */
   models: Array<{ model: string; cost: number }>;
-  /** Per agent of the owner's: its window at API prices. */
-  agents: Record<string, { cost: number; parts: CostParts }>;
+  /** Per agent of the owner's: its window at API prices, and the part of it spent on API sources (`api`; the rest on a plan). */
+  agents: Record<string, { cost: number; api: number; parts: CostParts }>;
   /** Tokens on models with no known price were left out. */
   unpriced?: boolean;
 }
@@ -320,7 +313,7 @@ export function windowPricing(store: Store, viewer: string, hours: number, now =
   // Its practice runs, which its hour buckets do not hold (HB-1246).
   const practice = practiceMixes(store, agents.map((a) => a.id), now - hours * HOUR, now);
   const parts = noParts(), billing = { api: 0, plan: 0 }, byModel = new Map<string, number>();
-  const per: Record<string, { cost: number; parts: CostParts }> = {};
+  const per: Record<string, { cost: number; api: number; parts: CostParts }> = {};
   let unpriced = false;
   for (const a of agents) {
     // On a local model now: what it spent on a priced one before still
@@ -348,7 +341,7 @@ export function windowPricing(store: Store, viewer: string, hours: number, now =
     if (!(cost > 0)) continue;
     (Object.keys(parts) as Array<keyof CostParts>).forEach((k) => { parts[k] += ap[k]; });
     billing.plan += onPlan; billing.api += cost - onPlan;
-    per[a.id] = { cost: r2(cost), parts: { input: r2(ap.input), cacheWrite: r2(ap.cacheWrite), cacheRead: r2(ap.cacheRead), output: r2(ap.output) } };
+    per[a.id] = { cost: r2(cost), api: r2(cost - onPlan), parts: { input: r2(ap.input), cacheWrite: r2(ap.cacheWrite), cacheRead: r2(ap.cacheRead), output: r2(ap.output) } };
   }
   const total = parts.input + parts.cacheWrite + parts.cacheRead + parts.output;
   return {
@@ -514,9 +507,7 @@ export function spendSeries(store: Store, viewer: string, range: SpendRange, opt
         if (!(at + HOUR > from) || at > now) continue;
         const span = Math.max(1, Math.min(HOUR, now - at));
         const w = at >= from ? 1 : Math.max(0, Math.min(1, (at + span - from) / span));
-        const mix: TokenMix = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-        HOUR_FIELDS.forEach((f, i) => { if (f in mix) mix[f as keyof TokenMix] += (Number(v[i]) || 0) * w; });
-        put(model, at, mix);
+        put(model, at, hourMix(v, w));
       }
     }
     for (const r of practice.get(a.id) ?? []) put(r.model, r.at, r.mix, r.profileId ? sources.of(r.profileId) : sources.at(r.at));

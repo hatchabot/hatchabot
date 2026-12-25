@@ -4,8 +4,8 @@ import type { ModelLedgerStore } from '../../store/modelLedgerStore.js';
 import type { MgmtCardStore } from '../../store/mgmtCardStore.js';
 import type { ModelChangeRow, Store } from '../../store/store.js';
 import type { PendingConfirm } from '../../mgmt/pendingStore.js';
-import { HOUR_FIELDS, type HourField, type WindowModelStats } from './usage.js';
-import { modelKey, modelOption, priceMix, type TokenMix } from '../../domain/modelOptions.js';
+import { HOUR_FIELDS, hourCounts, hourMix, type HourField, type WindowModelStats } from './usage.js';
+import { addMix, countOf, longPart, modelKey, modelOption, oneHourWrites, priceMix, type TokenMix } from '../../domain/modelOptions.js';
 import { scoreAgent, type StoredProfile } from './modelScorecard.js';
 import { runningModelOf, type RunningModelStore } from './tokenHealth.js';
 import { effectiveModel } from '../../domain/modelRefs.js';
@@ -110,6 +110,24 @@ const hourMs = (h: string) => Date.parse(`${h}:00:00Z`);
 
 type Counts = Record<HourField, number>;
 const zero = (): Counts => Object.fromEntries(HOUR_FIELDS.map((f) => [f, 0])) as Counts;
+/**
+ * An hour bucket added to counts, checked first as the budgets check it
+ * (hourCounts: a malformed field of one hour is none, and takes nothing from
+ * another hour; HB-1978 review). An hour of one call from before the long
+ * fields is long or not by that call's own prompt (hourMix), its tokens
+ * counted as long when it was: a sum of hours is of more calls.
+ */
+function addHour(c: Counts, v: unknown): void {
+  const h = hourCounts(v);
+  HOUR_FIELDS.forEach((f) => { c[f] += h[f]; });
+  const l = h.longInput + h.longOutput + h.longCacheRead + h.longCacheWrite > 0 ? undefined : hourMix(v).long;
+  if (l) { c.longInput += l.input; c.longOutput += l.output; c.longCacheRead += l.cacheRead; c.longCacheWrite += l.cacheWrite; c.longCacheWrite1h += l.cacheWrite1h ?? 0; }
+}
+/** The one-hour cache writes of counts, as a field of a mix: none when there are none (HB-1978). */
+const oneHour = (h: number) => (h > 0 ? { cacheWrite1h: h } : {});
+/** Counts as a token mix, with its long calls' part (HB-1922) and its one-hour cache writes (HB-1978). */
+const mixOf = (c: Counts): TokenMix => ({ input: c.input, output: c.output, cacheRead: c.cacheRead, cacheWrite: c.cacheWrite, ...oneHour(c.cacheWrite1h),
+  ...(c.longInput + c.longOutput + c.longCacheRead + c.longCacheWrite > 0 ? { long: { input: c.longInput, output: c.longOutput, cacheRead: c.longCacheRead, cacheWrite: c.longCacheWrite, ...oneHour(c.longCacheWrite1h) } } : {}) });
 
 /** The profile's entries for one model (dated and vendor-prefixed ids count as the model). */
 function entriesFor(p: StoredProfile, model: string): WindowModelStats[] {
@@ -124,7 +142,7 @@ export function sumHours(p: StoredProfile, model: string, fromHour?: string, toH
   for (const s of entriesFor(p, model)) {
     for (const [h, v] of Object.entries(s.h ?? {})) {
       if ((fromHour && h < fromHour) || (toHour && h >= toHour)) continue;
-      HOUR_FIELDS.forEach((f, i) => { c[f] += Number(v[i]) || 0; });
+      addHour(c, v);
       if (!firstHour || h < firstHour) firstHour = h;
     }
   }
@@ -134,7 +152,7 @@ export function sumHours(p: StoredProfile, model: string, fromHour?: string, toH
 function figuresFrom(model: string, c: Counts, days: number, basis: ModelFigures['basis'], ctx?: { p50: number; p90: number }): ModelFigures {
   const d = Math.max(days, 1 / 24);
   const perDayBase = Math.max(d, 1); // a model used for an hour is not "24 turns a day"
-  const tokens: TokenMix = { input: c.input, output: c.output, cacheRead: c.cacheRead, cacheWrite: c.cacheWrite };
+  const tokens = mixOf(c);
   const cost = priceMix(model, tokens);
   const bad = Math.max(0, c.failed - c.limitedTurns) + c.truncated;
   return {
@@ -167,11 +185,20 @@ function figuresFrom(model: string, c: Counts, days: number, basis: ModelFigures
 function windowCounts(entries: WindowModelStats[]): Counts {
   const c = zero();
   for (const s of entries) {
-    c.calls += s.calls; c.input += s.input; c.output += s.output; c.cacheRead += s.cacheRead; c.cacheWrite += s.cacheWrite;
-    c.turns += s.turns; c.toolTurns += s.toolTurns; c.toolCalls += s.toolCalls; c.failed += s.failedTurns;
-    c.malformed += s.err?.malformedToolCall ?? 0; c.toolFailed += s.err?.toolFailed ?? 0; c.truncated += s.err?.truncated ?? 0;
+    // Each a count (countOf), as an hour's are (HB-1978 review); the long part no more than the totals.
+    const n = countOf;
+    c.calls += n(s.calls); c.input += n(s.input); c.output += n(s.output); c.cacheRead += n(s.cacheRead); c.cacheWrite += n(s.cacheWrite); c.cacheWrite1h += oneHourWrites(s);
+    c.turns += n(s.turns); c.toolTurns += n(s.toolTurns); c.toolCalls += n(s.toolCalls); c.failed += n(s.failedTurns);
+    c.malformed += n(s.err?.malformedToolCall); c.toolFailed += n(s.err?.toolFailed); c.truncated += n(s.err?.truncated);
     // The totals count rate limits as events (retried ones too): no more than the failed turns.
-    c.limitedTurns += Math.min(s.err?.rateLimited ?? 0, s.failedTurns);
+    c.limitedTurns += Math.min(n(s.err?.rateLimited), n(s.failedTurns));
+    // A window of one call from before the long counts: that call's tier (longPart).
+    const l = longPart(s);
+    if (l) {
+      c.longInput += Math.min(n(l.input), n(s.input)); c.longOutput += Math.min(n(l.output), n(s.output));
+      c.longCacheRead += Math.min(n(l.cacheRead), n(s.cacheRead)); c.longCacheWrite += Math.min(n(l.cacheWrite), n(s.cacheWrite));
+      c.longCacheWrite1h += Math.min(oneHourWrites(l), oneHourWrites(s));
+    }
   }
   return c;
 }
@@ -538,7 +565,6 @@ export interface RightSize {
  * month (HB-1002).
  */
 const hourMonths = (tz: string) => { const dayOf = hourDays(tz); return (h: string) => dayOf(h)?.slice(0, 7); };
-const mixOf = (c: Counts): TokenMix => ({ input: c.input, output: c.output, cacheRead: c.cacheRead, cacheWrite: c.cacheWrite });
 
 /** A source's use per month at API prices: every agent on it, any account's, as totals only. */
 function sourceMonthUSD(store: Pick<Store, 'listAllActiveAgents' | 'modelProfiles'>, profileId: string, month: string, monthOf: (h: string) => string | undefined): number {
@@ -548,7 +574,7 @@ function sourceMonthUSD(store: Pick<Store, 'listAllActiveAgents' | 'modelProfile
   for (const { profile } of profiles.values()) {
     for (const [model, s] of Object.entries(profile.models ?? {})) {
       const c = zero();
-      for (const [h, v] of Object.entries(s.h ?? {})) if (monthOf(h) === month) HOUR_FIELDS.forEach((f, i) => { c[f] += Number(v[i]) || 0; });
+      for (const [h, v] of Object.entries(s.h ?? {})) if (monthOf(h) === month) addHour(c, v);
       total += priceMix(model, mixOf(c)) ?? 0;
     }
   }
@@ -605,7 +631,7 @@ export function rightSizeSavings(
         const inMonth = monthOf(h);
         if (inMonth === undefined) continue;
         const counts = byMonth.get(inMonth) ?? zero();
-        HOUR_FIELDS.forEach((f, i) => { counts[f] += Number(v[i]) || 0; });
+        addHour(counts, v);
         byMonth.set(inMonth, counts);
       }
     }
@@ -681,7 +707,7 @@ export function assessModelChange(store: ModelCheckStore, agent: Agent, profile:
   const running = agent.appliedProfileId && agent.appliedProfileId !== agent.aiProfileId ? runningModelOf(store, agent) : undefined;
   const row = scoreAgent(agent, running?.profile ?? profile, stored, { now, ...(running ? { model: running.id } : {}) });
   const from = running ? running.id : profile ? effectiveModel(agent, profile) : row.model;
-  const mix = Object.values(stored?.profile.models ?? {}).reduce<TokenMix>((s, m) => ({ input: s.input + m.input, output: s.output + m.output, cacheRead: s.cacheRead + m.cacheRead, cacheWrite: s.cacheWrite + m.cacheWrite }), { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+  const mix = Object.values(stored?.profile.models ?? {}).reduce<TokenMix>((s, m) => addMix(s, m), { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
   const unit: TokenMix = { input: 1e6, output: 1e5, cacheRead: 0, cacheWrite: 0 };
   const basis = mix.input + mix.output + mix.cacheRead + mix.cacheWrite > 0 ? mix : unit;
   const pf = priceMix(from, basis), pt = priceMix(to, basis);

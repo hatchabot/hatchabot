@@ -7,6 +7,7 @@ import { testWorld } from './helpers/testWorld.js';
 import { busyWaiters, isBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
 import { telegramRefuses } from './support/telegramStandIn.js';
+import { DOCS_SYNC_READ } from './helpers/agentsMdReads.js';
 
 /** HB-1408: the real profile route and docs-sync worker, with fake runtime files. */
 const worlds: World[] = [];
@@ -45,7 +46,7 @@ function file(w: World, id: string) {
     beforeWrite: async (_text: string) => {} };
   const shell = w.provider.execShell.bind(w.provider);
   w.provider.execShell = async (runtime, script, opts) => {
-    if (runtime === ref && /^cat "[^\"]*\/AGENTS\.md" 2>\/dev\/null \|\| true$/.test(script)) {
+    if (runtime === ref && DOCS_SYNC_READ.test(script)) {
       state.reads++;
       return { code: 0, stdout: state.text, stderr: '' };
     }

@@ -1,5 +1,5 @@
 import { atLeast, moveMemoryPort, parseRelease } from './releaseLabel.mjs';
-export { versionBehind, buildRelease, recordedRelease, isPublishedRelease, FIRST_ENGINELESS_OPENCLAW, memoryKeyPrefix, moveMemoryPort, moveRelease, needsPortHeal, needsSharedEmbedder, supportsSessionMemoryHook } from './releaseLabel.mjs';
+export { versionBehind, buildRelease, recordedRelease, isPublishedRelease, FIRST_ENGINELESS_OPENCLAW, memoryKeyPrefix, moveMemoryPort, moveRelease, needsPortHeal, needsSharedEmbedder, pastMemoryPort, supportsSessionMemoryHook } from './releaseLabel.mjs';
 import type { ChannelKindForFiles } from '../domain/filesLimit.js';
 
 /** Authored config paths shared by the seed and live writers. */
@@ -51,6 +51,17 @@ export const TOOLS_MD_LEFT_OUT_FROM = FIRST_PROMPT_WITHOUT_TOOLS.join('.');
 /** Earliest verified prompt without TOOLS.md. Count the file for unknown labels. */
 export function omitsToolsFromPrompt(version: string | undefined): boolean {
   return typeof version === 'string' && atLeast(version, FIRST_PROMPT_WITHOUT_TOOLS, 'patch') === true;
+}
+
+const FIRST_USER_MD_CAP = [2026, 9, 7] as const;
+/**
+ * USER.md has its own, smaller cap on what of it goes in every turn (4,000
+ * characters, `USER_BOOTSTRAP_MAX_CHARS`): in 2026.9.7 and 2026.9.8, not in
+ * 2026.6.11 (their npm packages, HB-0518). Earliest verified; an unknown label
+ * gets the general cap, as before.
+ */
+export function capsUserMd(version: string | undefined): boolean {
+  return typeof version === 'string' && atLeast(version, FIRST_USER_MD_CAP, 'patch') === true;
 }
 
 /** The CLI accepts a version plus a Docker tag revision (including underscores).

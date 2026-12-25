@@ -212,8 +212,8 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### A new runner never connects ("Permission denied (publickey)") when your home folder's name has a space
 - **Check:** in `~/.ssh/config`, the block under `# agentclaw-runner: <host>` has an `IdentityFile` line whose path has a space and no quotes around it.
 - **Cause:** ssh reads an unquoted space as the end of the value, so it looked for a key file that does not exist.
-- **Fix:** upgrade, delete that marked block from `~/.ssh/config` (a block already there is never rewritten), then remove the runner and add it again. Or put the path in double quotes by hand.
-- **Fixed in:** `v2.160.0` (#153)
+- **Fix:** put the path in double quotes by hand: `IdentityFile "<path>"` (a block already there is never rewritten, and a runner with agents on it cannot be removed and added again). A block that old is not in the layout setup writes now either: **Check** on the runner says so; see "is not in the layout setup writes now" below.
+- **Fixed in:** `v2.160.0` (#153); said on **Check** — `v2.211.0` (HB-0371)
 - **Code:** `src/orchestrator/machines/runnerSetup.ts` — `sshConfigPath`, `ensureSshConfigBlock`
 
 ### An agent made while its runner was being removed points at a machine Hatchabot no longer knows
@@ -225,23 +225,30 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### A second runner on the same machine, at the default port, is reached on the first one's port
 - **Check:** `ssh -G <runner-host> | grep -E '^(port|user) '` on the Hatchabot machine shows the port (or user) of an address added earlier, and `~/.ssh/config` has a `Port` or `User` line under `# agentclaw-runner: <host>`.
 - **Cause:** the managed block is one per hostname, and it kept the port and user of the first address added for that machine; a later address with no port (or no user) inherited them.
-- **Fix:** upgrade, delete the `Port` and `User` lines under that marked block (a block already there is never rewritten), then **Check** the runner. New blocks carry neither: the address gives them on every call.
+- **Fix:** by hand (a block already there is never rewritten): the `Port` and `User` lines under that marked block were written for the address the runner was first added with, and Hatchabot passes both from the address on every call. If nothing of yours relies on them (a plain `ssh <host>` of your own, say), delete them; if something does, keep them, and give the other address its port and user in full. Then **Check** the runner. New blocks carry neither. Add and **Check** do not say a `Port` or `User` line is there: it is yours to keep or drop.
 - **Fixed in:** `v2.171.0`
 - **Code:** `src/orchestrator/machines/runnerSetup.ts` — `ensureSshConfigBlock`, `writeSshConfigBlock`
 
 ### A runner fails with "Too many authentication failures" or a host-key prompt though the managed block says `IdentitiesOnly yes`
 - **Check:** `ssh -G <runner-host> | grep -E '^(identitiesonly|stricthostkeychecking) '` prints `no` or `ask`; in `~/.ssh/config` a `Host *` (or another block matching the runner) comes before `# agentclaw-runner: <host>`.
 - **Cause:** ssh keeps the first value it reads for each option, and the managed block was added at the end of the file, below the person's own defaults.
-- **Fix:** by hand (a block already there is never rewritten, and a runner with agents on it cannot be removed and added again): cut the marked block (from `# agentclaw-runner: <host>` to the next blank line) and paste it at the top of `~/.ssh/config`, then add a line `Host *` right after it, so what follows still applies to every host. Drop its `Port` and `User` lines while there (see the entry above), then **Check** the runner. After the upgrade, a runner added new gets its block at the top this way.
-- **Fixed in:** `v2.171.0`
-- **Code:** `src/orchestrator/machines/runnerSetup.ts` — `writeSshConfigBlock`
+- **Fix:** by hand (a block already there is never rewritten, and a runner with agents on it cannot be removed and added again): move the marked block, `# agentclaw-runner: <host>` with the `Host <host>` line under it and its `IdentityFile`, `IdentitiesOnly` and `StrictHostKeyChecking` lines, to the top of `~/.ssh/config`, above the first `Host` or `Match` line and any setting of yours, and put a line `Host *` right after it, so what follows still applies to every host. Move only those lines: a line of yours under them stays where it is, with a `Host <host>` line of its own above it, so it is still read for that machine only; never take a `Host`, `Match` or `Include` line of yours along. A `Port` or `User` line in the block was written for the address the runner was first added with: if you rely on it, keep it (see the entry above). Then look with `ssh -G <host>` and **Check** the runner. After the upgrade, a runner added new gets its block at the top this way, and since HB-0371 Add and **Check** say when a block is below settings of yours.
+- **Fixed in:** `v2.171.0`; said on Add and **Check** — `v2.211.0` (HB-0371)
+- **Code:** `src/orchestrator/machines/runnerSetup.ts` — `writeSshConfigBlock`, `checkSshConfigBlock`
 
 ### "docker: command not found" over ssh to a runner whose ~/.bashrc stops non-interactive shells
 - **Check:** on the runner, `grep -n 'agentclaw: docker on PATH' ~/.bashrc` shows the line below a `case $- in *i*) ;; *) return;; esac` (or `[ -z "$PS1" ] && return`); `ssh <user>@<runner> 'echo $PATH'` lacks `/usr/local/bin`.
 - **Cause:** the setup snippet appended its PATH line to the end of `~/.bashrc`, below the guard that returns early for the non-interactive shell ssh runs commands in.
-- **Fix:** on the runner, move the two `agentclaw: docker on PATH` lines to the top of `~/.bashrc`, or delete them and paste the setup snippet from an upgraded Hatchabot, which puts them first.
-- **Fixed in:** `v2.171.0`
+- **Fix:** on the runner, by hand: move the two lines, `# agentclaw: docker on PATH for non-interactive ssh` and the `export PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"` under it, to the very top of `~/.bashrc`, outside any `if` or function, and keep one pair of them. If they were inside an `if` or a function, check that block still makes sense without them. Since HB-0371, pasting the setup snippet again prints a `NOTE:` saying this when they are not at the top; it never rewrites a `~/.bashrc` that has them.
+- **Fixed in:** `v2.171.0`; the NOTE — `v2.211.0` (HB-0371)
 - **Code:** `src/orchestrator/machines/runnerSetup.ts` — `runnerSetupSnippet`
+
+### Add or Check says the ssh block Hatchabot wrote for a runner "is not in the layout setup writes now"
+- **Check:** the runner's row on Settings → Hosts says it, after Add or **Check**, whether or not Docker answered, with the reason in brackets: a `Host`, `Match` or setting of yours above the block, which ssh reads first; no `Host *` line (or another runner's block) right after it; the mark there more than once; or its lines not as setup writes them. `ssh -G <host>` shows what ssh reads for it.
+- **Cause:** a runner set up before v2.171.0 had its block appended to the end of `~/.ssh/config`, with the `User` and `Port` of its address; or the block was edited since. Hatchabot never rewrites a block that is there: lines of yours above, in and below it can change what moving it means for other hosts, so the move is yours.
+- **Fix:** as the message says: move the marked block, `# agentclaw-runner: <host>` with the `Host <host>` line under it and its `IdentityFile`, `IdentitiesOnly` and `StrictHostKeyChecking` lines, to the top of `~/.ssh/config`, above the first `Host` or `Match` line and any setting of yours, and put a line `Host *` right after it, so what follows still applies to every host. Keep a `Port` or `User` line in it if you rely on it, and leave lines of yours under it in a `Host <host>` block of their own. Then **Check** the runner: once the marked block is above every `Host`, `Match` and setting of yours, with a `Host *` line (or another runner's block) right after it, nothing is said, with or without setup's comment line `# (end of that block: …)` before the `Host *`, and with or without a `User` or `Port` line in it. A block fixed by hand as v2.171.0's playbook said (pasted at the top, `Host *` after it) passes too. "Could not read `~/.ssh/config` to check the ssh block" means the account Hatchabot runs as cannot read it: check the file's owner and mode.
+- **Fixed in:** `v2.211.0` (HB-0371)
+- **Code:** `src/orchestrator/machines/runnerSetup.ts` — `checkSshConfigBlock`, `sshBlockAdvice`, `ensureSshConfigBlock`; `src/orchestrator/machines/hosts.ts` — `add`; `src/api/machine/machineRoutes.ts` — the `'/v1/hosts/:id/ping'` route; `web/app/hosts.js` — `showRunnerSetupWarning`
 
 ### Install image says it failed ("exit ?/0"), but the runner has the image
 - **Check:** the error is `exit ?/0`; **Check** on the runner then finds the runtime image.
@@ -309,13 +316,21 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.191.0` (HB-1062).
 - **Code:** `src/orchestrator/machines/runnerSetup.ts` — `installRuntimeImage`; `src/providers/imageCopy.ts` — `buildOn`; `src/orchestrator/machines/imageInstalls.ts` — `createImageInstalls`
 
-### Install image refused: "cannot read the data of …'s agents already on 2026.8 or newer"
-- **Symptom:** Install image answers `This machine's image runs OpenClaw 2026.7…, which cannot read the data of <runner>'s agents already on 2026.8 or newer (…)`. Before the fix, those agents' rebuilds failed after the install.
-- **Check:** this machine's default image runs OpenClaw older than 2026.8, and agents on that runner already run 2026.8 or newer.
+### Install image refused: "cannot read the data of …agents already on 2026.8 or newer"
+- **Symptom:** Install image answers `This machine's image runs OpenClaw 2026.7…, which cannot read the data of agents already on 2026.8 or newer that would run it as <image> on <runner>'s Docker (on <machine>: <agents>; …)` (before HB-2032: `… of <runner>'s agents already on 2026.8 or newer (…)`). Before the fix, those agents' rebuilds failed after the install.
+- **Check:** this machine's default image runs OpenClaw older than 2026.8, and the agents named already run 2026.8 or newer. Each is named under the machine it was counted on: the runner, the runner added again under another address (the same Docker), the machine a moving agent is leaving, or the one an import or a move is bringing it onto.
 - **Cause:** OpenClaw 2026.8 changed its data; an older one can't read it.
 - **Fix:** make this machine's default 2026.8 or newer first (Settings → Advanced → Runtime images), then install. Before upgrading, pin those agents first.
 - **Fixed in:** `v2.191.0` (HB-1061).
-- **Code:** `src/orchestrator/machines/runtimeImages.ts` — `strandedFollowers`; `src/orchestrator/machines/imageInstalls.ts` — `createImageInstalls`
+- **Code:** `src/orchestrator/machines/runtimeImages.ts` — `strandedFollowers`; `src/orchestrator/machines/imageInstalls.ts` — `createImageInstalls`; `src/orchestrator/machines/tagPublish.ts` — `followerSitesOf`
+
+### Install image refused: "the OpenClaw version of … could not be read", or "… has no container while its data is still there"
+- **Symptom:** Install image answers `This machine's image runs OpenClaw 2026.7…, which cannot read the data of agents already on 2026.8 or newer, and the OpenClaw version of <agent> on <runner> could not be read. Nothing was installed: <runner> keeps its image.`, or `…, and <agent> on <runner> has no container while its data is still there, so the OpenClaw it last ran is not known. Nothing was installed…`. Before the fix, Install went ahead whenever Docker on the runner gave no version for an agent's container (a busy daemon's timeout reads the same as a removed container). If that agent was already on 2026.8 or newer, its next rebuild could not read its data.
+- **Check:** this machine's default image runs OpenClaw older than 2026.8. On the runner, `docker inspect -f '{{ index .Config.Labels "org.agentclaw.openclaw-version" }}' <the agent's container>` fails or prints nothing; `docker volume ls` shows whether its volume (`<container>-vol`) is still there.
+- **Cause:** a follower whose version could not be read was counted as safe for an older image. Only Promote asked for every follower's version.
+- **Fix:** "could not be read": install again once Docker on the runner answers. If it keeps happening while Docker answers, rebuild that agent, or pin it to an image of its own. "No container while its data is still there" (its containers removed, as `docker system prune -a` does, with the volumes kept): make this machine's default 2026.8 or newer first, then install. That image goes in whatever the agents' data is. Or, while the runner still has an image, Retry the agent so that its container is made again, or delete it, then install again. Agents with no container and no volume (a runner whose Docker was reinstalled) have nothing to strand, and do not hold Install up. Nor do agents being deleted, or ones whose first setup failed and was cleaned away. Before upgrading, check each agent's version on the runner as above before installing an older image.
+- **Fixed in:** `v2.211.0` (HB-2031).
+- **Code:** `src/orchestrator/machines/runtimeImages.ts` — `strandedFollowers`; `src/orchestrator/machines/tagPublish.ts` — `judgeFollower`, `unreadFollower`, `UnknownFollowerVersion`; `src/orchestrator/machines/imageInstalls.ts` — `createImageInstalls`
 
 ### A removed runner stays busy, and its image install's progress is gone
 - **Symptom:** after removing a runner while Install image was copying to it, the runner's disk and network stay busy for a long time, and the copy's status answers "Not found".
@@ -359,7 +374,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ### ssh tunnels for runner agents that are gone hold ports on the main machine
 - **Symptom:** `ssh … -L 127.0.0.1:<port>:127.0.0.1:<port>` processes for agents or runners that are gone (or stopped), holding local ports until Hatchabot restarts. There is no error text.
-- **Check:** `ps -eo pid,args | grep -- '-L 127.0.0.1:'` on the main machine, compared with the runner agents that still run.
+- **Check:** `ps -eo pid,args | grep -- '-L 127.0.0.1:'` on the main machine (from HB-0525 on, `ps -eo pid,args | grep -E '^ *[0-9]+ ssh .*-L /.*hb-tunnel-'`: each ssh runs under a `/bin/sh` watch whose own line names the same forward), compared with the runner agents that still run.
 - **Cause:** console tunnels lived until ssh or Hatchabot ended, even after the agent stopped, was archived or deleted, or its runner was removed.
 - **Fix:** before upgrading, restart Hatchabot (or end those ssh processes by PID). After upgrading they close on their own.
 - **Fixed in:** `v2.191.0` (HB-1030).
@@ -461,3 +476,11 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** restarting an older control plane releases its forwards. With the fix, resolving the replacement removes the previous provider from the cache and its last user releases its tunnels.
 - **Fixed in:** `v2.204.0` (HB-1695).
 - **Code:** `src/providers/resolveProvider.ts` — `resolveProvider`; `src/orchestrator/machines/hostProviders.ts` — `createHostProviders`; `src/providers/localDockerProvider.ts` — `dispose`; `test/appShutdown.test.ts`
+
+### A runner agent's console now and then opens something that is not the agent
+- **Symptom:** opening the console of an agent on an ssh:// runner shows another program's page or error, or a connection that closes at once, though `ssh` to the runner works; opening it again a little later works.
+- **Check:** on the main machine, while it happens, `ps -eo pid,args | grep -- '-L 127.0.0.1:'` has no ssh for the port the console was given, and `ss -ltnp | grep :<port>` (or `lsof -iTCP:<port> -sTCP:LISTEN` on a Mac) names another process listening there.
+- **Cause:** the tunnel's local port was picked by opening and closing it, then given to ssh. Another process could take it in between: ssh's own forward then failed, but the first connection that worked, to that other process, was taken for the tunnel.
+- **Fix:** before upgrading, close the console and open it again (a new tunnel picks a new port). After upgrading ssh forwards from a socket in a folder only Hatchabot's user can enter (`ps` shows `-L /…/hatchabot-tunnels-<uid>/hb-tunnel-<pid>-…/gw:127.0.0.1:<port>`, under the temp folder), and the port handed out is one Hatchabot opened itself and holds while the tunnel lives. Each ssh ends with Hatchabot's service, even one killed outright or one stopped in the moment its tunnel starts (its watch is started before ssh, and ends ssh's whole process group, also where the shell takes errexit from an exported SHELLOPTS; HB-1979), and stays the tunnel's own whatever the ssh config says: it never shares a connection (ControlMaster, ControlPath) and, with OpenSSH 8.7 or later, never goes to the background (ForkAfterAuthentication), either of which could keep a forward running after its tunnel closed. The next console opened removes the socket folders a service that ended left. This needs OpenSSH 6.7 or later on the machine Hatchabot runs on (not on the runner, whose ssh server sees an ordinary forward to a port). An older ssh client cannot forward to a socket: the console says "the ssh client on the machine Hatchabot runs on is too old to forward it (OpenSSH 6.7 or later is needed)" rather than that the runner isn't answering. `ssh -V` there gives its version.
+- **Fixed in:** `v2.211.0` (HB-0525; the watch's order, and the ssh it runs, HB-1979).
+- **Code:** `src/providers/localDockerProvider.ts` — `gatewayEndpoint`, `sshTunnelArgs`, `sshKnowsNoFork`, `openTunnelFront`, `tunnelFolderBase`, `reclaimTunnelFolders`, `SSH_UNDER_WATCH`; `src/providers/provider.ts` — `SshClientTooOldError`; `src/api/console/consoleRoutes.ts` — `consoleNotice`; `test/runnerConsoleTunnel.test.ts`, `test/runnerConsoleTunnelLife.test.ts`

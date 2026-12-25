@@ -97,8 +97,8 @@ export interface AfterStartDeps {
   browsersNow: (agentId: string) => Promise<unknown>;
   /** Its memory and swap limits as the kernel holds them (the health service's `limitsCheck`). */
   limitsCheck: (opts: { agentIds: string[] }) => Promise<unknown>;
-  /** Its gateway's list of web chat guests (the console gate's `consoleAccess.syncWhenUp`). */
-  syncConsoleWhenUp: (agentId: string) => Promise<unknown>;
+  /** Its gateway's list of web chat guests (the console gate's `consoleAccess.syncWhenUp`), its wait ended by `stopped`. */
+  syncConsoleWhenUp: (agentId: string, opts: { sleep: (ms: number) => Promise<void>; stopped: AbortSignal }) => Promise<unknown>;
   /** What the Google sync and the access overview need on a host (the Google service's). */
   connSyncDeps: ConnectionsAndAccess['connSyncDeps'];
   /** Its AGENTS.md sections, once its Google accounts are synced (the docs sync). */
@@ -217,10 +217,11 @@ export function createAfterStart(deps: AfterStartDeps): AfterStart {
     forgetDmPolicy(a.id); // started or woken: the door is asserted afresh at the next rest
     // Its memory and swap limits as the kernel holds them, now that it has a fresh cgroup (limitsCheck).
     jobs.push(limitsCheck({ agentIds: [a.id] }).catch(() => {}));
-    jobs.push(clearStaleRuntimePinsWhenUp(providerFor(a.hostId), a.runtimeRef, a.slug, (e, d) => trace(a.id)(e, d)).catch(() => {}));
+    // Each wait below ends as the service stops: the stop's drain waits for this pass (HB-1698 review).
+    jobs.push(clearStaleRuntimePinsWhenUp(providerFor(a.hostId), a.runtimeRef, a.slug, (e, d) => trace(a.id)(e, d), pause, undefined, deps.stopped).catch(() => {}));
     // Web chat given or taken while it was down: its gateway's list of people
     // follows now, before anyone opens the console (2026-09-30).
-    jobs.push(deps.syncConsoleWhenUp(a.id).catch(() => {}));
+    jobs.push(deps.syncConsoleWhenUp(a.id, { sleep: pause, stopped: deps.stopped }).catch(() => {}));
     // An app install waiting for it (a new agent "from a repo", saved while it
     // was stopped or asleep): run once its gateway answers, as setup's end
     // runs one after its health wait. Only the boot's sweep and a restart ran

@@ -12,10 +12,11 @@ export const CREDENTIAL_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bxox[baprs]-[A-Za-z0-9-]{10,}/gi, '***'],          // a Slack token
   [/\bxapp-[0-9]-[A-Za-z0-9-]{10,}/gi, '***'],          // a Slack app-level token
   [/\bsk-[A-Za-z0-9_-]{16,}/g, '***'],                  // an API key
-  // Known prefixes, so one cut short of the long rule still goes (HB-0499). Hugging Face's only with a capital or a
-  // digit in it: hf_transfer is a package.
+  // Known prefixes, so one cut short of the long rule still goes (HB-0499). Hugging Face's from 8 characters with a
+  // capital or a digit in it, and from 20 in any case (a whole one is 34, under the long rule's 40): hf_transfer is a
+  // package, and no name of one is 20 letters with no _ in it.
   [/\bglpat-[A-Za-z0-9_-]{8,}/g, '***'],                // a GitLab token
-  [/\bhf_(?=[a-z]*[A-Z0-9])[A-Za-z0-9]{8,}/g, '***'],   // a Hugging Face token
+  [/\bhf_(?:(?=[a-z]*[A-Z0-9])[A-Za-z0-9]{8,}|[a-z]{20,})/g, '***'], // a Hugging Face token
   [/\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})/g, '***'], // a GitHub token
   [/\b[A-Za-z0-9_-]{40,}\b/g, '***'],                   // anything else long enough to be a key
 ];
@@ -28,7 +29,7 @@ export const CREDENTIAL_RULES: ReadonlyArray<readonly [RegExp, string]> = [
  * `max_tokens: 400` and `tokenizer` are not credentials.
  */
 // A number or Rails' _BASE after the word is still the same setting: TOKEN2, API_KEY_2, SECRET_KEY_BASE (HB-0499).
-const CRED_KEY = String.raw`[A-Za-z0-9_.-]*?(?:token|secret|passw(?:or)?d|passphrase|pwd|authorization|(?:api|access|private|secret|signing|client|encryption|master)[_-]?key)(?:[_-]?\d{1,4}|[_-]base)?`;
+export const CRED_KEY = String.raw`[A-Za-z0-9_.-]*?(?:token|secret|passw(?:or)?d|passphrase|pwd|authorization|(?:api|access|private|secret|signing|client|encryption|master)[_-]?key)(?:[_-]?\d{1,4}|[_-]base)?`;
 // Starts only where a name starts, so a long run of name characters is tried once (linear).
 const KEY_START = String.raw`(?<![A-Za-z0-9_.-])`;
 // A backslash escapes a double quote. In single quotes it does only where the plain reading does not end at a
@@ -192,6 +193,26 @@ function isArrowCode(key: string, value: string, whole: string, after: number): 
   return ARROW_OPERATOR.test(whole);
 }
 
+/**
+ * What around a bare value is the text's, not the value's: a bracket the value opens and its closer right after it
+ * (`token: [abc]`, YAML's flow list), and the backtick that closes inline code the setting sits in (`token: abc`
+ * between backticks lost its closing one). The value is masked inside them, and they stay (HB-0497, HB-0499). Only a
+ * closer that is there: `PASSWORD=***!?` and `PASSWORD=[abc` are values whole.
+ */
+function valueWrapping(raw: string, whole: string, at: number, end: number): { open: string; value: string; close: string } {
+  const open = (raw[0] === '[' && whole[end] === ']') || (raw[0] === '(' && whole[end] === ')') ? raw[0] : '';
+  let value = open ? raw.slice(1) : raw;
+  let close = '';
+  const ticks = /\x60+$/.exec(value)?.[0];
+  if (ticks && ticks.length < value.length) {
+    // Inline code: an odd number of backticks before the setting on its line (looked at no further back than 400).
+    let n = 0;
+    for (let k = at - 1; k >= 0 && k >= at - 400 && whole[k] !== '\n'; k--) if (whole[k] === '\x60') n++;
+    if (n % 2 === 1) { close = ticks; value = value.slice(0, -ticks.length); }
+  }
+  return { open, value, close };
+}
+
 export function redactCredentialFields(text: string): string {
   return maskQuotedCredentials(String(text ?? '')
     .replace(QUOTED_FIELD, (m, q: string, key: string, sep: string, at: number, whole: string) => {
@@ -200,10 +221,12 @@ export function redactCredentialFields(text: string): string {
     }))
     .replace(BARE_FIELD, (m, key: string, sep1: string | undefined, sep2: string | undefined, arrow: string | undefined, at: number, whole: string) => {
       const sep = sep1 ?? sep2 ?? arrow ?? '';
-      const value = m.slice(key.length + sep.length);
+      const raw = m.slice(key.length + sep.length);
+      const { open, value, close } = valueWrapping(raw, whole, at, at + m.length);
       // A reference ($TOKEN, ${{ secrets.X }}), code after a spaced `=` or an arrow, or an already-masked value is not a credential.
-      return isReference(value) || (sep2 && isCode(value)) || (arrow && isArrowCode(key, value, whole, at + m.length)) || value === '***'
-        || (isShellFolder(key, value) && whole[at - 1] !== ';' && whole[at + m.length] !== ';') ? m : `${key}${sep}${masked(value)}`;
+      // Judged as written, the bracket and backtick with it: `secret = (file) =>` is code.
+      return isReference(raw) || (sep2 && isCode(raw)) || (arrow && isArrowCode(key, raw, whole, at + m.length)) || raw === '***' || (value === '***' && (open || close))
+        || (isShellFolder(key, raw) && whole[at - 1] !== ';' && whole[at + m.length] !== ';') ? m : `${key}${sep}${open}${masked(value)}${close}`;
     });
 }
 

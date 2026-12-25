@@ -166,7 +166,19 @@ release. Check the publisher's issue for that release then.
 ## Channels — releasing fast without moving new users
 
 A tag is a release, and **releasing makes it `latest` — nothing more**
-(the newest release also moves the runtime image's `:latest`).
+(the newest release also moves the runtime image's `:latest`). `latest` is
+the release GitHub says is published latest: the release workflow publishes
+a tag only once its public CI passes, so a tag whose CI failed (no release,
+or a draft) is never `latest`. Bundle and checkout installs ask GitHub alike
+(`scripts/release-latest.sh`, read by `scripts/release-target.sh`; a checkout
+asks about the repository its origin names), and a checkout installs that
+tag by its exact name from origin. Before HB-1958 a checkout's `latest` was
+its highest tag. The channel timer on a checkout asks GitHub only when
+`git fetch` brought a tag above the release it runs, so an up-to-date tick
+makes no request. Not yet everywhere: the main machine's follower
+(`scripts/follow-latest.sh`) and `hbt deploy` with no version still take
+the highest tag until HB-1958's next parts land; the follower deploys only a
+release that is published (`verify_release`).
 New installs take **`stable`**, which names a release in `channels.json` on
 `main` and moves only when you say so:
 
@@ -428,6 +440,25 @@ among them. Anything else is "could not check".
    install's database.
 2. Bump `version` in `package.json` and finish the CHANGELOG section
    (`## [X.Y.Z] — YYYY-MM-DD`).
+   **Name the release in the playbook:** `node scripts/fixed-in.mjs X.Y.Z`.
+   A playbook entry written with its fix says `- **Fixed in:** —
+   (unreleased, HB-NNNN)` until a release ships it; this turns each marker
+   added or changed since the previous release tag into `` `vX.Y.Z` ``:
+   the version commit is made from `main`'s head, so this release ships
+   them. Markers the previous tag already had are older than the rule and
+   are left as they are (which release shipped those is not read from
+   history). A field that kept an older pending clause and gained a new one
+   is left and said (exit 1), as is one in words it cannot place: write
+   `vX.Y.Z` for the new part by hand. It reads the playbook by entry,
+   fence-aware (an example in a code block is never a marker). It stops
+   before writing when `origin` has a release tag newer than the previous
+   one that this clone lacks (`git fetch --tags origin`), and refuses a
+   version not newer than the newest tag. `--dry-run` says what it would
+   fill. `scripts/release.sh` refuses a version commit that still has a
+   marker added since the previous tag (`node scripts/fixed-in.mjs --check
+   --rev <sha> --version X.Y.Z` lists them, and the older ones); a commit
+   from before this rule, with no `scripts/fixed-in.mjs` in its tree, is
+   not judged.
    **Does it change how containers are made** (docker run flags, mounts,
    network, what the seed writes) so that existing agents should be remade?
    Append one entry to `SETUP_CHANGES` in `src/domain/rebuildPolicy.ts`:
@@ -465,7 +496,8 @@ among them. Anything else is "could not check".
    scripts/release.sh X.Y.Z               # or: hbt release X.Y.Z
    ```
    It refuses unless local `main` is `origin/main` and the version commit is
-   on it (`package.json` says X.Y.Z, CHANGELOG has `## [X.Y.Z]`), CI passed
+   on it (`package.json` says X.Y.Z, CHANGELOG has `## [X.Y.Z]`), no
+   playbook "Fixed in" there still says a fix is unreleased (step 2), CI passed
    on that commit's push to `main` (it waits for a run still going), and the
    tag `vX.Y.Z` exists neither in the dev repo nor on the public repo (a
    name the public repo ever had is used for good), and the commit's
@@ -497,7 +529,19 @@ among them. Anything else is "could not check".
 Before tagging, `scripts/release.sh` runs `release-check.sh --wait-ci` on
 the dev repo. It waits for CI to pass on the version commit's push to
 `main` (step 4 above). A hand-made dev tag bypasses this check. The publisher
-does not yet verify the tagged dev commit's CI before copying it.
+does not yet verify the tagged dev commit's CI before copying it. To check
+such a tag before it is published, run this in a dev checkout:
+
+```sh
+scripts/release-check.sh X.Y.Z --tagged --wait-ci --repo cksci/hatchabot-dev
+```
+
+It asks the dev repo about the CI of the tag's own commit, and refuses one
+that did not pass. Name the repo: with no `--repo` the check reads it from
+origin's address, and one it cannot read (an `ssh://` address, a host
+alias) falls back to the public repo, which has no CI for a dev tag. To stop
+that release, label its digest issue in `cksci/publisher` `reject` (above,
+"How a release reaches the public repo").
 
 The public repo builds a separate release commit. Its **check** job runs
 `release-check.sh "${TAG#v}" --tagged --wait-ci` before building. The
@@ -667,10 +711,39 @@ printed), and checks those on every later run.
   a machine, and until then the `not covered` line says so. A machine that
   left before that first run is not in it; add its name to the `machine` list
   by hand if the publisher's set still has it.
-- **When it cannot be read** (not the JSON the check writes, or no
-  permission): the result is incomplete (exit 3) until you move it aside
-  (`mv ~/.config/hatchabot/privacy-machines.json{,.bad}`). The check never
-  replaces it by itself, so its names are not lost in silence.
+- **When it cannot be read** (not the JSON the check writes: an object with
+  the lists `machine` and `tailnet`, both there, nothing else, each of
+  strings; or no permission): the result is incomplete (exit 3) until you
+  move it aside (`mv ~/.config/hatchabot/privacy-machines.json{,.bad}`). The
+  check never replaces it by itself, so its names are not lost in silence.
+  It is opened without following a link at its name or waiting on a FIFO,
+  and taken only as a regular file of this account's that no other account
+  may read or write: a link or anything but a file is moved aside the same
+  way, and one others may read is incomplete too until
+  `chmod 600 ~/.config/hatchabot/privacy-machines.json`, the command the
+  message gives (HB-2028). When it is a folder that keeps it out of reach (a
+  `~/.config` this account cannot search, a `~/.config/hatchabot` of another
+  account's), the message names that folder and the command that fixes it
+  instead (HB-0528).
+- **When it cannot be saved:** the `not covered` line says `not saved`, with
+  why and, when it is the folder (another account's, a link to a shared
+  folder, writable by others with its `chmod 700` refused), the command that
+  fixes it. That run still checked every name it had. Nothing is made,
+  changed or written through a link: a `~/.config/hatchabot` or `~/.config`
+  that is a link, one inside a Git working tree (a repository at `~`, a
+  dotfiles checkout at `~/.config`; looked for as git looks, stopping at
+  `GIT_CEILING_DIRECTORIES` and at another file system), or a `~/.config` of
+  another account's, is never saved into, so the machine list cannot be
+  committed by mistake (HB-2028).
+- **Two runs at once** (the pre-push hook and the daily sync): each saves
+  under a lock, `~/.config/hatchabot/privacy-machines.json.lock`, reading the
+  record again under it and adding its names to what it holds then, so
+  neither drops the other's machines. The lock holds its run's pid, host and
+  time, and a run lets go only of its own. A run holds it for milliseconds;
+  another waits two seconds for it, then says `not saved`. One whose run has
+  ended (this host, no such process) is taken over at once, and any whose
+  written time is more than 30 seconds from this clock too; `rm` it by hand
+  to clear it at once.
 - **Forgetting a machine:** the record only grows, and each name is a
   fingerprint in the 48 KB secrets (`--sync-ci` refuses a set over GitHub's
   limit, and so does `kit values sync`). The `not covered` line says when it
@@ -746,6 +819,27 @@ fingerprint's kind (agent name, email, …) and the word counts to try. A
 fingerprint cannot be turned back into a name, but anyone with the whole
 secret can test guesses against it, so it is kept as a secret.
 
+The key is made and read by the record of machines' rules (above), with
+the same code (HB-2034). It is made only in a `~/.config/hatchabot` that is
+a folder of this account's, not a link, under a `~/.config` that is not a
+link, outside every Git working tree, and made the owner's alone. It is
+written whole under a name of its own, then given its name with a hard
+link, which never follows a link there: another run never finds it empty
+or half written, and two first runs at once end with one key. Where it
+cannot be made, `--sync-ci`, `--export-digests` and so `scripts/release.sh`
+make no fingerprints (exit 3) and say why, with the command that fixes the
+folder when there is one. A key already there is read as the record is,
+without following a link at its name. One others may read is made 0600 on
+the file opened, as before, and that is said (`… was 0640, made 0600`);
+only where its mode does not change (a file system that keeps no modes) is
+it refused. A link at its name, anything but a regular file, one of another
+account's or a garbled one is refused (exit 3) with what to do, and never
+replaced by the check, since GitHub's secret is synced from it. For a link,
+the command it gives puts the key the link leads to in its place, so the
+key stays the same. A key already in a folder where a new one would not be
+made (a link, a Git working tree) is still used, and each run says so on
+stderr.
+
 - **`node scripts/privacy-check.mjs --sync-ci`** makes the set from this
   install and sets the secret with `gh secret set` (the value on stdin,
   never in a command line; it prints counts only) on the public repo (the
@@ -754,7 +848,10 @@ secret can test guesses against it, so it is kept as a secret.
   repos' Actions and Dependabot secrets; the everyday token cannot), else
   gh's own login. It refuses, exit 3, an install it cannot fully read — the
   same rule as the hook.
-  `--export-digests --out <file>` writes the same set to a 0600 file.
+  `--export-digests --out <file>` writes the same set to a 0600 file;
+  without `--out` it writes only into a pipe (`| <reader>`), never to a
+  terminal or a file stdout was sent to (exit 2), and says what it did not
+  read, and a record it could not save, on stderr.
 - **Daily**: `scripts/privacy-sync.sh --install` (Linux, a systemd user
   timer) runs it once a day, so a new agent's name is covered within a day;
   `scripts/privacy-sync.sh --uninstall` stops it. `--install --also

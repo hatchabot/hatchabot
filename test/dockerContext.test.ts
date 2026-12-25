@@ -7,6 +7,7 @@ import { bindLiveSettings, serviceEnvironment, withServiceSettings } from '../sr
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import { CONTEXT_RECORD_MAX, CURRENT_CONTEXT_ARGS, contextRecordPath, pinDockerContext, readContextRecord, serviceContextEnv, uncheckedContextWords, unusableContextWords } from '../src/providers/dockerContext.js';
 import { readPinned, type DaemonKind } from '../src/providers/daemonKind.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 /**
  * The start's pin of the docker CLI's context (HB-1724), on its own: what it
@@ -24,7 +25,7 @@ function client(said: string, code = 0) {
   const dir = tmp();
   const log = join(dir, 'asked');
   writeFileSync(join(dir, 'docker'), `#!/bin/sh\necho "$*" >> '${log}'\nprintf '%s' '${said}'\n[ ${code} = 0 ] || echo 'fixture: context "gone" not found' >&2\nexit ${code}\n`, { mode: 0o700 });
-  return { dir, env: { PATH: dir, HOME: dir }, asked: () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []) };
+  return { dir, env: { PATH: pathEntry(dir), HOME: dir }, asked: () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []) };
 }
 const log = () => ({ info: vi.fn(), warn: vi.fn() });
 
@@ -59,7 +60,7 @@ case " $have " in *" $name "*) echo "$name" ;; *)
   exit 1 ;; esac
 `, { mode: 0o700 });
   return {
-    dir, env: { PATH: dir, HOME: dir } as NodeJS.ProcessEnv,
+    dir, env: { PATH: pathEntry(dir), HOME: dir } as NodeJS.ProcessEnv,
     use: (name: string) => writeFileSync(current, `${name}\n`),
     /** The client has these contexts (and `default`) from now on. */
     has: (...more: string[]) => writeFileSync(have, ` default ${more.join(' ')} `),
@@ -356,7 +357,7 @@ it('a run moved off its record\'s missing context (Colima not started yet) asks 
 });
 
 it.each([
-  ['killed at the time limit', () => { const d = tmp(); writeFileSync(join(d, 'docker'), "#!/bin/sh\ntrap '' TERM\nexec /bin/sleep 30\n", { mode: 0o700 }); return { dir: d, env: { PATH: d, HOME: d } }; }, 'did not answer in 0.3 s'],
+  ['killed at the time limit', () => { const d = tmp(); writeFileSync(join(d, 'docker'), "#!/bin/sh\ntrap '' TERM\nexec /bin/sleep 30\n", { mode: 0o700 }); return { dir: d, env: { PATH: pathEntry(d), HOME: d } }; }, 'did not answer in 0.3 s'],
   ['a client that cannot run', () => ({ dir: tmp(), env: { PATH: '/nonexistent-fixture', HOME: tmpdir() } }), 'ENOENT'],
   ['an error that is not its word that the context is gone', () => client('', 1), 'fixture: context "gone" not found'],
   ['an answer that is not the name', () => client('Usage: docker context inspect\n'), 'named another context'],
@@ -444,7 +445,7 @@ it('a client that does not answer is killed at the time limit, even one that ign
   const dir = tmp();
   // Ignored across exec: only SIGKILL ends it.
   writeFileSync(join(dir, 'docker'), "#!/bin/sh\ntrap '' TERM\nexec /bin/sleep 30\n", { mode: 0o700 });
-  const env = { PATH: dir, HOME: dir };
+  const env = { PATH: pathEntry(dir), HOME: dir };
   const said = log();
   // The test's own time limit is what a client left running would cross.
   await withServiceSettings(async () => {
@@ -490,7 +491,7 @@ it('a record naming a context the client says it lacks leaves the command on the
 });
 
 it.each([
-  ['killed at the time limit', () => { const d = tmp(); writeFileSync(join(d, 'docker'), "#!/bin/sh\ntrap '' TERM\nexec /bin/sleep 30\n", { mode: 0o700 }); return { dir: d, env: { PATH: d, HOME: d } }; }, 'did not answer in 0.3 s'],
+  ['killed at the time limit', () => { const d = tmp(); writeFileSync(join(d, 'docker'), "#!/bin/sh\ntrap '' TERM\nexec /bin/sleep 30\n", { mode: 0o700 }); return { dir: d, env: { PATH: pathEntry(d), HOME: d } }; }, 'did not answer in 0.3 s'],
   ['a client that cannot run', () => ({ dir: tmp(), env: { PATH: '/nonexistent-fixture', HOME: tmpdir() } }), 'ENOENT'],
   ['an error that is not its word that the context is gone', () => client('', 1), 'fixture: context "gone" not found'],
   ['an answer that is not the name', () => client('Usage: docker context inspect\n'), 'docker context inspect answered'],
@@ -590,7 +591,7 @@ fi
 exit 0
 `, { mode: 0o700 });
   return {
-    dir, env: { PATH: dir, HOME: dir } as NodeJS.ProcessEnv,
+    dir, env: { PATH: pathEntry(dir), HOME: dir } as NodeJS.ProcessEnv,
     volumes: (...names: string[]) => writeFileSync(vols, names.map((n) => `${n}\n`).join('')),
     down: () => writeFileSync(down, ''),
     /** The ask for the current context hangs (true) or answers again (false). */

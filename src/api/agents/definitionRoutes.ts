@@ -12,16 +12,22 @@ import type { RouteContext } from '../routeContext.js';
  */
 const SetupValuesBody = z.object({ values: z.unknown().optional(), reset: z.unknown().optional() });
 
+/** A sha256 as the look gives it: 64 lowercase hex. */
+const SHA256 = z.string().regex(/^[0-9a-f]{64}$/);
+/** POST /v1/agents/:id/params/originals (HB-1948): each original vouched for, by the sha256 of the text the owner looked at. */
+const ConfirmOriginalsBody = z.object({ confirm: z.object({ soul: SHA256.optional(), agents: SHA256.optional() }) });
+
 /**
  * An agent's definition: the routes (HB-0808 step 15, part C). Its setup
- * values applied to its files, and a master's definition pushed to its
- * children. The route finds the agent and checks it is not busy where the
- * old route did; the rules are the definition service's (`ctx.definition`,
+ * values applied to its files, its owner's look at the originals setup
+ * saved (HB-1948), and a master's definition pushed to its children. The
+ * route finds the agent and checks it is not busy where the old route did;
+ * the rules are the definition service's (`ctx.definition`,
  * src/orchestrator/definition/). No hook.
  */
 export function registerDefinitionRoutes(app: FastifyInstance, ctx: RouteContext): void {
   const { ownedAgent, refuseAgentWork } = ctx;
-  const { values, push } = ctx.definition;
+  const { values, push, originals } = ctx.definition;
 
   /**
    * Edit (or reset) a configured template copy's setup values in place —
@@ -45,6 +51,35 @@ export function registerDefinitionRoutes(app: FastifyInstance, ctx: RouteContext
       return r.body;
     },
   );
+
+  /**
+   * Its owner's look at the originals setup saved (HB-1948): SOUL.md and
+   * AGENTS.md whole, each with its sha256 and what Download and Send make of
+   * it. Step-up (src/api/publicRoutes.ts): an original saved before links
+   * were checked may be whatever its link led to, the agent's settings and
+   * tokens among them. Read from the store alone, so the agent need not run.
+   */
+  app.get<{ Params: { id: string } }>('/v1/agents/:id/params/originals', async (req, reply) => {
+    const agent = ownedAgent(req, req.params.id);
+    if (!agent) return reply.code(404).send({ error: 'Not found' });
+    reply.header('cache-control', 'no-store');
+    return originals.look(agent);
+  });
+
+  /**
+   * Its owner vouches for originals they looked at (HB-1948): each by the
+   * sha256 the look gave. Marked checked only while each is still that text
+   * and the one setup saved; else 409 and nothing marked. Step-up, as the look.
+   */
+  app.post<{ Params: { id: string } }>('/v1/agents/:id/params/originals', async (req, reply) => {
+    const agent = ownedAgent(req, req.params.id);
+    if (!agent) return reply.code(404).send({ error: 'Not found' });
+    const body = ConfirmOriginalsBody.safeParse(req.body);
+    if (!body.success) return reply.code(400).send({ error: 'Send { confirm: { soul or agents: the sha256 you looked at } }.' });
+    const r = originals.confirm(agent.id, body.data.confirm);
+    if (!r.ok) return reply.code(r.status).send({ error: r.error });
+    return r.body;
+  });
 
   /**
    * Master → children definition push: re-render every RUNNING child's

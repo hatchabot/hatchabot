@@ -217,7 +217,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     switchPendingFor: (a) => later.memorySearch.switchPendingFor(a), sweepEveryMs: intervals.rebuild,
     warn: (detail, msg) => { app.log.warn(detail, msg); }, logError: (detail, msg) => { app.log.error(detail, msg); },
   });
-  const { kickProvision, provisionWhenFree, kickRebuild, oweRebuild, rebuildOrOwe, inFlight, isInFlight } = queue;
+  const { kickProvision, provisionWhenFree, kickRebuild, oweRebuild, rebuildOrOwe, inFlight, isInFlight, rebuildPending } = queue;
   const { rebuildNeedOf } = rebuilds;
 
   // How the app is reached (orchestrator/reach/reach.ts; its section is with
@@ -226,6 +226,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     shutdown,
     publicUrl: () => deps.publicUrl,
     port: deps.mainPort ?? envSettings.appPort.read,
+    mainAddresses: () => app.addresses(),
     proxyPort: () => proxyPort(),
     proxyListener: () => proxyListenerState(),
     envPath,
@@ -258,7 +259,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     store, secrets, providerFor, trace, syncDocsHeld, isInFlight, stopped: routesStop.signal,
     browsersNow: (id) => later.startEffects.browsersNow(id),
     limitsCheck: (opts) => later.startEffects.limitsCheck(opts),
-    syncConsoleWhenUp: (id) => later.startEffects.syncConsoleWhenUp(id),
+    syncConsoleWhenUp: (id, opts) => later.startEffects.syncConsoleWhenUp(id, opts),
     connSyncDeps: (hostId) => later.startEffects.connSyncDeps(hostId),
     runWaitingApp: (id) => later.runPendingApp(id, { failedToo: false }), upPollMs: intervals.upPoll,
     warn: (detail, event) => { app.log.warn(detail, event); },
@@ -367,6 +368,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     opsDoor: opsDoorForBuilds,
     afterStart: (agentId) => startHooksFor(agentId),
     inFlight: isInFlight,
+    rebuildPending,
     isArchiving,
     warn: (detail, event) => { app.log.warn(detail, event); },
     drillSweepEveryMs: intervals.restoreDrill,
@@ -497,6 +499,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     dbPath: deps.dbPath, channel: deps.channel,
     embedder: () => later.memorySearch.forProvision,
     isInFlight,
+    rebuildPending,
     peerFetch: deps.peerFetch,
     verifyImportedToken: deps.verifyImportedToken,
     forgetAgent: (agentId) => settings.forgetAgent(agentId),
@@ -611,7 +614,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
   late.fill('startEffects', {
     browsersNow: (id) => consoles.browsers.browsersNow(id),
     limitsCheck: (opts) => health.limitsCheck(opts),
-    syncConsoleWhenUp: (agentId) => consoles.gateway.consoleAccess.syncWhenUp(agentId),
+    syncConsoleWhenUp: (agentId, opts) => consoles.gateway.consoleAccess.syncWhenUp(agentId, opts),
     connSyncDeps: (hostId) => google.connSyncDeps(hostId),
   });
 
@@ -834,7 +837,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     warmLocalModels: (baseUrl) => warmLocalModels(baseUrl),
     peakSinceClear: (a, kernelPeak, current) => machines.resources.peakSinceClear(a, kernelPeak, current),
     capHitsSince: (a, raw, startedAt) => machines.resources.capHitsSince(a, raw, startedAt),
-    machineBudgetView: (now) => usage.budgets.machineBudgetView(now),
+    machineBudgetView: (now, viewer) => usage.budgets.machineBudgetView(now, viewer),
   });
   // What a request holds until it answers (src/api/requestHolds.ts): its keys
   // held once, and its place under the agent caps (`capHeld`, `capHolds`: the
@@ -887,7 +890,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     resumeAnsweredSteps: lifecycle.queue.resumeAnsweredSteps, runPendingApp,
   };
   const interruptedNotes = { store, providerFor, bootUpWait, notify: opsNotifier.notify, warn: (obj: object, msg: string) => app.log.warn(obj, msg) };
-  const publicSwitch = createPublicSwitch(app, sessions.publicAccess, accounts.security, store.publicCleanup, shutdown, opsDoor.binding);
+  const publicSwitch = createPublicSwitch(app, sessions.publicAccess, accounts.security, store.publicCleanup, shutdown, opsDoor.binding, deps.listenerProbe);
   const handle: RoutesHandle = {
     recoverPublicAccess: (when, inspected, bindings) => publicSwitch?.recover(when, undefined, inspected, bindings),
     /**

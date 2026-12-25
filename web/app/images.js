@@ -48,7 +48,9 @@ function renderRuntimeList() {
     const built = !t.exists ? '' : [t.size || '', t.createdAt ? `built ${t.createdAt.slice(0, 10)}` : ''].filter(Boolean).join(' · ');
     const kind = t.checkOnly ? html`<b>interrupted build</b><div class="sub">Only its temporary tag remains.</div>`
       : t.isDefault ? html`⭐ <b>default on this machine</b>${d.defaultInfo?.resolvesTo?.length ? html`<div class="sub">also tagged ${d.defaultInfo.resolvesTo.map((x, i) => html`${i ? ', ' : ''}<code>${imageTagOf(x)}</code>`)}</div>` : ''}`
-      : t.derived ? html`<b>derived</b> · ${t.derived.status.toLowerCase()}<div class="sub">FROM ${imageTagOf(t.derived.base)}</div>`
+      // This machine's copy of a runner's derived image: not its status or base, which are the runner's build's (HB-1572).
+      : t.derived?.copyOf ? html`<b>derived</b> · a copy<div class="sub">its own build is on ${t.derived.copyOf}</div>`
+      : t.derived ? html`<b>derived</b> · ${String(t.derived.status ?? '').toLowerCase()}<div class="sub">FROM ${imageTagOf(t.derived.base)}</div>`
       : t.relation === 'same' ? html`<b>= local default</b><div class="sub">same image, another name</div>`
       : t.tag.includes(':derived-') ? html`<b>leftover</b><div class="sub">a derived image whose record is gone — safe to delete</div>`
       : t.relation === 'newer' ? html`<b>candidate</b><div class="sub">newer than the default</div>`
@@ -66,14 +68,16 @@ function renderRuntimeList() {
     const holders = [...pins, ...cls, ...held].map((chip, i) => html`${i ? ' ' : ''}${chip}`);
     const who = t.isDefault && !t.checkOnly ? html`<b>${d.unpinned.length}</b> agent${d.unpinned.length === 1 ? '' : 's'} <span class="sub">with no pin</span>` : holders.length ? html`${holders}${fixes}${unchecked}` : unchecked || html`<span class="sub">nothing</span>`;
     const canPromote = t.exists && !t.isDefault && !t.isLatest && !t.derived;
-    const canDelete = t.checkOnly || (t.exists && !t.isDefault && !t.derived);
+    // A copy is deleted as a tag: its record, and the image on its runner, stay (HB-1572).
+    const copy = !!t.derived?.copyOf;
+    const canDelete = t.checkOnly || (t.exists && !t.isDefault && (!t.derived || copy));
     const key = t.tag.replace(/[^a-z0-9]/gi, '_');
     const acts = [
       t.exists ? html`<button ${onAction('click', 'toggleImageDetails', [`${t.tag ?? ''}`, `${key}`])} title="What is baked into this image (its build steps)">🔎</button>` : '',
       t.exists && !t.isDefault ? html`<button ${onAction('click', 'tryOnAgent', [`${t.tag ?? ''}`])} title="Try it on one agent: pin that agent to this image and rebuild it (memory kept)">🧪</button>` : '',
       canPromote ? html`<button class="primary" ${onAction('click', 'promoteImage', [`${t.tag ?? ''}`])} title="${d.promoteRefused || 'Set the default on this machine and update its runners'}">⬆ Promote</button>` : '',
-      t.derived && !t.checkOnly ? html`<button ${onAction('click', 'rebuildDerivedImageAndList', [`${t.derived.name ?? ''}`])} title="Build it again from its Dockerfile lines">↻</button><button ${onAction('click', 'showDerivedLogFromList', [`${t.derived.name ?? ''}`])}>Log</button><button class="danger" ${onAction('click', 'deleteDerivedImageAndList', [`${t.derived.name ?? ''}`])} title="Delete this derived image">🗑</button>` : '',
-      canDelete ? html`<button class="danger" ${onAction('click', 'deleteImageTag', [`${t.tag ?? ''}`, !!t.checkOnly])} title="Delete this tag (refused while Used by lists anything)">🗑</button>` : '',
+      t.derived && !t.checkOnly ? html`<button ${onAction('click', 'rebuildDerivedImageAndList', [`${t.derived.name ?? ''}`])} title="${copy ? `Build it on this machine from its Dockerfile lines: it becomes this machine's own only if that build succeeds, and ${t.derived.copyOf}'s agents keep theirs` : 'Build it again from its Dockerfile lines'}">↻</button><button ${onAction('click', 'showDerivedLogFromList', [`${t.derived.name ?? ''}`])}>Log</button>${copy ? '' : html`<button class="danger" ${onAction('click', 'deleteDerivedImageAndList', [`${t.derived.name ?? ''}`])} title="Delete this derived image">🗑</button>`}` : '',
+      canDelete ? html`<button class="danger" ${onAction('click', 'deleteImageTag', [`${t.tag ?? ''}`, !!t.checkOnly])} title="${copy ? `Delete this copy (refused while Used by lists anything): its record, and its image on ${t.derived.copyOf}, stay` : 'Delete this tag (refused while Used by lists anything)'}">🗑</button>` : '',
     ];
     const under = [
       mislabelled,
@@ -417,7 +421,7 @@ async function imageOptionsHtml(pin, signal) {
     if (base.length) parts.push(html`<optgroup label="Base images">${base.map(t => opt(t.tag, say(t)))}</optgroup>`);
     if (derived.length) {
       parts.push(html`<optgroup label="Derived images">${derived.map(t =>
-        opt(t.tag, `${imageTagOf(t.tag)} — ${t.derived.status.toLowerCase()}${t.derived.summary ? ` · ${t.derived.summary.slice(0, 40)}` : ''}`))}</optgroup>`);
+        opt(t.tag, `${imageTagOf(t.tag)} — ${t.derived.copyOf ? `a copy (its own build is on ${t.derived.copyOf})` : String(t.derived.status ?? '').toLowerCase()}${t.derived.summary ? ` · ${t.derived.summary.slice(0, 40)}` : ''}`))}</optgroup>`);
     }
   } catch {
     // Not the host owner, or the daemon hiccuped: at least offer the default.
@@ -454,6 +458,15 @@ async function loadDerivedImages() {
       const kind = img.status === 'READY' ? html`<span style="color:var(--ok)">✓</span> <b>ready</b>`
         : img.status === 'FAILED' ? html`<span style="color:var(--bad)">✗</span> <b>failed</b>`
         : html`<span style="color:var(--dim)">⏳</span> <b>building…</b>`;
+      // The machine of its own build, when it is not this one (HB-1572): a runner's image is there, and
+      // ↻ Rebuild builds it here, making it this machine's only if that build succeeds.
+      const m = img.machine && typeof img.machine === 'object' ? img.machine : {};
+      const runner = typeof m.name === 'string' ? m.name : '';
+      const elsewhere = !m.here && !!(runner || m.removed || (m.unknown && m.onThisMachine === false));
+      const builtOn = img.rebuildingHere ? html`<div class="sub">building on this machine: it becomes this machine's only if this build succeeds</div>`
+        : runner ? html`<div class="sub" title="Its own build is on ${runner}, which keeps its image. ↻ Rebuild builds it on this machine, and it becomes this machine's only if that build succeeds.">built on ${runner}</div>`
+        : m.removed ? html`<div class="sub">built on a runner since removed</div>`
+        : m.unknown && m.onThisMachine === false ? html`<div class="sub">not on this machine (built on a runner before this release?)</div>` : '';
       // The Dockerfile lines, as one readable summary; the full text sits under the row.
       const steps = String(img.dockerfile || '').split('\n').map(s => s.trim()).filter(Boolean);
       const contents = steps.length ? html`${steps[0].slice(0, 54)}${steps[0].length > 54 ? '…' : ''}${steps.length > 1 ? html`<div class="sub">+ ${steps.length - 1} more line${steps.length > 2 ? 's' : ''}</div>` : ''}` : html`<span class="sub">—</span>`;
@@ -461,22 +474,25 @@ async function loadDerivedImages() {
       // from had them: every Rebuild lays them on too, so they are named (HB-1327).
       const basePkgs = (Array.isArray(img.basePackages) ? img.basePackages : []).filter(p => typeof p === 'string' && p);
       const under = basePkgs.length
-        ? html`<div class="sub" title="Installed on the base before these lines by every build: the image this one was imported from had them in its base, and this machine's base does not">+ base packages: ${basePkgs.join(', ')}</div>` : '';
+        ? html`<div class="sub" title="Installed on the base before these lines by every build: the image this one was imported from had them in its base, and ${runner ? `${runner}'s` : "this machine's"} base does not">+ base packages: ${basePkgs.join(', ')}</div>` : '';
       const who = img.pinnedBy ? html`<b>${img.pinnedBy}</b> agent${img.pinnedBy > 1 ? 's' : ''} <span class="sub">pinned</span>` : html`<span class="sub">nothing</span>`;
-      const err = img.status === 'FAILED' && img.error
-        ? html`<div style="color:var(--bad)">${String(img.error).split('\n').filter(Boolean).pop() ?? ''}</div>` : '';
+      const lastLine = String(img.error ?? '').split('\n').filter(Boolean).pop() ?? '';
+      // READY with an error: its last Rebuild here, of a record built elsewhere, failed or was cut off by a
+      // restart, and changed nothing (HB-1572).
+      const err = img.status === 'FAILED' && img.error ? html`<div style="color:var(--bad)">${lastLine}</div>`
+        : img.status === 'READY' && img.error ? html`<div style="color:var(--bad)">✗ Its last Rebuild here did not finish: ${lastLine}. Nothing changed: the image is as it was.</div>` : '';
       const key = img.name.replace(/[^a-z0-9]/gi, '_');
       return html`<tr>
         <td><b>${img.name}</b><div class="sub"><code title="${img.tag}">${imageTagOf(img.tag)}</code></div></td>
-        <td>${kind}<div class="sub">${img.builtAt ? `built ${img.builtAt.slice(0, 10)}` : 'never built'}</div></td>
+        <td>${kind}<div class="sub">${img.builtAt ? `built ${img.builtAt.slice(0, 10)}` : 'never built'}</div>${builtOn}</td>
         <td>${contents}${under}<div class="sub">FROM ${imageTagOf(img.base)}</div></td>
         <td>${who}</td>
         <td><div class="rt-acts">
           <button ${onAction('click', 'toggleDerivedLines', [`${img.name ?? ''}`, `${key}`])} title="The Dockerfile lines in this image">🔎</button>
-          <button ${busy ? html`disabled` : ''} ${onAction('click', 'rebuildDerivedImage', [`${img.name ?? ''}`])} title="Build it again from its Dockerfile lines">↻ Rebuild</button>
+          <button ${busy ? html`disabled` : ''} ${onAction('click', 'rebuildDerivedImage', [`${img.name ?? ''}`])} title="${elsewhere ? "Build it on this machine from its Dockerfile lines: it becomes this machine's only if that build succeeds; if it fails, nothing changes" : 'Build it again from its Dockerfile lines'}">↻ Rebuild</button>
           ${basePkgs.length ? html`<button ${busy ? html`disabled` : ''} ${onAction('click', 'rebuildDerivedImage', [`${img.name ?? ''}`, basePkgs])} title="Build it again from its own lines alone: the base packages it was imported with are let go of">↻ Without base packages</button>` : ''}
           <button ${onAction('click', 'showDerivedLog', [`${img.name ?? ''}`])}>Log</button>
-          <button class="danger" ${busy ? html`disabled` : ''} ${onAction('click', 'deleteDerivedImage', [`${img.name ?? ''}`])} title="Delete this derived image">🗑</button>
+          <button class="danger" ${busy ? html`disabled` : ''} ${onAction('click', 'deleteDerivedImage', [`${img.name ?? ''}`, runner, runner ? 'runner' : m.removed ? 'removed' : elsewhere ? 'away' : ''])} title="${runner ? `Delete this derived image: its record is forgotten, and its image on ${runner} stays` : elsewhere ? 'Delete this derived image: its record is forgotten, and any image of it on a runner stays' : 'Delete this derived image'}">🗑</button>
         </div></td>
       </tr><tr class="rt-under"><td colspan="5">${err}<pre id="dvLines_${key}" hidden style="margin:6px 0 0;max-height:220px;overflow:auto;font-size:11px;white-space:pre-wrap;background:#0b0b0b;color:#ddd;padding:8px;border-radius:8px" ${lines.slot(img.dockerfile || '')}></pre></td></tr>`;
     })}</tbody></table></div>`;
@@ -499,23 +515,38 @@ function askMgmtForImage() {
   openGateway(ops.id, ops.slug);
   toast('Ask it for the image — e.g. “build a derived image called media-tools with ffmpeg”.', 9000);
 }
-/** `without`: its base packages (an import's), which every build otherwise lays on again, are let go of (HB-1562). */
+/**
+ * `without`: its base packages (an import's), which every build otherwise lays on again, are let go of (HB-1562).
+ * One of a record built elsewhere (the answer's rebuildingHere) is built here, and becomes this machine's only if
+ * that build succeeds: the toast says so (HB-1572).
+ */
 async function rebuildDerivedImage(name, without) {
   const pkgs = Array.isArray(without) ? without.filter(p => typeof p === 'string' && p) : [];
   if (pkgs.length && !await askConfirm(`Rebuild "${name}" without its base packages (${pkgs.join(', ')})?\n\nThey came with the image it was imported from. Without them it is built from its own lines alone, and they are gone from it for good: agents pinned to it lose those packages at their next rebuild.`, { yes: 'Rebuild without them', danger: true })) return;
   try {
-    await api(`/v1/images/${encodeURIComponent(name)}/rebuild`, { method: 'POST', body: pkgs.length ? { withoutBasePackages: true } : {} });
-    toast(pkgs.length ? `Rebuilding ${name} without its base packages…` : `Rebuilding ${name}…`);
+    const r = await api(`/v1/images/${encodeURIComponent(name)}/rebuild`, { method: 'POST', body: pkgs.length ? { withoutBasePackages: true } : {} });
+    const here = r?.rebuildingHere === true ? " on this machine: it becomes this machine's only if the build succeeds" : '';
+    toast(pkgs.length ? `Rebuilding ${name} without its base packages${here}…` : `Rebuilding ${name}${here}…`);
     await loadDerivedImages();
     pollDerivedBuild(name);
   } catch (e) { toast(e.message); }
 }
 
-async function deleteDerivedImage(name) {
-  if (!await askConfirm(`Delete derived image "${name}"? This removes it from docker.`, { yes: 'Delete', danger: true })) return;
+/**
+ * `runner`: the runner its own build is on, whose image Delete leaves there; `where`: 'runner', 'removed' (a
+ * runner since removed) or 'away' (not known, and not on this machine), each asked in its own words; the
+ * server's answer says how to free what stays (HB-1572).
+ */
+async function deleteDerivedImage(name, runner, where) {
+  const on = typeof runner === 'string' && runner ? runner : '';
+  const question = where === 'runner' && on ? `Delete derived image "${name}"? Its record is forgotten here, and any copy of it on this machine removed. Its image on ${on} stays.`
+    : where === 'removed' ? `Delete derived image "${name}"? Its record is forgotten here, and any copy of it on this machine removed. It was built on a runner since removed: any image of it there stays.`
+    : where === 'away' ? `Delete derived image "${name}"? Its record is forgotten here. It is not on this machine, and any image of it on a runner stays.`
+    : `Delete derived image "${name}"? This removes it from docker.`;
+  if (!await askConfirm(question, { yes: 'Delete', danger: true })) return;
   try {
-    await api(`/v1/images/${encodeURIComponent(name)}`, { method: 'DELETE' });
-    toast(`Removed "${name}".`);
+    const r = await api(`/v1/images/${encodeURIComponent(name)}`, { method: 'DELETE' });
+    toast(`Removed "${name}".${typeof r?.note === 'string' && r.note ? ` ${r.note}` : ''}`, r?.note ? 20000 : undefined);
     loadDerivedImages();
   } catch (e) { toast(e.message); } // 409 = still pinned; the message names who
 }
@@ -571,6 +602,9 @@ async function pollDerivedBuild(name) {
       fails = 0; wait = DERIVED_POLL_MS;
       pre.textContent = r.log || '';
       pre.scrollTop = pre.scrollHeight;
+      // READY with an error: a Rebuild here of a record built elsewhere was cut off by a restart (or failed), and
+      // nothing changed; it was told "✓ Built" (HB-1572).
+      if (r.status === 'READY' && r.error) { toast(`✗ ${name}'s Rebuild here did not finish — see the log. Nothing changed: the image is as it was.`); return true; }
       if (r.status === 'READY') { toast(`✓ Built ${name}.`); return true; }
       if (r.status === 'FAILED') { toast(`✗ ${name} failed to build — see the log.`); return true; }
       return false;

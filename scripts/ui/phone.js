@@ -154,13 +154,26 @@
       try {
         openV2Agent('a1', 'personality');
         await until(() => sheetSession?.id === 'a1' && $('v2Pane').contains($('editName')));
-        const moved = { ...v2Find('a2'), id: 'moved-copy', name: 'Moved copy', role: 'user', state: 'STOPPED', movedAway: true };
+        // A shared copy listed when the bar was drawn, then moved away before it is picked (HB-1699):
+        // its option is really chosen, and the change finds it moved.
+        const moved = { ...v2Find('a2'), id: 'moved-copy', name: 'Moved copy', role: 'user', state: 'STOPPED' };
         agents.push(moved);
         try {
           v2RenderSheetBar();
+          ok('the shared copy is in the switcher before it moves', [...$('v2AgentSwitch').options].some(o => o.value === moved.id));
+          moved.movedAway = true;
+          $('v2AgentSwitch').value = moved.id;
+          eq('its option is the selection', $('v2AgentSwitch').value, moved.id);
+          // The change runs v2SwitchAgent, which turns a stale choice away before it waits on anything.
+          $('v2AgentSwitch').dispatchEvent(new Event('change', { bubbles: true }));
+          eq('a stale selection keeps the current agent: the selector and the open sheet', [v2AgentId, $('v2AgentSwitch').value, sheetSession?.id, v2AgentDlg.open], ['a1', 'a1', 'a1', true]);
+          // Said in the sheet, under its header (HB-2017): a toast is under the sheet on a phone.
+          const note = $('v2SheetNote'), r = note.getBoundingClientRect();
+          eq('and says why, in the sheet', note.textContent, 'Not switched: Moved copy was moved to another machine. The sheet stays on ' + v2Find('a1').name + '.');
+          ok('where a phone sees it', !note.hidden && r.height > 0 && r.top >= 0 && r.bottom <= innerHeight && note.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)));
+          ok('the sheet still shows the first agent', $('v2Pane').contains($('editName')) && $('editName').value === v2Find('a1').name);
+          v2RenderSheetBar();
           ok('moved shared copy is absent from the switcher', ![...$('v2AgentSwitch').options].some(o => o.value === moved.id));
-          await v2SwitchAgent(moved.id);
-          eq('a stale selection keeps the current agent', [v2AgentId, $('v2AgentSwitch').value], ['a1', 'a1']);
         } finally { agents = agents.filter(a => a !== moved); v2RenderSheetBar(); }
         const names = [...$('v2AgentSwitch').options].map(o => o.textContent);
         eq('settings agents alphabetical', names, [...names].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true })));
@@ -777,6 +790,60 @@
         delete window.__override['/v1/agents/a1/crons'];
       }
     },
+    phoneDerivedImagesRunnerWords: async () => {
+      // HB-1572 review 1: at a phone's width, Derived images' words of where each one was built and of a last Rebuild
+      // here that did not finish, Runtime images' copy row, and an import's question naming the runner are there, and
+      // each button can be reached (the tables scroll sideways in their own box, never the page).
+      ok('a phone-wide window: ' + innerWidth, innerWidth <= 420);
+      const row = (name, extra) => ({ name, tag: 'hatchabot-runtime:derived-' + name, status: 'READY', dockerfile: 'RUN apt-get install -y made-up-tool', basePackages: [], base: 'hatchabot-runtime:2026.9.8', builtAt: '2026-10-01T00:00:00Z', pinnedBy: 0, ...extra });
+      const tag = 'hatchabot-runtime:derived-made-up-shed';
+      window.__override['/v1/images'] = { images: [
+        row('made-up-shed', { machine: { name: 'Shed' } }),
+        row('made-up-away', { machine: { unknown: true, onThisMachine: false } }),
+        row('made-up-cut', { machine: { unknown: true, onThisMachine: true }, error: 'interrupted by a restart — press Rebuild' }) ] };
+      window.__override['/v1/runtime/images'] = { unpinned: [], defaultInfo: { openclawVersion: '2026.9.8', resolvesTo: ['hatchabot-runtime:2026.9.8'] }, tags: [
+        { tag: 'hatchabot-runtime:latest', exists: true, isDefault: true, openclawVersion: '2026.9.8', pinned: [], classes: [], blockers: [] },
+        { tag, exists: true, openclawVersion: '2026.9.8', derived: { name: 'made-up-shed', status: 'READY', base: 'hatchabot-runtime:2026.9.8', copyOf: 'Shed', summary: 'RUN apt-get install -y made-up-tool' }, pinned: [], classes: [], blockers: [] } ] };
+      /** Scrolled into its box's view, each button is inside the screen. */
+      const unreachable = (buttons) => buttons.filter((b) => { b.scrollIntoView({ block: 'nearest', inline: 'nearest' }); const r = b.getBoundingClientRect(); return !(r.width > 0 && r.left >= -1 && r.right <= innerWidth + 1); }).map((b) => b.textContent.trim() || b.title);
+      const key = 'POST /v1/agents/import';
+      try {
+        await openAiDlg('derived');
+        const tr = (name) => [...document.querySelectorAll('#derivedList tbody tr:not(.rt-under)')].find((r) => r.textContent.includes(name));
+        await until(() => tr('made-up-cut'));
+        ok('built on Shed: ' + tr('made-up-shed').textContent.slice(0, 120), /built on Shed/.test(tr('made-up-shed').textContent));
+        ok('not on this machine', /not on this machine/.test(tr('made-up-away').textContent));
+        ok('its last Rebuild here did not finish', /Its last Rebuild here did not finish: interrupted by a restart/.test(tr('made-up-cut').nextElementSibling.textContent));
+        const derivedButtons = [...document.querySelectorAll('#derivedList tbody tr:not(.rt-under) button')];
+        eq('every Derived images button can be reached', unreachable(derivedButtons), []);
+        await openAiDlg('runtime');
+        const copy = await until(() => [...document.querySelectorAll('#rtList tr')].find((r) => r.textContent.includes(imageTagOf(tag)) && r.querySelector('button')));
+        ok('the copy row says so: ' + copy.textContent.slice(0, 120), /derived · a copy/.test(copy.textContent) && /its own build is on Shed/.test(copy.textContent));
+        eq('every button of the copy row can be reached', unreachable([...copy.querySelectorAll('button')]), []);
+        aiDlg.close();
+        ok('the page does not scroll sideways: ' + document.documentElement.scrollWidth, document.documentElement.scrollWidth <= innerWidth);
+        // An import's question names the runner, and its dialog fits the screen.
+        scenarioReply(key, { code: 'image_decision', image: 'hatchabot-runtime:derived-made-up-media', mayBuild: true, has: 'none', where: 'Shed',
+          error: 'This agent is pinned to the image hatchabot-runtime:derived-made-up-media, which Shed does not have.',
+          recipe: { base: 'hatchabot-runtime:2026.9.8', packages: [], lines: 'RUN apt-get install -y made-up-tool' } }, 409);
+        window.__confirmByHand = true;
+        const importing = importAgentFile(new File(['fixture'], 'fixture.hatchabot'));
+        await until(() => $('confirmDlg').open);
+        ok('asked to build it on Shed', $('confirmText').textContent.includes('Build this image on Shed?'));
+        const box = $('confirmDlg').getBoundingClientRect();
+        ok('its dialog fits the screen: ' + JSON.stringify([Math.round(box.left), Math.round(box.right)]), box.left >= -1 && box.right <= innerWidth + 1);
+        eq('its buttons can be reached', unreachable([$('confirmYes'), $('confirmNo')]), []);
+        $('confirmNo').click();
+        await until(() => $('confirmDlg').open && !$('confirmText').textContent.includes('Build this image'));
+        $('confirmNo').click();
+        await importing;
+      } finally {
+        window.__confirmByHand = false;
+        if ($('confirmDlg').open) $('confirmNo').click();
+        if (aiDlg.open) aiDlg.close();
+        delete window.__override['/v1/images']; delete window.__override['/v1/runtime/images']; delete window.__routes[key];
+      }
+    },
     phoneAccessAndSpendingFit: async () => {
       // Sharing → Access and Usage → Spending on a phone (2026-10-25): nothing past the edge, and an
       // Access row's words keep most of its width (they were squeezed to a word a line).
@@ -931,7 +998,8 @@
       const fleet = await (await fetch('/v1/agents')).json();
       const long = Object.assign({}, fleet[0], { id: 'a15', name: 'Home Maintenance, Garden Notes and Car Upkeep', slug: 'home-maintenance-garden-notes-and-car-upkeep', icon: '🔧', group: 'Household', botUsername: 'HomeMaintenanceAndGardenNotesBot' });
       // A folder and a writable repo with its deploy key (the Data tab): a path beside three and four buttons.
-      const withData = Object.assign({}, fleet[0], { dataSources: [
+      // Its setup saved originals (HB-1948): the Personality tab shows Saved instructions.
+      const withData = Object.assign({}, fleet[0], { hasParamFiles: true, dataSources: [
         { id: 'd1', kind: 'folder', access: 'ro', mountName: 'reading-lists', hostPath: '/home/you/Documents/Homework Helper/reading-lists' },
         { id: 'g1', kind: 'git', access: 'rw', mountName: 'homework-helper', repoUrl: 'git@github.com:you/homework-helper.git', pubKey: 'ssh-ed25519 AAAAC3made-up-key-for-the-test test' }] });
       const task = { id: 'c8', name: 'Pre-market briefing', scheduleKind: 'cron', scheduleExpr: '0 8 * * 1-5', scheduleTz: 'UTC', enabled: true, payloadKind: 'agentTurn', message: 'Post the pre-market briefing', lastStatus: 'ok', consecutiveErrors: 0, lastRunAtMs: now - H };
@@ -983,6 +1051,13 @@
         '/v1/agents/a1/logs': { text: '2026-11-08T10:01:02.123Z [gateway] listening on ws://0.0.0.0:18789 (auth=token, trusted-proxy=on, telegram=polling)\n2026-11-08T10:01:09.881Z [agent] turn done in 4.2s, 12,345 tokens in, 345 out' },
         '/v1/agents/a1/events': { events: [{ at: iso(5), label: 'Rebuilt', note: 'image ghcr.io/hatchabot/runtime:2026.9.8-1 with the shared embedding service; Telegram polling; 3 apps' }, { at: iso(60), label: 'Model changed', note: 'anthropic/claude-sonnet-5' }] },
         '/v1/agents/a1/inspect': { files: [{ name: 'MEMORY.md', bytes: 2100 }, { name: 'AGENTS.md', bytes: 4210 }, { name: 'USER.md', bytes: 800 }, { name: 'memory/2026-11-07.md', bytes: 5300 }], transcriptTurns: 42 },
+        // Saved instructions looked at (HB-1948): one not looked at, a long line with no break in it, and one with no record.
+        '/v1/agents/a1/params/originals': { originals: [
+          { name: 'SOUL.md', key: 'soul', sha256: 'a'.repeat(64), state: 'not-checked',
+            // No space, hyphen or slash in it: nothing a line may break at.
+            text: '# Homework Helper\n\nReading lists: ' + 'HomeworkPlanForTheAutumnTerm'.repeat(16) + '\nShort answers with one worked example.' },
+          { name: 'AGENTS.md', key: 'agents', sha256: 'b'.repeat(64), state: 'not-recorded',
+            reason: 'no record of its original from setup; to share it, set it up again on a new agent, from its template or with the file uploaded', text: 'Check the homework plan before each answer.' }] },
         '/v1/agents/a1/inspect/file/MEMORY.md': { content: '# Memory\n\n- Homework is due on Thursdays; the maths teacher wants working shown.\n- Reading list for the autumn term is in homework-plan.md.\n- Prefers short answers with one worked example.' },
         '/v1/problem-reports': [draft, { id: 'r2', ownerId: withData.ownerId, by: 'person', title: 'Rebuild failed', createdAt: iso(3000), sentAt: iso(2900) }],
         '/v1/problem-reports/r1': { ...draft, body: draftBody, known: [], trimmed: false, reviewPath: '/#report=r1',
@@ -1026,6 +1101,13 @@
       add('the account menu', () => { v2SetView('group'); v2ToggleAccount(true); });
       for (const [k] of V2_TABS) add('agent ' + k, () => openV2Agent('a1', k));
       for (const [k] of V2_TABS) add('agent ' + k + ', drawers open', async () => { openV2Agent('a1', k); await quiet(); drawers('#v2AgentDlg'); });
+      add('agent personality, its saved instructions looked at', async () => {
+        openV2Agent('a1', 'personality'); await quiet();
+        $('originalsBtn').click();
+        const pres = await until(() => { const p = [...$('savedOriginals').querySelectorAll('pre')]; return p.length === 2 && p; });
+        // Its own box scrolls down, never sideways: the long line breaks within it.
+        ok('each text wraps in its box: ' + pres.map((p) => p.scrollWidth + ' in ' + p.clientWidth).join(', '), pres.every((p) => p.clientWidth > 0 && p.scrollWidth <= p.clientWidth + 1));
+      });
       for (const k of ['overview', 'ai', 'messaging', 'advanced']) add('the Hatchabot agent ' + k, () => openV2Agent('a14', k));
       for (const k of ['overview', 'messaging', 'sharing']) add('a long-named agent ' + k, () => openV2Agent('a15', k));
       add('a stopped agent', () => openV2Agent('a10', 'overview'));

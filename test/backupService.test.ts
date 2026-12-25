@@ -104,6 +104,7 @@ function world(opts: { drillSweepEveryMs?: number } = {}): World {
     embedder: () => undefined,
     afterStart: () => {},
     inFlight: (id) => w.inFlight.has(id),
+    rebuildPending: (id) => w.inFlight.has(id),
     isArchiving: (id) => w.archiving.has(id),
     warn: (_d, event) => { w.warned.push(event); },
     drillSweepEveryMs: opts.drillSweepEveryMs ?? 0,

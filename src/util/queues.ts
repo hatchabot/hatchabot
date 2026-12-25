@@ -31,20 +31,55 @@ export interface KeyedLock {
    * failed or not, in the order they were asked for. Its result or its error
    * is the answer; the next waiter runs either way.
    *
-   * `waitMs`: the longest it waits for its turn. Then it gives up: it is
-   * refused (the lock's `refusal`), `fn` never runs, and the one behind it
-   * still waits for the ones before it. A turn that is free is taken even
-   * with no time left. With no `waitMs` it waits as long as it takes.
+   * `waitMs`: the longest it waits for its turn, on the monotonic clock
+   * (`performance.now()`). Then it gives up: it is refused (the lock's
+   * `refusal`), `fn` never runs, it leaves the line at once (nothing of it
+   * is kept on the turn before it), and the one behind it still waits for
+   * the ones before it. A turn that comes past the limit, before the timer
+   * that would refuse it has run (an event loop held up), is refused too,
+   * and goes to the next. A turn that is free is taken even with no time
+   * left. With no `waitMs`, or one past what a timer counts (about 24
+   * days; Infinity), it waits as long as it takes. One that is no number
+   * (NaN, worked out from a bad value) is no time left: refused once its
+   * timer runs, a millisecond on, as a timer of NaN refused it before.
+   *
+   * `signal`: a waiter whose signal aborts (its job stopped) leaves the line
+   * at once, refused with the signal's reason when that is an Error (else
+   * the lock's `refusal`), and `fn` never runs. One aborted already is
+   * refused before it takes even a free turn. A turn taken is not ended by it.
    *
    * Not re-entrant: a holder that asks for its own key's turn waits for itself.
    */
-  run<T>(key: string, fn: () => Promise<T>, waitMs?: number): Promise<T>;
+  run<T>(key: string, fn: () => Promise<T>, waitMs?: number, signal?: AbortSignal): Promise<T>;
+  /**
+   * `fn` in `key`'s turn if that turn is free now, taken in the same step as
+   * the look (`fn` a tick later, as `run`'s); undefined when the turn is held
+   * or waited for, and then nothing joins its line. After `close`, refused.
+   */
+  tryRun<T>(key: string, fn: () => Promise<T>): Promise<T> | undefined;
   has(key: string): boolean;
   /** Every waiter with a wait limit still waiting is refused now, as its limit would refuse it, and never runs. One with none waits on. */
   stop(): void;
+  /**
+   * Every waiter refused now, with a wait limit or none, and every later
+   * `run` or `tryRun`, a free key's too, until `open` (`why`, else its
+   * `refusal`). Turns already taken run to their end.
+   */
+  close(why?: () => Error): void;
+  /** Takes let in again after `close` (a service started again in one process). */
+  open(): void;
   /** How many keys have a turn held or waited for: an idle key is forgotten. */
   readonly size: number;
+  /** How many wait for a turn of `key` now (a turn held is not counted): tests ask it. */
+  waiting(key: string): number;
 }
+
+/** The longest wait a timer counts (2^31 - 1 ms); Node runs a longer one at once. */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/** What an aborted signal refuses a waiter with: its reason when that is an Error. */
+const abortedWith = (signal: AbortSignal, otherwise: () => Error): Error =>
+  signal.reason instanceof Error ? signal.reason : otherwise();
 
 /** What the keyed locks and the rounds of this process have under way (queuesForTests). */
 const underWayCount = { turns: 0, waiting: 0, runs: 0 };
@@ -65,66 +100,123 @@ export function queuesForTests(): Readonly<{ turns: number; waiting: number; run
  * Turns per key, one at a time (docs/architecture.md, "In-memory state,
  * sorted": each lock made is a row there, under the name it is kept as).
  * FIFO per key; a waiter may have a wait limit, and one that gave up never
- * runs; a key is forgotten once idle; a failure is its caller's alone, and
- * nothing is left unhandled. `refusal`: what a waiter that gave up is
- * refused with.
+ * runs and is gone from its key's line at once; a key is forgotten once
+ * idle; a failure is its caller's alone, and nothing is left unhandled.
+ * `refusal`: what a waiter that gave up is refused with. `nests`: for a lock
+ * one of whose turns is taken inside another of its turns, whether `inner`
+ * may be waited for while `outer` is held; nothing here asks it, the
+ * lock-order check of the tests does (test/helpers/checkLocks.ts), which
+ * otherwise holds such turns to the order of their keys.
  */
-export function keyedLock(opts: { name?: string; refusal?: () => Error } = {}): KeyedLock {
+export function keyedLock(opts: { name?: string; refusal?: () => Error; nests?: (outer: string, inner: string) => boolean } = {}): KeyedLock {
   const refusal = opts.refusal ?? (() => new Error('It waited too long for its turn.'));
-  /** Each key's last turn, settled once it and every turn before it have. Never rejects. */
-  const tails = new Map<string, Promise<void>>();
-  /** The waits with a limit under way: each one's deadline, and its refusal. */
-  const waits = new Set<{ late: NodeJS.Timeout; refuse: () => void }>();
-  const keep = (key: string, tail: Promise<void>): void => {
-    tails.set(key, tail);
-    void tail.then(() => { if (tails.get(key) === tail) tails.delete(key); });
+  /** A turn waited for: let in when the turns before it have ended, or refused. `off`: its signal's listener taken away. */
+  interface Waiter { key: string; enter: () => void; refuse: (err?: Error) => void; deadline?: number; late?: NodeJS.Timeout; off?: () => void }
+  /** Set by `close`: what every take is refused with from then on. */
+  let closed: (() => Error) | undefined;
+  const aborted = (signal: AbortSignal): Error => abortedWith(signal, refusal);
+  /** Each key whose turn is held: the waiters behind it, in the order they asked. An idle key is not here. */
+  const lines = new Map<string, Waiter[]>();
+  /** The waiters with a wait limit still in a line (`stop`). */
+  const limited = new Set<Waiter>();
+  /** `w` out of its line and its timer: it will be let in or refused by the caller. */
+  const leave = (w: Waiter): void => {
+    const line = lines.get(w.key);
+    const at = line ? line.indexOf(w) : -1;
+    if (at >= 0) line!.splice(at, 1);
+    limited.delete(w);
+    if (w.late) clearTimeout(w.late);
+    w.off?.();
   };
-  return {
-    run<T>(key: string, fn: () => Promise<T>, waitMs?: number): Promise<T> {
-      const behind = tails.get(key);
-      const before = behind ?? Promise.resolve();
-      // Counted for queuesForTests: waiting until its turn comes or it gives up, a turn until it ends.
-      let waiting = !!behind;
-      underWayCount.turns++;
-      if (waiting) underWayCount.waiting++;
-      const begun = (): void => { if (waiting) { waiting = false; underWayCount.waiting--; } };
-      let tail: Promise<void>;
-      const ended = (): void => {
-        // A refused waiter still has its predecessor ahead of it. Its tail
-        // releases the key once that predecessor finishes.
-        if (!waiting && tails.get(key) === tail) tails.delete(key);
-        begun();
-        underWayCount.turns--;
-      };
-      if (waitMs === undefined) {
-        const mine = before.then(() => { begun(); return fn(); });
-        tail = mine.then(ended, ended);
-        tails.set(key, tail);
-        return mine;
-      }
-      const turn = new Promise<void>((resolve, reject) => {
-        const refuse = () => reject(refusal());
-        const wait = { late: setTimeout(() => { waits.delete(wait); refuse(); }, waitMs), refuse };
-        waits.add(wait);
-        void before.then(() => { clearTimeout(wait.late); waits.delete(wait); begun(); resolve(); }, () => {});
-      });
-      const mine = turn.then(() => fn());
+  /** `key`'s turn has ended: the first waiter still in time takes it; with none, the key is forgotten. */
+  const pass = (key: string): void => {
+    const line = lines.get(key);
+    if (!line) return;
+    for (let w = line.shift(); w; w = line.shift()) {
+      limited.delete(w);
+      if (w.late) clearTimeout(w.late);
+      w.off?.();
+      // Its limit passed while the turn was held, and its timer has not run yet.
+      if (w.deadline !== undefined && performance.now() >= w.deadline) { w.refuse(); continue; }
+      w.enter();
+      return;
+    }
+    lines.delete(key);
+  };
+  /** A refusal handed back, handled here as a failure is. */
+  const refused = <T>(err: Error): Promise<T> => {
+    const p = Promise.reject(err);
+    void p.catch(() => {});
+    return p;
+  };
+  /**
+   * run, and tryRun once it found the turn free (the same function, so the
+   * tests' lock-order check, which wraps both, sees one take).
+   */
+  function runTurn<T>(key: string, fn: () => Promise<T>, waitMs?: number, signal?: AbortSignal): Promise<T> {
+    // Shut, or its job stopped already: refused before it is counted or takes anything.
+    if (closed) return refused(closed());
+    if (signal?.aborted) return refused(aborted(signal));
+    // Counted for queuesForTests: a turn until it ends or is refused, waiting until it comes.
+    underWayCount.turns++;
+    /** The turn is this one's: `fn` a tick later, never before run returns; the next goes once it ends. */
+    const take = (): Promise<T> => {
+      const mine = Promise.resolve().then(fn);
+      const ended = (): void => { underWayCount.turns--; pass(key); };
+      // Handled here, as a failure is: it is its caller's alone.
       void mine.then(ended, ended);
-      // The next waits for the ones before this too: one that gave up does
-      // not let it in while they still run.
-      tail = before.then(() => mine).then(() => {}, () => {});
-      keep(key, tail);
-      // A refusal comes while those still run, before the line above takes
-      // `mine` up: handled here, as a failure is, it is its caller's alone.
-      void mine.catch(() => {});
       return mine;
+    };
+    const line = lines.get(key);
+    if (!line) {
+      lines.set(key, []);
+      return take();
+    }
+    underWayCount.waiting++;
+    const turn = new Promise<T>((resolve, reject) => {
+      const w: Waiter = {
+        key,
+        enter: () => { underWayCount.waiting--; take().then(resolve, reject); },
+        refuse: (err) => { underWayCount.waiting--; underWayCount.turns--; reject(err ?? refusal()); },
+      };
+      // Past what a timer can count (Infinity among it, which Node runs at once), it is no limit; NaN is none left.
+      const limit = Number.isNaN(waitMs) ? 0 : waitMs;
+      if (limit !== undefined && limit <= MAX_TIMER_MS) {
+        w.deadline = performance.now() + limit;
+        w.late = setTimeout(() => { leave(w); w.refuse(); }, Math.max(0, limit));
+        limited.add(w);
+      }
+      if (signal) {
+        const quit = (): void => { leave(w); w.refuse(aborted(signal)); };
+        signal.addEventListener('abort', quit, { once: true });
+        w.off = () => signal.removeEventListener('abort', quit);
+      }
+      line.push(w);
+    });
+    // A refusal nobody waits for is handled here, as a failure is.
+    void turn.catch(() => {});
+    return turn;
+  }
+  return {
+    run: runTurn,
+    tryRun<T>(key: string, fn: () => Promise<T>): Promise<T> | undefined {
+      if (closed) return refused(closed());
+      if (lines.has(key)) return undefined;
+      // Free: taken in this step, as run takes a free turn.
+      return runTurn(key, fn);
     },
     stop(): void {
-      for (const wait of waits) { clearTimeout(wait.late); wait.refuse(); }
-      waits.clear();
+      for (const w of [...limited]) { leave(w); w.refuse(); }
     },
-    has: key => tails.has(key),
-    get size() { return tails.size; },
+    close(why?: () => Error): void {
+      const shut = why ?? refusal;
+      closed = shut;
+      for (const line of [...lines.values()]) for (const w of [...line]) { leave(w); w.refuse(shut()); }
+    },
+    open(): void { closed = undefined; },
+    has: key => lines.has(key),
+    get size() { return lines.size; },
+    waiting: key => lines.get(key)?.length ?? 0,
   };
 }
 

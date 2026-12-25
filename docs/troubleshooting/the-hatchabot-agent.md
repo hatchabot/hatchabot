@@ -20,6 +20,28 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.21.0`
 - **Code:** `src/ops/opsServer.ts` — `ops.peer_refused`; `src/providers/doorman.ts` — `doormanRoutes`
 
+### The server log shows `ops.peer_unread`
+- **Check:** look at the `peer` and the time on each line. The door looks for its doormen when an unsigned connection reaches it and no recent look named that address. That happens for the first such connection after a start (which can come long after the start), again once an address was last confirmed more than 15 s ago (it then waits for the look as long as Docker may take to answer, 6 s at most, and is told to try again only when the look could not read every manager), and for an address no look has named. One or two lines for an address, then its connections working within a few seconds (no more lines for it, no `ops.peer_refused`), is a single retry. Lines that keep coming for the same address, with `ops.doorman_lookup_failed` (its `why` says what failed) or `ops.doorman_refresh_failed` beside them, mean the look keeps failing.
+- **Cause:** the door judges an unsigned connection by its address only on a look for the doormen that has ended and is recent. While the look under way has not ended (a connection from an address no look named waits for it at most a second; one the last look named, at most 6 s), or while a manager's doormen cannot be read and no look named the address, the connection is answered "try again" (503, `Retry-After: 1`) before any key is looked at (HB-1641). A doorman that signs its connections (every manager built since v2.88.0) is never judged by its address.
+- **Fix:** a single retry needs nothing. When it persists, the `why` on `ops.doorman_lookup_failed` says where: `host` (the database could not read the machine's row) or `read` (Docker did not answer the doorman's read, or said it could not: before the fix such a doorman was refused, `ops.peer_refused`, while Docker was down): check that Docker and the disk are well (`hatchabot doctor`); `runtime`: the runner the manager is on does not answer; `time`: Docker took longer than 5 s to answer. `ops.doorman_refresh_failed`: the list of managers could not be read (a full disk, or a second Hatchabot on the same data folder). Rebuilding a manager built before v2.88.0 makes its doorman sign its connections, so it no longer depends on the look.
+- **Fixed in:** `v2.211.0` (HB-1641; a doorman named before waits for a slow look, and a doorman read Docker could not make is unread rather than empty, HB-1980).
+- **Code:** `src/orchestrator/ops/doormen.ts` — `createDoormen`, `readManager`, `DOORMEN_KNOWN_WAIT_MS`; `src/providers/dockerOpsJails.ts` — `doormanAddresses`; `src/ops/opsServer.ts` — `OpsPeerUnread`, `ops.peer_unread`
+
+### After the machine's clock was set back, a manager built before v2.88.0 loses its AI for as long as the clock went back
+- **Symptom:** the server log shows `ops.peer_refused` for a manager's doorman, and that manager gets no answers from its AI, after the machine's clock was set back (a time server's correction, a clock put right by hand) and its doorman came back on another address (Docker restarted it). It works again once the clock has caught up with where it was. Rarely, the other way: after the machine woke from sleep, another container that Docker gave the doorman's old address was let in at the door for a moment.
+- **Check:** the system log shows the clock stepped back (a `systemd-timesyncd` or `chronyd` line, say) shortly before the first `ops.peer_refused`, and the manager was built before v2.88.0 and never rebuilt (only such a doorman knocks without signing, and is judged by its address).
+- **Cause:** the door timed its looks for the doormen by the wall clock: set back, the last look stayed "recent" and no new one was started until the clock caught up, so the doorman's new address was never looked at. A monotonic clock alone would not do either: on Linux it stops while the machine sleeps, so a look from before a suspend would still seem recent after it.
+- **Fix:** rebuild the manager: its doorman then signs its connections and is never judged by its address. After upgrading a look is recent only while both the monotonic clock and the wall clock say so, counted from when the look started; a wall clock set back past a look makes it old.
+- **Fixed in:** `v2.211.0` (HB-1980).
+- **Code:** `src/orchestrator/ops/doormen.ts` — `createDoormen`; `test/doormen.test.ts`
+
+### Hatchabot restarted when its database was busy while a management agent was connected
+- **Check:** the service log shows an uncaught error raised in `src/ops/opsServer.ts` (a doorman's key or a manager's proxy key being checked) just before the restart, at a time the database was locked or the disk full.
+- **Cause:** the management agents' door checked a key against the store inside a socket's callback, so a store that threw ended the process for the whole household (HB-1641 review).
+- **Fix:** upgrade. The door now refuses only that connection: a doorman's is closed and it dials again, and a tunnel is answered 503 with `Retry-After: 1` and logged as `ops.key_check_failed`; the next connection is served once the store answers.
+- **Fixed in:** `v2.211.0` (HB-1641).
+- **Code:** `src/ops/opsServer.ts` — `withDoormanPreamble`, `authorizeAndOpen`, `ops.key_check_failed`
+
 ### "Your Hatchabot agent did not answer: …"
 - **Check:** the reason after the colon: it is mid-turn already, the AI source is rate-limited, or the turn ran long.
 - **Cause:** the agent's own turn failed or is busy.
@@ -326,7 +348,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** connections that hung up while their door was being checked still dialled and held tunnel slots.
 - **Fix:** before upgrading, restart Hatchabot or wait out HATCHABOT_OPS_TUNNEL_IDLE_MS. After upgrading nothing is needed.
 - **Fixed in:** `v2.191.0` (HB-0941).
-- **Code:** `src/ops/opsServer.ts` — `createOpsServer`, `openTunnel`
+- **Code:** `src/ops/opsServer.ts` — `createOpsServer`, `authorizeAndOpen`
 
 ### Some agents still describe the old operator profile
 - **Symptom:** after saving the operator profile, some agents still describe the old "who you serve".
@@ -408,3 +430,11 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Upgrade. The row takes over the request’s slot as soon as it commits.
 - **Fixed in:** — (unreleased, HB-1929).
 - **Code:** `src/api/ops/opsAgentRoutes.ts`, `src/orchestrator/ops/hatchabotAgent.ts`, `src/api/requestHolds.ts` — `capRowMade`.
+
+### The Hatchabot agent's card for trying a candidate image (or ending the trial) said it rebuilds the agent, but the agent stayed stopped
+
+- **Check:** the agent was stopped or asleep when the `try_base_candidate` or `end_base_trial` card was confirmed; its Image row shows the new pin (or the fleet default), and the answer to the confirm said it applies when the agent next starts.
+- **Cause:** the cards promised a rebuild whatever the agent's state, while the confirm, like the page's Pin & rebuild and ✕, rebuilds only a running agent: a stopped or sleeping one stays so and takes the image at its next start.
+- **Fix:** nothing is wrong: start the agent when you want it on the image. After upgrading, the card says both cases, as the page does, judged when you confirm: if the agent is running then, it rebuilds; if it is stopped or asleep, it moves onto the image when it next starts. The answer to the confirm says which happened. Neither tool is offered for a failed, provisioning or rebuilding agent, whose rebuild would be refused after its pin had changed: wait until it is running or stopped, as the page's try picker does. A failed, provisioning or rebuilding agent is refused when the card is made and again when it is confirmed, with nothing changed.
+- **Fixed in:** `v2.211.0` (HB-0515).
+- **Code:** `src/mgmt/broker.ts` — `summarize`, `resolveMutate`, `execMutate`.

@@ -76,6 +76,8 @@ export interface BackupSetsDeps {
   embedder: () => ProvisionDeps['embedder'];
   /** What a Start runs once up, for an agent a restore brought up (the routes' startHooksFor). */
   afterStart: (agentId: string) => void;
+  /** A rebuild of the agent pending, here or in its record (the rebuild queue's rebuildPending): a restore does not begin under it (HB-0489). */
+  rebuildPending: (agentId: string) => boolean;
 }
 
 export function createBackupSets(deps: BackupSetsDeps): BackupSets {
@@ -157,6 +159,7 @@ export function createBackupSets(deps: BackupSetsDeps): BackupSets {
         // Started again after it: what a Start runs once up — detached Google
         // accounts come off, web chat and pins follow (B022).
         afterStart: deps.afterStart,
+        rebuildWaiting: () => deps.rebuildPending(agent.id),
         requestedBy,
         onOperation,
         // The owner's yes to a set made by another install or under an earlier key.

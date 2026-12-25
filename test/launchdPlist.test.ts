@@ -22,7 +22,8 @@ function fixture(tools: string[]) {
 
 function jobEnvironment(variables: Record<string, string>, path: string, home: string) {
   expect(variables).toStrictEqual({ PATH: path });
-  return { HOME: home, TMPDIR: home, PATH: variables.PATH };
+  // The job's PATH, which it was just shown to be.
+  return { HOME: home, TMPDIR: home, PATH: path };
 }
 
 function jobScript(kind: 'service' | 'backup') {
@@ -39,7 +40,7 @@ function jobArguments(vector: string[], kind: 'service' | 'backup', repo: string
 describe('launchd jobs for a checkout path with & < > quotes, $ and spaces (#227)', () => {
   it('rejects a rendered HOME even when the job PATH is correct', () => {
     const root = readerHome('hb-plist-'); dirs.push(root);
-    const path = join(root, 'bin');
+    const path = fixtureBin(root, dirs);
     expect(() => jobEnvironment({ PATH: path, HOME: '/' }, path, root)).toThrow();
     expect(jobEnvironment({ PATH: path }, path, root)).toEqual({ HOME: root, TMPDIR: root, PATH: path });
   });

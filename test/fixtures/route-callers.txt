@@ -239,6 +239,7 @@ owner GET /v1/agents/:id/logs
 owner GET /v1/agents/:id/members
 owner GET /v1/agents/:id/model-check
 owner GET /v1/agents/:id/pairing
+owner GET /v1/agents/:id/params/originals
 owner GET /v1/agents/:id/peers
 owner GET /v1/agents/:id/proposals
 owner GET /v1/agents/:id/qr.svg
@@ -302,6 +303,7 @@ owner POST /v1/agents/:id/move
 owner POST /v1/agents/:id/move-host
 owner POST /v1/agents/:id/pairing/approve
 owner POST /v1/agents/:id/pairing/deny
+owner POST /v1/agents/:id/params/originals
 owner POST /v1/agents/:id/proposals/:pid/resolve
 owner POST /v1/agents/:id/provision
 owner POST /v1/agents/:id/push-definition

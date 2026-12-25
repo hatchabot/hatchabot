@@ -185,6 +185,12 @@ image).
 - `try_base_candidate`: agent + tag → `PATCH image` then rebuild. Only for a
   tag that is built, not the default, and not derived.
 - `end_base_trial`: unpin, then rebuild.
+- Both rebuild only an agent running when the card is confirmed; a stopped
+  or sleeping one stays so and takes the image at its next start. Their cards
+  say both cases, and the answer to the confirm says which happened (HB-0515).
+  Neither is offered for a failed, provisioning or rebuilding agent, whose
+  rebuild would be refused: as the page's try picker, only running or
+  stopped ones.
 - Reads: `list_base_images` and `get_base_build`.
 - **Promote is not a tool.** Moving the whole fleet stays a button in the web
   app (Settings → Advanced → Runtime images). The system prompt tells the model

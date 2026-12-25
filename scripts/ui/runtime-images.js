@@ -321,6 +321,150 @@
         await foldAll();
       }
     },
+    importImageDecisionNamesItsMachine: async () => {
+      // HB-1572: an import whose pinned image a runner would build asks to build it there, by the name the server gives
+      // (`where`), and says so as it builds; an older server names none, and is asked "here" as before.
+      const key = 'POST /v1/agents/import';
+      const decision = { code: 'image_decision', image: 'hatchabot-runtime:derived-made-up-media', mayBuild: true, has: 'none',
+        error: 'This agent is pinned to the image hatchabot-runtime:derived-made-up-media, which Shed does not have.',
+        recipe: { base: 'hatchabot-runtime:2026.9.8', packages: [], lines: 'RUN apt-get install -y made-up-tool' } };
+      const posts = () => calls('POST', /^\/v1\/agents\/import/).length;
+      try {
+        for (const [where, at] of [['Shed', 'on Shed'], ['this machine', 'on this machine'], [undefined, 'here']]) {
+          scenarioReply(key, where ? { ...decision, where } : decision, 409);
+          window.__confirms = []; window.__confirmAnswer = false;
+          const mark = posts();
+          await importAgentFile(new File(['fixture'], 'fixture.hatchabot'));
+          const asked = window.__confirms[0] || '';
+          ok(`${where ?? 'an older server'}: asked to build it ${at}: ${asked.slice(-90)}`, asked.endsWith(`\n\nBuild this image ${at}? These lines run as root while it builds (a few minutes).`));
+          eq('declined twice: one upload, then nothing', [window.__confirms.length, posts() - mark], [2, 1]);
+        }
+        // Agreed, onto a runner: the toast names it while it builds.
+        scenarioReply(key, { ...decision, where: 'Shed' }, 409);
+        window.__confirms = []; window.__confirmAnswer = true; $('toastBox').textContent = '';
+        const said = [];
+        const wasToast = window.toast;
+        window.toast = (m, ...rest) => { said.push(String(m)); return wasToast(m, ...rest); };
+        try { await importAgentFile(new File(['fixture'], 'fixture.hatchabot')); } finally { window.toast = wasToast; }
+        ok('told it builds on Shed: ' + said[0], said[0] === 'Building hatchabot-runtime:derived-made-up-media on Shed… this takes a few minutes');
+      } finally {
+        delete window.__routes[key];
+        window.__confirms = []; window.__confirmAnswer = true;
+      }
+    },
+    derivedListNamesItsMachine: async () => {
+      // HB-1572: Derived images says where each one's own build is when that is not this machine, that a Rebuild here
+      // of it makes it this machine's only if it succeeds, how its last Rebuild here ended when it did not finish, and
+      // what a Delete leaves on the runner.
+      const row = (name, extra) => ({ name, tag: 'hatchabot-runtime:derived-' + name, status: 'READY', dockerfile: 'RUN apt-get install -y made-up-tool', basePackages: [], base: 'hatchabot-runtime:2026.9.8', builtAt: '2026-10-01T00:00:00Z', pinnedBy: 0, ...extra });
+      window.__override['/v1/images'] = { images: [
+        row('made-up-mine', { machine: { here: true } }),
+        row('made-up-shed', { machine: { name: 'Shed' } }),
+        row('made-up-gone', { machine: { removed: true } }),
+        row('made-up-older', { machine: { unknown: true, onThisMachine: true } }),
+        row('made-up-away', { machine: { unknown: true, onThisMachine: false } }),
+        row('made-up-cut', { machine: { unknown: true, onThisMachine: true }, error: 'interrupted by a restart — press Rebuild' }),
+        row('made-up-again', { machine: { name: 'Shed' }, status: 'BUILDING', rebuildingHere: true }) ] };
+      // The one building is followed while the panel is open: its log says it still builds.
+      window.__override['/v1/images/made-up-again/log'] = { status: 'BUILDING', log: 'Step 1/3, for the test.' };
+      const cell = (name) => [...document.querySelectorAll('#derivedList tbody tr:not(.rt-under)')].find((tr) => tr.textContent.includes(name));
+      const under = (name) => cell(name)?.nextElementSibling?.textContent ?? '';
+      const button = (name, fn) => [...cell(name).querySelectorAll('button')].find((b) => b.dataset.onClick === fn);
+      const said = [];
+      const wasToast = window.toast;
+      try {
+        await openAiDlg('derived');
+        await until(() => document.querySelectorAll('#derivedList tbody tr:not(.rt-under)').length === 7);
+        eq('where each one was built', ['made-up-mine', 'made-up-shed', 'made-up-gone', 'made-up-older', 'made-up-away', 'made-up-again'].map((n) => {
+          const t = cell(n).children[1].textContent;
+          return /built on Shed/.test(t) ? 'Shed' : /since removed/.test(t) ? 'removed' : /not on this machine/.test(t) ? 'away' : /building on this machine/.test(t) ? 'building here' : 'here';
+        }), ['here', 'Shed', 'removed', 'here', 'away', 'building here']);
+        ok('a READY one whose last Rebuild here was cut off says so: ' + under('made-up-cut'),
+          under('made-up-cut').includes('✗ Its last Rebuild here did not finish: interrupted by a restart — press Rebuild. Nothing changed: the image is as it was.'));
+        ok('one with no error says nothing of it', !under('made-up-shed').includes('did not finish'));
+        eq('↻ Rebuild says when it builds one of elsewhere here', ['made-up-mine', 'made-up-shed', 'made-up-gone', 'made-up-older', 'made-up-away'].map((n) => button(n, 'rebuildDerivedImage').title.startsWith('Build it on this machine')),
+          [false, true, true, false, true]);
+        // 🗑 on one built on a runner since removed, or not on this machine: asked in words true of it, never "This removes it from docker".
+        window.__confirms = []; window.__confirmAnswer = false;
+        button('made-up-gone', 'deleteDerivedImage').click();
+        await until(() => window.__confirms.length === 1);
+        button('made-up-away', 'deleteDerivedImage').click();
+        await until(() => window.__confirms.length === 2);
+        ok('asked of each as it is: ' + JSON.stringify(window.__confirms), /built on a runner since removed: any image of it there stays/.test(window.__confirms[0])
+          && /It is not on this machine, and any image of it on a runner stays/.test(window.__confirms[1]) && !window.__confirms.some((q) => /removes it from docker/.test(q)));
+        eq('declined: nothing deleted', calls('DELETE', /^\/v1\/images\//).length, 0);
+        // ↻ on the runner's: built here, said so.
+        window.toast = (m, ...rest) => { said.push(String(m)); return wasToast(m, ...rest); };
+        scenarioReply('POST /v1/images/made-up-shed/rebuild', { building: true, rebuildingHere: true }, 202);
+        window.__override['/v1/images/made-up-shed/log'] = { status: 'READY', log: 'Built, for the test.' };
+        button('made-up-shed', 'rebuildDerivedImage').click();
+        await until(() => said.some((m) => m.startsWith('Rebuilding made-up-shed')));
+        ok('its toast: ' + said.find((m) => m.startsWith('Rebuilding')), said.includes("Rebuilding made-up-shed on this machine: it becomes this machine's only if the build succeeds…"));
+        // 🗑 on the runner's: asked naming the runner, and told what the server says stays there.
+        const note = 'Its image stays on Shed: docker rmi hatchabot-runtime:derived-made-up-shed there frees the space, once no container there uses it.';
+        scenarioReply('DELETE /v1/images/made-up-shed', { deleted: true, note });
+        window.__confirms = []; window.__confirmAnswer = true;
+        await until(() => cell('made-up-shed') && !button('made-up-shed', 'deleteDerivedImage').disabled);
+        button('made-up-shed', 'deleteDerivedImage').click();
+        await until(() => said.some((m) => m.startsWith('Removed')));
+        ok('asked naming the runner: ' + window.__confirms[0], /Its image on Shed stays\./.test(window.__confirms[0] || ''));
+        ok('told what stays and how to free it: ' + said.find((m) => m.startsWith('Removed')), said.includes(`Removed "made-up-shed". ${note}`));
+      } finally {
+        window.toast = wasToast;
+        if (aiDlg.open) aiDlg.close();
+        delete window.__override['/v1/images']; delete window.__override['/v1/images/made-up-shed/log']; delete window.__override['/v1/images/made-up-again/log'];
+        delete window.__routes['POST /v1/images/made-up-shed/rebuild']; delete window.__routes['DELETE /v1/images/made-up-shed'];
+        await until(() => !derivedBuilding.size).catch(() => {});
+        window.__confirms = [];
+      }
+    },
+    derivedLogSaysARebuildDidNotFinish: async () => {
+      // HB-1572: a followed Rebuild here of a record built elsewhere whose log answers READY with an error (a restart cut
+      // it off) is told it changed nothing, never "✓ Built".
+      const name = 'made-up-cut-tools';
+      const img = { name, tag: 'hatchabot-runtime:derived-' + name, status: 'BUILDING', base: 'hatchabot-runtime:latest', dockerfile: 'RUN apt-get install -y made-up-tool', pinnedBy: 0, machine: { name: 'Shed' }, rebuildingHere: true };
+      const logPath = '/v1/images/' + name + '/log';
+      const said = [];
+      const wasToast = window.toast;
+      try {
+        window.__override['/v1/images'] = { images: [img] };
+        window.__override[logPath] = { status: 'READY', error: 'interrupted by a restart — press Rebuild', log: 'Step 1/3, for the test.' };
+        window.toast = (m, ...rest) => { said.push(String(m)); return wasToast(m, ...rest); };
+        await openAiDlg('derived');
+        await until(() => said.some((m) => m.includes(name)), 8000).catch(() => {});
+        // The list, read again as the build ends, says it as it is now: nothing follows it after.
+        window.__override['/v1/images'] = { images: [{ ...img, status: 'READY', error: 'interrupted by a restart — press Rebuild', rebuildingHere: undefined }] };
+        const told = said.filter((m) => m.includes(name));
+        ok('told it did not finish, never built: ' + JSON.stringify(told), told.length > 0
+          && told.every((m) => m === `✗ ${name}'s Rebuild here did not finish — see the log. Nothing changed: the image is as it was.`));
+      } finally {
+        window.toast = wasToast;
+        if (aiDlg.open) aiDlg.close();
+        delete window.__override['/v1/images']; delete window.__override[logPath];
+        await until(() => !derivedBuilding.has(name)).catch(() => {});
+      }
+    },
+    runtimeListCopyOfARunnersImage: async () => {
+      // HB-1572: this machine's image of a runner's derived image is a copy: the Runtime images list says whose build it
+      // is, not a status or base that are the runner's build's; ↻ builds it here; it is deleted as a tag, its record kept.
+      const name = 'made-up-copy';
+      const tag = 'hatchabot-runtime:derived-' + name;
+      try {
+        window.__override['/v1/runtime/images'] = { unpinned: [], defaultInfo: { openclawVersion: '2026.9.8', resolvesTo: ['hatchabot-runtime:2026.9.8'] }, tags: [
+          { tag: 'hatchabot-runtime:latest', exists: true, isDefault: true, openclawVersion: '2026.9.8', pinned: [], classes: [], blockers: [] },
+          // As the server sends it: the record's status and base kept for an older page, copyOf read first.
+          { tag, exists: true, openclawVersion: '2026.9.8', derived: { name, status: 'READY', base: 'hatchabot-runtime:2026.9.8', copyOf: 'Shed', summary: 'RUN apt-get install -y made-up-tool' }, pinned: [], classes: [], blockers: [] } ] };
+        await openAiDlg('runtime');
+        const tr = await until(() => [...document.querySelectorAll('#rtList tr')].find((r) => r.textContent.includes(imageTagOf(tag)) && r.querySelector('button')));
+        ok('a copy, whose own build is on Shed: ' + tr.children[1]?.textContent, /derived · a copy/.test(tr.textContent) && /its own build is on Shed/.test(tr.textContent) && !/undefined|FROM|ready/.test(tr.children[1]?.textContent ?? ''));
+        const fns = [...tr.querySelectorAll('button')].map((b) => [b.dataset.onClick, b.dataset.onClickArgs ?? '', b.title]);
+        ok('↻ builds it here: ' + JSON.stringify(fns), fns.some(([f, a, t]) => f === 'rebuildDerivedImageAndList' && a === JSON.stringify([name]) && t.startsWith('Build it on this machine')));
+        ok('deleted as a tag, never as its record', fns.some(([f, a]) => f === 'deleteImageTag' && JSON.parse(a)[0] === tag) && !fns.some(([f]) => f === 'deleteDerivedImageAndList'));
+      } finally {
+        if (aiDlg.open) aiDlg.close();
+        delete window.__override['/v1/runtime/images'];
+      }
+    },
     derivedRowLogUnfoldsItsDrawer: async () => {
       // HB-1525 review: Log on a derived row of the Runtime images list writes into the Derived drawer's output, so
       // with that drawer folded nothing showed: it is unfolded, and the log is in sight.

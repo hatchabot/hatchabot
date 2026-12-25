@@ -216,11 +216,24 @@ hatchabot app rollback <agent>
 hatchabot app status <agent>
 ```
 
+`app create` installs the commit its inspection read, even if the ref has
+moved on while the agent was set up, so the agent's SOUL.md and its code are
+one release; the App keeps `--ref` (or `HEAD`) for `app update`. When the
+agent is not running at the end of its setup (it waits for a Telegram bot,
+for example), `app create` stops and prints an `app install` command instead:
+that install takes what the ref points to then.
+
 API: `POST /v1/apps/inspect`, `GET|POST|DELETE /v1/agents/:id/app`,
 `POST /v1/agents/:id/app/update`, `POST /v1/agents/:id/app/rollback`, and
 `POST /v1/apps/shared-check` (`{app, connectionId, agentId?}`: the agents whose
 copy of the app runs on that account, as the install's own check reads them;
 the install dialog asks it before "Install it here anyway?").
+`POST /v1/agents/:id/app` and `…/app/pending` take an optional `commit` (a
+full commit id, as Inspect's `sha`): that commit is installed whatever the ref
+points to by then, a waiting install's **Try again** included, and the ref is
+kept for Update. The ref is held to its rules all the same (its form, and that
+it names a commit now). A commit no longer in the repository installs nothing
+and says so; left out, the ref is looked up when the install runs.
 
 ## In the web app
 
@@ -232,7 +245,10 @@ the install dialog asks it before "Install it here anyway?").
   is made with the app's name, chat and model (the ⭐ default AI source unless
   another is picked), and Hatchabot installs the app
   as soon as the agent is running (`POST /v1/agents/:id/app/pending`, run when
-  provisioning finishes), so closing the browser does not lose it. A second
+  provisioning finishes), so closing the browser does not lose it. It installs
+  the commit the dialog read, even if the branch moves on before the agent is
+  ready or Hatchabot restarts, so the agent's SOUL.md and its code are one
+  release; **Update** follows the branch from there. A second
   request replaces a waiting one, and goes in after one already running. A
   direct install of an app retires a waiting one, and so does Stop app. Use
   **Cancel install** on a waiting install, even before setup finishes or while the agent

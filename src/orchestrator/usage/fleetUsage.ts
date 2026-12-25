@@ -11,11 +11,12 @@
 import type { Store } from '../../store/store.js';
 import type { Agent } from '../../domain/types.js';
 import { estimateCost, pricesNothing, type CostRange } from './pricing.js';
-import { FIRST_READ_REACH_MS, HOUR_FIELDS } from './usage.js';
+import { FIRST_READ_REACH_MS, hourMix } from './usage.js';
 import { hourOf, slotOf } from './sourceUsage.js';
 import { hourDays, machineTz } from './budgets.js';
-import { priceMix, type TokenMix } from '../../domain/modelOptions.js';
+import { addMix, priceMix, type TokenMix } from '../../domain/modelOptions.js';
 import type { StoredProfile } from './modelScorecard.js';
+import { sourceTimeline } from './agentCosts.js';
 
 export type UsagePeriod = 'hour' | '3h' | '6h' | '9h' | '12h' | 'day' | 'week';
 export const USAGE_PERIODS: UsagePeriod[] = ['hour', '3h', '6h', '9h', '12h', 'day', 'week'];
@@ -81,10 +82,13 @@ function bucketStart(iso: string, bucketMinutes: number): string {
 }
 
 /**
- * `windowCost`: an agent's API price for this window at the window's own model
- * mix (agentCosts.ts windowPricing, what the page shows). An agent whose window
- * was all API takes it; without it the measured rate is a lifetime blend, and a
- * week mostly on a cheap model was priced at the dear one's share (HB-0067).
+ * `windowCost`: what an agent's window spent on API sources, at the window's
+ * own model mix, hour by hour (agentCosts.ts windowPricing's `api`, what the
+ * page shows). An agent with API tokens in the window takes it; without it the
+ * measured rate is a lifetime blend, and a week mostly on a cheap model was
+ * priced at the dear one's share (HB-0067). A window partly on a plan takes
+ * it too: the lifetime blend priced a long API call at the plan's short ones'
+ * share (review of HB-1922).
  */
 export function computeUsagePeriod(store: Store, ownerId: string, period: UsagePeriod, now = Date.now(), windowCost?: (agentId: string) => number | undefined): UsagePeriodView {
   const { ms, bucketMinutes } = SPAN[period];
@@ -196,7 +200,7 @@ export function computeUsagePeriod(store: Store, ownerId: string, period: UsageP
     // largest one's model priced a cheap source's share at the dear one's price
     // (report B39, 2026-10-22). The agent's own model is its current source's.
     const modelOn = (pid: string) => (pid === a.aiProfileId ? a.model : undefined) ?? (sourceOf(store, pid)?.model || undefined) ?? model ?? '';
-    const inWindow = apiTokens > 0 && spent.every(([pid, n]) => n <= 0 || billingOf(pid) === 'api') ? windowCost?.(a.id) : undefined;
+    const inWindow = apiTokens > 0 ? windowCost?.(a.id) : undefined;
     let cost: CostRange | null = apiTokens <= 0 ? null
       : inWindow !== undefined && inWindow > 0 ? { low: inWindow, high: inWindow, partial: false }
       : rate ? { low: apiTokens * rate.usdPerToken, high: apiTokens * rate.usdPerToken, partial: rate.partial }
@@ -247,18 +251,18 @@ export function localDay(now: number): { day: string; startIso: string } {
  * An agent's price per token on each local day, from that day's own model mix
  * in its stored hour buckets. Its lifetime rate moves with every new call:
  * priced at that, yesterday's cost changed when today ran a dearer model, its
- * tokens the same (HB-1094). Only days with priced tokens are in it.
+ * tokens the same (HB-1094). Only days with priced tokens are in it. `keep`:
+ * the hours to price (an API source's, when the day was also on a plan: the
+ * plan's short calls made the API's long ones look cheap, review of HB-1922).
  */
-function dayRates(profile: StoredProfile | undefined, dayOf: (hour: string) => string | undefined): Map<string, number> {
+export function dayRates(profile: StoredProfile | undefined, dayOf: (hour: string) => string | undefined, keep: (hour: string) => boolean = () => true): Map<string, number> {
   const perDay = new Map<string, { usd: number; tokens: number }>();
   for (const [model, s] of Object.entries(profile?.models ?? {})) {
     const byDay = new Map<string, TokenMix>();
     for (const [h, v] of Object.entries(s.h ?? {})) {
       const d = dayOf(h);
-      if (d === undefined) continue;
-      const mix = byDay.get(d) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-      HOUR_FIELDS.forEach((f, i) => { if (f in mix) mix[f as keyof TokenMix] += Number(v[i]) || 0; });
-      byDay.set(d, mix);
+      if (d === undefined || !keep(h)) continue;
+      byDay.set(d, addMix(byDay.get(d) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, hourMix(v)));
     }
     for (const [d, mix] of byDay) {
       const usd = priceMix(model, mix);
@@ -319,7 +323,13 @@ export function snapshotDailyUsage(store: Store, now = Date.now()): void {
     const ids = new Set(all.map((a) => a.id));
     const rates = new Map<string, Map<string, number>>();
     const rateOn = (id: string, day: string): number | undefined => {
-      if (!rates.has(id)) rates.set(id, dayRates(store.modelProfiles([id]).get(id)?.profile as StoredProfile | undefined, dayOf));
+      if (!rates.has(id)) {
+        // The hours it ran on an API source: what the day's API tokens are priced by (sourceTimeline).
+        const a = all.find((x) => x.id === id);
+        const src = a ? sourceTimeline(store, a) : undefined;
+        const onApi = (h: string) => { const k = src?.at(Date.parse(`${h}:00:00.000Z`)); return !src || (k?.kind !== 'subscription' && k?.vendor !== 'local'); };
+        rates.set(id, dayRates(store.modelProfiles([id]).get(id)?.profile as StoredProfile | undefined, dayOf, onApi));
+      }
       return rates.get(id)!.get(day);
     };
     for (const { day, startIso, endIso } of [{ ...yesterday, endIso: today.startIso }, { ...today, endIso: undefined }]) {
@@ -346,12 +356,17 @@ export function snapshotDailyUsage(store: Store, now = Date.now()): void {
       }
       store.setUsageUsed(ownerId, day, deltas.reduce((s, d) => s + d.delta, 0));
       const perAgent = new Map<string, number>();
+      // Practice runs were priced when they ran, call by call (practice_usage.usd): added
+      // once as that, not as tokens at the transcripts' rate (review of HB-1922).
+      let practiceUsd = 0, practiced = false;
       // Priced by the source each reading was taken on, as the Usage view does.
       for (const d of deltas) {
         const b = d.profileId ? billingOfProfile(store, d.profileId) : billingOf.get(d.agentId);
-        if (b === 'api') perAgent.set(d.agentId, (perAgent.get(d.agentId) ?? 0) + d.delta);
+        if (b !== 'api') continue;
+        if (d.practiceUsd !== undefined) { practiceUsd += d.practiceUsd; practiced = true; continue; }
+        perAgent.set(d.agentId, (perAgent.get(d.agentId) ?? 0) + d.delta);
       }
-      let low = 0, high = 0;
+      let low = practiceUsd, high = practiceUsd;
       for (const [id, tokens] of perAgent) {
         // The day's own mix when its hours are stored; else the measured lifetime rate.
         const onDay = rateOn(id, day);
@@ -361,7 +376,8 @@ export function snapshotDailyUsage(store: Store, now = Date.now()): void {
           : estimateCost([{ model: a?.model ?? store.getAIProfile(a?.aiProfileId ?? '')?.model ?? '', tokens }]);
         low += c.low; high += c.high;
       }
-      store.setUsageCost(ownerId, day, perAgent.size ? low : null, perAgent.size ? high : null);
+      const priced = perAgent.size > 0 || practiced;
+      store.setUsageCost(ownerId, day, priced ? low : null, priced ? high : null);
     }
   }
 }

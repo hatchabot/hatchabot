@@ -10,6 +10,8 @@ const execFileP = promisify(execFile);
 /** Bound for volume import/export and seeding (large tarballs, slow runners). */
 export const IO_TIMEOUT_MS = Number(process.env.HATCHABOT_DOCKER_IO_TIMEOUT_MS ?? 15 * 60_000);
 export const UNREACHABLE_WORDS = "the machine isn't answering (asleep or offline)";
+/** Docker's words for a container that is not there, from `rm -f` or `container inspect`. */
+export const NO_SUCH_CONTAINER = /no such (container|object)/i;
 
 /** One provider's Docker CLI connection, shared by its capabilities. */
 export class DockerClient {

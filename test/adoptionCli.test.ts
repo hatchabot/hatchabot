@@ -3,13 +3,13 @@ import { registerInstallSignIn } from '../src/api/routes.js';
 import { expect, it } from 'vitest';
 import Database from 'better-sqlite3';
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { cpSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { holdInstanceLock } from '../src/store/instanceLock.js';
 import { SCHEMA_STEPS } from '../src/store/schemaVersion.js';
 import { Store } from '../src/store/store.js';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { fixtureBin, scriptEnv } from './helpers/scriptEnv.js';
 
 it.each(['text', 'json'])('CLI host-owner creation refuses the service lock, then issues a working replacement (%s)', async format => {
   const dir = mkdtempSync(join(tmpdir(), 'hb-offline-adoption-'));
@@ -33,8 +33,7 @@ it.each(['text', 'json'])('CLI host-owner creation refuses the service lock, the
     cpSync(resolve('src'), join(dir, 'src'), { recursive: true });
     cpSync(resolve('package.json'), join(dir, 'package.json'));
     symlinkSync(resolve('node_modules'), join(dir, 'node_modules'), 'dir');
-    const bin = join(dir, 'bin');
-    mkdirSync(bin);
+    const bin = fixtureBin(dir);
     const create = () => spawnSync(process.execPath, ['--import', 'tsx', 'src/cli.ts', 'accounts', 'create', 'garden', '--host-owner', '--cli-token', ...(format === 'json' ? ['--json'] : [])], {
       cwd: dir, encoding: 'utf8', timeout: 20_000,
       env: scriptEnv(dir, bin, { HATCHABOT_DB: house, HATCHABOT_AUTH: 'accounts' }),

@@ -112,7 +112,7 @@ describe('the usage reader profiles the last 30 days', () => {
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'Key', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
     store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Kitchen', slug: 'kitchen', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef, persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
-    const win = { since: 1, models: { 'claude-opus-4-8': stats({ calls: 4 }) }, promptErrors: 0 };
+    const win = { since: 1, models: { 'claude-opus-4-8': stats({ calls: 4, h: {} }) }, promptErrors: 0 };
     p.usage.set(runtimeRef, { models: { 'claude-opus-4-8': { calls: 4, input: 400, output: 40, cacheRead: 0, cacheWrite: 0, sessions: 1 } }, sessions: 1, first: 5, last: 9, window: win, purposes: { kitchen: 'Meals.', main: 'Not this one.' }, crons: 2 });
     const u = await agentUsage(p, runtimeRef, 'kitchen');
     expect(u.profile).toMatchObject({ crons: 2, firstCall: 5, purposes: { kitchen: 'Meals.' } });

@@ -38,7 +38,8 @@ editing them.
 - **The same rules as any folder:** machine owner only, an agent on this
   machine only, the blocklist (`sharePathProblem`), read-only unless made
   writable, applied on the next Rebuild, and carried by an export as a
-  declaration (the copy mounts it only where the same folder exists).
+  declaration (an import lists it to the owner where the same folder exists,
+  to add at its own path from the Data tab; it mounts none by itself).
 - **What differs from `/data/<name>`:** the place inside the container is the
   host path itself, so a path that would cover what the agent runs from is
   refused, when added and again at every build (`hostPathTargetProblem`): `/`,
@@ -95,7 +96,22 @@ non-versioned data you're comfortable the agent editing.
 - Folders are bind mounts of **this** machine's disk: adding one to an agent
   on a runner is refused (400), and moving an agent that has folders to a
   runner is refused (409, `folders_stay_here`). An export carries repos with
-  their deploy keys and folders as declarations (docs/moving-agents.md).
+  their deploy keys and folders as declarations (docs/moving-agents.md). An
+  import mounts none of those folders (HB-1999): the ones that pass the add
+  route's checks here are listed to the machine's owner with the access the
+  copy asked for (`foldersAsked` on the agent, from one
+  `import.folder_to_confirm` line each on its timeline), and each is added
+  through `POST /v1/agents/:id/data-sources`, read-only unless chosen. The
+  import, that list and the add route share one folder check
+  (`src/orchestrator/apps/folderShare.ts`), so the list offers only what the
+  add route takes: nothing while the agent runs on a runner, no folder gone
+  since, none whose name another of its sources has. A copy's legacy folders
+  are listed read-only the same way. A folder still asked for travels on in
+  the agent's next export, in a field of its own (`foldersAsked`), never as a
+  folder declaration: a release from before HB-1999 (v2.210.0 and older)
+  mounts every folder declaration whose path it has, and drops a field it
+  does not know, so it does not see these at all. The list ends once the agent's
+  timeline has moved on 200 lines.
 - Legacy folders are still managed via `PATCH /v1/agents/:id { sharedPaths }`
   (the CLI `folders` command and old clients keep working).
 

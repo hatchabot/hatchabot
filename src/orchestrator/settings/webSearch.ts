@@ -21,7 +21,7 @@ import { searchKeyNames } from '../../config/containerEnvironment.cjs';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { braveAdvice, DDG_TURNED_AWAY, duckDuckGoTurnedAway, type Probe, type SearchMode } from '../../domain/searchAdvice.js';
+import { braveAdvice, DDG_TURNED_AWAY, duckDuckGoDiagnostic, duckDuckGoTurnedAway, type Probe, type SearchMode } from '../../domain/searchAdvice.js';
 import { coalescer, rounds } from '../../util/queues.js';
 
 export const WEB_SEARCH_PREF_OWNER = '__machine__';
@@ -362,7 +362,7 @@ export function createSearchWatch(deps: SearchWatchDeps): SearchWatch {
 
 export type AgentSearchTest =
   | { ok: true; provider: string; results: number; tookMs?: number; detail: string; via?: 'gateway' | 'cli'; cached?: boolean }
-  | { ok: false; why: 'quota' | 'key' | 'no-provider' | 'network' | 'gateway' | 'unknown'; provider?: string; detail: string; via?: 'gateway' | 'cli' };
+  | { ok: false; why: 'quota' | 'key' | 'no-provider' | 'network' | 'gateway' | 'turned-away' | 'refused' | 'unknown'; provider?: string; detail: string; via?: 'gateway' | 'cli' };
 
 /**
  * The same search by a new `openclaw` process: what the test ran before
@@ -375,6 +375,21 @@ export const AGENT_SEARCH_TEST_ARGV = ['infer', 'web', 'search', '--query', 'wea
 
 const PROVIDER_NAMES: Record<string, string> = { brave: 'Brave', duckduckgo: 'DuckDuckGo', gemini: 'Gemini' };
 const named = (id: string) => PROVIDER_NAMES[id] ?? id;
+
+/**
+ * DuckDuckGo's own failure, from OpenClaw's diagnostic alone (HB-0506): its
+ * challenge page is Settings' own answer, and a refusal by status (a 403) is
+ * no key's and no quota's (DuckDuckGo takes no key). Undefined when the diagnostic is not the DuckDuckGo
+ * plugin's, or the provider OpenClaw named is another.
+ */
+function duckDuckGoFailure(diagnostic: string | undefined, provider: string | undefined): Extract<AgentSearchTest, { ok: false }> | undefined {
+  if (diagnostic === undefined || (provider && provider !== 'duckduckgo')) return undefined;
+  const d = duckDuckGoDiagnostic(diagnostic);
+  if (!d) return undefined;
+  if ('turnedAway' in d) return { ok: false, why: 'turned-away', provider: 'duckduckgo', detail: DDG_TURNED_AWAY };
+  if (d.status >= 400 && d.status < 500) return { ok: false, why: 'refused', provider: 'duckduckgo', detail: `DuckDuckGo refused the search (HTTP ${d.status}). It takes no key, so no key is wrong: it can refuse a machine's address for a while.` };
+  return { ok: false, why: 'unknown', provider: 'duckduckgo', detail: `DuckDuckGo answered the search with an error (HTTP ${d.status}), not results.` };
+}
 
 /** Why a search failed, from its words. They can quote a provider, so no raw part of them reaches the page. */
 function searchFailure(text: string): Extract<AgentSearchTest, { ok: false }> {
@@ -389,7 +404,7 @@ function searchFailure(text: string): Extract<AgentSearchTest, { ok: false }> {
 /** The test's output in plain words. Its text can quote a provider, so no raw part of it reaches the page. */
 export function readAgentSearchTest(stdout: string, stderr: string): AgentSearchTest {
   const start = stdout.indexOf('{');
-  let j: { ok?: boolean; provider?: string; error?: { message?: string }; outputs?: Array<{ result?: { results?: unknown[]; count?: number; tookMs?: number } }> } | undefined;
+  let j: { ok?: boolean; provider?: string; error?: string | { message?: string }; outputs?: Array<{ result?: { results?: unknown[]; count?: number; tookMs?: number } }> } | undefined;
   if (start >= 0) { try { j = JSON.parse(stdout.slice(start)); } catch { /* the words below still say why */ } }
   if (j?.ok === true) {
     const result = j.outputs?.[0]?.result;
@@ -400,7 +415,15 @@ export function readAgentSearchTest(stdout: string, stderr: string): AgentSearch
       detail: results ? `Search works: ${named(provider)} answered.` : `${named(provider)} answered, but with no results for the test search.`,
     };
   }
-  return searchFailure(`${j?.error?.message ?? ''}\n${stderr}\n${start < 0 ? stdout : ''}`);
+  // A thrown error is `{ type, message }`; a provider's own failure is a string, with the provider beside it (OpenClaw 2026.9.8's `infer web search --json`).
+  const message = typeof j?.error === 'string' ? j.error : typeof j?.error?.message === 'string' ? j.error.message : undefined;
+  const by = typeof j?.provider === 'string' ? j.provider.toLowerCase() : undefined;
+  // DuckDuckGo's own failure, judged on one diagnostic whole: the JSON's, else the one line OpenClaw says it in on stderr.
+  const reason = message ?? /^\[openclaw\] Reason: (.*)$/m.exec(stderr)?.[1];
+  const ddg = duckDuckGoFailure(reason, by);
+  if (ddg) return ddg;
+  const said = typeof j?.error === 'string' ? `${j.provider ?? ''} ${j.error}` : j?.error?.message ?? '';
+  return searchFailure(`${said}\n${stderr}\n${start < 0 ? stdout : ''}`);
 }
 
 /**
@@ -504,12 +527,12 @@ export function readGatewaySearchTest(res: { code: number; stdout: string; stder
     if (/not.?found|unknown tool|not available|not allowed|denied|disabled/i.test(j.error ?? '')) {
       return { ok: false, why: 'no-provider', via: 'gateway', detail: "This agent's running gateway has no web search tool to use. Rebuild it to set one." };
     }
-    const f = searchFailure(j.error ?? '');
+    const f = duckDuckGoFailure(j.error, j.provider || undefined) ?? searchFailure(j.error ?? '');
     return { ...f, via: 'gateway', detail: `${f.detail}${notBrave(f.provider)}` };
   }
   const provider = j.provider || undefined;
   if (j.toolError) {
-    const f = searchFailure(`${provider ?? ''} ${j.toolError}`);
+    const f = duckDuckGoFailure(j.toolError, provider) ?? searchFailure(`${provider ?? ''} ${j.toolError}`);
     return { ...f, ...(provider ? { provider } : {}), via: 'gateway', detail: `${f.detail}${notBrave(provider ?? f.provider)}` };
   }
   const results = Number.isFinite(j.count) ? Number(j.count) : 0;

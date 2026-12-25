@@ -19,6 +19,8 @@ import { onePendingChange } from '../src/orchestrator/apps/appPending.js';
 import { queuesForTests } from '../src/util/queues.js';
 import { until } from './helpers/until.js';
 import { quietOperations } from './helpers/quietOperations.js';
+import { pathEntry } from './helpers/scriptEnv.js';
+import { isAgentsMdSyncRead } from './helpers/agentsMdReads.js';
 
 /**
  * A check made before an await reserves nothing: each of these held one
@@ -1391,7 +1393,7 @@ describe('a change to the core files that hangs (HB-0566)', () => {
     const reading = new Set<string>();
     const base = fileShell({ 'SOUL.md': 'Old soul brisk', 'AGENTS.md': 'Old rules', 'MEMORY.md': 'Memory' });
     w.provider.execShell = (async (ref: string, script: string) => {
-      if (refs.has(ref) && !reading.has(ref) && script.startsWith('head ') && script.includes('/SOUL.md')) {
+      if (refs.has(ref) && !reading.has(ref) && (script.startsWith('head ') || script.startsWith('node - ')) && script.includes('/SOUL.md')) {
         reading.add(ref);
         if (reading.size === refs.size) g.signal();
         await g.held;
@@ -1437,7 +1439,7 @@ describe('a change to the core files that hangs (HB-0566)', () => {
     const held = new Set([refs.get('k8')!, refs.get('k9')!]);
     const reading = new Set<string>();
     w.provider.execShell = (async (ref: string, script: string) => {
-      if (held.has(ref) && !reading.has(ref) && script.startsWith('head ') && script.includes('/SOUL.md')) {
+      if (held.has(ref) && !reading.has(ref) && (script.startsWith('head ') || script.startsWith('node - ')) && script.includes('/SOUL.md')) {
         reading.add(ref);
         if (reading.size === held.size) g.signal();
         await g.held;
@@ -1447,11 +1449,12 @@ describe('a change to the core files that hangs (HB-0566)', () => {
     const snapping = ['k8', 'k9'].map((id) => Promise.resolve(w.inject('POST', `/v1/agents/${id}/snapshots`, { label: 'Before the recital' })));
     await g.reached;
     // Each docker call takes a moment, on the clock faked below (no real time);
-    // the docs sync after a push (cat) is off the reply.
+    // the docs sync after a push is off the reply: its read of AGENTS.md finds
+    // none, so it writes nothing (as `cat`, which this shell did not answer, found).
     let running = 0;
     let most = 0;
     w.provider.execShell = (async (ref: string, script: string) => {
-      if (script.startsWith('cat ')) return base(ref, script);
+      if (isAgentsMdSyncRead(script)) return { code: 0, stdout: '', stderr: '' };
       running++;
       most = Math.max(most, running);
       try {
@@ -2216,7 +2219,7 @@ describe('a new Google client secret for a busy agent (HB-0463)', () => {
         if (!script.includes('gog auth import')) return shell(ref, script, opts);
         scripts.push(script);
         const lines = script.slice(script.indexOf('exec 3>&1'));
-        const run = spawnSync('/bin/bash', ['-e', '-c', lines], { env: { HOME: sandbox, PATH: bin }, encoding: 'utf8', timeout: 20_000 });
+        const run = spawnSync('/bin/bash', ['-e', '-c', lines], { env: { HOME: sandbox, PATH: pathEntry(bin) }, encoding: 'utf8', timeout: 20_000 });
         return { code: run.status ?? 1, stdout: run.stdout, stderr: run.stderr };
       }) as never;
       const deps = { store: w.store, secrets: w.secrets, provider: w.provider };

@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { endedOn, resultOf } from '../scripts/live.mjs';
 import { doctorReport, type DoctorFacts } from '../src/doctor.js';
 import { bounded } from './helpers/scriptRun.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 /**
  * scripts/clean-install-test.sh with no VM: a temp HOME and a PATH holding only
@@ -162,7 +163,7 @@ esac
 exit 0`);
   const r = bounded(script, RUN_MS, spawnSync(join(bin, 'bash'), [resolve(script), ...args], {
     cwd: root, encoding: 'utf8', timeout: RUN_MS,
-    env: { HOME: home, PATH: bin, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' },
+    env: { HOME: home, PATH: pathEntry(bin), GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' },
   }));
   const read = (f: string) => (existsSync(join(root, f)) ? readFileSync(join(root, f), 'utf8') : '');
   const lxc = read('lxc.log').split('\n').filter(Boolean);

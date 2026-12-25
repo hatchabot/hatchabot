@@ -6,6 +6,8 @@ import { publicApp, type PublicApp, type PublicAppOptions } from './publicApp.js
 import { SHIM_DNS, tailscaleShim, type Shim } from './tailscaleShim.js';
 import { freePort, portTaken } from './ports.js';
 import { activeValues } from '../../src/config/envFile.js';
+import type { ListenerProbe } from '../../src/ops/tailnet.js';
+import { nobodyAt } from './listenerProbe.js';
 
 /**
  * What the tests of the owner's decisions after the second review share
@@ -48,7 +50,12 @@ export const extraRoutes: NonNullable<PublicAppOptions['extra']> = (app) => {
 // ---- the switch itself, and what stands on files: a shim for tailscale, a temp .env --------
 
 export interface World { h: PublicApp; owner: { id: string; password: string; totpSecret?: Buffer }; call: (method: string, url: string, payload?: unknown, cookie?: string) => Promise<{ statusCode: number; body: string; json: () => any }>; shim: Shim; envFile: string; dir: string; sent: Array<{ chat: string; text: string }> }
-export async function world(env: Record<string, string> = {}, opts: { on?: boolean; reuse?: { shim: Shim; dir: string } } = {}): Promise<World> {
+/**
+ * `listener`: who answers at an address the switch does not hold (src/ops/tailnet.ts probeListener). By default
+ * nothing listens at Hatchabot's own public and proxy ports, which this world never opens but for the public one
+ * when the switch is on (then the switch holds it): a stand-in that never connects.
+ */
+export async function world(env: Record<string, string> = {}, opts: { on?: boolean; reuse?: { shim: Shim; dir: string }; listener?: ListenerProbe } = {}): Promise<World> {
   const shim = opts.reuse?.shim ?? tailscaleShim();
   const dir = opts.reuse?.dir ?? mkdtempSync(join(tmpdir(), 'hb-hardening-'));
   const envFile = join(dir, '.env');
@@ -57,12 +64,15 @@ export async function world(env: Record<string, string> = {}, opts: { on?: boole
     ctx.cleanups.push(() => { shim.cleanup(); rmSync(dir, { recursive: true, force: true }); });
   }
   const sent: World['sent'] = [];
-  const h = ctx.h = await publicApp({
+  let made: PublicApp | undefined;
+  const ownPorts = () => made ? [made.sessions.publicAccess.config().port, made.sessions.publicAccess.privatePorts().proxy] : [];
+  const h = ctx.h = made = await publicApp({
     off: true, fullRoutes: true,
     env: { HATCHABOT_TAILSCALE_BIN: shim.bin, HATCHABOT_ENV_FILE: envFile, HATCHABOT_PUBLIC_ACCESS_URL: '', HATCHABOT_PUBLIC_URL: `https://${SHIM_DNS}`, ...env },
     // Every secret answers as a bot's token, for the reset link's Telegram message.
     secrets: { put: async () => {}, get: async () => '123:bot-token', delete: async () => {} },
     routeDeps: {
+      listenerProbe: opts.listener ?? nobodyAt(ownPorts),
       publicUrl: `https://${SHIM_DNS}`,
       oauthFetch: async (_url, init) => {
         const b = JSON.parse(String(init?.body)) as { chat_id: string; text: string }; sent.push({ chat: String(b.chat_id), text: b.text });

@@ -72,6 +72,8 @@ export interface StartDeps {
   signals?: Parameters<typeof registerBootSchedules>[1];
   /** Only the service entry point terminates its process. */
   exit?: (code: number) => void;
+  /** Tests: who answers at an address the public-access switch does not hold (probeListener unless given; it never connects under a test runner). */
+  listenerProbe?: import('./ops/tailnet.js').ListenerProbe;
 }
 
 export class StartupCancelledError extends Error {
@@ -537,6 +539,7 @@ async function startOnDatabase(deps: StartDeps, env: NodeJS.ProcessEnv, dbPath: 
         verifyImportedToken: (token) => verifyBotToken(token),
         authMode: mode,
         loopbackIsRemote: isRemoteLoopback,
+        listenerProbe: deps.listenerProbe,
       });
     });
 

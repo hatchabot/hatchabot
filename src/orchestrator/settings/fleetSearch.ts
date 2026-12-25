@@ -5,7 +5,8 @@ import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { currentSearchKey, SEARCH_KEY_REF } from './fleetKeys.js';
 import { OPS_AGENT_SEARCHES, OWN_BRAVE, ownSearchKey, readSearchPrice, saveSearchPrice, SEARCH_CHECKS, searchUsageReport, type SearchPrice, type SearchUsageReport } from './searchUsage.js';
-import { AGENT_SEARCH_TEST_ARGV, createSearchWatch, gatewaySearchShell, readAgentSearchTest, readGatewaySearchTest, type AgentSearchTest, type SearchWatch, type WebSearchState } from './webSearch.js';
+import { AGENT_SEARCH_TEST_ARGV, createSearchWatch, DEFAULT_CHECK_MS, gatewaySearchShell, readAgentSearchTest, readGatewaySearchTest, type AgentSearchTest, type SearchWatch, type WebSearchState } from './webSearch.js';
+import { isThisMachine } from '../coordination/dockerHold.js';
 
 /**
  * Which search the fleet uses, and whether it works (HB-0808 step 15): the
@@ -58,6 +59,8 @@ export interface FleetSearchDeps {
   tickEveryMs: number;
   /** Whether a key change checks again at once: not in the tests, which would ask the real Brave. Read at each change. */
   recheckOn: () => boolean;
+  /** The clock an agent's test reads the watch's last check against (the tests' fixed one). */
+  now?: () => number;
 }
 
 export function createFleetSearch(deps: FleetSearchDeps): FleetSearch {
@@ -72,6 +75,7 @@ export function createFleetSearch(deps: FleetSearchDeps): FleetSearch {
     spentQuery: () => store.addSearch(SEARCH_CHECKS, 'brave', new Date().toISOString()),
     ...(deps.searchFetch ? { fetchImpl: deps.searchFetch, sleep: async () => {} } : {}),
     ...(deps.checkEveryMs !== undefined ? { checkEveryMs: deps.checkEveryMs } : {}),
+    ...(deps.now ? { now: deps.now } : {}),
   });
   /** A key changed, so what the fleet should use may have. Not in the tests: it asks the real Brave. */
   function recheckSearchSoon(): void {
@@ -94,6 +98,24 @@ export function createFleetSearch(deps: FleetSearchDeps): FleetSearch {
     nameOf: (id) => store.getAgent(id)?.name,
     now: Date.now(),
   });
+
+  /**
+   * Hatchabot's own last check of DuckDuckGo, in the words Settings shows, when
+   * it found this machine turned away and speaks for the agent: it was made
+   * from this machine, so only of an agent on this machine (a runner can have
+   * another connection), and only when it is known when it was made and that
+   * was within one check's interval (HB-0506). Otherwise nothing is said.
+   */
+  function ownCheckFor(agent: Agent): string | undefined {
+    const fleet = searchWatch.state();
+    if (fleet.duckduckgo?.status !== 'turned-away') return undefined;
+    const host = store.getHost(agent.hostId);
+    if (!host || host.kind !== 'local' || !isThisMachine(host)) return undefined;
+    const at = fleet.checkedAt ? Date.parse(fleet.checkedAt) : NaN;
+    const age = (deps.now ?? Date.now)() - at;
+    if (!Number.isFinite(age) || age < 0 || age > (deps.checkEveryMs ?? DEFAULT_CHECK_MS)) return undefined;
+    return `Hatchabot's own check of DuckDuckGo from this machine, at ${new Date(at).toISOString().slice(0, 16).replace('T', ' ')} UTC, found: ${fleet.duckduckgo.detail}`;
+  }
   return {
     watch: searchWatch,
     activeBraveKey: async () => searchWatch.state().active === 'brave' ? secrets.get(SEARCH_KEY_REF).catch(() => undefined) : undefined,
@@ -125,6 +147,14 @@ export function createFleetSearch(deps: FleetSearchDeps): FleetSearch {
       if (!out) {
         res = await provider.exec(agent.runtimeRef, AGENT_SEARCH_TEST_ARGV, { timeoutMs: 120_000 });
         out = { ...readAgentSearchTest(res.stdout, res.stderr), via: 'cli' };
+      }
+      // DuckDuckGo failed, and OpenClaw did not say why (its running gateway keeps the provider's reason
+      // from what the tool answers: 2026.9.8, WebSearchProviderError.toResult, "Search failed"), or refused
+      // it by status: Hatchabot's own last check of DuckDuckGo is said beside what the agent said, when it
+      // found the machine turned away and speaks for this agent (HB-0506).
+      if (!out.ok && (out.why === 'unknown' || out.why === 'refused') && out.provider === 'duckduckgo') {
+        const seen = ownCheckFor(agent);
+        if (seen) out = { ...out, detail: `${out.detail} ${seen}` };
       }
       // A test is a real search: counted with Hatchabot's checks, under the provider that answered (HB-0532).
       // One answered from OpenClaw's cache made no request.

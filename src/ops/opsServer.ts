@@ -27,7 +27,9 @@ export interface OpsHandlers {
   /**
    * May this peer address use the door at all? Every legitimate connection
    * arrives from a management agent's own doorman; anything else on this
-   * machine is refused before its key is even looked at.
+   * machine is refused before its key is even looked at. Rejects with
+   * `OpsPeerUnread` while it cannot tell yet (the first look for the
+   * doormen has not ended): the knock is answered "try again", and never let in.
    */
   peerOk?: (ip: string) => Promise<boolean>;
   /** How the tunnel reaches the far side. Tests pass a socket that never answers. */
@@ -38,6 +40,25 @@ export interface OpsHandlers {
 }
 
 export class OpsAuthError extends Error {}
+
+/**
+ * The peer check cannot tell yet who the doormen are (HB-1641): until the
+ * first look for them after a start has ended, an address that look has not
+ * named is not let in. The door answers 503 with `Retry-After: 1`, to a tool
+ * call (as while Hatchabot stops or an adoption holds the door) and to a
+ * tunnel alike, before any key is looked at; a try after the look is judged
+ * on what it found. A doorman that signs its connections ("HBDM <key>", every
+ * manager built since v2.88.0) is never judged by address, so the look never
+ * holds it: this reaches only a doorman from before the preamble.
+ */
+export class OpsPeerUnread extends Error {
+  constructor(message = 'the first look for the doormen has not ended') {
+    super(message);
+    this.name = 'OpsPeerUnread';
+  }
+}
+/** What a door answers a knock it cannot judge yet: a second, then again. */
+const TRY_AGAIN_SECONDS = '1';
 
 /**
  * The doorman's first line on a connection to the door: "HBDM <key>\n". Where
@@ -76,7 +97,11 @@ export function withDoormanPreamble(httpServer: http.Server, keyOk: (key: string
       const nl = buf.indexOf(10);
       if (nl < 0) { if (buf.length > 200) { decided = true; sock.destroy(); } return; }
       const key = buf.subarray(DOORMAN_PREAMBLE.length, nl).toString('utf8').trim();
-      if (!keyOk(key)) { decided = true; sock.destroy(); return; }
+      // A key store that cannot be read refuses this connection: the doorman
+      // dials again. It never ends the process (it ran in a socket's callback).
+      let signedBy = false;
+      try { signedBy = keyOk(key); } catch { signedBy = false; }
+      if (!signedBy) { decided = true; sock.destroy(); return; }
       hand(buf.subarray(nl + 1), true);
     };
     sock.on('data', onData);
@@ -97,8 +122,8 @@ function proxyToken(h: string | undefined): string {
 export function createOpsServer(handlers: OpsHandlers): http.Server {
   const log = handlers.log ?? (() => {});
   const server = http.createServer((req, res) => {
-    const send = (code: number, body?: unknown) => {
-      res.writeHead(code, body === undefined ? {} : { 'content-type': 'application/json' });
+    const send = (code: number, body?: unknown, headers: Record<string, string> = {}) => {
+      res.writeHead(code, body === undefined ? headers : { ...headers, 'content-type': 'application/json' });
       res.end(body === undefined ? undefined : JSON.stringify(body));
     };
     if (handlers.shutdown?.stopping) return send(503);
@@ -114,9 +139,16 @@ export function createOpsServer(handlers: OpsHandlers): http.Server {
       // (docs/ops-agent-design.md).
       const peer = normalizeIp(req.socket.remoteAddress);
       const signed = (req.socket as SignedSocket).hbSigned === true;
-      if (!signed && handlers.peerOk && !(await handlers.peerOk(peer).catch(() => false))) {
-        log('ops.peer_refused', { peer, path: 'mcp' });
-        return send(403, { error: 'Not your door.' });
+      if (!signed && handlers.peerOk) {
+        const said = await handlers.peerOk(peer).then((ok) => ok === true, (err: unknown) => (err instanceof OpsPeerUnread ? 'unread' as const : false));
+        if (said === 'unread') {
+          log('ops.peer_unread', { peer, path: 'mcp' });
+          return send(503, { error: 'Try again in a moment.' }, { 'retry-after': TRY_AGAIN_SECONDS });
+        }
+        if (!said) {
+          log('ops.peer_refused', { peer, path: 'mcp' });
+          return send(403, { error: 'Not your door.' });
+        }
       }
 
       const body = await new Promise<Buffer | undefined>((resolve) => {
@@ -178,23 +210,9 @@ export function createOpsServer(handlers: OpsHandlers): http.Server {
   server.on('connect', (req, client, head) => {
     if (handlers.shutdown?.stopping) { client.destroy(); return; }
     const sock = client as net.Socket;
-    const deny = (code: string) => { sock.end(`HTTP/1.1 ${code}\r\n\r\n`); };
+    const deny = (code: string, headers = '') => { sock.end(`HTTP/1.1 ${code}\r\n${headers}\r\n`); };
     sock.on('error', () => {});
     const peer = normalizeIp(sock.remoteAddress);
-    const key = proxyToken(req.headers['proxy-authorization']);
-    const allowed = handlers.allowedHosts(key);
-    if (!allowed) return deny('407 Proxy Authentication Required');
-    const m = /^([A-Za-z0-9.-]+):(\d+)$/.exec(req.url ?? '');
-    if (!m || m[2] !== '443' || !allowed.includes(m[1]!.toLowerCase())) {
-      log('ops.proxy_refused', { target: String(req.url).slice(0, 120) });
-      return deny('403 Forbidden');
-    }
-    const host = m[1]!;
-    const who = key ?? '';
-    if (tunnelsBy.count(who) >= MAX_TUNNELS) {
-      log('ops.proxy_busy', { tunnels: tunnelsBy.count(who) });
-      return deny('429 Too Many Requests');
-    }
 
     // Watched from here: a client that leaves while the peer check is out
     // was gone before the tunnel's own close watch was set, so its slot and
@@ -204,10 +222,32 @@ export function createOpsServer(handlers: OpsHandlers): http.Server {
     // that ends its half and waits has no close and is not destroyed.
     let clientEnded = false;
     sock.once('end', () => { clientEnded = true; });
-    const openTunnel = () => {
+
+    // The key, the hosts it may reach and its cap, for a peer the door has
+    // let in, and only then (HB-1641): a peer that is not a doorman's never
+    // has its key read, and a key revoked while the peer check was out is
+    // refused. A key store that cannot be read refuses this tunnel (try
+    // again); it never ends the process.
+    const authorizeAndOpen = () => {
       if (clientEnded || sock.destroyed) { sock.destroy(); return; }
-      // Counted again at open: the peer check is async and several may pass it together.
-      if (tunnelsBy.count(who) >= MAX_TUNNELS) return deny('429 Too Many Requests');
+      const key = proxyToken(req.headers['proxy-authorization']);
+      let allowed: string[] | undefined;
+      try { allowed = handlers.allowedHosts(key); } catch (err) {
+        log('ops.key_check_failed', { path: 'connect', error: String((err as Error)?.message ?? err).slice(0, 200) });
+        return deny('503 Service Unavailable', `Retry-After: ${TRY_AGAIN_SECONDS}\r\n`);
+      }
+      if (!allowed) return deny('407 Proxy Authentication Required');
+      const m = /^([A-Za-z0-9.-]+):(\d+)$/.exec(req.url ?? '');
+      if (!m || m[2] !== '443' || !allowed.includes(m[1]!.toLowerCase())) {
+        log('ops.proxy_refused', { target: String(req.url).slice(0, 120) });
+        return deny('403 Forbidden');
+      }
+      const host = m[1]!;
+      const who = key;
+      if (tunnelsBy.count(who) >= MAX_TUNNELS) {
+        log('ops.proxy_busy', { tunnels: tunnelsBy.count(who) });
+        return deny('429 Too Many Requests');
+      }
       const done = tunnelsBy.enter(who); // its slot, given back once however the tunnel ends
       sock.setTimeout(TUNNEL_IDLE_MS, () => { sock.destroy(); up.destroy(); done(); });
       const ready = () => {
@@ -223,14 +263,21 @@ export function createOpsServer(handlers: OpsHandlers): http.Server {
     };
 
     // Only a management agent's own doorman may use the door — checked before
-    // anything is dialled (docs/ops-agent-design.md). A signed connection
-    // already proved it.
-    if (!handlers.peerOk || (sock as SignedSocket).hbSigned === true) return openTunnel();
+    // its key is read and anything is dialled (docs/ops-agent-design.md). A
+    // signed connection already proved it.
+    if (!handlers.peerOk || (sock as SignedSocket).hbSigned === true) {
+      try { authorizeAndOpen(); } catch { deny('403 Forbidden'); }
+      return;
+    }
     const check = () => handlers.peerOk!(peer);
     void (handlers.shutdown ? handlers.shutdown.run(check) : check())
       .then((ok) => {
-        if (!ok) { log('ops.peer_refused', { peer, path: 'connect' }); return deny('403 Forbidden'); }
-        openTunnel();
+        if (ok !== true) { log('ops.peer_refused', { peer, path: 'connect' }); return deny('403 Forbidden'); }
+        authorizeAndOpen();
+      }, (err: unknown) => {
+        if (!(err instanceof OpsPeerUnread)) return deny('403 Forbidden');
+        log('ops.peer_unread', { peer, path: 'connect' });
+        deny('503 Service Unavailable', `Retry-After: ${TRY_AGAIN_SECONDS}\r\n`);
       })
       .catch(() => deny('403 Forbidden'));
   });

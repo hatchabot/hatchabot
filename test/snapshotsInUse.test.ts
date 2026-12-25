@@ -19,7 +19,7 @@ describe('DELETE /v1/agents/:id/snapshots/:snapId', () => {
     const files: Record<string, string> = { 'SOUL.md': 'old soul', 'AGENTS.md': 'old rules', 'MEMORY.md': 'old memories' };
     w.provider.execShell = async (_ref, script) => {
       const name = script.match(/agents\/[^/]+\/agent\/([A-Za-z.]+)/)?.[1] ?? '';
-      if (script.startsWith('head -c')) return { code: 0, stdout: files[name] ?? '', stderr: files[name] === '' ? 'hatchabot:empty-file' : '' };
+      if (script.startsWith('head -c') || script.startsWith('node - ')) return { code: 0, stdout: files[name] ?? '', stderr: files[name] === '' ? 'hatchabot:empty-file' : '' };
       if (script.startsWith('rm -f')) delete files[name];
       else files[name] = Buffer.from(script.match(/echo "([^"]*)"/)?.[1] ?? '', 'base64').toString('utf8');
       return { code: 0, stdout: '', stderr: '' };

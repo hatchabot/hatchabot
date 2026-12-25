@@ -155,7 +155,10 @@ it('recognises environment reads and writes through globals, imports and aliases
 });
 
 it('keeps environment writes outside config at zero and direct reads under a falling ceiling', () => {
-  const files = sourceFiles('src').filter((file) => !file.startsWith(join('src', 'config') + sep));
+  // A script that runs inside an agent's container reads that image's environment, not Hatchabot's settings:
+  // the archive helper runs on the agent's own image with no -e (HB-1855, design S93), so its reads are not counted.
+  const inContainers = new Set([join('src', 'providers', 'portableArchive.cjs')]);
+  const files = sourceFiles('src').filter((file) => !file.startsWith(join('src', 'config') + sep) && !inContainers.has(file));
   const api = new API();
   let reads = 0;
   const migratedFolders = [

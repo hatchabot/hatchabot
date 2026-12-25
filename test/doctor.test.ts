@@ -417,6 +417,47 @@ describe.skipIf(!haveOpenssl)('hatchabot doctor probes a TLS install without tur
     expect(await probeControlPlane(url, undefined)).toMatchObject({ url, ok: false });
     expect(await probeControlPlane(url, join(dir, 'missing.crt'))).toMatchObject({ url, ok: false });
   });
+  // HB-1982: a configured certificate doctor could not use was taken for none, and the
+  // listener probed without it: a certificate error that named neither the file nor the setting.
+  // Where it is the install's own address is the CLI's decision (installAddress), so doctor
+  // and the CLI agree: every spelling the CLI pins at, at the install's PORT, is not asked.
+  it('a certificate set that cannot be used is said as the CLI says it at the install\'s own address, which is not asked; a distinct local service is probed as any other', async () => {
+    let connections = 0;
+    const listening = createServer({ key: own.key, cert: own.cert }, (_req, res) => { res.end('<html><script>HATCHABOT_VERSION="9.9.9"</script></html>'); });
+    listening.on('connection', () => { connections++; });
+    await new Promise<void>((r) => listening.listen(0, '127.0.0.1', r));
+    const port = (listening.address() as { port: number }).port;
+    const at = `https://127.0.0.1:${port}`;
+    const notPem = join(dir, 'not-a-cert.pem');
+    writeFileSync(notPem, 'made-up text, no certificate in it\n');
+    const missing = join(dir, 'missing.crt');
+    const unusable = (url: string) => ({ url, ok: false, unusable: { file: missing, why: 'there is no such file' } });
+    try {
+      for (const [file, why] of [[missing, 'there is no such file'], [dir, 'it is a folder'], [notPem, 'there is no PEM certificate in it']] as const) {
+        expect(await probeControlPlane(at, file, undefined, port), file).toEqual({ url: at, ok: false, unusable: { file, why } });
+      }
+      // Every loopback spelling the CLI pins at, as it judges it (a name of the bind's is the
+      // CLI's tests', in test/installTls.test.ts: here one judged wrong would be looked up).
+      for (const alias of [`https://localhost.:${port}`, `https://made-up-app.localhost:${port}/`, `https://[::ffff:127.0.0.1]:${port}`, `https://127.0.1.1:${port}`,
+        `https://[::1]:${port}`, `https://LOCALHOST:${port}`]) {
+        expect(await probeControlPlane(alias, missing, '192.0.2.7', port), alias).toEqual(unusable(alias));
+      }
+      expect(connections).toBe(0);
+      // A distinct local service: the install's PORT is another. Asked, without the certificate, as any other address.
+      const elsewhere = await probeControlPlane(at, missing, undefined, port === 8080 ? 8443 : 8080);
+      expect(elsewhere).toMatchObject({ url: at, ok: false, error: expect.stringMatching(/self.signed|certificate|unable to verify/i) });
+      expect(elsewhere.unusable).toBeUndefined();
+      expect(connections).toBe(1);
+      // Plain http is no pinned address: asked as before.
+      expect(await probeControlPlane(`http://127.0.0.1:${port}`, missing, undefined, port)).toMatchObject({ ok: false });
+      expect(connections).toBe(2);
+      // Its own certificate there: asked, and answered.
+      expect(await probeControlPlane(at, own.certPath, undefined, port)).toEqual({ url: at, ok: true, version: '9.9.9' });
+    } finally { listening.closeAllConnections(); listening.close(); }
+    const line = doctorReport({ ...healthy, controlPlane: unusable(at) }).find((l) => l.text.startsWith('Control plane'));
+    expect(line).toMatchObject({ level: 'fail', text: `Control plane not checked at ${at}: the install's certificate, HATCHABOT_TLS_CERT=${missing}, cannot be used: there is no such file` });
+    expect(line!.fix).toContain('Point HATCHABOT_TLS_CERT in .env at the certificate the service serves (a relative path is from the install folder)');
+  });
 });
 
 describe('another program answering where the control plane should is not taken for it (HB-1111)', () => {

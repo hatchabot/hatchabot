@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv } from './helpers/scriptEnv.js';
 
 /**
  * install.sh offers to install Docker (and, for a native install, Node 22) as
@@ -56,7 +56,8 @@ echo "curl $url" >> '${log}'; cat '${join(root, 'body')}' > "$out"`);
   const tools = join(root, 'tools'); mkdirSync(tools);
   linkTools(['/usr/bin', '/bin'], tools);
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8') : '');
-  return { root, bin, home, calls, env: (extra: Record<string, string> = {}) => scriptEnv(home, `${bin}:${tools}`, extra) };
+  const path = `${pathEntry(bin)}:${pathEntry(tools)}`;
+  return { root, bin, home, calls, env: (extra: Record<string, string> = {}) => scriptEnv(home, path, extra) };
 }
 
 describe('the sandbox builds on any machine (HB-0398)', () => {

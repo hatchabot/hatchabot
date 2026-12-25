@@ -1,7 +1,7 @@
 import type { Agent, AIProfile } from '../../domain/types.js';
 import type { Store } from '../../store/store.js';
 import type { ModelProfile, WindowModelStats, TurnErrors } from './usage.js';
-import { modelKey, modelOption, priceMix, sourceModels, type TokenMix } from '../../domain/modelOptions.js';
+import { addMix, modelKey, modelOption, priceMix, sourceModels, type TokenMix } from '../../domain/modelOptions.js';
 import { runningModelOf, type RunningModelStore, type RunningSource } from './tokenHealth.js';
 
 /**
@@ -84,9 +84,9 @@ const r2 = (x: number) => Math.round(x * 100) / 100;
 const r1 = (x: number) => Math.round(x * 10) / 10;
 const mega = (x: number) => r2(x / 1e6);
 
+/** The mixes summed, their long calls' part too (HB-1922): what a what-if on a model with a long-prompt rate prices. */
 function sumMix(models: TokenMix[]): TokenMix {
-  return models.reduce((s, m) => ({ input: s.input + m.input, output: s.output + m.output, cacheRead: s.cacheRead + m.cacheRead, cacheWrite: s.cacheWrite + m.cacheWrite }),
-    { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+  return models.reduce<TokenMix>((s, m) => addMix(s, m), { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
 }
 
 /** What the window's calls cost at the models they actually ran on (unknown models add nothing). */
@@ -239,7 +239,7 @@ export function buildScorecard(store: ScorecardStore, ownerId: string, opts: { n
   for (const r of store.practiceUsageFor(live.map((a) => a.id), new Date(now - 30 * DAY).toISOString())) {
     if (r.at > new Date(now).toISOString()) continue;
     const x = practice.get(r.agentId) ?? { calls: 0, mix: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
-    x.calls += r.calls; x.mix.input += r.input; x.mix.output += r.output; x.mix.cacheRead += r.cacheRead; x.mix.cacheWrite += r.cacheWrite;
+    x.calls += r.calls; addMix(x.mix, r);
     if (r.refused) x.refused = (x.refused ?? 0) + r.refused;
     practice.set(r.agentId, x);
   }

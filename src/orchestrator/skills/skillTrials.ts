@@ -4,6 +4,7 @@ import { versionBehind } from '../../openclaw/compatibility.js';
 import { PRACTICE_OPENCLAW, practiceVersionOutput, isPracticeRelease } from '../../openclaw/releaseLabel.mjs';
 export { PRACTICE_OPENCLAW } from '../../openclaw/releaseLabel.mjs';
 import type { PracticeSpent } from '../../domain/practiceSpent.js';
+import { LONG_PROMPT_TOKENS, longPart } from '../../domain/modelOptions.js';
 
 /** Practice exercises use local, invented material. They do not test external accounts. */
 const SAMPLES: Record<string, { title: string; prompt: string; facts: string }> = {
@@ -137,6 +138,10 @@ const MODEL=/^[A-Za-z0-9._:@\/-]{1,240}$/;
 // (usage.ts LIMITED): it answered nothing, so it has no tokens (HB-1497).
 const LIMITED=/rate_limit|rate limit|\b429\b/i;
 const refusal=msg=>msg.role==='assistant'&&(msg.stopReason==='error'||msg.stopReason==='aborted'||msg.stopReason==='timeout')&&LIMITED.test(String(msg.errorMessage||''));
+// Of a call's cache writes, those to the one-hour cache, as the usage reader
+// takes them (usage.ts USAGE_READER_SCRIPT w1, HB-1978): a whole count, no more
+// than its writes; priced at that cache's rate (HB-1984).
+const w1=u=>Math.min(n(u.cacheWrite),Number.isSafeInteger(u.cacheWrite1h)&&u.cacheWrite1h>0?u.cacheWrite1h:0);
 function tally(fallback){
   const models={},seen=new Set();
   const entry=k=>models[k]||(models[k]={model:k,calls:0,input:0,output:0,cacheRead:0,cacheWrite:0});
@@ -152,6 +157,9 @@ function tally(fallback){
       const m=entry(k);t.found=true;
       if(!spent){m.refused=(m.refused||0)+1;return;}
       m.calls++;m.input+=n(u.input);m.output+=n(u.output);m.cacheRead+=n(u.cacheRead);m.cacheWrite+=n(u.cacheWrite);
+      const h=w1(u);if(h)m.cacheWrite1h=(m.cacheWrite1h||0)+h;
+      // A long call's part again, as the usage reader keeps it (HB-1922): some models price it higher.
+      if(n(u.input)+n(u.cacheRead)+n(u.cacheWrite)>${LONG_PROMPT_TOKENS}){const l=m.long||(m.long={input:0,output:0,cacheRead:0,cacheWrite:0});l.input+=n(u.input);l.output+=n(u.output);l.cacheRead+=n(u.cacheRead);l.cacheWrite+=n(u.cacheWrite);if(h)l.cacheWrite1h=(l.cacheWrite1h||0)+h;}
       if(e.id&&t.ids.length<200)t.ids.push(String(e.id));
     },
     line(j){if(typeof j!=='string'||(j.indexOf('"usage"')<0&&j.indexOf('"errorMessage"')<0))return;try{t.add(JSON.parse(j));}catch{}},
@@ -204,11 +212,12 @@ function stateSpent(dir,fallback){
   return {found:t.found,models:t.list(),ids:t.ids};
 }
 // What the run reported, only when its folder holds no call: its four parts, as
-// the usage reader counts a call's (a total beyond them is not booked as any).
+// the usage reader counts a call's (a total beyond them is not booked as any),
+// and the one-hour writes among them when it says.
 function reportedSpent(told,fallback){
   if(!object(told))return [];
-  const i=n(told.input),o=n(told.output),r=n(told.cacheRead),w=n(told.cacheWrite);
-  return i+o+r+w>0?[{model:fallback,calls:0,input:i,output:o,cacheRead:r,cacheWrite:w}]:[];
+  const i=n(told.input),o=n(told.output),r=n(told.cacheRead),w=n(told.cacheWrite),h=w1(told);
+  return i+o+r+w>0?[{model:fallback,calls:0,input:i,output:o,cacheRead:r,cacheWrite:w,...(h?{cacheWrite1h:h}:{})}]:[];
 }
 function loadFile(file) {
   const s=fs.lstatSync(file); if(!s.isFile()||s.isSymbolicLink()||s.size>1024*1024) throw Error('unsupported');
@@ -357,24 +366,75 @@ export async function runSkillTrial(provider: Pick<RuntimeProvider, 'execShell'>
   try { value = JSON.parse(raw.stdout); } catch { return empty('unavailable', 'answer_unreadable'); }
   if (!record(value)) return empty('unavailable', 'answer_unreadable');
   // What it spent counts whatever the run came to (HB-0933): Practice records it.
-  const spent = spentOf(value.spent), out = projected(value);
   const from = SPENT_FROM.find((f) => f === value.spentFrom);
+  const spent = spentOf(value.spent, from), out = projected(value);
   return { ...out, ...(spent && from ? { spent, spentFrom: from } : {}) };
 }
 
-/** The run's own per-model spend, each part a count; anything else in it makes it none. */
-function spentOf(v: unknown): PracticeSpent[] | undefined {
+/**
+ * The run's own per-model spend, each part a count; anything else in it makes
+ * it none. What a run only reported (`from` 'reported': its folder held no
+ * call) is a total, no proof of which calls were long: a long part it claims
+ * is dropped, and it is priced at the base rate, the stated estimate
+ * (review of HB-1922). Nor of how many calls it took: a call count it claims
+ * is dropped too (calls 0, as the run's own reportedSpent says), so no count
+ * of one makes its total one long call's (HB-2015). Its one-hour cache writes
+ * are kept, as a part of its writes the run said went to that cache (HB-1984).
+ * Two rows for one model are one, their parts added (HB-2027): the store keeps
+ * one row a model, and the run's total and the row it keeps agree.
+ */
+function spentOf(v: unknown, from?: PracticeSpentFrom): PracticeSpent[] | undefined {
   if (!Array.isArray(v) || !v.length || v.length > 20) return undefined;
   const out: PracticeSpent[] = [];
   const part = (x: unknown) => number(x) && (x as number) <= 1e12;
+  const whole = (x: unknown): x is number => Number.isSafeInteger(x) && part(x);
   for (const s of v) {
     if (!record(s) || typeof s.model !== 'string' || !/^[A-Za-z0-9._:@/-]{1,240}$/.test(s.model) || !Number.isSafeInteger(s.calls) || !number(s.calls)) return undefined;
     if (!part(s.input) || !part(s.output) || !part(s.cacheRead) || !part(s.cacheWrite)) return undefined;
     if (s.refused !== undefined && (!Number.isSafeInteger(s.refused) || !number(s.refused) || (s.refused as number) > 1e6)) return undefined;
-    out.push({ model: s.model, calls: s.calls as number, input: s.input as number, output: s.output as number, cacheRead: s.cacheRead as number, cacheWrite: s.cacheWrite as number,
-      ...((s.refused as number) > 0 ? { refused: s.refused as number } : {}) });
+    // Its long calls' part (HB-1922): each a count, none more than its whole.
+    const l = s.long;
+    if (l !== undefined && (!record(l) || !(['input', 'output', 'cacheRead', 'cacheWrite'] as const).every((k) => part(l[k]) && (l[k] as number) <= (s[k] as number)))) return undefined;
+    // Its one-hour writes (HB-1984), the run's and its long calls': whole counts. The long calls' are no more
+    // than their writes nor than the run's, and the rest no more than the rest of the run's writes (so the
+    // run's are no more than its writes): a split no run's calls could have made is no spend at all.
+    const hour = s.cacheWrite1h ?? 0, longHour = record(l) ? l.cacheWrite1h ?? 0 : 0, longWrites = record(l) ? l.cacheWrite as number : 0;
+    if (!whole(hour) || !whole(longHour)) return undefined;
+    if (longHour > longWrites || longHour > hour || hour - longHour > (s.cacheWrite as number) - longWrites) return undefined;
+    out.push({ model: s.model, calls: from === 'reported' ? 0 : s.calls as number, input: s.input as number, output: s.output as number, cacheRead: s.cacheRead as number, cacheWrite: s.cacheWrite as number,
+      ...((s.refused as number) > 0 ? { refused: s.refused as number } : {}), ...(hour > 0 ? { cacheWrite1h: hour } : {}),
+      ...(record(l) && from !== 'reported' ? { long: { input: l.input as number, output: l.output as number, cacheRead: l.cacheRead as number, cacheWrite: l.cacheWrite as number,
+        ...(longHour > 0 ? { cacheWrite1h: longHour } : {}) } } : {}) });
   }
-  return out;
+  return oneRowAModel(out);
+}
+
+const PARTS = ['input', 'output', 'cacheRead', 'cacheWrite'] as const;
+/**
+ * Each model's rows as one, in the order first seen: calls, parts, refusals
+ * and one-hour writes added. A merged row's long part is each row's own, a
+ * single call over the long-prompt line counted as long as priceMix would
+ * count it alone (longPart), so the row is priced as its rows were, together.
+ * With none, a merged row of one call says a long part of zero: priceMix
+ * would otherwise read its whole, its rows' prompts added, as one long call
+ * (release review B: { calls 1, 60,000 in } and { calls 0, 60,000 in } on
+ * Haiku 5.5 came to five times their price).
+ */
+function oneRowAModel(rows: PracticeSpent[]): PracticeSpent[] {
+  const by = new Map<string, PracticeSpent[]>();
+  for (const r of rows) by.set(r.model, [...(by.get(r.model) ?? []), r]);
+  return [...by.values()].map((same) => {
+    if (same.length === 1) return same[0]!;
+    const add = (pick: (r: PracticeSpent) => number | undefined) => same.reduce((t, r) => t + (pick(r) ?? 0), 0);
+    const longs = same.map((r) => longPart(r)).filter((l) => l !== undefined);
+    const hour = add((r) => r.cacheWrite1h), refused = add((r) => r.refused);
+    const calls = add((r) => r.calls);
+    const long = longs.length ? { ...Object.fromEntries(PARTS.map((k) => [k, longs.reduce((t, l) => t + l[k], 0)])) as Record<typeof PARTS[number], number>,
+      ...(longs.some((l) => l.cacheWrite1h) ? { cacheWrite1h: longs.reduce((t, l) => t + (l.cacheWrite1h ?? 0), 0) } : {}) }
+      : calls === 1 ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : undefined;
+    return { model: same[0]!.model, calls, ...Object.fromEntries(PARTS.map((k) => [k, add((r) => r[k])])) as Record<typeof PARTS[number], number>,
+      ...(refused > 0 ? { refused } : {}), ...(hour > 0 ? { cacheWrite1h: hour } : {}), ...(long ? { long } : {}) };
+  });
 }
 
 /** The result as the page may see it: fixed words, checked evidence, numbers only. */

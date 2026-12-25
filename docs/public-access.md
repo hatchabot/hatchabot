@@ -418,6 +418,7 @@ or rebuild make a new, empty volume here (docs/troubleshooting/docker-disk-and-m
 | step-up | Images (build, rebuild, delete, promote) |
 | step-up | Machine settings (defaults, rebuild policy, memory search) |
 | step-up | Backups (run, restore, delete, restore drills) and downloads of an agent |
+| step-up | An agent's saved instructions from setup: reading them whole, and confirming them for a Download or Send (one may hold another file's text) |
 | step-up | An agent's environment variables |
 | step-up | An agent's Files tab (its home holds its config and tokens) |
 | step-up | Skill instruction previews, updates and rollback (owner only) |
@@ -477,7 +478,13 @@ When a good sign-in is refused there only for want of a second factor, the
 answer says so, in the same terms as any other signed-in request of theirs
 (`secondFactor`: `required`, `enrol`, `enrol-link` or `missing`). No session, a
 changed cookie or a sign-in with no public pass gets the plain "Sign in to this
-Hatchabot first", so it says nothing about any account.
+Hatchabot first", so it says nothing about any account. A Google sign-in made
+on the join page itself is held to the account's own second factor in the same
+way, for either kind of invitation: a factor the account has (or, with owner
+rights, must have) counts only once a session of that same account has given it
+in this browser. Each refusal comes before the invitation is used. A join also
+names the account the page joins as (`account`), and is refused, unused, when
+the session it carries is someone else's.
 Every open socket is closed when a safeguard goes off and when public access
 is turned off.
 
@@ -539,6 +546,72 @@ public listener and leaves another service's entry at that HTTPS port alone.
 So does an attempt whose listener cannot bind, or that Funnel's own last
 check refuses before the command (a private forward found).
 
+A Funnel forward counts as Hatchabot's only while Hatchabot holds the
+listener it reaches, or when nothing answers at that address (a connect to
+it is refused): then it would serve whoever opens that port next, and it is
+removed. A forward to another program that listens there now is left alone:
+the answer, Reach settings, `hatchabot reach status` and the doctor say so
+with the command that removes it (`tailscale funnel --https=F
+--set-path=M off`), and the switch is not pending for it. Hatchabot's own
+forward of a switch that reached its Funnel command (`/` on its HTTPS port
+to `http://127.0.0.1:<public port>`, journaled without "never reached
+Funnel") is removed even when another program answers there now: Hatchabot
+made the forward that now publishes that program, and the answer and the
+security record say it reached another program and was removed (Off, a
+failed On and a start, as before this change). A forward to one of
+Hatchabot's private listeners that another program answers stays pending
+with its command; while it is there, Off stays blocked and a start is
+refused, whoever answers. The app's own `::` holds IPv4 too (Node opens it
+for both families), so a forward to `127.0.0.1:<PORT>` with `HATCHABOT_BIND=::`
+is Hatchabot's and removed. The memory search door is the exception: it is a
+container Hatchabot runs, so a connect nearly always finds it answering, and
+it counts by its configured address. With `HATCHABOT_EMBED_BIND` set, a
+forward to that address (or, for `0.0.0.0`, any IPv4 address of this machine;
+`::` there is IPv6 alone, as Docker publishes it) is removed as Hatchabot's;
+unset (the default, the Docker bridge found automatically), the door has no
+address to count by, so a forward to it stays pending: Off answers 409 and a
+held-Off start is refused until you remove it. An Off made while public access was off with no note
+journals today's target as never handed but still asks the next start for
+the private check, so a service stopped in the middle of it still takes a
+forward to a private listener back. A forward Hatchabot cannot judge (a host name such as `localhost`, or no
+answer to the connect) also stays pending, named with its own command. A
+Funnel forward on 443 to the listener for `tailscale serve` (the tailnet
+address made public) is never removed by a switch: removing it may take
+serve with it, so the warning gives `tailscale funnel --https=443
+--set-path=/ off`, then `tailscale serve --bg http://127.0.0.1:8094` to
+restore the tailnet address. **On** refuses before it writes anything when
+something already listens on the public port.
+
+While Funnel publishes the listener for `tailscale serve` (a forward to
+`127.0.0.1:8094` on any HTTPS port, 443 included), the internet would reach
+it as your tailnet. So each pass that reads Funnel's listing and sees such a
+forward (Off, a failed On's rollback, and a status look while a switch is
+pending: a note, a cleanup record, an Off nothing on disk could keep, or a
+check only the mark keeps; a look with nothing pending reads no private
+forwards, so a forward made by hand then waits for an Off) holds that listener
+(HB-1861, `holdProxy`): its port stays bound, but every request gets a fixed
+503 page ("This address is closed while Tailscale Funnel publishes it to the
+internet. The machine's owner can see why with hatchabot doctor."), a request
+that was waiting at its lookup included, an upgrade is refused, and the
+connections open at the hold are ended, all but the one asking for the
+switch, which gets its answer with `Connection: close`. A forward counts when
+its address at that port may be 127.0.0.1 (`localhost`, `0.0.0.0`,
+`[::ffff:127.0.0.1]`, a TCP forward), not `[::1]`, another loopback address
+or a LAN address (`forwardsToServe`, which the doctor reads too). A new
+connection while held is not looked up, and one still open when the hold
+ends is closed then. The answer names the forward and the command that
+removes it, with `tailscale serve --bg http://127.0.0.1:8094` after it for
+one on 443. A pass whose listing was read and
+shows no such forward lets it go, and so does a successful On. While the
+listing cannot be read, or with no `tailscale` command, nothing is held: the
+tailnet address stays open until a forward is actually seen. The hold is in
+memory only; across a restart the start's private check refuses instead.
+The app's own port is never held: it is the owner's way in. When neither the
+switch note nor the database can keep the start's private check (a full
+disk), the mark beside the database keeps it, written before the hold; if
+not even that can be written, Off says so and the stop logs
+`public.private_unkept`.
+
 At startup Hatchabot binds its private port before changing Funnel. With a
 pending note, connections accepted during rollback receive **503 starting**
 even if their first request arrives after rollback. This includes WebSocket
@@ -552,6 +625,26 @@ A cleanup record in the database requires that check even if the settings
 directory could not keep a switch note. Other rollback warnings
 allow fresh private connections.
 With no note, ordinary private traffic proceeds during the leftover check.
+A start that holds Off (a mark beside the database) judges the public port
+apart from the private ones: another program's forward there gets a notice,
+and one it cannot judge or remove a warning that keeps the public listener
+closed, without refusing the start. A forward to a private listener still
+refuses it until it is gone, and so does a Tailscale that does not answer:
+the warning says to check that `tailscale funnel status --json` answers,
+and each start checks again. A machine with no Tailscale at all has nothing
+in Funnel, so Off finishes there and the next start goes ahead. Hatchabot
+says so only when it finds no `tailscale` command on the service's `PATH` or
+at a known place (`/usr/local/bin`, `/usr/bin`, `/opt/homebrew/bin`,
+`/snap/bin`, `/usr/sbin`, `/usr/local/sbin`, `/opt/local/bin`, Linuxbrew, the
+Tailscale app), no tailscaled socket, no tailscaled state folder
+(`/var/lib/tailscale`, `/var/snap/tailscale`, `/Library/Tailscale`: a package
+removed but not purged keeps its Funnel settings there) and
+`HATCHABOT_TAILSCALE_BIN` is not set. Anything else with no command that
+answers is "cannot tell", and the note and the mark stay.
+Off made on an install whose public access was already off, with no note,
+never handed today's port to Funnel: a `/` forward on Hatchabot's HTTPS port
+to a program that answers on the public port is that program's, left alone
+with a notice.
 
 **Off** and rollback suspend public admission, clear the saved setting and URL
 under their current and legacy names, and read the settings back. They record

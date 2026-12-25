@@ -243,12 +243,21 @@ async function refreshMirror(git: Git, url: string, dir: string): Promise<string
   return dir;
 }
 
-/** A ref to its commit and the manifest there, without the files (`repo` is its git folder, from repoFor). */
-export async function manifestAt(git: Git, repo: string, ref = 'HEAD'): Promise<{ sha: string; manifest: AppManifest }> {
+/**
+ * A ref's rules: its form (a name of up to 200 characters, never an
+ * option), and that it names a commit in the repo now; that commit. An install given the commit its inspection read holds its ref to
+ * them too, as the ref Update follows (HB-1939).
+ */
+export async function refCommit(git: Git, repo: string, ref: string): Promise<string> {
   if (!/^[A-Za-z0-9._\/^~-]{1,200}$/.test(ref) || ref.startsWith('-')) throw new AppError(`Not a ref: ${ref}`);
   const rev = await git([...gitDir(repo), 'rev-parse', '--verify', `${ref}^{commit}`]);
   if (rev.code !== 0) throw new AppError(`No commit "${ref}" in the repo.`);
-  const sha = rev.stdout.toString().trim();
+  return rev.stdout.toString().trim();
+}
+
+/** A ref to its commit and the manifest there, without the files (`repo` is its git folder, from repoFor). */
+export async function manifestAt(git: Git, repo: string, ref = 'HEAD'): Promise<{ sha: string; manifest: AppManifest }> {
+  const sha = await refCommit(git, repo, ref);
   const man = await git([...gitDir(repo), 'show', `${sha}:${MANIFEST_FILE}`]);
   if (man.code !== 0) throw new AppError(`The repo has no ${MANIFEST_FILE} at ${sha.slice(0, 12)} (see docs/apps-in-agents.md).`);
   return { sha, manifest: parseManifest(man.stdout.toString()) };
@@ -335,6 +344,31 @@ export async function checkCodeSize(git: Git, repo: string, sha: string): Promis
 export async function resolveRelease(git: Git, repo: string, ref = 'HEAD'): Promise<Resolved> {
   const { sha, manifest } = await manifestAt(git, repo, ref);
   return { sha, manifest, tar: await releaseTar(git, repo, sha) };
+}
+
+/** A full commit id, as an inspection gives it: SHA-1, or SHA-256 in a repository that uses it. */
+export const FULL_COMMIT = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+
+/**
+ * The release an install asked for: `commit`, the one its inspection read,
+ * when it gives one, otherwise what `ref` points to now. A new agent's
+ * SOUL.md is written from that inspection, so a branch that moved on since
+ * is not followed: its install, and its waiting request's run after a
+ * restart, are that release (HB-1939). The ref, which the record keeps for
+ * Update, is held to its rules first (refCommit), as without a commit: it
+ * may point anywhere now (a branch forced back behind the commit too), but
+ * at a commit. A commit no longer in the repository installs nothing, and
+ * says so (`gone`). `where`: the source, as the owner gave it.
+ */
+export async function resolveRequested(git: Git, repo: string, ref: string, commit: string | undefined, where: string): Promise<Resolved> {
+  if (commit === undefined) return resolveRelease(git, repo, ref);
+  if (!FULL_COMMIT.test(commit)) throw new AppError(`Not a full commit id: ${commit.slice(0, 80)}`);
+  await refCommit(git, repo, ref);
+  const rev = await git([...gitDir(repo), 'rev-parse', '--verify', '--quiet', `${commit}^{commit}`]);
+  if (rev.code !== 0) {
+    throw Object.assign(new AppError(`Commit ${commit.slice(0, 12)}, the one read when this install was asked for, is no longer in ${where}. Nothing was installed: read the repo again and install it from what it has now.`), { gone: true });
+  }
+  return resolveRelease(git, repo, commit);
 }
 
 // -- inside the agent -----------------------------------------------------------------------

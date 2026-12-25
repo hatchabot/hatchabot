@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { CURATED_SKILLS } from '../src/openclaw/skills.js';
 import { MAX_SKILL_FILE_BYTES, mutateSkillFile, readSkillFile, SkillFileError, skillFileScript, type SkillFileContext } from '../src/orchestrator/skills/skillFiles.js';
 import type { ExecResult } from '../src/providers/provider.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 const ID = 'hatchabot-writing';
 const catalog = () => CURATED_SKILLS.find(({ id }) => id === ID)!;
@@ -27,7 +28,7 @@ function world(content?: string) {
   const execute = async (script: string): Promise<ExecResult> => {
     const isolated = script.replace("const root = '/home/node';", `const root = ${JSON.stringify(home)};`);
     const result = spawnSync('/bin/sh', [], { input: transform?.(isolated) ?? isolated, cwd: home,
-      env: { HOME: home, PATH: bin, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' },
+      env: { HOME: home, PATH: pathEntry(bin), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' },
       encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024 });
     return { code: result.status ?? -1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
   };

@@ -34,6 +34,8 @@ const RECOMMENDATION_READS = [
   'pruneRecommendationDismissals', 'costBetween',
   // budgetView
   'getAgent', 'openBudgetPauses',
+  // machineMostly: the account of the agent with most of the machine's month (HB-2025)
+  'localAccount', 'emailForOwner',
   // summarizeSourceUsage
   'listAllActiveAgents', 'listAIProfiles', 'usageCursor', 'practiceUsageFor', 'modelCallHoursFor', 'modelCallSlotsFor',
   'tokenIncreases', 'tokenIncreasesByAgent', 'limitHitsFor', 'firstTokenSampleAt',

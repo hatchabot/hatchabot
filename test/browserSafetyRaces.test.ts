@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { browserImage } from '../src/orchestrator/console/browser.js';
 import { BROWSER_CHROMIUM_ARGV, BROWSER_READY_FILE, BROWSER_START_SCRIPT } from '../src/providers/browserContainer.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -18,7 +19,7 @@ function dockerFixture(options: { removeFails?: boolean; browserReadError?: bool
   const dir = mkdtempSync(join(tmpdir(), 'hb-browser-safety-'));
   dirs.push(dir);
   vi.stubEnv('HOME', dir);
-  vi.stubEnv('PATH', dir);
+  vi.stubEnv('PATH', pathEntry(dir));
   vi.stubEnv('GIT_CONFIG_COUNT', '1');
   vi.stubEnv('GIT_CONFIG_KEY_0', 'core.hooksPath');
   vi.stubEnv('GIT_CONFIG_VALUE_0', '/dev/null');
@@ -140,7 +141,7 @@ exec "$@"
     writeFileSync(join(dir, 'chromium'), '#!/bin/sh\nprintf "%s\\n" "chromium $*" >> "$HOME/calls"\n', { mode: 0o700 });
     const source = BROWSER_START_SCRIPT.replace('/proc/self/status', status).replace(BROWSER_READY_FILE, ready);
     const result = spawnSync('/bin/sh', ['-c', source, 'sh', ...BROWSER_CHROMIUM_ARGV], {
-      encoding: 'utf8', env: { HOME: dir, PATH: dir, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null', ...env },
+      encoding: 'utf8', env: { HOME: dir, PATH: pathEntry(dir), GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null', ...env },
     });
     return { result, calls: readFileSync(calls, 'utf8'), ready };
   }

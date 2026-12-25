@@ -11,7 +11,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv } from './helpers/scriptEnv.js';
 import { holdInstanceLock, InstanceLockedError, InstanceLockUnwritableError, userName } from '../src/store/instanceLock.js';
 
 // One server process per database (HB-1436): a second one's start swept the
@@ -41,12 +41,13 @@ async function otherServer(db: string, exitAfterMs?: number): Promise<ChildProce
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'hb-lock-child-'))), bin = join(cwd, 'bin');
   dirs.push(cwd);
   mkdirSync(bin, { recursive: true });
+  const path = pathEntry(bin);
   const code = `import { holdInstanceLock } from ${JSON.stringify(new URL('../src/store/instanceLock.ts', import.meta.url).href)};
-if (process.cwd() !== process.env.HOME || process.env.NODE_OPTIONS || process.env.PATH !== ${JSON.stringify(bin)} || process.env.GIT_CONFIG_KEY_0 !== 'core.hooksPath') throw Error('lock fixture needs its isolated script environment');
+if (process.cwd() !== process.env.HOME || process.env.NODE_OPTIONS || process.env.PATH !== ${JSON.stringify(path)} || process.env.GIT_CONFIG_KEY_0 !== 'core.hooksPath') throw Error('lock fixture needs its isolated script environment');
 globalThis.heldLock = holdInstanceLock(${JSON.stringify(db)}, 0);
 process.stdout.write('held\\n');
 ${exitAfterMs === undefined ? 'setInterval(() => {}, 60_000);' : `setTimeout(() => process.exit(0), ${exitAfterMs});`}`;
-  const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), '--input-type=module', '-e', code], { cwd, env: scriptEnv(cwd, bin), stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), '--input-type=module', '-e', code], { cwd, env: scriptEnv(cwd, path), stdio: ['ignore', 'pipe', 'pipe'] });
   children.push(child);
   let err = '';
   child.stderr!.on('data', (b) => { err += String(b); });

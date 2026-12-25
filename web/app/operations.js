@@ -377,9 +377,39 @@ function attentionFingerprint(a) {
   const keys = [a.state === 'FAILED' ? 'state:FAILED' : '', a.opsDrift ? 'opsDrift' : '', ...agentAttention(a).filter(x => !x.health).map(x => x.key)].filter(Boolean);
   return keys.length ? keys.sort().join('\n') : '';
 }
-/** True when the owner cleared exactly what is flagged now (nothing new since). A fresh Check all finding shows regardless. */
+/**
+ * Whether a Clear of an instruction-size finding (the key it was made on,
+ * `MEMORY.md:over,total:near`) holds for the finding now: the same files (and
+ * the total), each no worse than when it was cleared. Cleared while over and
+ * trimmed to near, it holds; cleared while near and now past the limit, where
+ * OpenClaw cuts the file, it shows again, as it does with another file in its
+ * place. A part that says neither near nor over (a Clear stored without how
+ * far) holds as near. The server's rule too (tokenHealth.ts
+ * instructionClearHolds), which drops a Clear that no longer holds (HB-1977
+ * review).
+ */
+function instructionClearHolds(cleared, now) {
+  const how = (key) => new Map(key.split(',').filter(Boolean).map((part) => {
+    const i = part.lastIndexOf(':');
+    return i < 0 ? [part, 1] : [part.slice(0, i), part.slice(i + 1) === 'over' ? 2 : 1];
+  }));
+  const was = how(cleared), is = how(now);
+  return was.size === is.size && [...is].every(([name, worse]) => was.has(name) && worse <= was.get(name));
+}
+/**
+ * True when the owner cleared what is flagged now (nothing new since): every
+ * key as it was, but an instruction-size finding, which holds while no worse
+ * (instructionClearHolds). A fresh Check all finding shows regardless.
+ */
 function attentionCleared(a) {
-  return !!a.attentionAck && a.attentionAck === attentionFingerprint(a) && !v2HealthBad(a);
+  if (!a.attentionAck || v2HealthBad(a)) return false;
+  const parts = (s) => {
+    const lines = s.split('\n').filter(Boolean);
+    return { rest: lines.filter((k) => !k.startsWith('instructions:')).sort().join('\n'), inst: lines.find((k) => k.startsWith('instructions:'))?.slice('instructions:'.length) };
+  };
+  const was = parts(a.attentionAck), is = parts(attentionFingerprint(a));
+  if (was.rest !== is.rest || (was.inst === undefined) !== (is.inst === undefined)) return false;
+  return is.inst === undefined || instructionClearHolds(was.inst, is.inst);
 }
 
 // ---- Check all: a health check on every running agent (2026-10-09, from the classic Health panel) ----
@@ -521,6 +551,9 @@ function agentAttention(a) {
   // Measured once a day by the security sweep (2026-09-30); keyed on the size
   // in whole GB so a cleared warning comes back only if it keeps growing.
   if (a.diskOver) out.push({ key: 'disk:' + Math.floor(a.diskOver.bytes / 1e9), icon: '💾', why: `it uses ${(a.diskOver.bytes / 1e9).toFixed(1)} GB of storage (the warning is at ${(a.diskOver.warnBytes / 1e9).toFixed(0)} GB) — ask it to clear old files, or look under Files` });
+  // Its instruction files near or past what OpenClaw puts in every turn (HB-0518), from the usage pass's last
+  // reading; keyed on which files and how far, so a cleared one comes back only when that changes.
+  if (a.instructionSize?.line) out.push({ key: 'instructions:' + a.instructionSize.key, icon: '📄', why: a.instructionSize.line });
   // Recovery readiness: its newest usable backup is over 2 days old, or none
   // holds it, while the machine's newest set is fresh (the server's fold: a
   // late machine is the machine's alert, once). Keyed on that date.

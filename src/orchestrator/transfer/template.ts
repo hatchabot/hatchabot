@@ -98,6 +98,10 @@ export interface TemplateManifest {
   /** Scheduled agent-turn tasks (declarations — no scripts, no state). An
    *  imported/derived copy recreates them once it is RUNNING. */
   schedules?: Array<{ name: string; message: string; cron?: string; everyMs?: number; tz?: string; announce?: boolean }>;
+  /** Set by an export that left out every original nothing vouches for
+   *  (HB-1948): a share accepted is checked only with it. Older apps strip it
+   *  (zod objects are non-strict), so a share sent from one comes in unchecked. */
+  originalsChecked?: true;
 }
 
 const TemplateSchema = z.object({
@@ -162,6 +166,8 @@ const TemplateSchema = z.object({
     )
     .max(MAX_TEMPLATE_SCHEDULES)
     .optional(),
+  // Any other value is no stamp: the share comes in unchecked, never refused.
+  originalsChecked: z.literal(true).optional().catch(undefined),
 });
 
 export interface TemplateDeps {
@@ -170,16 +176,62 @@ export interface TemplateDeps {
   log?: (event: string, detail: Record<string, unknown>) => void;
 }
 
-// Only the two instruction files can become a master's reusable definition.
+// Only the two instruction files can become a master's reusable definition:
+// a link to another file of the workspace is left out (HB-1938). One the
+// share's read can name no target for (a hard link, a second name of a file
+// that may be anywhere in the home; a link out of the workspace; a folder)
+// throws CoreFileLinkError, its kind the checked read's (HB-2062): read as a
+// file that is not there, Apply values stored a layer without it for good,
+// in silence. One that is a plain file by now is read so, never through a link.
 export async function readTemplateOriginal(provider: RuntimeProvider, ref: string, slug: string, name: string) {
   let target: string | undefined;
   const read = (file: string) => readCoreFile(provider, ref, slug, file, { onSharedLink: value => { target = value; } });
   const original = await read(name);
+  if (target === '') return readCoreFile(provider, ref, slug, name);
   if (target === undefined || !TRAINED_FILES.includes(target)) return original;
   const file = target;
   const text = await read(file);
   return file === 'AGENTS.md' && text !== undefined ? stripManagedSections(text) : text;
 }
+
+/**
+ * The originals' fingerprints, each one checked (HB-1948): text read by
+ * readTemplateOriginal (never through a link), or that came in a template
+ * file. What a first Apply and an import of a file write.
+ */
+export function checkedFileHashes(files: { soul?: string; agents?: string }): NonNullable<Agent['templateFileHashes']> {
+  const hashes = templateFileHashes(files);
+  return { ...hashes, checked: { ...hashes } };
+}
+
+/**
+ * A saved original as Download, Send and its owner's look see it (HB-1948):
+ * - 'checked': the text setup saved (HB-1696), and its mark names this very text;
+ * - 'not-checked': that text, but nothing vouches for it until its owner
+ *   looks (saved before links were checked, v2.209.0, or an own copy of a
+ *   link to a file that is not an instruction file);
+ * - 'not-verified': it changed since setup;
+ * - 'not-recorded': setup kept no fingerprint of it (set up before v2.204.0,
+ *   set up again after a restore to before its setup, or a full copy from
+ *   before v2.204.0). Nothing can prove it, and a look cannot either.
+ * undefined: the agent keeps no such original (before setup, or a layer
+ * without the file).
+ */
+export function originalState(agent: Pick<Agent, 'paramFiles' | 'templateFileHashes'>, key: 'soul' | 'agents'): 'checked' | 'not-checked' | 'not-verified' | 'not-recorded' | undefined {
+  const text = agent.paramFiles?.[key];
+  if (typeof text !== 'string' || agent.templateFileHashes === undefined) return undefined;
+  if (agent.templateFileHashes[key] === undefined) return 'not-recorded';
+  const hash = templateFileHashes({ [key]: text })[key]!;
+  if (agent.templateFileHashes[key] !== hash) return 'not-verified';
+  return agent.templateFileHashes.checked?.[key] === hash ? 'checked' : 'not-checked';
+}
+
+/** Why a share left out a saved original nobody vouches for (HB-1948): its owner can look at it (web/app/values.js, shown whenever setup saved originals, Setup values or not), then share again. */
+export const NOT_CHECKED_REASON = "not looked at since it was saved, and it may hold another file's text; its owner can look at it on its Personality tab, under Saved instructions, then share again";
+/** Why a share left out an original that changed since setup (HB-1696): there is none to share. */
+export const NOT_VERIFIED_REASON = 'changed since setup; no original to share';
+/** Why a share left out an original setup kept no fingerprint of: nothing proves it, so it is set up again. */
+export const NOT_RECORDED_REASON = 'no record of its original from setup; to share it, set it up again on a new agent, from its template or with the file uploaded';
 
 export async function exportTemplate(
   deps: TemplateDeps,
@@ -228,6 +280,10 @@ export async function exportTemplate(
   const edited: string[] = [];
   const aliases = new Map<string, { target: string; verified: boolean }>();
   const filesNotCopied: string[] = [];
+  // The instruction files whose text here is checked (HB-1948): a checked
+  // original, a plain file read live (never through a link), or a link to one
+  // of those. What an own Clone or Derive marks checked in its copy.
+  const checkedNames = new Set<string>();
   for (const name of wanted) {
     const key = name === 'SOUL.md' ? 'soul' : name === 'AGENTS.md' ? 'agents' : undefined;
     const raw = key && layer?.[key];
@@ -246,7 +302,20 @@ export async function exportTemplate(
       if (link) {
         aliases.delete(name);
         filesNotCopied.push(wanted.includes(link.target) ? name + ' (no verified original to share)' : name + ' (link target is outside the shared files)');
+      } else if (typeof raw === 'string') {
+        // Said, not left out in silence: the sharer saw no reason it was
+        // missing. One setup kept no fingerprint of was never edited.
+        filesNotCopied.push(`${name} (${originalState(agent, key) === 'not-recorded' ? NOT_RECORDED_REASON : NOT_VERIFIED_REASON})`);
       }
+      continue;
+    }
+    // An original setup saved before links were checked may be the text of
+    // whatever its link led to (an openclaw.json, a private note), and no
+    // record tells which (HB-1948). Download and Send leave it out, saying
+    // why, until its owner looks at it; the owner's own copies carry it,
+    // marked not looked at.
+    if (key && typeof raw === 'string' && !ownCopy && originalState(agent, key) !== 'checked') {
+      filesNotCopied.push(`${name} (${NOT_CHECKED_REASON})`);
       continue;
     }
     let live: string | undefined;
@@ -266,6 +335,7 @@ export async function exportTemplate(
     if (typeof raw === 'string' && live !== undefined && comparable(live) !== comparable(applyParamValues(raw, agent.paramValues ?? {}))) edited.push(name);
     files[name] = name === 'AGENTS.md' ? stripManagedSections(text) : text;
     if (key && verified) originals[key] = files[name];
+    if (key && (typeof raw !== 'string' || originalState(agent, key) === 'checked')) checkedNames.add(name);
     if (Buffer.byteLength(files[name]!, 'utf8') > MAX_FILE_BYTES) throw tooBig(name);
   }
   const carried = opts.cloneNotes && ownCopy ? await readCloneMemory(provider, agent.runtimeRef, agent.slug) : undefined;
@@ -273,7 +343,8 @@ export async function exportTemplate(
   for (const [name, { target, verified }] of aliases) {
     const text = Object.hasOwn(files, target) ? files[target] : carried && Object.hasOwn(carried.files, target) ? carried.files[target] : undefined;
     if (text === undefined) {
-      filesNotCopied.push(name + ' (link target is outside the shared files)');
+      // A file of this share that was itself left out is named so, not as outside it.
+      filesNotCopied.push(wanted.includes(target) ? `${name} (links to ${target}, which was left out)` : name + ' (link target is outside the shared files)');
       continue;
     }
     if (Buffer.byteLength(text, 'utf8') > MAX_FILE_BYTES) throw tooBig(name);
@@ -281,7 +352,18 @@ export async function exportTemplate(
     if (carried && name === 'MEMORY.md' && TRAINED_FILES.includes(target)) (carried.coreAliases ??= {})[name] = target;
     if (verified && name === 'SOUL.md') originals.soul = files[name];
     if (verified && name === 'AGENTS.md') originals.agents = files[name];
+    // Checked as the instruction file it leads to is: a link to anything
+    // else is no original by HB-1938's rule (readTemplateOriginal).
+    if (TRAINED_FILES.includes(target) && checkedNames.has(target)) checkedNames.add(name);
   }
+  // The copy's mark: the hash of each original as exported (AGENTS.md
+  // without the sections this machine writes), for the files whose own mark
+  // held. The source's raw hash would never match the copy's stripped layer.
+  const exportedHashes = templateFileHashes(originals);
+  const checkedHashes = templateFileHashes({
+    soul: checkedNames.has('SOUL.md') ? originals.soul : undefined,
+    agents: checkedNames.has('AGENTS.md') ? originals.agents : undefined,
+  });
   let memberPersona = agent.memberPersona;
   if (typeof memberPersona === 'string') {
     // Once the question is gone a recipient cannot check a literal collision
@@ -362,6 +444,9 @@ export async function exportTemplate(
     }),
     envNeeds: store.listAgentEnv(agentId).map((e) => e.name),
     parameters,
+    // Every original it carries passed the check above (HB-1948), so a share
+    // of it is accepted as checked; a share from an older app has no stamp.
+    ...(!ownCopy && { originalsChecked: true as const }),
   };
   const personal = scanTemplate(manifest);
   deps.log?.('template.exported', { agentId, emails: personal.emails, phones: personal.phones, tokens: personal.tokens });
@@ -374,7 +459,7 @@ export async function exportTemplate(
     edited,
     ...(filesNotCopied.length && { filesNotCopied }),
     ...(carried && { carried }),
-    originalHashes: templateFileHashes(originals),
+    originalHashes: { ...exportedHashes, checked: checkedHashes },
   };
 }
 
@@ -817,6 +902,10 @@ export function importTemplate(
     lenient?: boolean;
     /** Same-owner copies may include private training. Preserve which files can be shared again. */
     originalHashes?: Agent['templateFileHashes'];
+    /** A share accepted (inbox.ts): its originals are checked only when the
+     *  app that sent it stamped it (HB-1948). A share sent from an older app
+     *  may carry an original saved before links were checked. */
+    share?: boolean;
   },
 ): ImportTemplateResult {
   const { store } = deps;
@@ -970,9 +1059,12 @@ export function importTemplate(
         carried: original == null ? null : { template: original, layer: manifest.agent.persona },
       });
       const training = { soul: manifest.files['SOUL.md'], agents: manifest.files['AGENTS.md'] };
+      // Text that came in a file is checked; so is a share stamped by the
+      // app that sent it. An unstamped share comes in not looked at (HB-1948).
+      const hashes = templateFileHashes(training);
       store.setAgentParamState(agent.id, values, {
         ...training,
-        originalHashes: opts.originalHashes ?? templateFileHashes(training),
+        originalHashes: opts.originalHashes ?? { ...hashes, checked: opts.share && manifest.originalsChecked !== true ? {} : { ...hashes } },
         persona: manifest.agent.persona,
       });
     }

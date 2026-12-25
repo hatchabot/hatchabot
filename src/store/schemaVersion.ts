@@ -468,6 +468,21 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   { n: 155, additive: true, sql: `CREATE TRIGGER memberships_legacy_reactivation AFTER UPDATE OF status ON memberships
     WHEN OLD.status != 'active' AND NEW.status = 'active' AND NEW.admission_generation = OLD.admission_generation
     BEGIN UPDATE memberships SET admission_generation = OLD.admission_generation + 1 WHERE id = NEW.id; END` },
+  // A practice run's long calls' part, priced at a long-prompt rate (HB-1922): an older release leaves it NULL, priced at the base rate.
+  { n: 156, additive: true, sql: `ALTER TABLE practice_usage ADD COLUMN long_tokens TEXT` },
+  // A practice run's one-hour cache writes, and its long calls', priced at that cache's rate (HB-1984): 0 on an older row, every write at the 5-minute rate.
+  { n: 157, additive: true, sql: `ALTER TABLE practice_usage ADD COLUMN cache_write_1h REAL NOT NULL DEFAULT 0` },
+  { n: 158, additive: true, sql: `ALTER TABLE practice_usage ADD COLUMN long_cache_write_1h REAL NOT NULL DEFAULT 0` },
+  // The machine of a derived image record's own build (HB-1572): 'here', a runner's host id, or NULL, not known (a record from before, or step 161).
+  { n: 159, additive: true, sql: `ALTER TABLE derived_images ADD COLUMN machine TEXT` },
+  // Bumped by every write this release makes of the row (derivedImageReads.ts); an older release never bumps it.
+  { n: 160, additive: true, sql: `ALTER TABLE derived_images ADD COLUMN machine_rev INTEGER NOT NULL DEFAULT 0` },
+  // A record's base, base packages, lines or build time written with machine_rev as it was (an older release after a
+  // rollback, or SQL by hand) makes its machine unknown: the record may no longer describe that machine's image.
+  { n: 161, additive: true, sql: `CREATE TRIGGER derived_images_machine_unknown AFTER UPDATE OF base, base_packages, dockerfile, built_at ON derived_images
+    WHEN NEW.machine_rev IS OLD.machine_rev AND (NEW.base IS NOT OLD.base OR NEW.base_packages IS NOT OLD.base_packages
+      OR NEW.dockerfile IS NOT OLD.dockerfile OR NEW.built_at IS NOT OLD.built_at)
+    BEGIN UPDATE derived_images SET machine = NULL WHERE name = NEW.name; END` },
   // ↑ Append the next step above this line, with the next number. Then run
   //   test/schemaVersion.test.ts: it prints the fingerprint line to record.
 ];

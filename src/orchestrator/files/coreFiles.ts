@@ -2,7 +2,7 @@ import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { AgentBusyError, whileBusy } from '../coordination/busy.js';
-import { autoSnapshot, CORE_FILES, CoreFileTooBigError, MAX_FILE_BYTES, readCoreFile, SnapshotError, writeFileInAgent } from './snapshots.js';
+import { autoSnapshot, CORE_FILES, CoreFileLinkError, CoreFileTooBigError, MAX_FILE_BYTES, putFileInPlace, readCoreFile, SnapshotError, writeFileInAgent } from './snapshots.js';
 import { TurnRefused, type CoreFileTurns } from './coreFileTurns.js';
 
 // Workspace file editing — the "full OpenClaw interface" promise (§9.3):
@@ -56,10 +56,20 @@ export function createCoreFiles(deps: CoreFilesDeps): CoreFiles {
     // asleep or a daemon down with 200 and '', the editor showed an empty
     // file ready to save, and a Save wrote nothing over the real one
     // (review 2026-10-23). A failed read is a 502 now, and nothing loads.
+    // Never through a link (HB-2033): SOUL.md made a link to another file of
+    // the agent's home (its config, keys and all) showed that file here, to
+    // a signed-in read the Files tab's step-up never asked of. One that is a
+    // link, a hard link, a folder or not a plain file is refused, saying what
+    // it is and how to put a file in its place; a Save writes a file of its
+    // own over a link, never through it.
     let content: string | undefined;
     try {
       content = await readCoreFile(providerFor(agent.hostId), agent.runtimeRef!, agent.slug, name);
     } catch (err) {
+      if (err instanceof CoreFileLinkError) {
+        const folder = err.kind !== 'link' && err.kind !== 'hardlink';
+        return { ok: false, status: 409, error: `${name} is ${err.what}, which the editor does not open. To edit it here, ${putFileInPlace(name, err.kind)}${folder ? ', then open it again' : ''}.` };
+      }
       if (err instanceof CoreFileTooBigError) {
         return { ok: false, status: 413, error: `${name} is over ${MAX_FILE_BYTES / 1024}KB — edit it in chat instead.` };
       }

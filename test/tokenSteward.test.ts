@@ -130,7 +130,8 @@ describe('the usage reader reads token health on its existing pass', () => {
     expect(h.cache.inside[0]).toBe(2);
     // Cost classes by what started the turn.
     expect(Object.keys(h.split.chat)).toEqual(['claude-sonnet-5']);
-    expect(h.split.followup['claude-sonnet-5']).toEqual([100, 10, 0, 200_500]);
+    // A call over 100,000 prompt tokens: its four again, as the long calls' part (HB-1922); the others have none.
+    expect(h.split.followup['claude-sonnet-5']).toEqual([100, 10, 0, 200_500, 100, 10, 0, 200_500]);
     expect(h.split.scheduled['claude-sonnet-5']).toEqual([1000, 100, 0, 5000]);
     expect(h.jobTokens['job-1']!['claude-sonnet-5']).toEqual([1000, 100, 0, 5000]);
     expect(h.thinking).toEqual({ calls: 1, of: 7 });
@@ -169,9 +170,12 @@ describe('the usage reader reads token health on its existing pass', () => {
     mkdirSync(agent, { recursive: true });
     writeFileSync(join(agent, 'MEMORY.md'), '漢'.repeat(7000));
     writeFileSync(join(agent, 'USER.md'), 'é'.repeat(100));
-    // Each read of an instruction file is said on stderr. MEMORY.md and USER.md: the Purpose excerpt reads only SOUL.md and AGENTS.md.
-    const before = 'const __fs = require("fs"); const __read = __fs.readFileSync;\n'
-      + '__fs.readFileSync = (p, ...a) => { if (/\\.md$/.test(String(p))) process.stderr.write("READ " + require("path").basename(String(p)) + "\\n"); return __read(p, ...a); };\n';
+    // Each read of an instruction file is said on stderr: each file the reader opens to read it (readOwn, HB-2012), or reads whole.
+    // MEMORY.md and USER.md: the Purpose excerpt reads only SOUL.md and AGENTS.md.
+    const before = 'const __fs = require("fs"); const __read = __fs.readFileSync, __open = __fs.openSync;\n'
+      + 'const __said = (p) => { if (/\\.md$/.test(String(p))) process.stderr.write("READ " + require("path").basename(String(p)) + "\\n"); };\n'
+      + '__fs.readFileSync = (p, ...a) => { __said(p); return __read(p, ...a); };\n'
+      + '__fs.openSync = (p, ...a) => { __said(p); return __open(p, ...a); };\n';
     const pass = () => {
       const r = read({ before });
       expect(r.code, r.stderr).toBe(0);
@@ -183,8 +187,9 @@ describe('the usage reader reads token health on its existing pass', () => {
     // One edited: only it is read.
     writeFileSync(join(agent, 'MEMORY.md'), '漢'.repeat(6000));
     expect(pass()).toEqual({ files: { 'MEMORY.md': 6000, 'USER.md': 100 }, read: ['MEMORY.md'] });
-    // The kept counts are where snapshots leave them out (OpenClaw's tmp folder).
-    expect(existsSync(join(base, 'tmp', 'hatchabot-instruction-sizes.json'))).toBe(true);
+    // The kept counts are where snapshots leave them out (OpenClaw's tmp folder), under the name of counts
+    // that trim as OpenClaw does (HB-0518): those of the reader before are not used again.
+    expect(existsSync(join(base, 'tmp', 'hatchabot-instruction-sizes-v2.json'))).toBe(true);
   });
 
   it("names the OpenClaw it runs, and TOOLS.md counts only where that OpenClaw puts it in the prompt (HB-0516)", () => {

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { fixtureBin, fixtureToolPath, hangingStep, readerHome, scriptEnv, shellWord, systemTool } from './helpers/scriptEnv.js';
+import { pathEntry, fixtureBin, fixtureToolPath, hangingStep, readerHome, scriptEnv, shellWord, systemTool } from './helpers/scriptEnv.js';
 
 /**
  * scripts/upgrade-helpers.sh: the helpers upgrade.sh and deploy-release.sh
@@ -390,7 +390,7 @@ describe('upgrade.sh puts its helpers in the temporary copy it runs from (HB-063
     writeFileSync(join(app, 'scripts', 'upgrade.sh'), UPGRADE, { mode: 0o755 });
     writeFileSync(join(app, 'VERSION'), 'v1.0.0');
     writeFileSync(join(app, 'BUNDLE.json'), JSON.stringify({ version: '1.0.0', tag: 'v1.0.0', platform: 'linux-arm64' }) + '\n');
-    const env = scriptEnv(home, `${bin}:/usr/bin:/bin`, { TMPDIR: tmp, HATCHABOT_UPGRADE_IMAGE: '0' });
+    const env = scriptEnv(home, `${pathEntry(bin)}:/usr/bin:/bin`, { TMPDIR: tmp, HATCHABOT_UPGRADE_IMAGE: '0' });
     const before = readdirSync(app).sort();
     const r = spawnSync('bash', [join(app, 'scripts', 'upgrade.sh'), 'stable'], { encoding: 'utf8', env });
     expect(r.status, r.stdout + r.stderr).toBe(2);
@@ -419,7 +419,7 @@ describe('upgrade.sh puts its helpers in the temporary copy it runs from (HB-063
     for (const what of ['upgrade-helpers.sh', 'service-env.sh', 'upgrade.sh']) {
       const shims = join(root, `full-${what}`); mkdirSync(shims);
       writeFileSync(join(shims, 'cat'), `#!/usr/bin/env bash\ncase "$1" in */${what}) echo "cat: write error: No space left on device" >&2; exit 1 ;; esac\nexec /bin/cat "$@"\n`, { mode: 0o755 });
-      const full = spawnSync('bash', [join(app, 'scripts', 'upgrade.sh'), 'stable'], { encoding: 'utf8', env: { ...env, PATH: `${shims}:${env.PATH}` } });
+      const full = spawnSync('bash', [join(app, 'scripts', 'upgrade.sh'), 'stable'], { encoding: 'utf8', env: { ...env, PATH: `${pathEntry(shims)}:${env.PATH}` } });
       expect(full.status, `${what}: ${full.stdout}${full.stderr}`).toBe(5);
       expect(full.stdout).toContain('Could not make a temporary copy of this script (a full disk?): nothing was changed.');
       expect(readdirSync(tmp), what).toEqual([]);
@@ -432,5 +432,33 @@ describe('upgrade.sh puts its helpers in the temporary copy it runs from (HB-063
     expect(copy.stdout).toContain('This run of upgrade.sh has not got the helpers it needs (scripts/upgrade-helpers.sh and scripts/service-env.sh), so nothing was changed.');
     expect(readdirSync(app).sort()).toEqual(before);
     expect(existsSync(join(home, '.local'))).toBe(false);
+  });
+});
+
+describe('a branch named like a release is never checked out in its tag\'s place (checkout_recorded, HB-1958)', () => {
+  const tagCommit = (w: World, tag: string) => w.git(w.prod, 'rev-parse', `refs/tags/${tag}^{commit}`);
+
+  it('deploy-release.sh, run as a timer runs it, ends at the tag\'s commit with a branch of that name on another', () => {
+    const w = world([['v1.0.0', NEW_DEPLOY], ['v1.1.0', { 'scripts/ensure-deps.sh': '#!/usr/bin/env bash\nexit 0\n' }]]);
+    // `git checkout v1.1.0` takes this branch before the tag.
+    w.git(w.prod, 'branch', 'v1.1.0', tagCommit(w, 'v1.0.0'));
+    const r = oldTick(w, 'v1.1.0');
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(w.git(w.prod, 'rev-parse', 'HEAD')).toBe(tagCommit(w, 'v1.1.0'));
+    expect(w.git(w.prod, 'rev-parse', 'refs/heads/v1.1.0')).toBe(tagCommit(w, 'v1.0.0'));
+  });
+
+  it('repair_tree puts back the release a run came from by its tag', () => {
+    const w = world([['v1.0.0', NEW_DEPLOY], ['v1.1.0', {}]]);
+    w.git(w.prod, 'checkout', '-q', 'v1.1.0');
+    w.git(w.prod, 'branch', 'v1.0.0', tagCommit(w, 'v1.1.0'));
+    const helpers = join(w.root, 'upgrade-helpers.sh'), record = join(w.root, 'cut.from');
+    writeFileSync(helpers, LIB);
+    writeFileSync(record, 'from v1.0.0\nto v1.1.0\n');
+    const r = spawnSync(BASH, ['-c', '. "$1"; FROM_FILE="$2"; FROM=v1.0.0; TO=v1.1.0; RUN_NOUN=deploy; repair_tree', '_', helpers, record],
+      { cwd: w.prod, encoding: 'utf8', env: w.env });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(w.git(w.prod, 'rev-parse', 'HEAD')).toBe(tagCommit(w, 'v1.0.0'));
+    expect(readFileSync(record, 'utf8')).toMatch(/^git \d+ /m);
   });
 });

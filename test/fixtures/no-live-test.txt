@@ -64,6 +64,7 @@ src/api/agents/classRoutes.ts
 src/api/agents/definitionRoutes.ts
 src/orchestrator/definition/agentDefinition.ts
 src/orchestrator/definition/definitionPush.ts
+src/orchestrator/definition/savedOriginals.ts
 src/orchestrator/definition/setupValues.ts
 
 # No live test asks agents to consult peers, submits a memory proposal or checks a recovered conversation.

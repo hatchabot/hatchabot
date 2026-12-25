@@ -111,6 +111,10 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
     // Whether an image of that name is here: none, the agent's own, or
     // another; a move from another server words its refusal by it (HB-1515 review).
     has: e.has ?? 'none',
+    // The machine it would be built on, which the question names: "this
+    // machine", or a runner's name. The CLI and the page asked "Build this
+    // image here?" of an import onto a runner (HB-1572).
+    where: e.where,
   });
 
   // ---- peers & migration ---------------------------------------------------

@@ -1,4 +1,5 @@
 import type { RuntimeProvider } from '../../providers/provider.js';
+import { countOf, LONG_PROMPT_TOKENS, type TokenMix } from '../../domain/modelOptions.js';
 
 /**
  * Per-agent token usage: what each model call actually used, summed over the
@@ -24,7 +25,14 @@ export interface UsageSplit {
   input: number;
   output: number;
   cacheRead: number;
+  /** Every cache write, to either of Anthropic's caches. */
   cacheWrite: number;
+  /**
+   * Of `cacheWrite`, the writes to the one-hour cache, where the transcripts
+   * said (OpenClaw's `cacheWrite1h`); absent when none did: those are priced
+   * at the 5-minute cache's rate (modelOptions.ts, HB-1978).
+   */
+  cacheWrite1h?: number;
 }
 export interface AgentUsage extends UsageSplit {
   /** input + output + cache reads + cache writes: everything the calls moved. */
@@ -35,7 +43,8 @@ export interface AgentUsage extends UsageSplit {
   sessions: number;
   /** When the newest call was made. */
   lastActive?: string;
-  byModel: Array<{ model: string; tokens: number; sessions: number; calls: number; maxContext?: number } & UsageSplit>;
+  /** `long`: the part of a model's tokens its long calls carried (modelOptions.ts TokenMix, HB-1922). */
+  byModel: Array<{ model: string; tokens: number; sessions: number; calls: number; maxContext?: number; long?: UsageSplit } & UsageSplit>;
   /** The last 24 hours, from the transcripts. */
   lastDay?: { calls: number; tokens: number };
   /** Tokens the newest call carried in (prompt + cache): the size of the conversation now. */
@@ -65,8 +74,13 @@ export interface AgentUsage extends UsageSplit {
   searches?: { since: number; from: number; hours: Record<string, Record<string, number>> };
 }
 
-/** [input, output, cacheRead, cacheWrite] */
-export type Mix4 = [number, number, number, number];
+/**
+ * [input, output, cacheRead, cacheWrite], then the same of the long calls
+ * among them when there were any (HB-1922), then the one-hour cache writes
+ * among the writes and among the long calls' when there were any (HB-1978).
+ */
+export type Mix4 = [number, number, number, number] | [number, number, number, number, number, number, number, number]
+  | [number, number, number, number, number, number, number, number, number, number];
 /** [calls, cacheRead, carried in (input + cacheRead + cacheWrite)] */
 export type CacheTally = [number, number, number];
 /**
@@ -93,6 +107,24 @@ export interface TokenHealthRaw {
   cfg: { thinkingDefault?: string; agentThinking: Record<string, string>; modelThinking: Record<string, string>; caps: Record<string, number> } | null;
   /** Characters of each instruction file, per agent directory (bytes before v2.178.0, and for a file over 1 MB). */
   files: Record<string, Record<string, number>>;
+  /**
+   * 2: `files` counts characters as OpenClaw does (UTF-16 units, trailing
+   * blanks left out), but for those in `fover`. Absent from an older reader,
+   * whose numbers can be bytes or count trailing blanks (HB-0518).
+   */
+  fv?: 2;
+  /** Per agent directory, the files over 1 MB: their number in `files` is their bytes, not read. */
+  fover?: Record<string, string[]>;
+  /**
+   * Per agent directory, the instruction files that could not be measured
+   * (anything but "not there"): its `files` is then incomplete, and the usage
+   * pass keeps the last complete measurement instead (HB-1977 review).
+   */
+  ffail?: Record<string, string[]>;
+  /** The agent directories whose workspace setup is not done, where OpenClaw puts BOOTSTRAP.md in every turn. */
+  pending?: string[];
+  /** Per agent directory, the instruction limits its openclaw.json sets (the agent's entry, else the defaults); none: OpenClaw's own. */
+  lim?: Record<string, { max?: number; total?: number }>;
   /** The OpenClaw version the container runs, when the reader found it (HB-0516). */
   ocv?: string;
   compactions: { n: number; last: number; before: number };
@@ -148,6 +180,8 @@ export interface WindowModelStats extends UsageSplit {
   err: TurnErrors;
   /** The same counts per UTC hour ("2026-10-03T01"), only hours with something in them; see HOUR_FIELDS. Absent in profiles read before v2.118. */
   h?: Record<string, number[]>;
+  /** The part of its tokens its long calls carried (modelOptions.ts TokenMix, HB-1922); absent when none, or read before then. */
+  long?: UsageSplit;
 }
 
 /**
@@ -156,8 +190,61 @@ export interface WindowModelStats extends UsageSplit {
  * them that were rate limits (the source's, not the model's); `malformed` are
  * malformed tool calls whether or not OpenClaw retried them.
  */
-export const HOUR_FIELDS = ['calls', 'input', 'output', 'cacheRead', 'cacheWrite', 'turns', 'toolTurns', 'toolCalls', 'failed', 'malformed', 'toolFailed', 'limitedTurns', 'truncated'] as const;
+export const HOUR_FIELDS = ['calls', 'input', 'output', 'cacheRead', 'cacheWrite', 'turns', 'toolTurns', 'toolCalls', 'failed', 'malformed', 'toolFailed', 'limitedTurns', 'truncated',
+  'longInput', 'longOutput', 'longCacheRead', 'longCacheWrite', 'cacheWrite1h', 'longCacheWrite1h'] as const;
 export type HourField = (typeof HOUR_FIELDS)[number];
+
+/** A long part of a mix as four counts (and its one-hour writes, when it has some), or undefined when it holds none (or is no such thing). */
+export function longParts(v: unknown): UsageSplit | undefined {
+  if (!v || typeof v !== 'object') return undefined;
+  const o = v as Record<string, unknown>, x = (k: string) => (typeof o[k] === 'number' && Number.isFinite(o[k]) && (o[k] as number) > 0 ? (o[k] as number) : 0);
+  const l: UsageSplit = { input: x('input'), output: x('output'), cacheRead: x('cacheRead'), cacheWrite: x('cacheWrite') };
+  const hour = Math.min(x('cacheWrite1h'), l.cacheWrite);
+  if (hour > 0) l.cacheWrite1h = hour;
+  return l.input + l.output + l.cacheRead + l.cacheWrite > 0 ? l : undefined;
+}
+
+/**
+ * One hour bucket (WindowModelStats.h) as checked counts: each field a count
+ * (countOf: a numeric string, a negative or NaN is none), the long calls'
+ * part no more than the hour's own, the one-hour writes no more than the
+ * writes they are part of, and the long calls' no more than either. What
+ * every reading of a bucket starts from, so the ledger and the budgets count
+ * one malformed hour alike (HB-1978 review).
+ */
+export function hourCounts(v: unknown): Record<HourField, number> {
+  const a: readonly unknown[] = Array.isArray(v) ? v : [];
+  const c = Object.fromEntries(HOUR_FIELDS.map((f, i) => [f, countOf(a[i])])) as Record<HourField, number>;
+  c.longInput = Math.min(c.longInput, c.input); c.longOutput = Math.min(c.longOutput, c.output);
+  c.longCacheRead = Math.min(c.longCacheRead, c.cacheRead); c.longCacheWrite = Math.min(c.longCacheWrite, c.cacheWrite);
+  c.cacheWrite1h = Math.min(c.cacheWrite1h, c.cacheWrite);
+  c.longCacheWrite1h = Math.min(c.longCacheWrite1h, c.longCacheWrite, c.cacheWrite1h);
+  return c;
+}
+
+/**
+ * One hour bucket's tokens (WindowModelStats.h) as a token mix, `w` of it (a
+ * bucket a window only partly covers), with its long calls' part when it has
+ * one (13..16, HB-1922; an hour read before then has none, and is of one
+ * call when `calls` says 1, so all long or none, judged on the whole bucket
+ * before `w` is taken: a share of a 100,000-token call is no long call), and
+ * the one-hour cache writes among its writes and its long calls' (17, 18,
+ * HB-1978; an hour read before then has none: every write at the 5-minute
+ * rate): what every pricing of hour buckets reads, so the budgets, the cost
+ * badges, the chart, the fleet's day rates and the model ledger agree.
+ */
+export function hourMix(v: unknown, w = 1): TokenMix {
+  const c = hourCounts(v);
+  const hour = (h: number) => (h > 0 ? { cacheWrite1h: h * w } : {});
+  const mix: TokenMix = { input: c.input * w, output: c.output * w, cacheRead: c.cacheRead * w, cacheWrite: c.cacheWrite * w, ...hour(c.cacheWrite1h) };
+  if (c.longInput + c.longOutput + c.longCacheRead + c.longCacheWrite > 0) {
+    mix.long = { input: c.longInput * w, output: c.longOutput * w, cacheRead: c.longCacheRead * w, cacheWrite: c.longCacheWrite * w, ...hour(c.longCacheWrite1h) };
+  } else if (c.calls === 1 && c.input + c.cacheRead + c.cacheWrite > LONG_PROMPT_TOKENS) {
+    // An hour of one call, from before the long fields: that call's tier is its own whole prompt's (modelOptions longPart).
+    mix.long = { input: mix.input, output: mix.output, cacheRead: mix.cacheRead, cacheWrite: mix.cacheWrite, ...hour(c.cacheWrite1h) };
+  }
+  return mix;
+}
 export interface ModelProfile {
   /** Start of the window (ms). */
   since: number;
@@ -183,24 +270,67 @@ export const FIRST_READ_REACH_MS = 8 * 86_400_000;
 export const USAGE_READER_SCRIPT = String.raw`
 const fs = require("fs"); const path = require("path"); const zlib = require("zlib");
 const root = "/home/node/.openclaw/agents";
-const models = {}; const sessions = new Set(); let first = Infinity, last = 0, bad = 0;
+// Every dictionary keyed by what a transcript, a config or a database says (a
+// model, a session, a job, a provider) has no prototype: a model named
+// "constructor" or "__proto__" is a key like any other (HB-1978 review).
+const D = () => Object.create(null);
+// The agent's volume is the agent's to write (HB-2012): a FIFO left at a path
+// the reader opened held its pass until the exec's limit. A file of it is opened
+// without waiting (O_NONBLOCK) and read only when what was opened is a regular
+// file (fstat); a FIFO, a device or a folder in its place is not read, and
+// what it was part of is read as partial. A whole-file read that ends before
+// the size fstat gave (the file cut short while it was read) is partial too.
+const refuse = (code) => { throw Object.assign(new Error("not read: " + code), { code }); };
+// A regular file opened without waiting, and its size; else it throws (ENOENT when it is not there).
+const openOwn = (p) => {
+  const fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  let st; try { st = fs.fstatSync(fd); } catch (e) { fs.closeSync(fd); throw e; }
+  if (!st.isFile()) { fs.closeSync(fd); refuse("EFTYPE"); }
+  return { fd, size: st.size };
+};
+// Its bytes, every one of them; readFileSync's own limit (2 GiB) kept.
+const readOwn = (p) => {
+  const { fd, size } = openOwn(p);
+  try {
+    if (size > 2 ** 31 - 1) refuse("EFBIG");
+    const buf = Buffer.alloc(size); let got = 0;
+    while (got < size) { const k = fs.readSync(fd, buf, got, size - got, got); if (!k) break; got += k; }
+    if (got < size) refuse("ESHORT");
+    return buf;
+  } finally { fs.closeSync(fd); }
+};
+// A database: "" when it is not there, "yes" when it is a regular file, else "no". SQLite then opens
+// it by name, and would wait on a FIFO's open; what is swapped in between is HB-1987's.
+const ownDb = (p) => { try { fs.closeSync(openOwn(p).fd); return "yes"; } catch (e) { return e && e.code === "ENOENT" ? "" : "no"; } };
+const models = D(); const sessions = new Set(); let first = Infinity, last = 0, bad = 0;
 // Run with -- --ids (the candidate gate's practice turn, scripts/practice-check.ts,
 // HB-1418), the event ids of the calls counted too: which calls, not only how many.
 const ids = process.argv.indexOf("--ids") > 0 ? [] : null; let idsOver = false;
-const since = Date.now() - 8 * 86400000; const slots = {};
+const since = Date.now() - 8 * 86400000; const slots = D();
 const dayAgo = Date.now() - 86400000; const day = { calls: 0, tokens: 0 }; let lastCtx = 0, lastCtxAt = 0;
 // Calls per 5-minute slot: OpenClaw logs only calls slower than 1 s, so the
 // transcripts are the one full count (review, 2026-09-29).
-const callSlots = {};
+const callSlots = D();
+// A call whose prompt (input, cache reads and writes) is over this is a long
+// one: some models price it higher (modelOptions.ts LONG_PROMPT_TOKENS,
+// HB-1922), so every count of tokens below keeps the long calls' part apart.
+const LONG = ${LONG_PROMPT_TOKENS};
+const longOf = (u) => n(u.input) + n(u.cacheRead) + n(u.cacheWrite) > LONG;
 // One call can be in two places (a deleted session's archive row and its
 // published .deleted file): each event id counts once.
 const seen = new Set();
 const n = (x) => (typeof x === "number" && isFinite(x) && x > 0 ? x : 0);
+// Of a call's cache writes, those to the one-hour cache: OpenClaw (2026.9.8)
+// records Anthropic's cache_creation.ephemeral_1h_input_tokens as cacheWrite1h,
+// a part of cacheWrite; a call that does not say wrote to the 5-minute cache
+// (modelOptions.ts CACHE_WRITE_1H, HB-1978). Kept apart in every count below.
+// Only a count is taken: a whole number, not a fraction, a string or less than none.
+const w1 = (u) => Math.min(n(u.cacheWrite), Number.isSafeInteger(u.cacheWrite1h) && u.cacheWrite1h > 0 ? u.cacheWrite1h : 0);
 // The model scorecard (modelScorecard.ts): the last 30 days per model — the
 // calls' split, what each carried in, how the turns used tools, and how they
 // ended. Counts only; no text leaves the container but the Purpose excerpt.
 const W30 = Date.now() - 30 * 86400000, W7 = Date.now() - 7 * 86400000;
-const win = {}; const turnOf = {}; let promptErrors = 0;
+const win = D(); const turnOf = D(); let promptErrors = 0;
 // Web searches per UTC hour by the provider that answered (searchUsage.ts,
 // HB-0532): a web_search tool result names it ("brave", "duckduckgo", …), and
 // one OpenClaw answered from its cache is "cached" (no request was made).
@@ -210,10 +340,10 @@ const win = {}; const turnOf = {}; let promptErrors = 0;
 // 32 days back, not 30: the month the report covers can be 31 days long, and
 // a first reading late on its last day must still see its first (HB-0580).
 const SW = Date.now() - 32 * 86400000;
-const SR = {};
+const SR = D();
 // The earliest event read at all: before it there are no transcripts left to count from.
 let seenFrom = Infinity;
-const srchFailed = (at) => { const b = SR[new Date(at).toISOString().slice(0, 13)] ||= {}; b.failed = (b.failed || 0) + 1; };
+const srchFailed = (at) => { const b = SR[new Date(at).toISOString().slice(0, 13)] ||= D(); b.failed = (b.failed || 0) + 1; };
 const srch = (at, msg) => {
   if (msg.role !== "toolResult" || msg.toolName !== "web_search" || !(at >= SW)) return;
   if (msg.isError === true) return srchFailed(at);
@@ -227,7 +357,7 @@ const srch = (at, msg) => {
     if (/"cached"\s*:\s*true/.test(t)) cached = true;
   }
   const k = cached ? "cached" : (String(p).toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32) || "unknown");
-  const b = SR[new Date(at).toISOString().slice(0, 13)] ||= {};
+  const b = SR[new Date(at).toISOString().slice(0, 13)] ||= D();
   b[k] = (b[k] || 0) + 1;
 };
 // Token health (tokenHealth.ts): per conversation, how big it is, how the cache
@@ -236,12 +366,18 @@ const srch = (at, msg) => {
 // sizes and times only. The floors below only keep the output small: the
 // thresholds that decide are tokenHealth.ts's (a test keeps them above these).
 const BIG_TURN_FLOOR = 20, STREAK_FLOOR = 2, WARM = 300000;
-const keyOf = {}; const hs = {};
-const HW = { conv: [], over100k: 0, latest: {}, cache: { first5: [0, 0, 0], firstCold: [0, 0, 0], inside: [0, 0, 0] },
-  split: { chat: {}, followup: {}, scheduled: {} }, jobTok: {}, think: [0, 0], comp: { n: 0, last: 0, before: 0 }, big: [], guard: [], streaks: [] };
+const keyOf = D(); const hs = D();
+const HW = { conv: [], over100k: 0, latest: D(), cache: { first5: [0, 0, 0], firstCold: [0, 0, 0], inside: [0, 0, 0] },
+  split: { chat: D(), followup: D(), scheduled: D() }, jobTok: D(), think: [0, 0], comp: { n: 0, last: 0, before: 0 }, big: [], guard: [], streaks: [] };
 const kindOf = (key) => !key ? "conv" : key.indexOf(":subagent:") >= 0 ? "sub" : /^agent:[^:]+:(cron|recovered)(:|$)/.test(key) ? "sched" : "conv";
 const LOOP_GUARD = /tool-loop|tool loop|compaction_loop_persisted/i;
-const addMix = (bucket, model, u) => { const m = bucket[model] ||= [0, 0, 0, 0]; m[0] += n(u.input); m[1] += n(u.output); m[2] += n(u.cacheRead); m[3] += n(u.cacheWrite); };
+// A long call's tokens again in [4..7] (HB-1922), only once a mix has one;
+// the one-hour writes in [8], a long call's in [9] (HB-1978), only once it has some.
+const addMix = (bucket, model, u) => {
+  const m = bucket[model] ||= [0, 0, 0, 0]; m[0] += n(u.input); m[1] += n(u.output); m[2] += n(u.cacheRead); m[3] += n(u.cacheWrite);
+  if (longOf(u)) { while (m.length < 8) m.push(0); m[4] += n(u.input); m[5] += n(u.output); m[6] += n(u.cacheRead); m[7] += n(u.cacheWrite); }
+  const h = w1(u); if (h) { while (m.length < 10) m.push(0); m[8] += h; if (longOf(u)) m[9] += h; }
+};
 const flushStreak = (s) => { if (s.fail && s.fail.n >= STREAK_FLOOR && HW.streaks.length < 200) HW.streaks.push([s.fail.first, s.fail.last, s.fail.n, s.fail.limited]); s.fail = null; };
 const health = (sid, at, msg) => {
   if (!(at >= W30)) return;
@@ -267,7 +403,7 @@ const health = (sid, at, msg) => {
   const carried = n(u.input) + n(u.cacheRead) + n(u.cacheWrite);
   const cls = kind === "sched" || s.opener === "cron" || s.opener === "heartbeat" ? "scheduled" : s.opener === "followup" ? "followup" : "chat";
   addMix(HW.split[cls], model, u);
-  if (kind === "sched") { const p = key.split(":"); const job = p[2] === "cron" && p[3] ? p[3] : "(recovered)"; addMix(HW.jobTok[job] ||= {}, model, u); }
+  if (kind === "sched") { const p = key.split(":"); const job = p[2] === "cron" && p[3] ? p[3] : "(recovered)"; addMix(HW.jobTok[job] ||= D(), model, u); }
   if (kind === "conv") {
     HW.conv.push(carried); if (carried > 100000) HW.over100k++;
     const l = HW.latest[sid] ||= { key, at: 0, ctx: 0, calls: 0 }; l.calls++;
@@ -281,7 +417,7 @@ const health = (sid, at, msg) => {
   s.fresh = false; s.lastCall = at;
 };
 const P = (model) => win[model] ||= { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, toolUseCalls: 0, turns: 0, toolTurns: 0, toolCalls: 0, failedTurns: 0, failed7d: 0, first: 0, last: 0, ctx: [],
-  err: { malformedToolCall: 0, providerError: 0, rateLimited: 0, aborted: 0, truncated: 0, toolFailed: 0, retried: 0 }, h: {} };
+  err: { malformedToolCall: 0, providerError: 0, rateLimited: 0, aborted: 0, truncated: 0, toolFailed: 0, retried: 0 }, h: D() };
 // The same counts per UTC hour (HOUR_FIELDS in usage.ts), so the model-change
 // ledger can read a model's use from a switch on (modelLedger.ts).
 const H = (model, at) => { const k = new Date(at).toISOString().slice(0, 13); return P(model).h[k] ||= [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; };
@@ -304,6 +440,21 @@ const prof = (sid, at, msg) => {
     m.ctx.push(n(u.input) + n(u.cacheRead) + n(u.cacheWrite));
     if (parts) m.toolUseCalls++;
     hb[0]++; hb[1] += n(u.input); hb[2] += n(u.output); hb[3] += n(u.cacheRead); hb[4] += n(u.cacheWrite);
+    // A long call's part again (HB-1922): in the totals' long, and the hour's 13..16, only once there is one.
+    const h = w1(u);
+    if (longOf(u)) {
+      const l = m.long ||= { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+      l.input += n(u.input); l.output += n(u.output); l.cacheRead += n(u.cacheRead); l.cacheWrite += n(u.cacheWrite);
+      if (h) l.cacheWrite1h = (l.cacheWrite1h || 0) + h;
+      while (hb.length < 17) hb.push(0);
+      hb[13] += n(u.input); hb[14] += n(u.output); hb[15] += n(u.cacheRead); hb[16] += n(u.cacheWrite);
+    }
+    // The one-hour writes (HB-1978): in the totals, and the hour's 17 (18 of a long call), only once there are some.
+    if (h) {
+      m.cacheWrite1h = (m.cacheWrite1h || 0) + h;
+      while (hb.length < 19) hb.push(0);
+      hb[17] += h; if (longOf(u)) hb[18] += h;
+    }
   }
   if (!m.first || at < m.first) m.first = at; if (at > m.last) m.last = at;
   // A call after a failed one, before anyone wrote again: OpenClaw retried, and
@@ -365,6 +516,8 @@ const add = (sid, at, msg) => {
   if (at >= lastCtxAt) { lastCtxAt = at; lastCtx = ctx; }
   if (at >= dayAgo) { day.calls++; day.tokens += tok; }
   m.calls++; m.input += n(u.input); m.output += n(u.output); m.cacheRead += n(u.cacheRead); m.cacheWrite += n(u.cacheWrite); m.s.add(sid);
+  const h = w1(u); if (h) m.cacheWrite1h = (m.cacheWrite1h || 0) + h;
+  if (ctx > LONG) { const l = m.long ||= { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }; l.input += n(u.input); l.output += n(u.output); l.cacheRead += n(u.cacheRead); l.cacheWrite += n(u.cacheWrite); if (h) l.cacheWrite1h = (l.cacheWrite1h || 0) + h; }
   if (at >= since) { const k = new Date(at - (at % 300000) + 300000).toISOString(); slots[k] = (slots[k] || 0) + tok; callSlots[k] = (callSlots[k] || 0) + 1; }
   sessions.add(sid);
   if (at) { if (at < first) first = at; if (at > last) last = at; }
@@ -382,7 +535,10 @@ for (const d of dirs) {
   const dbf = path.join(root, d, "agent", "openclaw-agent.sqlite");
   let usedDb = false;
   let sqlite = null; try { sqlite = require("node:sqlite"); } catch {}
-  if (sqlite && fs.existsSync(dbf)) {
+  // A database there that is no regular file is not read (HB-2012): its calls are missing, so the read is partial.
+  const dbIs = sqlite && fs.existsSync(dbf) ? ownDb(dbf) : "";
+  if (dbIs === "no") bad++;
+  if (dbIs === "yes") {
     // Only a DB without the table (2026.7 keeps its calls in the .jsonl files)
     // falls back. Any other failure — busy, locked, corrupt — fails the whole
     // read: on 2026.9 the .jsonl files are pre-migration leftovers, and a
@@ -434,32 +590,33 @@ for (const d of dirs) {
   try { files = fs.readdirSync(sd).filter((f) => /\.jsonl(\.(reset|deleted)\.[^/]*)?$/.test(f) && f.indexOf("trajectory") < 0); } catch {}
   // A pre-migration .jsonl whose session the database already holds is the same calls again.
   if (usedDb) files = files.filter((f) => /\.(reset|deleted)\./.test(f));
-  try { const sj = JSON.parse(fs.readFileSync(path.join(sd, "sessions.json"), "utf8")); for (const [k, v] of Object.entries(sj || {})) if (v && v.sessionId && !keyOf[d + ":" + v.sessionId]) keyOf[d + ":" + v.sessionId] = k; } catch {}
+  // The index says which conversation each session is (a person's, a scheduled task's): one there that could not be read leaves them unknown, so the read is partial (HB-2012).
+  try { const sj = JSON.parse(readOwn(path.join(sd, "sessions.json")).toString("utf8")); for (const [k, v] of Object.entries(sj || {})) if (v && v.sessionId && !keyOf[d + ":" + v.sessionId]) keyOf[d + ":" + v.sessionId] = k; } catch (e) { if (e && (e.code === "EFTYPE" || e.code === "ESHORT")) bad++; }
   for (const f of files) {
     let text = "";
-    try { const raw = fs.readFileSync(path.join(sd, f)); text = (f.endsWith(".zst") ? zlib.zstdDecompressSync(raw) : raw).toString("utf8"); } catch { bad++; continue; }
+    try { const raw = readOwn(path.join(sd, f)); text = (f.endsWith(".zst") ? zlib.zstdDecompressSync(raw) : raw).toString("utf8"); } catch { bad++; continue; }
     lines(d, f.split(".")[0], text);
   }
 }
 for (const s of Object.values(hs)) flushStreak(s);
-const out = { models: {}, sessions: sessions.size, first: first === Infinity ? 0 : first, last, bad, slots, callSlots, day, lastCtx };
-for (const [k, m] of Object.entries(models)) out.models[k] = { calls: m.calls, input: m.input, output: m.output, cacheRead: m.cacheRead, cacheWrite: m.cacheWrite, maxCtx: m.maxCtx, sessions: m.s.size };
+const out = { models: D(), sessions: sessions.size, first: first === Infinity ? 0 : first, last, bad, slots, callSlots, day, lastCtx };
+for (const [k, m] of Object.entries(models)) out.models[k] = { calls: m.calls, input: m.input, output: m.output, cacheRead: m.cacheRead, cacheWrite: m.cacheWrite, ...(m.cacheWrite1h ? { cacheWrite1h: m.cacheWrite1h } : {}), maxCtx: m.maxCtx, sessions: m.s.size, ...(m.long ? { long: m.long } : {}) };
 // The 30-day profile: context size per call as its median and 90th percentile (nearest rank).
 const rank = (c, p) => (c.length ? c[Math.max(0, Math.ceil(p * c.length) - 1)] : 0);
-const wm = {};
+const wm = D();
 for (const [k, m] of Object.entries(win)) {
   const c = m.ctx.sort((a, b) => a - b); const { ctx, ...rest } = m;
   // Only the hours with something in them.
-  const h = {}; for (const [hk, v] of Object.entries(m.h)) if (v.some((x) => x)) h[hk] = v;
+  const h = D(); for (const [hk, v] of Object.entries(m.h)) if (v.some((x) => x)) h[hk] = v;
   if (m.calls || m.turns || m.err.toolFailed) wm[k] = { ...rest, h, ctxP50: rank(c, 0.5), ctxP90: rank(c, 0.9) };
 }
 // What each agent says it is for: the first lines of a Purpose (or Role,
 // Mission, "What you do") section of its SOUL.md, else its AGENTS.md.
-const purposes = {};
+const purposes = D();
 const HEAD = /^#{1,3}[ \t]+(?:your[ \t]+|my[ \t]+)?(purpose|role|mission|job|what you do)\b.*$/im;
 for (const d of dirs) {
   for (const f of ["SOUL.md", "AGENTS.md"]) {
-    let t = ""; try { t = fs.readFileSync(path.join(root, d, "agent", f), "utf8").slice(0, 65536); } catch { continue; }
+    let t = ""; try { t = readOwn(path.join(root, d, "agent", f)).toString("utf8").slice(0, 65536); } catch { continue; }
     const h = HEAD.exec(t); if (!h) continue;
     const body = t.slice(h.index + h[0].length).split(/\n#{1,6}[ \t]/)[0].replace(/\s+/g, " ").trim();
     if (body) { purposes[d] = body.slice(0, 240); break; }
@@ -469,7 +626,7 @@ for (const d of dirs) {
 let crons = null;
 try {
   const sq = require("node:sqlite"); const sf = path.join(root, "..", "state", "openclaw.sqlite");
-  if (fs.existsSync(sf)) {
+  if (ownDb(sf) === "yes") {
     const sdb = new sq.DatabaseSync(sf, { readOnly: true });
     try { sdb.exec("PRAGMA busy_timeout = 2000"); crons = sdb.prepare("SELECT enabled, declaration_key FROM cron_jobs").all().filter((j) => j.enabled && !j.declaration_key).length; }
     finally { sdb.close(); }
@@ -479,69 +636,105 @@ try {
 // the thinking and context settings, scheduled runs, and channel messages that
 // were retried (the gateway's own ingress queue: counts and times, no payload).
 // Sizes in characters, as OpenClaw's limits count them: a file's bytes are up to
-// three times that in Chinese or Japanese (HB-0601). A file over 1 MB is past
-// every limit whatever its unit, and is not read. Each count is kept by the
-// file's byte size and mtime in OpenClaw's tmp folder (left out of snapshots):
-// a file is read again only once it changed, not at every pass (seventh review).
-const SIZES = path.join(root, "..", "tmp", "hatchabot-instruction-sizes.json");
+// three times that in Chinese or Japanese (HB-0601), and without trailing
+// blanks, which OpenClaw leaves out (trimEnd, HB-0518). A file over 1 MB is
+// not read: its bytes are given, and it is named in fover. Each count is kept
+// by the file's byte size and mtime in OpenClaw's tmp folder (left out of
+// snapshots): a file is read again only once it changed, not at every pass
+// (seventh review). The "-v2" file: counts kept before trimming are not reused.
+const SIZES = path.join(root, "..", "tmp", "hatchabot-instruction-sizes-v2.json");
+try { fs.unlinkSync(path.join(root, "..", "tmp", "hatchabot-instruction-sizes.json")); } catch {}
 let knownSizes = {};
-try { knownSizes = JSON.parse(fs.readFileSync(SIZES, "utf8")) || {}; } catch {}
-const keptSizes = {}; let sizesChanged = false;
-const files = {};
+try { knownSizes = JSON.parse(readOwn(SIZES).toString("utf8")) || {}; } catch {}
+const keptSizes = D(); let sizesChanged = false;
+const files = D(), fover = D(), ffail = D(), bootDirs = [];
 for (const d of dirs) {
-  const f = {};
-  for (const name of ["AGENTS.md", "SOUL.md", "IDENTITY.md", "USER.md", "BOOTSTRAP.md", "MEMORY.md", "TOOLS.md"]) {
+  const f = D();
+  for (const name of ["AGENTS.md", "SOUL.md", "IDENTITY.md", "USER.md", "BOOTSTRAP.md", "MEMORY.md", "TOOLS.md", "HEARTBEAT.md"]) {
     try {
       const p = path.join(root, d, "agent", name); const st = fs.statSync(p);
-      if (!st.isFile()) continue;
-      if (st.size > 1048576) { f[name] = st.size; continue; }
+      // A FIFO, a device or a folder in its place is a file that could not be measured (HB-2012): named in ffail, below.
+      if (!st.isFile()) refuse("EFTYPE");
+      if (name === "BOOTSTRAP.md") bootDirs.push(d);
+      if (st.size > 1048576) { f[name] = st.size; (fover[d] ||= []).push(name); continue; }
       const k = knownSizes[p];
       if (Array.isArray(k) && k[0] === st.size && k[1] === st.mtimeMs && typeof k[2] === "number") f[name] = k[2];
-      else { f[name] = fs.readFileSync(p, "utf8").length; sizesChanged = true; }
+      else { f[name] = readOwn(p).toString("utf8").trimEnd().length; sizesChanged = true; }
       keptSizes[p] = [st.size, st.mtimeMs, f[name]];
-    } catch {}
+    } catch (e) {
+      // Not there is an answer; a file that could not be measured (refused,
+      // a loop of links, an I/O error) is not: it is named in ffail, and the
+      // pass keeps what it last knew of this directory's files (HB-1977 review).
+      const code = e && e.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") (ffail[d] ||= []).push(name);
+    }
   }
   files[d] = f;
 }
 if (sizesChanged || Object.keys(knownSizes).length !== Object.keys(keptSizes).length) {
   try {
     fs.mkdirSync(path.dirname(SIZES), { recursive: true });
-    const t = SIZES + "." + process.pid; fs.writeFileSync(t, JSON.stringify(keptSizes)); fs.renameSync(t, SIZES);
+    // Made new ("wx"): a FIFO left at its name fails the write at once instead of holding it (HB-2012).
+    const t = SIZES + "." + process.pid; fs.writeFileSync(t, JSON.stringify(keptSizes), { flag: "wx" }); fs.renameSync(t, SIZES);
   } catch {}
+}
+// Which of them have their setup done: OpenClaw drops BOOTSTRAP.md from the
+// prompt then, and loads it while it is pending (bootstrap-files.ts
+// filterCompletedWorkspaceBootstrapFile). Done is a setupCompletedAt in the
+// workspace's state file (2026.6.11) or in the state database's
+// workspace_setup_state (2026.9), read below; anything else is pending, as
+// OpenClaw takes a state it cannot read.
+const setupDone = new Set();
+for (const d of bootDirs) {
+  for (const p of [path.join(root, d, "agent", "openclaw-workspace-state.json"), path.join(root, d, "agent", ".openclaw", "workspace-state.json")]) {
+    try { const st = JSON.parse(readOwn(p).toString("utf8")); if (st && typeof st.setupCompletedAt === "string" && st.setupCompletedAt.trim()) setupDone.add(d); } catch {}
+  }
 }
 // The OpenClaw this container runs: which files go in every turn depends on it
 // (2026.9.6 and later leave TOOLS.md out, HB-0516). "" when not found.
 const OC_PACKAGE = [path.join(path.dirname(process.execPath), "..", "lib", "node_modules", "openclaw", "package.json"), "/usr/local/lib/node_modules/openclaw/package.json", "/usr/lib/node_modules/openclaw/package.json"];
 let ocv = "";
 for (const p of OC_PACKAGE) {
-  try { const v = JSON.parse(fs.readFileSync(p, "utf8")).version; if (typeof v === "string" && /^[0-9][0-9A-Za-z.+-]{0,39}$/.test(v)) { ocv = v; break; } } catch {}
+  try { const v = JSON.parse(readOwn(p).toString("utf8")).version; if (typeof v === "string" && /^[0-9][0-9A-Za-z.+-]{0,39}$/.test(v)) { ocv = v; break; } } catch {}
 }
-let cfg = null;
+let cfg = null; const lim = D();
 try {
-  const c = JSON.parse(fs.readFileSync(path.join(root, "..", "openclaw.json"), "utf8")) || {};
+  const c = JSON.parse(readOwn(path.join(root, "..", "openclaw.json")).toString("utf8")) || {};
   const ag = c.agents || {}; const def = ag.defaults || {};
   const lvl = (v) => (typeof v === "string" && v.length < 20 ? v : undefined);
-  const agentThinking = {};
+  const agentThinking = D();
   for (const e of Array.isArray(ag.list) ? ag.list : []) if (e && e.id && lvl(e.thinkingDefault)) agentThinking[e.id] = lvl(e.thinkingDefault);
   for (const [id, e] of Object.entries(ag.entries || {})) if (e && lvl(e.thinkingDefault)) agentThinking[id] = lvl(e.thinkingDefault);
-  const modelThinking = {};
+  const modelThinking = D();
   for (const [ref, e] of Object.entries(def.models || {})) if (e && e.params && lvl(e.params.thinking)) modelThinking[ref] = lvl(e.params.thinking);
-  const caps = {};
+  const caps = D();
   for (const [p, pv] of Object.entries((c.models && c.models.providers) || {})) for (const m of (pv && Array.isArray(pv.models) ? pv.models : [])) if (m && m.id && typeof m.contextTokens === "number") caps[p + "/" + m.id] = m.contextTokens;
   cfg = { thinkingDefault: lvl(def.thinkingDefault), agentThinking, modelThinking, caps };
+  // The instruction limits each agent has (HB-0518): its entry's, else the defaults' (OpenClaw 2026.9.8's
+  // resolveBootstrapCharLimit). Only a positive number counts; none set leaves OpenClaw's own.
+  const entryOf = (d) => (Array.isArray(ag.list) ? ag.list.find((e) => e && typeof e.id === "string" && e.id.trim().toLowerCase() === d.toLowerCase()) : undefined)
+    || Object.entries(ag.entries && typeof ag.entries === "object" ? ag.entries : {}).filter(([k]) => k.trim().toLowerCase() === d.toLowerCase()).map(([, e]) => e)[0];
+  const pos = (v) => (typeof v === "number" && isFinite(v) && v > 0 ? Math.floor(v) : undefined);
+  for (const d of dirs) {
+    const e = entryOf(d) || {}; const l = {};
+    const max = pos(e.bootstrapMaxChars !== undefined && e.bootstrapMaxChars !== null ? e.bootstrapMaxChars : def.bootstrapMaxChars);
+    const total = pos(e.bootstrapTotalMaxChars !== undefined && e.bootstrapTotalMaxChars !== null ? e.bootstrapTotalMaxChars : def.bootstrapTotalMaxChars);
+    if (max) l.max = max; if (total) l.total = total;
+    if (max || total) lim[d] = l;
+  }
 } catch { cfg = null; }
 let jobs = null, ingress = null;
 try {
   const sq = require("node:sqlite"); const sf = path.join(root, "..", "state", "openclaw.sqlite");
-  if (fs.existsSync(sf)) {
+  if (ownDb(sf) === "yes") {
     const sdb = new sq.DatabaseSync(sf, { readOnly: true });
     try {
       sdb.exec("PRAGMA busy_timeout = 2000");
       try {
-        const names = {}; const system = new Set();
+        const names = D(); const system = new Set();
         const off = new Set();
         for (const j of sdb.prepare("SELECT job_id, name, declaration_key, enabled FROM cron_jobs").all()) { if (Number(j.enabled) === 0) off.add(j.job_id); if (j.declaration_key) system.add(j.job_id); else names[j.job_id] = String(j.name || "").slice(0, 60); }
-        const byJob = {};
+        const byJob = D();
         for (const r of sdb.prepare("SELECT job_id, status, started_at_ms, finished_at_ms FROM cron_run_receipts WHERE started_at_ms >= ? ORDER BY started_at_ms").all(W30)) {
           if (system.has(r.job_id)) continue;
           const j = byJob[r.job_id] ||= { id: r.job_id, name: names[r.job_id], off: off.has(r.job_id) || undefined, runs: 0, ok: 0, error: 0, interrupted: 0, skipped: 0, streak: 0, first: 0, last: 0, lastStatus: "", rr: [], prevErrAt: 0 };
@@ -559,10 +752,23 @@ try {
             first: Number(r.received_at) || 0, last: Number(r.last_attempt_at) || Number(r.updated_at) || 0,
             why: /handler-timeout|stalled/i.test(String(r.last_error || "")) ? "handler-timeout" : r.last_error ? "error" : "", fr: r.failed_reason ? String(r.failed_reason).slice(0, 40) : "" }));
       } catch { ingress = null; }
+      if (bootDirs.length) {
+        try {
+          const done = new Set();
+          for (const r of sdb.prepare("SELECT workspace_path, setup_completed_at FROM workspace_setup_state").all()) {
+            if (typeof r.workspace_path === "string" && typeof r.setup_completed_at === "string" && r.setup_completed_at.trim()) done.add(path.resolve(r.workspace_path));
+          }
+          for (const d of bootDirs) {
+            const ws = path.join(root, d, "agent"); let real = ws;
+            try { real = fs.realpathSync(ws); } catch {}
+            if (done.has(path.resolve(ws)) || done.has(real)) setupDone.add(d);
+          }
+        } catch {}
+      }
     } finally { sdb.close(); }
   }
 } catch { jobs = null; ingress = null; }
-const main = {}; const top = [];
+const main = D(); const top = [];
 for (const [sid, l] of Object.entries(HW.latest)) {
   const d = sid.split(":")[0];
   if (l.key === "agent:" + d + ":main" && (!main[d] || l.at > main[d].at)) main[d] = { ctx: l.ctx, at: l.at };
@@ -571,7 +777,7 @@ for (const [sid, l] of Object.entries(HW.latest)) {
 }
 top.sort((a, b) => b.ctx - a.ctx);
 const cs = HW.conv.sort((a, b) => a - b);
-out.health = { v: 1, since: W30, ...(ocv ? { ocv } : {}),
+out.health = { v: 1, since: W30, ...(ocv ? { ocv } : {}), fv: 2, fover, ...(Object.keys(ffail).length ? { ffail } : {}), pending: bootDirs.filter((d) => !setupDone.has(d)), lim,
   conv: { calls: cs.length, p50: rank(cs, 0.5), p90: rank(cs, 0.9), max: cs.length ? cs[cs.length - 1] : 0, over100k: HW.over100k },
   main, top: top.slice(0, 5), cache: HW.cache, split: HW.split, jobTokens: HW.jobTok, thinking: { calls: HW.think[0], of: HW.think[1] },
   cfg, files, compactions: HW.comp, jobs, ingress, big: HW.big, guard: HW.guard, streaks: HW.streaks };
@@ -603,28 +809,176 @@ export async function agentUsage(
   // as a counter reading, the next whole read counted the skipped rows as fresh use
   // (the 2026-09-28 class; audit, 2026-10-23). Strict callers get the partial read
   // marked, so the sampler preserves its last complete accounting snapshot.
-  let raw: { models?: Record<string, UsageSplit & { calls: number; sessions: number; maxCtx?: number }>; sessions?: number; first?: number; last?: number; slots?: Record<string, number>; callSlots?: Record<string, number>; day?: { calls?: number; tokens?: number }; lastCtx?: number; bad?: number;
-    window?: { since?: number; models?: Record<string, WindowModelStats>; promptErrors?: number; hourly?: boolean }; purposes?: Record<string, string>; crons?: number | null;
-    health?: TokenHealthRaw; searches?: { v?: number; since?: number; from?: number; hours?: Record<string, Record<string, number>> } };
+  // Its numbers are checked whole before any is added (usageFromReader, HB-2016 part 1): one that is no count fails the read as bad JSON does.
   try {
-    raw = JSON.parse(res.stdout);
+    const raw = JSON.parse(res.stdout) as ReaderOutput;
     if (!raw || typeof raw.models !== 'object') throw new Error('no usage object');
+    return usageFromReader(raw);
   } catch (err) {
     if (opts.strict) throw err;
     return EMPTY;
   }
+}
+
+/** What USAGE_READER_SCRIPT prints. */
+type ReaderOutput = { models?: Record<string, UsageSplit & { calls: number; sessions: number; maxCtx?: number; long?: UsageSplit }>; sessions?: number; first?: number; last?: number; slots?: Record<string, number>; callSlots?: Record<string, number>; day?: { calls?: number; tokens?: number }; lastCtx?: number; bad?: number;
+    window?: { since?: number; models?: Record<string, WindowModelStats>; promptErrors?: number; hourly?: boolean }; purposes?: Record<string, string>; crons?: number | null;
+    health?: TokenHealthRaw; searches?: { v?: number; since?: number; from?: number; hours?: Record<string, Record<string, number>> } };
+
+/** A count as the reader makes one (its `n`, and its sums): a number from none to the largest whole number a double holds exactly. Not a numeric string, a null or a NaN. */
+const isCount = (x: unknown): x is number => typeof x === 'number' && x >= 0 && x <= Number.MAX_SAFE_INTEGER;
+/** A time in ms that a Date can hold (toISOString takes it), and a count. */
+const isStamp = (x: unknown): x is number => isCount(x) && x <= 8.64e15;
+/** A time in ms that a Date can hold, before 1970 too (what a database row of OpenClaw's gives). */
+const isTime = (x: unknown): x is number => typeof x === 'number' && Math.abs(x) <= 8.64e15;
+const isRecord = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x);
+const optCount = (x: unknown) => x === undefined || isCount(x);
+const counts = <K extends string>(v: unknown, keys: readonly K[]): v is Record<string, unknown> & Record<K, number> => isRecord(v) && keys.every((k) => isCount(v[k]));
+const each = (v: unknown, ok: (x: unknown) => boolean) => isRecord(v) && Object.values(v).every(ok);
+const list = (v: unknown, ok: (x: unknown) => boolean) => Array.isArray(v) && v.every(ok);
+const isString = (x: unknown) => typeof x === 'string';
+/** A part no more than the whole it is part of, but for a double's rounding: the reader adds the same calls to both. */
+const within = (part: number, whole: number) => part <= whole + whole * 1e-12;
+const SPLIT = ['input', 'output', 'cacheRead', 'cacheWrite'] as const;
+/** A model's long calls' part (and its one-hour writes): each count no more than the model's own (`of`). */
+const longHolds = (l: unknown, of: Record<string, unknown>) => l === undefined || (isRecord(l) && SPLIT.every((k) => isCount(l[k]) && within(l[k], of[k] as number))
+  && (l.cacheWrite1h === undefined || (isCount(l.cacheWrite1h) && within(l.cacheWrite1h, l.cacheWrite as number) && within(l.cacheWrite1h, (of.cacheWrite1h as number | undefined) ?? 0))));
+const MODEL_COUNTS = ['calls', 'input', 'output', 'cacheRead', 'cacheWrite', 'sessions'] as const;
+const WINDOW_COUNTS = ['calls', 'input', 'output', 'cacheRead', 'cacheWrite', 'toolUseCalls', 'turns', 'toolTurns', 'toolCalls', 'failedTurns', 'failed7d', 'ctxP50', 'ctxP90'] as const;
+const TURN_ERRORS = ['malformedToolCall', 'providerError', 'rateLimited', 'aborted', 'truncated', 'toolFailed', 'retried'] as const;
+const field = (f: HourField) => HOUR_FIELDS.indexOf(f);
+/** An hour's bucket as the reader makes one: 13 counts, 17 with its long calls' part, 19 with the one-hour writes; each part no more than its whole. */
+function hourHolds(v: unknown): boolean {
+  if (!Array.isArray(v) || ![13, 17, HOUR_FIELDS.length].includes(v.length) || !v.every(isCount)) return false;
+  const at = (f: HourField) => (v[field(f)] as number | undefined) ?? 0;
+  return within(at('longInput'), at('input')) && within(at('longOutput'), at('output')) && within(at('longCacheRead'), at('cacheRead')) && within(at('longCacheWrite'), at('cacheWrite'))
+    && within(at('cacheWrite1h'), at('cacheWrite')) && within(at('longCacheWrite1h'), at('cacheWrite1h')) && within(at('longCacheWrite1h'), at('longCacheWrite'));
+}
+/** A token mix of token health's (its split and scheduled tasks'): 4 counts, 8 with a long call's, 10 with the one-hour writes. */
+const mixHolds = (v: unknown) => Array.isArray(v) && [4, 8, 10].includes(v.length) && v.every(isCount);
+/**
+ * Token health as the reader makes it (TokenHealthRaw), what Token Health
+ * reads without asking first: the conversations' counts, each directory's main
+ * conversation and the largest, the cache tallies, the mixes, the thinking,
+ * the instruction files, the compactions, the turns and streaks, each a count
+ * or a time; the settings, the scheduled tasks' runs and the retried messages
+ * as the reader writes them, or null where it could not read them. The first
+ * part that is not, by its name (`health.conv`), or undefined.
+ */
+function healthProblem(h: unknown): string | undefined {
+  if (h === undefined) return undefined;
+  if (!isRecord(h)) return 'health';
+  const tally = (v: unknown) => Array.isArray(v) && v.length === 3 && v.every(isCount);
+  const tuple = (v: unknown, n: number) => Array.isArray(v) && v.length === n && v.every(isTime);
+  const cfg = (c: unknown) => c === null || (isRecord(c) && (c.thinkingDefault === undefined || isString(c.thinkingDefault))
+    && each(c.agentThinking, isString) && each(c.modelThinking, isString)
+    // A number as openclaw.json gives it, or null for one JSON cannot write (1e400 is read as Infinity).
+    && each(c.caps, (n) => n === null || typeof n === 'number'));
+  const job = (j: unknown) => isRecord(j) && ['runs', 'ok', 'error', 'interrupted', 'skipped', 'streak'].every((k) => isCount(j[k])) && isTime(j.first) && isTime(j.last)
+    && (j.name === undefined || isString(j.name)) && (j.off === undefined || j.off === true) && list(j.rr, (r) => Array.isArray(r) && r.length === 2 && isTime(r[0]) && typeof r[1] === 'number' && Number.isFinite(r[1]));
+  const message = (m: unknown) => isRecord(m) && ['ch', 'acct', 'id', 'st', 'why', 'fr'].every((k) => isString(m[k])) && isCount(m.att) && isTime(m.first) && isTime(m.last);
+  const top = (t: unknown) => isRecord(t) && isString(t.kind) && isCount(t.ctx) && isStamp(t.at) && isCount(t.calls);
+  const names = (v: unknown) => v === undefined || each(v, (n) => list(n, isString));
+  const parts: Array<[string, (v: unknown) => boolean]> = [
+    ['v', (v) => v === 1], ['since', isStamp],
+    ['conv', (v) => counts(v, ['calls', 'p50', 'p90', 'max', 'over100k'])],
+    ['main', (v) => each(v, (m) => isRecord(m) && isCount(m.ctx) && isStamp(m.at))], ['top', (v) => list(v, top)],
+    ['cache', (v) => isRecord(v) && tally(v.first5) && tally(v.firstCold) && tally(v.inside)],
+    ['split', (v) => isRecord(v) && ['chat', 'followup', 'scheduled'].every((k) => each(v[k], mixHolds))],
+    ['jobTokens', (v) => each(v, (j) => each(j, mixHolds))], ['thinking', (v) => counts(v, ['calls', 'of'])], ['cfg', cfg],
+    ['files', (v) => each(v, (f) => each(f, isCount))],
+    ['compactions', (v) => isRecord(v) && isCount(v.n) && isStamp(v.last) && isCount(v.before)],
+    ['jobs', (v) => v === null || list(v, job)], ['ingress', (v) => v === null || list(v, message)],
+    ['big', (v) => list(v, (b) => tuple(b, 2))], ['guard', (v) => list(v, isTime)], ['streaks', (v) => list(v, (t) => tuple(t, 4))],
+    ['fv', (v) => v === undefined || v === 2], ['fover', names], ['ffail', names], ['pending', (v) => v === undefined || list(v, isString)],
+    ['lim', (v) => v === undefined || each(v, (l) => isRecord(l) && optCount(l.max) && optCount(l.total))], ['ocv', (v) => v === undefined || isString(v)],
+  ];
+  const bad = parts.find(([k, ok]) => !ok(h[k]));
+  return bad ? `health.${bad[0]}` : undefined;
+}
+/** A 5-minute slot's key as the reader writes it (its end, an ISO time), from the 30 days on when the reading says where they start. */
+const SLOT_KEY = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00\.000Z$/;
+const HOUR_KEY = /^\d{4}-\d{2}-\d{2}T\d{2}$/;
+/**
+ * Whether the reader's output holds together, before any of it is added up
+ * or kept (HB-2016 part 1). Every number that is added or kept as a counter
+ * is a count, and what is a part of another is no more than it: the 5-minute
+ * slots' tokens and calls, and the last day's, of the totals (a first reading
+ * writes the counter as the total less the slots: 101 tokens of slots in a
+ * total of 100 opened it at -1); a model's long calls and one-hour writes of
+ * its own; an hour bucket's parts of the hour. The 30 days' models have every
+ * count the reader writes (a model without its calls was added as `0 +
+ * undefined`), with hours and slots dated as the reader dates them and inside
+ * its 30 days. Token health and the Purposes are what the reader writes, with
+ * its nulls (healthProblem). One that is not makes none of it a reading: the
+ * counter, the profile and token health stay as the last good one left them.
+ * The name of the first field that is not (one of ours, never one the reading
+ * gave, as a model's), or undefined when it all holds.
+ */
+function readerOutputProblem(raw: ReaderOutput): string | undefined {
+  if (!isRecord(raw) || !isRecord(raw.models)) return 'models';
+  let tokens = 0, calls = 0;
+  for (const m of Object.values(raw.models as Record<string, unknown>)) {
+    if (!counts(m, MODEL_COUNTS) || !optCount(m.cacheWrite1h) || !optCount(m.maxCtx) || !longHolds(m.long, m)) return 'models';
+    if (m.cacheWrite1h !== undefined && !within(m.cacheWrite1h, m.cacheWrite)) return 'models';
+    if (m.maxCtx !== undefined && !within(m.maxCtx, m.input + m.cacheRead + m.cacheWrite)) return 'models';
+    tokens += m.input + m.output + m.cacheRead + m.cacheWrite; calls += m.calls;
+  }
+  const w = raw.window;
+  if (w !== undefined && (!isRecord(w) || !isStamp(w.since) || !optCount(w.promptErrors) || !(w.hourly === undefined || typeof w.hourly === 'boolean') || !isRecord(w.models))) return 'window';
+  const from = w ? new Date(w.since as number).toISOString() : '';
+  const slotsHold = (slots: unknown, whole: number) => {
+    if (slots === undefined) return true;
+    if (!isRecord(slots)) return false;
+    let sum = 0;
+    for (const [k, v] of Object.entries(slots)) {
+      if (!SLOT_KEY.test(k) || Number.isNaN(Date.parse(k)) || k < from || !isCount(v)) return false;
+      sum += v;
+    }
+    return within(sum, whole);
+  };
+  if (!slotsHold(raw.slots, tokens)) return 'slots';
+  if (!slotsHold(raw.callSlots, calls)) return 'callSlots';
+  if (raw.day !== undefined && (!counts(raw.day, ['calls', 'tokens']) || !within(raw.day.calls!, calls) || !within(raw.day.tokens!, tokens))) return 'day';
+  for (const [k, v] of [['sessions', raw.sessions], ['lastCtx', raw.lastCtx], ['bad', raw.bad]] as const) if (!optCount(v)) return k;
+  for (const [k, v] of [['first', raw.first], ['last', raw.last]] as const) if (!(v === undefined || isStamp(v))) return k;
+  if (!(raw.crons === undefined || raw.crons === null || isCount(raw.crons))) return 'crons';
+  if (raw.purposes !== undefined && !each(raw.purposes, isString)) return 'purposes';
+  if (w) {
+    const fromHour = from.slice(0, 13);
+    for (const m of Object.values(w.models as Record<string, unknown>)) {
+      if (!counts(m, WINDOW_COUNTS) || !isStamp(m.first) || !isStamp(m.last) || !counts(m.err, TURN_ERRORS)) return 'window.models';
+      if (!optCount(m.cacheWrite1h) || (m.cacheWrite1h !== undefined && !within(m.cacheWrite1h, m.cacheWrite)) || !longHolds(m.long, m)) return 'window.models';
+      if (!isRecord(m.h) || !Object.entries(m.h).every(([k, v]) => HOUR_KEY.test(k) && !Number.isNaN(Date.parse(`${k}:00:00Z`)) && k >= fromHour && hourHolds(v))) return 'window.models.h';
+    }
+  }
+  return healthProblem(raw.health);
+}
+
+/** A reading usageFromReader refused, and the first field of it that did not hold (readerOutputProblem): the usage pass logs it (usage.sample_refused). */
+export class ReadingRefused extends Error {
+  constructor(readonly field: string) { super('the usage reading does not hold together'); }
+}
+
+/** The reader's output as an agent's usage (agentUsage, after the read); its numbers checked whole first (readerOutputProblem, ReadingRefused). */
+export function usageFromReader(raw: ReaderOutput): AgentUsage {
+  const field = readerOutputProblem(raw);
+  if (field) throw new ReadingRefused(field);
   const byModel = Object.entries(raw.models ?? {}).map(([model, m]) => {
     const tokens = m.input + m.output + m.cacheRead + m.cacheWrite;
-    return { model, tokens, calls: m.calls, sessions: m.sessions, input: m.input, output: m.output, cacheRead: m.cacheRead, cacheWrite: m.cacheWrite,
-      ...(typeof m.maxCtx === 'number' ? { maxContext: m.maxCtx } : {}) };
+    const hour = typeof m.cacheWrite1h === 'number' && Number.isFinite(m.cacheWrite1h) && m.cacheWrite1h > 0 ? Math.min(m.cacheWrite1h, m.cacheWrite) : 0;
+    return { model, tokens, calls: m.calls, sessions: m.sessions, input: m.input, output: m.output, cacheRead: m.cacheRead, cacheWrite: m.cacheWrite, ...(hour > 0 ? { cacheWrite1h: hour } : {}),
+      ...(typeof m.maxCtx === 'number' ? { maxContext: m.maxCtx } : {}), ...(longParts(m.long) ? { long: longParts(m.long) } : {}) };
   }).sort((a, b) => b.tokens - a.tokens);
-  const sum = (k: keyof UsageSplit | 'calls' | 'tokens') => byModel.reduce((s, m) => s + (m[k] as number), 0);
+  const sum = (k: keyof UsageSplit | 'calls' | 'tokens') => byModel.reduce((s, m) => s + ((m[k] as number | undefined) ?? 0), 0);
   const totalTokens = sum('tokens');
+  // Of all the writes, those to the one-hour cache (HB-1978): a part of cacheWrite, never added to the tokens again.
+  const oneHour = sum('cacheWrite1h');
   const first = Number(raw.first) || 0, last = Number(raw.last) || 0;
   const spanMs = first && last > first ? last - first : undefined;
   return {
     totalTokens,
-    input: sum('input'), output: sum('output'), cacheRead: sum('cacheRead'), cacheWrite: sum('cacheWrite'),
+    input: sum('input'), output: sum('output'), cacheRead: sum('cacheRead'), cacheWrite: sum('cacheWrite'), ...(oneHour > 0 ? { cacheWrite1h: oneHour } : {}),
     calls: sum('calls'),
     sessions: Number(raw.sessions) || 0,
     lastActive: last > 0 ? new Date(last).toISOString() : undefined,

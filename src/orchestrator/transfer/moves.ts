@@ -12,10 +12,10 @@ import { allowedPeerAddress, pinnedPeerFetch, type PeerFetch } from '../../util/
 import { markBusy } from '../coordination/busy.js';
 import type { OperationRecorder } from '../coordination/operations.js';
 import { imageVersionForMove, runningVersionForMove } from '../machines/buildInputs.js';
-import { derivedByTag, ensureImageOn } from '../machines/imageRecipe.js';
+import { derivedByTag, ensureImageOn, imageTagTurn, recordIsOn, recordMachine } from '../machines/imageRecipe.js';
 import { moveImageRefusal, migrateAgent, preflight, type MigrateOptions, type MigrateResult, type Peer, type PreflightAnswer } from './migrate.js';
 import { moveAgentToHost } from './moveHost.js';
-import { ImageDecisionNeeded, importImageVersion, settleImage, TransferError } from './transfer.js';
+import { ImageDecisionNeeded, importImageVersion, settleImage, THIS_MACHINE, TransferError } from './transfer.js';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 import { NO_OPS_DOOR } from '../../ops/opsServer.js';
 
@@ -95,8 +95,10 @@ export interface MovesDeps {
   channel: CompositeTelegramProvisioner;
   /** The memory search service as a build needs it (routes.ts's, read when a move runs). */
   embedder: () => ProvisionDeps['embedder'];
-  /** Is a setup or rebuild in flight for the agent? (The setup and rebuild queue: no move begins under one.) */
+  /** Is a setup or rebuild in flight for the agent? (The setup and rebuild queue.) */
   isInFlight: (agentId: string) => boolean;
+  /** Is a rebuild of the agent pending, here or kept queued in its record? (The rebuild queue's rebuildPending: no move begins under one, HB-0489.) */
+  rebuildPending: (agentId: string) => boolean;
   /** How another server is called: pinnedPeerFetch unless a test stubs it. */
   peerFetch?: PeerFetch;
   /** Deleted or being deleted. */
@@ -131,9 +133,21 @@ export function createMoves(deps: MovesDeps): Moves {
     ensurePinnedImage: async (agent, image, host) => {
       const release = markBusy(agent.id, 'move-image');
       try {
-        // Derived images are built, and their records kept, on this machine.
-        return await ensureImageOn(providerFor(host.id), providerFor(agent.hostId), image,
-          derivedByTag((n) => store.getDerivedImage(n)), host.name, host.kind === 'local');
+        // The machine of a derived image record's own build takes its image
+        // of the name as the record's; any other, this machine too, judges it
+        // as a copy, by its stamp (HB-1572). With no record, this machine, as before.
+        // Decided in the target's turn of the tag, the record read there: a
+        // build of it under way (a Rebuild here of a runner's record, which
+        // writes the record only as it ends) has ended first, and its image is
+        // judged by the record it wrote, never built over with the record's
+        // recipe from before it (HB-1572 review).
+        const target = providerFor(host.id);
+        const derived = derivedByTag((n) => store.getDerivedImage(n));
+        return await imageTagTurn(target, image, { here: host.kind === 'local' }).run(() => {
+          const rec = derived(image);
+          const recordsThere = rec ? recordIsOn(rec, recordMachine(host)) : host.kind === 'local';
+          return ensureImageOn(target, providerFor(agent.hostId), image, derived, host.name, recordsThere, host.kind === 'local', true);
+        });
       } finally {
         release();
       }
@@ -165,14 +179,14 @@ export function createMoves(deps: MovesDeps): Moves {
       { store, operations, opsDoor: NO_OPS_DOOR, dbPath: deps.dbPath, secrets, channel: deps.channel, log: trace(agent.id), embedder: deps.embedder(),
         source: providerFor(agent.hostId), sourceHostId: agent.hostId, target: providerFor(host.id),
         requestedBy: o.requestedBy, onOperation: o.onOperation, dropPin: o.dropPin,
-        rebuildWaiting: () => deps.isInFlight(agent.id), preflightRefusal: o.preflightRefusal, afterStart: deps.afterStart },
+        rebuildWaiting: () => deps.rebuildPending(agent.id), preflightRefusal: o.preflightRefusal, afterStart: deps.afterStart },
       agent.id,
       host.id,
     ),
 
     rehost: (agent, peer, o) => migrateAgent(
       { store, operations, opsDoor: NO_OPS_DOOR, secrets, provider: providerFor(agent.hostId), channel: deps.channel,
-        log: trace(agent.id), peerFetch: deps.peerFetch, afterStart: deps.afterStart },
+        log: trace(agent.id), peerFetch: deps.peerFetch, afterStart: deps.afterStart, rebuildWaiting: () => deps.rebuildPending(agent.id) },
       agent.id,
       peer,
       o,
@@ -183,11 +197,13 @@ export function createMoves(deps: MovesDeps): Moves {
       const host = hosts.find(h => h.kind === 'local') ?? hosts[0];
       if (!host) return preflight(store, ownerId, ask);
       const deps = { store, provider: providerFor(host.id) };
+      const on = recordMachine(host);
+      const where = host.kind === 'local' ? THIS_MACHINE : host.name;
       try {
         const image = ask.image ? await settleImage(deps, ask.image, {
           image: ask.imageChoice, mayBuild: store.ownsHost(host, ownerId),
-        }, host.kind === 'local' ? 'this machine' : host.name) : {};
-        const { version, selectedImage } = await importImageVersion(deps, image);
+        }, where, on) : {};
+        const { version, selectedImage } = await importImageVersion(deps, image, on, where);
         return preflight(store, ownerId, ask, { openclawVersion: version, selectedImage });
       } catch (err) {
         if (!(err instanceof TransferError)) throw err;

@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 // @ts-expect-error — isolated runner with injected boundaries, plain .mjs
 import { customizeSkill, runSkillsScenarios, skillsDiagnosticTail } from '../scripts/skills-scenarios.mjs';
+import { fixtureBin } from './helpers/scriptEnv.js';
 
 const PACK = 'hatchabot-writing', RUN = 'fixture-unique-run';
 const RECEIPT = '/home/node/.openclaw/skill-acceptance-receipt.json';
@@ -384,7 +385,7 @@ describe('the live skills acceptance runner, entirely injected', () => {
   it('generates the fixture receipt only when its CLI is invoked, with no install access', async () => {
     const w = world(); await runSkillsScenarios(w.lib, { runId: RUN });
     const home = mkdtempSync(join(tmpdir(), 'hb-skills-fixture-')); dirs.push(home);
-    const bin = join(home, 'bin'); mkdirSync(bin);
+    const bin = fixtureBin(home, dirs);
     const receipt = join(home, 'receipt.jsonl'), script = join(home, 'fixture.cjs');
     writeFileSync(script, w.files.get(FIXTURE)!.replaceAll(RECEIPT, receipt));
     const run = () => spawnSync(process.execPath, [script], { cwd: home, env: { HOME: home, PATH: bin }, encoding: 'utf8', timeout: 5000 });
@@ -399,7 +400,7 @@ describe('the live skills acceptance runner, entirely injected', () => {
 describe('optional live-lib request and command budgets in a temporary HOME', () => {
   it('imports the tsx skills entry without loading install configuration or running its CLI', () => {
     const home = mkdtempSync(join(tmpdir(), 'hb-skills-import-')); dirs.push(home);
-    const bin = join(home, 'bin'); mkdirSync(bin);
+    const bin = fixtureBin(home, dirs);
     const config = join(home, '.config', 'hatchabot'); mkdirSync(config, { recursive: true });
     writeFileSync(join(config, 'env'), 'HATCHABOT_TOKEN=fixture-import-must-not-read\n');
     const url = pathToFileURL(resolve('scripts/skills-scenarios.mjs')).href;
@@ -422,7 +423,7 @@ describe('optional live-lib request and command budgets in a temporary HOME', ()
 
   it('propagates cancellation, retains read retry, and never looks up or executes a Docker command after an aborted bounded call', () => {
     const home = mkdtempSync(join(tmpdir(), 'hb-live-budgets-')); dirs.push(home);
-    const bin = join(home, 'bin'); mkdirSync(bin);
+    const bin = fixtureBin(home, dirs);
     writeFileSync(join(bin, 'docker'), '#!/bin/sh\nprintf "fixture docker invoked\\n"\n', { mode: 0o755 });
     const url = pathToFileURL(resolve('scripts/live-lib.mjs')).href;
     const code = `

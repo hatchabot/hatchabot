@@ -4,7 +4,7 @@ import { ChildProcess, execFile, execFileSync, spawnSync } from 'node:child_proc
 import { randomBytes } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { gunzipSync } from 'node:zlib';
-import { fixtureShell, readerOptions, shellWord } from './helpers/scriptEnv.js';
+import { pathEntry, pathFree, fixtureShell, readerOptions, shellWord } from './helpers/scriptEnv.js';
 import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -266,7 +266,7 @@ describe('seed script — a first build replaces the scaffold with the files it 
     const bin = join(root, 'bin');
     execFileSync('mkdir', ['-p', bin]);
     for (const b of ['bash', 'mkdir', 'cp', 'rm']) execFileSync('ln', ['-sf', execFileSync('bash', ['-c', `command -v ${b}`], { encoding: 'utf8' }).trim(), join(bin, b)]);
-    const r = spawnSync(join(bin, 'bash'), ['-c', `set -euo pipefail\n${openclaw}\n${body}`], { encoding: 'utf8', env: { PATH: bin, HOME: join(root, 'home') } });
+    const r = spawnSync(join(bin, 'bash'), ['-c', `set -euo pipefail\n${openclaw}\n${body}`], { encoding: 'utf8', env: { PATH: pathEntry(bin), HOME: join(root, 'home') } });
     expect(r.status, r.stderr).toBe(0);
   };
   const ws = (root: string, name: string) => readFileSync(join(root, 'home/.openclaw/agents/kitchen-helper/agent', name), 'utf8');
@@ -864,7 +864,7 @@ exit 0
       const vars = Object.fromEntries(envFile.split('\n').filter(Boolean).map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
       const [file, ...rest] = [...command.slice(0, -2), ...argv];
       // The image's sh is dash (Debian); the decode is POSIX sh, so any sh runs it where dash is missing (the exec test is skipped there).
-      const r = spawnSync(file === 'sh' ? (existsSync('/bin/dash') ? '/bin/dash' : '/bin/sh') : file!, rest, { env: { PATH: '/usr/bin:/bin', ...vars }, encoding: 'utf8' });
+      const r = spawnSync(file === 'sh' ? (existsSync('/bin/dash') ? '/bin/dash' : '/bin/sh') : file!, rest, { env: { PATH: '/usr/bin:/bin', ...pathFree(vars) }, encoding: 'utf8' });
       expect(r.status, r.stderr).toBe(0);
       return { stdout: r.stdout, pid: r.pid };
     };
@@ -1630,6 +1630,30 @@ describe('exporting a volume that is not there (2026-10-09)', () => {
     expect(argv()).not.toMatch(/^run /m); // no one-shot that would have created the volume
   });
 
+  it('a portable copy from a machine without its volume keeps the wrong-machine words, asked before its image (HB-1855)', async () => {
+    const { p, argv } = noVolume();
+    const portable = { slug: 'kitchen-helper', purpose: 'keep', registrationOnly: false } as const;
+    const err = await p.inspectPortableState('docker://hatchabot-kitchen-helper-df918a55', portable).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(VolumeGoneError);
+    expect((err as ProviderError).userMessage).toBe("This agent's data isn't on that machine, so nothing was copied.");
+    expect(argv()).not.toMatch(/^inspect /m);
+    expect(argv()).not.toMatch(/^run /m);
+  });
+
+  it('a portable copy when Docker does not answer says what main said, never to Start or Rebuild (HB-1855)', async () => {
+    const d = mkdtempSync(join(tmpdir(), 'acl-down-'));
+    const bin = join(d, 'docker');
+    writeFileSync(bin, '#!/usr/bin/env bash\necho "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2\nexit 1\n', { mode: 0o755 });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest' });
+    const portable = { slug: 'kitchen-helper', purpose: 'keep', registrationOnly: false } as const;
+    const ref = 'docker://hatchabot-kitchen-helper-df918a55';
+    const [inspected, exported] = await Promise.all([p.inspectPortableState(ref, portable).catch((e: unknown) => e), p.exportState(ref, portable).catch((e: unknown) => e)]);
+    for (const err of [inspected, exported]) {
+      expect(err).toBeInstanceOf(ProviderError);
+      expect((err as ProviderError).userMessage).not.toMatch(/Start or Rebuild|which image/);
+    }
+  });
+
   it('a read-only look inside reports the volume missing instead of creating it (HB-0332)', async () => {
     const { p, argv } = noVolume();
     const res = await p.execShellOnVolume('docker://hatchabot-kitchen-helper-df918a55', 'find . -type f', { readOnly: true });
@@ -1703,7 +1727,8 @@ describe('exporting a volume that is not there (2026-10-09)', () => {
     expect(argv()).toMatch(/^volume inspect /m);
     expect(argv()).toMatch(/^run .*:\/vol:ro alpine tar cz/m);
     expect(argv()).not.toContain('--exclude=./.openclaw/openclaw.json*');
-    await provider.exportState('docker://hatchabot-kitchen-helper-df918a55', { slug: 'kitchen-helper', purpose: 'run-elsewhere', registrationOnly: true });
+    // As exportAgent calls it: with the image its read-only preflight ran on (HB-1855: never the default image).
+    await provider.exportState('docker://hatchabot-kitchen-helper-df918a55', { slug: 'kitchen-helper', purpose: 'run-elsewhere', registrationOnly: true, image: 'test-image:latest' });
     expect(argv()).toMatch(/--entrypoint node /);
     expect(argv()).toContain('/vol write ');
   });

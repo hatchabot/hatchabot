@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 const homes: string[] = [];
 afterEach(() => {
@@ -14,7 +15,7 @@ it('secret-script transport preserves UTF-8 characters split between stdout and 
   const home = mkdtempSync(join(tmpdir(), 'hb-stdin-utf8-')); homes.push(home);
   const bin = join(home, 'bin'); mkdirSync(bin);
   symlinkSync(process.execPath, join(bin, 'node'));
-  vi.stubEnv('HOME', home); vi.stubEnv('PATH', bin);
+  vi.stubEnv('HOME', home); vi.stubEnv('PATH', pathEntry(bin));
   vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1'); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null');
   const stdout = 'café 🍳 中\n', stderr = 'échec 🔒\n';
   const docker = join(bin, 'docker');

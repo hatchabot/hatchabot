@@ -7,7 +7,11 @@ export function onCommand(provider: MockProvider, before: (argv: string[], ref: 
   provider.exec = async (ref, argv, opts) => (await before(argv, ref)) ?? exec(ref, argv, opts);
 }
 
-/** Run shell requests against a fixture or its simulated clock, with the caller's timeout. */
-export function onShell(provider: MockProvider, run: MockProvider['execShell']) {
+/**
+ * Run shell requests against a fixture or its simulated clock, with the caller's timeout.
+ * `volume`: how a one-shot on an agent's volume (a stopped agent's) runs, given; the mock's own otherwise.
+ */
+export function onShell(provider: MockProvider, run: MockProvider['execShell'], opts: { volume?: (ref: string, script: string) => Promise<ExecResult> } = {}) {
   provider.execShell = run;
+  if (opts.volume) provider.execShellOnVolume = opts.volume;
 }

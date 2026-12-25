@@ -11,6 +11,7 @@ import { SCHEMA_VERSION, schemaNewerMessage, schemaStanding } from '../src/store
 import { rollbackMarkPath } from '../src/store/rollbackMark.js';
 import { holdInstanceLock } from '../src/store/instanceLock.js';
 import { until } from './helpers/until.js';
+import { pathEntry, pathFree } from './helpers/scriptEnv.js';
 
 const start: string = JSON.parse(readFileSync('package.json', 'utf8')).scripts.start;
 const npm = join(dirname(process.execPath), 'npm');
@@ -32,7 +33,7 @@ beforeEach(() => {
   writeFileSync(tailscale, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
   dbPath = join(dir, 'service.sqlite');
   env = {
-    HOME: dir, TMPDIR: dir, PATH: bin, HATCHABOT_DB: dbPath, HATCHABOT_ENV_FILE: join(dir, 'service-settings'),
+    HOME: dir, TMPDIR: dir, PATH: pathEntry(bin), HATCHABOT_DB: dbPath, HATCHABOT_ENV_FILE: join(dir, 'service-settings'),
     HATCHABOT_SECRET_KEY: 'service fixture passphrase', HATCHABOT_BIND: '127.0.0.1', HATCHABOT_AUTH: 'password',
     HATCHABOT_PASSWORD: 'fixture password', HATCHABOT_TAILSCALE_BIN: tailscale,
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_COUNT: '1',
@@ -150,7 +151,7 @@ it.each([
       });
     }
   `);
-  const serviceEnv: NodeJS.ProcessEnv = { ...env, ...parseEnv(readFileSync(settingsFile, 'utf8')),
+  const serviceEnv: NodeJS.ProcessEnv = { ...env, ...pathFree(parseEnv(readFileSync(settingsFile, 'utf8'))),
     NODE_OPTIONS: '--require=./busy-stop.cjs' };
   const needsGroup = launch === 'systemd with sg';
   const fromNpm = launch.startsWith('npm ');

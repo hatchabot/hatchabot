@@ -7,7 +7,7 @@ import type { ExecFileOptions } from 'node:child_process';
 import { setLiveSetting, withServiceSettings } from '../src/config/liveSettings.js';
 import { ProviderError } from '../src/providers/provider.js';
 import { LocalDockerProvider, ONESHOT_PROCESS_LABEL, THIS_PROCESS } from '../src/providers/localDockerProvider.js';
-import { scriptEnv, shellWord } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 
 // The adapter captures its default when imported, including on development machines with an override.
 vi.hoisted(() => {
@@ -38,7 +38,7 @@ function fixture() {
     vi.unstubAllEnvs();
     rmSync(dir, { recursive: true, force: true });
   });
-  for (const [key, value] of Object.entries(scriptEnv(dir, dir))) vi.stubEnv(key, value);
+  for (const [key, value] of Object.entries(scriptEnv(dir, pathEntry(dir)))) vi.stubEnv(key, value);
   vi.stubEnv('HATCHABOT_HOST_ALIAS_IP', '192.0.2.2');
   return dir;
 }

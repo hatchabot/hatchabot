@@ -11,7 +11,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import type { Store } from '../../store/store.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
-import { workspacePath, writeFileInAgent } from './snapshots.js';
+import { readWholeCoreFile, workspacePath, writeFileInAgent } from './snapshots.js';
 import { conversationDeliverySupported } from '../schedules/crons.js';
 import { attachedGoogleAccounts } from '../google/googleConnections.js';
 import { dataSourcesSection, GOOGLE_ACCOUNTS_HEADING, googleAccountsSection, memoryPolicySection, operatorSection, peerOneLine, peerToolsSection, extractSection, fenceDisagreement, readFences, removeSection, replaceSection, scheduledResultsSection, unsureSections, PEERS_HEADING, DATA_SOURCES_HEADING, INSTALL_HEADING, OPERATOR_HEADING, SCHEDULED_RESULTS_HEADING, toolsMdWithoutInstallSection, withInstallSection } from '../../openclaw/workspace.js';
@@ -67,6 +67,20 @@ const budgetUnsureSaid = new Map<string, string>();
 const UNSURE_SAID_MAX = 200;
 
 /**
+ * Say it once for this agent's file: `what` is what is said of it (a hash
+ * of the file and its unsure headings, or that it is a link, HB-2061); said
+ * again when that changes. The map holds what was last said of each agent's
+ * AGENTS.md, and forgets it once a plain file is read with nothing to say.
+ */
+function sayOnce(said: Map<string, string>, agentId: string, what: string, say: () => void): void {
+  if (said.get(agentId) === what) return;
+  said.delete(agentId);
+  if (said.size >= UNSURE_SAID_MAX) said.delete(said.keys().next().value!);
+  said.set(agentId, what);
+  say();
+}
+
+/**
  * Keep AGENTS.md's "## Data sources" section in step with what the agent
  * actually has mounted/checked out. Without this, adding a repo dropped the
  * files on the volume and left the agent with no idea they existed — the owner
@@ -77,6 +91,14 @@ const UNSURE_SAID_MAX = 200;
  * yet (its seed writes them) or no agent; false when its read or its write
  * failed or did not answer, so a sync owed (routes.ts `syncDocsHeld`) stays
  * owed (HB-0834 review).
+ * Read by the checked read (readWholeCoreFile), never through a link
+ * (HB-2061): `cat` followed one, and the sections were written back with
+ * what it led to as the agent's own AGENTS.md, which every checked read then
+ * took for its own. An AGENTS.md that is a link, a hard link, a folder or
+ * another kind of entry is left as it is, nothing written into it, and said
+ * on the agent once (agentsmd.sync_skipped); true, as there is nothing more
+ * it can do until a file of the agent's own is there. Its peers' tool is
+ * still kept in step.
  */
 export async function syncDataSourceDocs(
   deps: { store: Store; provider: RuntimeProvider },
@@ -100,7 +122,31 @@ export async function syncDataSourceDocs(
     ...store.listDataSources(agentId),
   ];
   const path = `/home/node/.openclaw/agents/${agent.slug}/agent/AGENTS.md`;
-  const q = JSON.stringify(path);
+  /**
+   * The call-agent tool and its peer manifest, for the peers it is granted
+   * now; with none, a previous grant's taken away, so it is neither still
+   * advertised nor installed. Best-effort. Its peers, for their section.
+   */
+  const peerTools = async (): Promise<Agent[]> => {
+    const peers = store.listAgentPeers(agentId).map((id) => store.getAgent(id)).filter((a): a is Agent => !!a && a.state !== 'DELETED');
+    if (peers.length) {
+      const b64s = Buffer.from(CALL_AGENT_SCRIPT, 'utf8').toString('base64');
+      const b64m = Buffer.from(JSON.stringify(peers.map((p) => ({ name: peerOneLine(p.name), id: p.id }))), 'utf8').toString('base64');
+      await provider
+        .execShell(
+          runtimeRef,
+          `set -e; mkdir -p ~/.local/bin ~/.openclaw; ` +
+            `echo ${JSON.stringify(b64s)} | base64 -d > ~/.local/bin/call-agent && chmod 755 ~/.local/bin/call-agent; ` +
+            `echo ${JSON.stringify(b64m)} | base64 -d > ~/.openclaw/peers.json`,
+        )
+        .catch((e) => log('peer_tools.failed', { agentId, error: String((e as Error).message ?? e) }));
+    } else {
+      await provider
+        .execShell(runtimeRef, 'rm -f ~/.local/bin/call-agent ~/.openclaw/peers.json')
+        .catch(() => {});
+    }
+    return peers;
+  };
   try {
     // Read → compute HERE → write, applying BOTH platform-managed AGENTS.md
     // sections in ONE read-modify-write: the data-sources list AND the
@@ -108,15 +154,22 @@ export async function syncDataSourceDocs(
     // sync) means a single write, and it reaches EXISTING agents on rebuild —
     // not just freshly-seeded ones (2026-09-06: the memory-save/recover
     // instruction otherwise never landed on agents already created).
-    const read = await provider.execShell(runtimeRef, `cat ${q} 2>/dev/null || true`);
-    if (read.code !== 0) return false; // not run (its container not up, its machine not answering)
-    if (!read.stdout.trim()) return true; // no file yet — seed owns it
+    const read = await readWholeCoreFile(provider, runtimeRef, agent.slug, 'AGENTS.md', 'text');
+    if ('failed' in read) return false; // not run (its container not up, its machine not answering)
+    if ('refused' in read) {
+      const { kind } = read.refused;
+      sayOnce(unsureSaid, agentId, `not-plain:${kind}`, () => log('agentsmd.sync_skipped', { agentId, kind }));
+      await peerTools();
+      return true;
+    }
+    const text = read.content;
+    if (!text.trim()) return true; // no file yet — seed owns it
     // A section its code fences make unsure is left as it is (HB-0520): said
     // on the agent, so an owner who took an account or a peer away can see why
     // AGENTS.md still names it, and what to fix.
     // Each text's fences are read once and passed to every question asked of
     // it; a section that changes the text reads the new one (seventh review).
-    let next = read.stdout;
+    let next = text;
     let fences = readFences(next);
     const take = (to: string) => { if (to !== next) { next = to; fences = readFences(next); } };
     const unsure = unsureSections(next, [
@@ -125,13 +178,8 @@ export async function syncDataSourceDocs(
     ], fences);
     if (!unsure.length) unsureSaid.delete(agentId);
     else {
-      const said = createHash('sha256').update(read.stdout).update('\0').update(unsure.join('\n')).digest('hex');
-      if (unsureSaid.get(agentId) !== said) {
-        unsureSaid.delete(agentId);
-        if (unsureSaid.size >= UNSURE_SAID_MAX) unsureSaid.delete(unsureSaid.keys().next().value!);
-        unsureSaid.set(agentId, said);
-        log('agentsmd.section_unsure', { agentId, headings: unsure, ...fenceDisagreement(next, fences) });
-      }
+      const said = createHash('sha256').update(text).update('\0').update(unsure.join('\n')).digest('hex');
+      sayOnce(unsureSaid, agentId, said, () => log('agentsmd.section_unsure', { agentId, headings: unsure, ...fenceDisagreement(next, fences) }));
     }
     take(replaceSection(next, DATA_SOURCES_HEADING, dataSourcesSection(sources), fences));
     take(replaceSection(next, '## Memory policy', memoryPolicySection(agent.sharedMemory), fences));
@@ -179,27 +227,9 @@ export async function syncDataSourceDocs(
     }
     // Agent-to-agent: install the call-agent tool + peer manifest, and list the
     // granted peers in AGENTS.md so the agent knows it can consult them.
-    const peers = store.listAgentPeers(agentId).map((id) => store.getAgent(id)).filter((a): a is Agent => !!a && a.state !== 'DELETED');
-    if (peers.length) {
-      take(replaceSection(next, '## Peers', peerToolsSection(peers.map((p) => ({ name: p.name }))), fences));
-      const b64s = Buffer.from(CALL_AGENT_SCRIPT, 'utf8').toString('base64');
-      const b64m = Buffer.from(JSON.stringify(peers.map((p) => ({ name: peerOneLine(p.name), id: p.id }))), 'utf8').toString('base64');
-      await provider
-        .execShell(
-          runtimeRef,
-          `set -e; mkdir -p ~/.local/bin ~/.openclaw; ` +
-            `echo ${JSON.stringify(b64s)} | base64 -d > ~/.local/bin/call-agent && chmod 755 ~/.local/bin/call-agent; ` +
-            `echo ${JSON.stringify(b64m)} | base64 -d > ~/.openclaw/peers.json`,
-        )
-        .catch((e) => log('peer_tools.failed', { agentId, error: String((e as Error).message ?? e) }));
-    } else {
-      // No grant: make sure a previous one isn't still advertised/installed.
-      take(removeSection(next, '## Peers', fences));
-      await provider
-        .execShell(runtimeRef, 'rm -f ~/.local/bin/call-agent ~/.openclaw/peers.json')
-        .catch(() => {});
-    }
-    if (next === read.stdout) return true; // already current: never churn the user's file
+    const peers = await peerTools();
+    take(peers.length ? replaceSection(next, '## Peers', peerToolsSection(peers.map((p) => ({ name: p.name }))), fences) : removeSection(next, '## Peers', fences));
+    if (next === text) return true; // already current: never churn the user's file
     const b64 = Buffer.from(next, 'utf8').toString('base64');
     // tmp+mv so a failure can't leave AGENTS.md truncated.
     // Through the helper: above ~96 KB it goes on stdin (one shell argument
@@ -225,7 +255,10 @@ export async function syncDataSourceDocs(
  * other sections stay with the syncs that hold it (syncDataSourceDocs).
  * Read as bytes (base64), so the hash checked before the rename is of the
  * file as it is, and every byte outside the section is written back as it
- * was, one that is not UTF-8 included.
+ * was, one that is not UTF-8 included; by the checked read, never through a
+ * link (HB-2061), as syncDataSourceDocs reads it: one that is a link, a hard
+ * link, a folder or another kind of entry is left as it is, and said once
+ * ('failed': the budget was not told).
  * 'changed': the file changed after it was read; nothing was written.
  */
 export async function syncMemoryBudget(
@@ -240,9 +273,14 @@ export async function syncMemoryBudget(
   if (!slug) return 'failed';
   const path = workspacePath(slug, 'AGENTS.md');
   try {
-    const read = await provider.execShell(runtimeRef, `cat ${JSON.stringify(path)} 2>/dev/null | base64`);
-    if (read.code !== 0) return 'failed';
-    const raw = Buffer.from(read.stdout, 'base64');
+    const read = await readWholeCoreFile(provider, runtimeRef, slug, 'AGENTS.md', 'base64');
+    if ('failed' in read) return 'failed';
+    if ('refused' in read) {
+      const { kind } = read.refused;
+      sayOnce(budgetUnsureSaid, agentId, `not-plain:${kind}`, () => log('agentsmd.sync_skipped', { agentId, kind, heading: '## Memory budget' }));
+      return 'failed';
+    }
+    const raw = Buffer.from(read.content, 'base64');
     // One char per byte: the section is found by its ASCII heading, and the bytes around it kept.
     const text = raw.toString('latin1');
     if (!text.trim()) { budgetUnsureSaid.delete(agentId); return 'current'; } // no file yet — seed owns it
@@ -262,12 +300,7 @@ export async function syncMemoryBudget(
     if (parts.length !== 2) {
       // The file and the cap it was not told: another cap that fails on the same fence is said too.
       const said = createHash('sha256').update(raw).update('\0').update(memoryBudgetSection(cap)).digest('hex');
-      if (budgetUnsureSaid.get(agentId) !== said) {
-        budgetUnsureSaid.delete(agentId);
-        if (budgetUnsureSaid.size >= UNSURE_SAID_MAX) budgetUnsureSaid.delete(budgetUnsureSaid.keys().next().value!);
-        budgetUnsureSaid.set(agentId, said);
-        log('agentsmd.sync_unsure', { agentId, heading: '## Memory budget' });
-      }
+      sayOnce(budgetUnsureSaid, agentId, said, () => log('agentsmd.sync_unsure', { agentId, heading: '## Memory budget' }));
       return 'failed';
     }
     budgetUnsureSaid.delete(agentId);
@@ -304,20 +337,27 @@ export async function syncInstallDocs(
   const { store, provider } = deps;
   const agent = store.getAgent(agentId);
   if (!agent) return;
-  const dir = `/home/node/.openclaw/agents/${agent.slug}/agent`;
-  const path = `${dir}/TOOLS.md`;
+  const path = workspacePath(agent.slug, 'TOOLS.md');
   const q = JSON.stringify(path);
   try {
-    const agentsRead = await provider.execShell(runtimeRef, `cat ${JSON.stringify(`${dir}/AGENTS.md`)} 2>/dev/null || true`);
-    if (agentsRead.code !== 0) { log('installdocs.failed', { agentId, stderr: agentsRead.stderr.slice(0, 300) }); return; }
+    // Both by the checked read, never through a link (HB-2061): `cat` read
+    // what one led to, and a TOOLS.md that was one was written back as a
+    // plain copy of it; a fifo held each `cat` until its call timed out, at
+    // every rebuild and setup. An AGENTS.md that is not a plain file of its
+    // own decides nothing here: the docs sync, run just before, says so.
+    const agentsRead = await readWholeCoreFile(provider, runtimeRef, agent.slug, 'AGENTS.md', 'text');
+    if ('failed' in agentsRead) { log('installdocs.failed', { agentId, stderr: agentsRead.failed.stderr.slice(0, 300) }); return; }
+    if ('refused' in agentsRead) return;
     // Fence-aware: a heading quoted in an example is not the section.
-    if (!extractSection(agentsRead.stdout, INSTALL_HEADING)) return;
+    if (!extractSection(agentsRead.content, INSTALL_HEADING)) return;
     // A read that failed (a timeout, a restarting container) is not an empty file.
-    const read = await provider.execShell(runtimeRef, `cat ${q} 2>/dev/null || true`);
-    if (read.code !== 0) { log('installdocs.failed', { agentId, stderr: read.stderr.slice(0, 300) }); return; }
-    if (!read.stdout) return; // no TOOLS.md: nothing to take out
-    const next = toolsMdWithoutInstallSection(read.stdout);
-    if (next === read.stdout) return; // none of Hatchabot's in it: never churn the agent's file
+    const read = await readWholeCoreFile(provider, runtimeRef, agent.slug, 'TOOLS.md', 'text');
+    if ('failed' in read) { log('installdocs.failed', { agentId, stderr: read.failed.stderr.slice(0, 300) }); return; }
+    // Left as it is, and said: the old notes in it stay until a file of its own is there.
+    if ('refused' in read) { log('installdocs.skipped', { agentId, name: 'TOOLS.md', kind: read.refused.kind }); return; }
+    if (!read.content) return; // no TOOLS.md: nothing to take out
+    const next = toolsMdWithoutInstallSection(read.content);
+    if (next === read.content) return; // none of Hatchabot's in it: never churn the agent's file
     const res = next === null
       ? await provider.execShell(runtimeRef, `rm -f ${q}`)
       // Through the helper: above ~96 KB it goes on stdin (one shell argument caps at 128 KiB).

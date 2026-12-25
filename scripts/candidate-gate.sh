@@ -42,8 +42,10 @@ done
 # restore-drill.sh, which live.mjs runs from the same folder, finds it:
 # DOCKER_HOST or DOCKER_CONTEXT set in this shell, else as .env in this
 # folder names them (read as the service reads it, env_named), with the
-# rest of the daemon settings the service gets from it, DOCKER_TLS_VERIFY,
-# DOCKER_CERT_PATH and DOCKER_CONFIG, each one this shell does not set, as
+# rest of the daemon settings the service gets from it, DOCKER_TLS,
+# DOCKER_TLS_VERIFY, DOCKER_CERT_PATH and DOCKER_CONFIG (DOCKER_TLS turns TLS
+# on as upgrade.sh carries it, HB-1973), each one this shell does not set
+# (one it exports empty is set: an empty DOCKER_TLS turns TLS off), as
 # restore-drill.sh exports .env's keys (S14 review 1 #4: a TLS daemon was
 # asked without its certificates, and a record's context looked for in a
 # docker config the service does not use), else the
@@ -59,14 +61,14 @@ if [ -z "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}" ] && [ -r "$ROOT/scripts/service-e
   && . "$ROOT/scripts/service-env.sh" && declare -F service_env_end >/dev/null; then
   GATE_FROM="$PWD"
   cd "$ROOT" || exit 2
-  DAEMON_SETTINGS="DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONFIG"
+  DAEMON_SETTINGS="DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONFIG"
   env_named $DAEMON_SETTINGS >/dev/null 2>&1
   cd "$GATE_FROM" || exit 2
   for v in $DAEMON_SETTINGS; do
     set_in="ENVSET_$v"; val="ENV_$v"
     # A DOCKER_HOST wins over a DOCKER_CONTEXT, as the service takes it.
     [ "$v" != DOCKER_CONTEXT ] || [ -z "${DOCKER_HOST:-}" ] || continue
-    if [ -z "${!v:-}" ] && [ -n "${!set_in:-}" ] && [ -n "${!val:-}" ]; then export "$v=${!val}"; fi
+    if [ -z "${!v+x}" ] && [ -n "${!set_in:-}" ] && [ -n "${!val:-}" ]; then export "$v=${!val}"; fi
   done
   if [ -z "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}" ]; then
     SERVICE_DB="$(rolled_back_note "$ROOT")"; SERVICE_DB="${SERVICE_DB#*:}"; SERVICE_DB="${SERVICE_DB%.rolled-back}"
@@ -87,8 +89,20 @@ json() { node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{co
 # `docker exec` in the agent's container, as the agent (uid 1000, HOME on the volume).
 inagent() { docker exec "$CONTAINER" bash -lc "$1" 2>&1; }
 
-AGENT_ID=""
+AGENT_ID=""; CREATE_OUT=""; create_pid=""
+# The agent's ID, from the first line create printed (created-id <id>).
+created_id() {
+  local first=""
+  IFS= read -r first <"$CREATE_OUT" 2>/dev/null || [ -n "$first" ] || return 1
+  [[ "$first" =~ ^created-id\ ([a-zA-Z0-9-]+)$ ]] && AGENT_ID="${BASH_REMATCH[1]}"
+}
 cleanup() {
+  # Ended during create's readiness wait: create is ended too (a background job
+  # does not get the terminal's Ctrl-C; not yet waited for, its pid is still
+  # its own), and the ID is in what it has printed so far.
+  [ -z "$create_pid" ] || kill "$create_pid" 2>/dev/null || true
+  if [ -z "$AGENT_ID" ] && [ -n "$CREATE_OUT" ]; then created_id || true; fi
+  [ -z "$CREATE_OUT" ] || rm -f "$CREATE_OUT" 2>/dev/null || true
   [ -n "$AGENT_ID" ] || return 0
   if [ "$KEEP" = 1 ]; then echo "kept: $NAME"; return; fi
   "$HB" delete "$AGENT_ID" --yes && echo "cleaned up: $NAME deleted"
@@ -116,14 +130,22 @@ if [ "$ENGINE" = none ]; then
 fi
 
 step "create a web-only agent from the CLI"
-# Read the create response in this shell, so EXIT owns the ID even during the readiness wait.
-exec 3< <(exec "$HB" create "$NAME" --print-id --no-telegram --timeout 10 ${PROFILE:+--profile "$PROFILE"} \
-  --persona "You are a gate-test agent. Follow instructions exactly. Answer with only what is asked, no extra words.")
+# A background job writing to a file of its own (made with noclobber, as
+# O_EXCL: never one already there), which EXIT reads the ID from even during
+# the readiness wait. It was a process substitution read on fd 3, waited for
+# by the pid $! gave, which bash before 4.4 does not set for one: under set -u,
+# bash 3.2 on a Mac stopped the gate there, before it had read the ID, and
+# the agent was left behind (HB-2029).
+CREATE_OUT="${TMPDIR:-/tmp}/candidate-gate.$$.$NONCE"
+if ! (set -C; : >"$CREATE_OUT") 2>/dev/null; then CREATE_OUT=""; bad "could not make a file for create's output in ${TMPDIR:-/tmp}"; exit 1; fi
+"$HB" create "$NAME" --print-id --no-telegram --timeout 10 ${PROFILE:+--profile "$PROFILE"} \
+  --persona "You are a gate-test agent. Follow instructions exactly. Answer with only what is asked, no extra words." >"$CREATE_OUT" &
 create_pid=$!
-if IFS= read -r line <&3 && [[ "$line" =~ ^created-id\ ([a-zA-Z0-9-]+)$ ]]; then AGENT_ID="${BASH_REMATCH[1]}"; fi
-while IFS= read -r line <&3; do :; done
-exec 3<&-
-if ! wait "$create_pid"; then bad "could not create a running agent"; exit 1; fi
+create_status=0
+wait "$create_pid" || create_status=$?
+create_pid=""
+created_id || true
+if [ "$create_status" != 0 ]; then bad "could not create a running agent"; exit 1; fi
 if [ -z "$AGENT_ID" ]; then bad "create did not return an agent ID"; exit 1; fi
 agent_row() { "$HB" list --json | json "v=>{const a=v.find(a=>a.id==='$AGENT_ID');return a ? ($1) : ''}"; }
 SLUG=$(agent_row 'a.slug')
@@ -159,11 +181,23 @@ CONTAINER="$(docker ps --format '{{.Names}}' | grep -Fx -e "hatchabot-${SLUG:0:2
 
 step "the container runs the candidate image, and openclaw --version agrees"
 img="$(docker inspect "$CONTAINER" --format '{{.Config.Image}}')"
-runs="$(inagent 'openclaw --version 2>/dev/null | sed -n 1p')"
+# Its own exit status kept: piped to sed in the container, a --version that
+# failed read as one that passed when it printed the version first (HB-2020).
+# The first line of what it prints, as before; and every line of what the
+# login shell says, which may come before it (inagent's bash -l), is looked in.
+runs_status=0
+runs="$(inagent 'v="$(openclaw --version 2>/dev/null)"; s=$?; printf "%s\n" "$v" | sed -n 1p; exit $s')" || runs_status=$?
 # The image may carry the v-prefixed spelling of the CLI's release.
 release="$(node "$ROOT/scripts/runtime-pins.mjs" installed-release "$VERSION" 2>/dev/null)" || release="$VERSION"
 # One word of the line, exactly: a match anywhere took 2026.9.80 for 2026.9.8.
-[ "$img" = "$TAG" ] && printf '%s\n' "$runs" | tr -s ' \t' '\n\n' | sed -e 's/^[(v]*//' -e 's/[),;:]*$//' | grep -qxF -- "$release" && ok || bad "image $img, runs '$runs'"
+# Its words read whole, then looked in: piped to grep -q, which goes at its
+# first match, the sed still writing a long line's rest died of SIGPIPE under
+# pipefail, and the container read as running another version (HB-2020). The
+# words only from a read that succeeded: with no set -e here, a tr or sed that
+# failed after writing the version left it to be found.
+if [ "$runs_status" -eq 0 ] && run_words="$(tr -s ' \t' '\n\n' <<<"$runs" | sed -e 's/^[(v]*//' -e 's/[),;:]*$//')" \
+  && [ "$img" = "$TAG" ] && grep -qxF -- "$release" <<<"$run_words"; then ok
+else bad "image $img, runs '$runs'$([ "$runs_status" -eq 0 ] || echo " (openclaw --version exited $runs_status)")"; fi
 
 step "openclaw doctor accepts the config Hatchabot wrote (no errors; no post-upgrade findings)"
 doctor_findings() {

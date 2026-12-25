@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gatewayHealthReply } from './helpers/gatewayHealthReply.js';
 import { seededGateway } from './helpers/seededGateway.js';
-import { fixtureShell } from './helpers/scriptEnv.js';
+import { fixtureShell, shellWord } from './helpers/scriptEnv.js';
 import { renderSeedScript } from '../src/openclaw/seedScript.js';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -445,8 +445,12 @@ it.each(['context endpoint', 'context inspection failure', 'writer listing', 'wr
   try {
     const old = await gateway(w, 'garden');
     const docker = join(dir, 'docker');
+    // Its PATH is the one fixtureShell gives (HB-1915 review, 14), written in: the provider runs docker with the service's own
+    // environment, and a folder worked out from the shim's own name split where its path had a colon.
+    const shell = fixtureShell(dir, []);
     writeFileSync(docker, `#!/bin/sh
-export HOME="\${0%/*}" PATH="\${0%/*}/bin"
+export HOME="\${0%/*}" PATH=${shellWord(shell.env.PATH!)}
+printf '%s\\n' "$PATH" >> "$HOME/paths"
 read -r machine < "$HOME/daemon"
 case "$1 $2" in
   "info --format") echo "$machine" ;;
@@ -462,7 +466,7 @@ esac
 `, { mode: 0o700 });
     vi.stubEnv('DOCKER_CONTEXT', 'household');
     vi.stubEnv('DOCKER_HOST', '');
-    const p = new LocalDockerProvider({ docker, volumeEvent: () => {}, env: fixtureShell(dir, []).env });
+    const p = new LocalDockerProvider({ docker, volumeEvent: () => {}, env: shell.env });
     writeFileSync(join(dir, 'socket'), 'unix:///fixture/one\n');
     writeFileSync(join(dir, 'daemon'), 'original\n');
     writeFileSync(join(dir, 'writer'), 'present\n');
@@ -470,6 +474,11 @@ esac
     const agent = w.store.getAgent('garden')!;
     const candidate = 'pending fixture';
     const fingerprint = await gatewaySeedDaemon(p, agent, candidate);
+    // Each run of the shim had fixtureShell's PATH: one entry, the fixture's bin.
+    const paths = readFileSync(join(dir, 'paths'), 'utf8').trim().split('\n');
+    expect(paths.length).toBeGreaterThan(0);
+    for (const path of paths) expect(path).toBe(join(dir, 'bin'));
+    expect(shell.env.PATH).toBe(join(dir, 'bin'));
     w.db!.prepare("UPDATE agents SET pending_gateway_token = ?, pending_gateway_daemon = ?, gateway_handover = 'owed' WHERE id = 'garden'").run(candidate, fingerprint);
     if (change === 'context inspection failure') {
       writeFileSync(join(dir, 'context-error'), '');
@@ -810,14 +819,20 @@ it.each([false, true])('masks both seed credentials and a distinct on-disk key i
       candidate = spec.workspace.configPatch.gatewayToken!;
       const docker = join(dir, 'fixture-docker');
       writeFileSync(join(dir, 'diagnostic'), 'fixture diagnostic ' + old + ' ' + stored + ' ' + candidate, { mode: 0o600 });
-      writeFileSync(docker, '#!/bin/sh\nexport HOME="${0%/*}" PATH="${0%/*}/bin"\ncase "$*" in *seed.sh*) cat >/dev/null; cat "$HOME/diagnostic" >&2; exit 1 ;; esac\nexit 0\n', { mode: 0o700 });
-      const provider = new LocalDockerProvider({ docker, image: 'fixture', volumeEvent: () => {}, env: fixtureShell(dir, ['cat']).env });
+      // fixtureShell's PATH written into the shim (HB-1915 review, 14): its cat is the one in the fixture's bin.
+      const shell = fixtureShell(dir, ['cat']);
+      writeFileSync(docker, `#!/bin/sh\nexport HOME="\${0%/*}" PATH=${shellWord(shell.env.PATH!)}\ncommand -v cat >> "$HOME/resolved"\ncase "$*" in *seed.sh*) cat >/dev/null; cat "$HOME/diagnostic" >&2; exit 1 ;; esac\nexit 0\n`, { mode: 0o700 });
+      const provider = new LocalDockerProvider({ docker, image: 'fixture', volumeEvent: () => {}, env: shell.env });
       return provider.provision({ ...spec, renderSeedScript, previousRef: 'docker://hatchabot-garden' });
     });
     expect(queue.kickRebuild('garden')).toBe(true);
     await queue.inFlight('garden');
     const event = JSON.stringify(w.store.listEvents(['garden'], 100).find(e => e.event === 'rebuild.failed'));
     expect(candidate && candidate !== stored && candidate !== old).toBe(true);
+    // The shim's cat was the fixture's, found on the PATH fixtureShell gave it.
+    const resolved = readFileSync(join(dir, 'resolved'), 'utf8').trim().split('\n');
+    expect(resolved.length).toBeGreaterThan(0);
+    for (const cat of resolved) expect(cat).toBe(join(dir, 'bin', 'cat'));
     expect(event.includes('fixture diagnostic')).toBe(!retry);
     expect(JSON.stringify(log.mock.calls).includes('fixture diagnostic')).toBe(!retry);
     const activity = await w.f.inject({ url: '/v1/events?agentId=garden', headers: as(adopter) });

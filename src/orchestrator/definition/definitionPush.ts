@@ -10,7 +10,7 @@ import { workspacePath } from '../files/coreFiles.js';
 import { CORE_FILES_WAIT_MS } from '../files/coreFileTurns.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { agentOwnerId } from '../../store/agentWorkState.js';
-import { autoSnapshot, CoreFileTooBigError, MAX_FILE_BYTES, readCoreFile, SnapshotError, writeFileInAgent } from '../files/snapshots.js';
+import { autoSnapshot, CoreFileLinkError, CoreFileTooBigError, MAX_FILE_BYTES, putFileInPlace, readCoreFile, SnapshotError, writeFileInAgent } from '../files/snapshots.js';
 import { applyParamValues, pushedParameters, readTemplateOriginal, renderedTooBig, renderPersona, resolveParamValues } from '../transfer/template.js';
 import { TransferError } from '../transfer/transfer.js';
 
@@ -79,12 +79,24 @@ export function createDefinitionPush(deps: DefinitionPushDeps): DefinitionPush {
      * || true` read a sleeping runner as '' and the layer dropped the file,
      * so a SOUL.md the owner had cleared on purpose stayed as it was on every
      * child while the push reported success (review 2026-10-23).
+     * A child's file is read never through a link (HB-2051), as the editor,
+     * snapshots and a merge read: `head` followed one, and what it led to was
+     * spliced into the pushed AGENTS.md, or put back as the child's own file
+     * after a failed write. One that is a link, a hard link or a folder
+     * throws CoreFileLinkError. The master's original is read by HB-1938's rule.
      */
     const readCapped = async (agentLike: Agent, nameF: string, original = false): Promise<string | undefined> => {
+      const provider = providerFor(agentLike.hostId);
       try {
-        return await (original ? readTemplateOriginal : readCoreFile)(providerFor(agentLike.hostId), agentLike.runtimeRef!, agentLike.slug, nameF);
+        return await (original
+          ? readTemplateOriginal(provider, agentLike.runtimeRef!, agentLike.slug, nameF)
+          : readCoreFile(provider, agentLike.runtimeRef!, agentLike.slug, nameF));
       } catch (err) {
         if (err instanceof CoreFileTooBigError) throw new TransferError(`${nameF} is over ${MAX_FILE_BYTES / 1024}KB — trim it before pushing.`);
+        // The master's own, a link out of its definition or a hard link (HB-2062): pushed as missing before.
+        if (original && err instanceof CoreFileLinkError) {
+          throw new TransferError(`The master's ${nameF} is ${err.what}, which a push does not read — ${putFileInPlace(nameF, err.kind)}, then push again. Nothing was changed.`);
+        }
         throw err;
       }
     };
@@ -119,6 +131,10 @@ export function createDefinitionPush(deps: DefinitionPushDeps): DefinitionPush {
       return refused(400, 'The master has neither a SOUL.md nor an AGENTS.md to push.');
     }
     const masterHashes = master.templateFileHashes ?? templateFileHashes(layer);
+    // Which of them are checked (HB-1948): a layer's as its mark says; files
+    // read just now by HB-1938's rule (no layer), as read. A mark that names
+    // other text than the hash the child gets is not carried.
+    const masterChecked = master.paramFiles ? master.templateFileHashes?.checked ?? {} : templateFileHashes(layer);
     // The children together, four at a time: one after another, a request
     // behind several slow ones waited a turn's whole bound for each. A slot
     // first, then the child's turn, so one waiting for a slot holds nothing
@@ -182,9 +198,14 @@ export function createDefinitionPush(deps: DefinitionPushDeps): DefinitionPush {
           // master's file told every child it had the master's repos until
           // the next rebuild (10th audit). Splice each child's own section
           // back into the pushed content.
+          // Its AGENTS.md a link (or a folder): its own sections cannot be
+          // read without following it, so this child is not pushed, as one
+          // whose fences leave them unsure is not, and says what to do
+          // (HB-2051). Nothing of it is changed: no snapshot, no write.
           let childAgentsRead = true;
           const childAgentsMd = typeof layer.agents === 'string'
-            ? await readCapped(fresh, 'AGENTS.md').catch(() => {
+            ? await readCapped(fresh, 'AGENTS.md').catch((err: unknown) => {
+              if (err instanceof CoreFileLinkError) throw new Error(`AGENTS.md is ${err.what}, which a push does not read — ${putFileInPlace('AGENTS.md', err.kind)}, then push again`);
               childAgentsRead = false;
               return undefined;
             })
@@ -209,7 +230,8 @@ export function createDefinitionPush(deps: DefinitionPushDeps): DefinitionPush {
             .find((h) => h && readSection(masterAgents, h).unsure);
           if (masterUnsure) throw new Error(`${master.name}'s AGENTS.md has a code fence that doesn't close above "${masterUnsure.replace(/^#+ /, '')}"; fix it there and push again`);
           // Checked before the snapshot: a child not pushed gets none (ninth review).
-          await autoSnapshot(snapshotDeps(fresh), child.id, 'pre-params');
+          // What it took: a write that failed names it only when there is one.
+          const snapped = (await autoSnapshot(snapshotDeps(fresh), child.id, 'pre-params')) !== undefined;
           assertChildCurrent();
           // Both files or neither: a SOUL.md written and an AGENTS.md that
           // failed left the child half on the new definition, with the
@@ -236,6 +258,9 @@ export function createDefinitionPush(deps: DefinitionPushDeps): DefinitionPush {
                 rendered = childGoogleSection ? replaceSection(rendered, GOOGLE_ACCOUNTS_HEADING, childGoogleSection) : removeSectionEverywhere(rendered, GOOGLE_ACCOUNTS_HEADING);
               }
               if (Buffer.byteLength(rendered, 'utf8') > MAX_FILE_BYTES) throw renderedTooBig(nameF); // review R16
+              // A SOUL.md that is a link is read as one that could not be
+              // read: the write replaces the link (a rename, never through
+              // it), and it is not put back (HB-2051), as Apply values does.
               let beforeRead = nameF === 'AGENTS.md' ? childAgentsRead : true;
               const before = nameF === 'AGENTS.md' ? childAgentsMd : await readCapped(fresh, nameF).catch(() => {
                 beforeRead = false;
@@ -271,7 +296,10 @@ export function createDefinitionPush(deps: DefinitionPushDeps): DefinitionPush {
           } catch (err) {
             const back = await Promise.all(written.map(([nameF, before]) => (before !== undefined ? write(nameF, before).then((r) => r.code === 0, () => false) : false)));
             if (back.every(Boolean)) throw err;
-            throw new Error(`write failed, and ${written.filter((_, i) => !back[i]).map(([n]) => n).join(', ')} could not be put back: restore the pre-params snapshot`);
+            const lost = written.filter((_, i) => !back[i]).map(([n]) => n).join(', ');
+            throw new Error(snapped
+              ? `write failed, and ${lost} could not be put back: restore the pre-params snapshot`
+              : `write failed, and ${lost} could not be put back; no snapshot could be taken before the push (its events say why), so put it back by hand`);
           }
           // Recorded before the turn ends, so a snapshot waiting on it takes
           // these files with these values and this layer (HB-0566).
@@ -282,11 +310,17 @@ export function createDefinitionPush(deps: DefinitionPushDeps): DefinitionPush {
             const current = store.getAgent(child.id)!;
             const files = { ...current.paramFiles };
             const originalHashes = { ...current.templateFileHashes };
+            const checked = { ...current.templateFileHashes?.checked };
             for (const key of ['soul', 'agents'] as const) {
               if (typeof layer[key] !== 'string') continue;
               files[key] = layer[key];
               originalHashes[key] = masterHashes[key];
+              if (masterHashes[key] !== undefined && masterChecked[key] === masterHashes[key]) checked[key] = masterHashes[key];
+              // The child's own look at this very text stands (its owner
+              // confirmed it there, HB-1948): the mark is bound to the hash.
+              else if (checked[key] !== masterHashes[key]) delete checked[key];
             }
+            originalHashes.checked = checked;
             if (persona !== undefined) {
               store.setAgentPersona(child.id, persona);
               files.persona = layer.persona;
@@ -318,8 +352,9 @@ export function createDefinitionPush(deps: DefinitionPushDeps): DefinitionPush {
         if (agentOwnerId(store, id) !== ownerId) {
           return { id, name, ok: false, error: 'Not found' };
         }
+        // Bounded, but past the longest refusal that says what to do (a hard-linked AGENTS.md's, HB-2051).
         return r.status === 'fulfilled' ? r.value
-          : { id, name, ok: false, error: String((r.reason as Error)?.message ?? r.reason).slice(0, 200) };
+          : { id, name, ok: false, error: String((r.reason as Error)?.message ?? r.reason).slice(0, 240) };
       });
       return said({ pushed: results.filter((r) => r.ok).length, results });
     };

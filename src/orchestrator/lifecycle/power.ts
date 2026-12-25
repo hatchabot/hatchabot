@@ -1,4 +1,5 @@
 import { agentWorkRefusal } from '../coordination/agentWork.js';
+import { trackedWork } from '../../util/appShutdown.js';
 import { recordOwnerStart, type OwnerStartIntent } from '../usage/budgets.js';
 import type { Agent } from '../../domain/types.js';
 import { rebuildPolicy } from '../../domain/rebuildPolicy.js';
@@ -103,8 +104,8 @@ export interface PowerDeps {
   inLimitsTurn: <T>(agentId: string, fn: () => Promise<T>) => Promise<T>;
   applyCurrentLimits: (agentId: string) => Promise<unknown>;
   tellMemoryBudget: (agentId: string) => Promise<void>;
-  /** What runs once a started or woken agent is up (its pins, its browser, its accounts...). */
-  clearPinsWhenUp: (a: Agent) => void;
+  /** What runs once a started or woken agent is up (its pins, its browser, its accounts...): settles once all it started has. */
+  clearPinsWhenUp: (a: Agent) => Promise<void> | void;
   /** A Stop by a person: a budget's pause of it is no longer the budget's to end. */
   disownPauseOnStop: (agentId: string) => void;
   /** The process's hibernation deps (the idle sweep and the wake poll use the same). */
@@ -292,9 +293,13 @@ export function createPower(deps: PowerDeps): Power {
     // went on its container above, but its AGENTS.md still says the old
     // one, and its environment keeps the cap it was made with, so the live
     // words. A section that already says its cap is left as it is.
+    // Not awaited, but each is the stop's drain's until it ends: dropped, it
+    // could go on after the providers were disposed and the database closed
+    // (HB-1698).
     if (r.ok && r.agent) {
-      clearPinsWhenUp(r.agent);
-      void tellMemoryBudget(r.agent.id).catch(() => undefined);
+      const started = r.agent;
+      void trackedWork(async () => { await clearPinsWhenUp(started); }).catch(() => undefined);
+      void trackedWork(() => tellMemoryBudget(started.id)).catch(() => undefined);
     }
     return r;
   };

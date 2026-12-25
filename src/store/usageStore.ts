@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { oneHourWrites } from '../domain/modelOptions.js';
 
 /**
  * How many tokens one sample adds over the one before. The counter is a SUM
@@ -85,6 +86,20 @@ export interface TokenIncidentRow {
   fix?: string;
 }
 
+/**
+ * practice_usage.long_tokens ([input, output, cacheRead, cacheWrite] as JSON, HB-1922) as its four counts; undefined for none or a value that is not that.
+ * Four zeros are a long part of none, kept as such: read as no part at all, a row of one call over the long-prompt line was priced again as one long call
+ * (longPart), where it was booked at the base rate (a practice answer's rows for one model added into one, HB-2027).
+ */
+function longTokens(v: string | null): PracticeUsageRow['long'] {
+  if (!v) return undefined;
+  let a: unknown;
+  try { a = JSON.parse(v); } catch { return undefined; }
+  if (!Array.isArray(a) || a.length !== 4 || !a.every((x) => typeof x === 'number' && Number.isFinite(x) && x >= 0)) return undefined;
+  const [input, output, cacheRead, cacheWrite] = a as number[];
+  return { input: input!, output: output!, cacheRead: cacheRead!, cacheWrite: cacheWrite! };
+}
+
 function rowToIncident(r: any): TokenIncidentRow {
   return {
     id: r.id, agentId: r.agent_id, ownerId: r.owner_id, kind: r.kind, key: r.key, openedAt: r.opened_at, updatedAt: r.updated_at,
@@ -112,10 +127,17 @@ export interface PracticeUsageRow {
   output: number;
   cacheRead: number;
   cacheWrite: number;
+  /** Of `cacheWrite`, the writes to the one-hour cache (cache_write_1h, HB-1984); none when 0, as a row from before it reads. */
+  cacheWrite1h?: number;
   usd: number;
   unpricedTokens: number;
   /** Calls its source refused (a rate limit), which answered nothing (HB-1497); none when 0. */
   refused?: number;
+  /**
+   * The part of its tokens its long calls carried, priced at a long-prompt rate (HB-1922; long_tokens, [input, output, cacheRead, cacheWrite]),
+   * and their one-hour writes (long_cache_write_1h, HB-1984).
+   */
+  long?: { input: number; output: number; cacheRead: number; cacheWrite: number; cacheWrite1h?: number };
 }
 
 /** Usage readings, billing history and alerts on the connection owned by Store. */
@@ -335,14 +357,14 @@ export class UsageStore {
    * with the sample's time and the previous one's (`prevAt`: the rise
    * happened somewhere between them) — what a usage chart bins by period.
    */
-  tokenDeltas(agentIds: Set<string>, fromIso: string): Array<{ agentId: string; at: string; delta: number; prevAt: string; profileId?: string }> {
+  tokenDeltas(agentIds: Set<string>, fromIso: string): Array<{ agentId: string; at: string; delta: number; prevAt: string; profileId?: string; practiceUsd?: number }> {
     if (!agentIds.size) return [];
     const rows = this.db.prepare(
       `SELECT agent_id, profile_id, at, total FROM token_samples WHERE agent_id IN (${[...agentIds].map(() => '?').join(',')})
          AND at >= ${BASELINE_AT}
        ORDER BY agent_id, at`,
     ).all(...agentIds, fromIso, fromIso, fromIso) as Array<{ agent_id: string; profile_id: string | null; at: string; total: number }>;
-    const out: Array<{ agentId: string; at: string; delta: number; prevAt: string; profileId?: string }> = [];
+    const out: Array<{ agentId: string; at: string; delta: number; prevAt: string; profileId?: string; practiceUsd?: number }> = [];
     let prev: (typeof rows)[number] | undefined;
     for (const r of rows) {
       if (zeroAfterReading(prev, r)) continue;
@@ -353,12 +375,13 @@ export class UsageStore {
       }
       prev = r;
     }
-    // Its practice runs, which its transcripts do not hold (HB-0933): spent at the run's time, on its source.
+    // Its practice runs, which its transcripts do not hold (HB-0933): spent at the run's time, on its source,
+    // with what it cost as priced when it ran (`practiceUsd`), call by call: not the transcripts' rate.
     const practice = this.practiceUsageFor(agentIds, fromIso);
     if (!practice.length) return out;
     for (const p of practice) {
       const d = p.input + p.output + p.cacheRead + p.cacheWrite;
-      if (d > 0) out.push({ agentId: p.agentId, at: p.at, delta: d, prevAt: p.at, ...(p.profileId ? { profileId: p.profileId } : {}) });
+      if (d > 0) out.push({ agentId: p.agentId, at: p.at, delta: d, prevAt: p.at, ...(p.profileId ? { profileId: p.profileId } : {}), practiceUsd: Math.max(0, p.usd || 0) });
     }
     return out.sort((x, y) => (x.agentId < y.agentId ? -1 : x.agentId > y.agentId ? 1 : x.at < y.at ? -1 : x.at > y.at ? 1 : 0));
   }
@@ -468,10 +491,14 @@ export class UsageStore {
   // ---- what skill practice spent (practice_usage, HB-0933) ----------------
   /** One practice run's calls, a row per model; a run written twice keeps its first. */
   addPracticeUsage(rows: PracticeUsageRow[]): void {
-    const put = this.db.prepare(`INSERT OR IGNORE INTO practice_usage (agent_id, run, model, profile_id, at, day, skill, status, calls, input, output, cache_read, cache_write, usd, unpriced_tokens, refused)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    const put = this.db.prepare(`INSERT OR IGNORE INTO practice_usage (agent_id, run, model, profile_id, at, day, skill, status, calls, input, output, cache_read, cache_write, usd, unpriced_tokens, refused, long_tokens,
+      cache_write_1h, long_cache_write_1h)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     this.db.transaction(() => {
-      for (const r of rows) put.run(r.agentId, r.run, r.model, r.profileId ?? null, r.at, r.day, r.skill, r.status, r.calls, r.input, r.output, r.cacheRead, r.cacheWrite, r.usd, r.unpricedTokens, r.refused ?? 0);
+      for (const r of rows) put.run(r.agentId, r.run, r.model, r.profileId ?? null, r.at, r.day, r.skill, r.status, r.calls, r.input, r.output, r.cacheRead, r.cacheWrite, r.usd, r.unpricedTokens, r.refused ?? 0,
+        r.long ? JSON.stringify([r.long.input, r.long.output, r.long.cacheRead, r.long.cacheWrite]) : null,
+        // Its one-hour writes (HB-1984), counts no more than its writes: an older release reads none, every write at the 5-minute rate.
+        oneHourWrites(r), r.long ? Math.min(oneHourWrites(r.long), oneHourWrites(r)) : 0);
     })();
   }
   /** Practice runs' rows for these agents from `fromIso` (every one kept, when omitted), oldest first. */
@@ -480,9 +507,18 @@ export class UsageStore {
     if (!ids.length) return [];
     return (this.db.prepare(`SELECT * FROM practice_usage WHERE at >= ? AND agent_id IN (SELECT value FROM json_each(?)) ORDER BY agent_id, at, run, model`).all(fromIso, JSON.stringify(ids)) as Array<{
       agent_id: string; run: string; model: string; profile_id: string | null; at: string; day: string; skill: string; status: string;
-      calls: number; input: number; output: number; cache_read: number; cache_write: number; usd: number; unpriced_tokens: number; refused: number;
-    }>).map((r) => ({ agentId: r.agent_id, run: r.run, model: r.model, ...(r.profile_id ? { profileId: r.profile_id } : {}), at: r.at, day: r.day, skill: r.skill, status: r.status,
-      calls: r.calls, input: r.input, output: r.output, cacheRead: r.cache_read, cacheWrite: r.cache_write, usd: r.usd, unpricedTokens: r.unpriced_tokens, ...(r.refused > 0 ? { refused: r.refused } : {}) }));
+      calls: number; input: number; output: number; cache_read: number; cache_write: number; usd: number; unpriced_tokens: number; refused: number; long_tokens: string | null;
+      cache_write_1h: number; long_cache_write_1h: number;
+    }>).map((r) => {
+      // Its one-hour writes (HB-1984): no more than its writes; its long calls' no more than theirs.
+      const hour = oneHourWrites({ cacheWrite: r.cache_write, cacheWrite1h: r.cache_write_1h });
+      const long = longTokens(r.long_tokens);
+      const longHour = long ? Math.min(oneHourWrites({ cacheWrite: long.cacheWrite, cacheWrite1h: r.long_cache_write_1h }), hour) : 0;
+      return { agentId: r.agent_id, run: r.run, model: r.model, ...(r.profile_id ? { profileId: r.profile_id } : {}), at: r.at, day: r.day, skill: r.skill, status: r.status,
+        calls: r.calls, input: r.input, output: r.output, cacheRead: r.cache_read, cacheWrite: r.cache_write, ...(hour > 0 ? { cacheWrite1h: hour } : {}),
+        usd: r.usd, unpricedTokens: r.unpriced_tokens, ...(r.refused > 0 ? { refused: r.refused } : {}),
+        ...(long ? { long: { ...long, ...(longHour > 0 ? { cacheWrite1h: longHour } : {}) } } : {}) };
+    });
   }
 
   openTokenIncident(i: TokenIncidentRow): void {
@@ -559,4 +595,49 @@ export class UsageStore {
       ? this.db.prepare(`UPDATE usage_alerts SET dismissed_at = ? WHERE owner_id = ? AND agent_id = ? AND at = ? AND dismissed_at IS NULL`).run(at, ownerId, one.agentId, one.at).changes
       : this.db.prepare(`UPDATE usage_alerts SET dismissed_at = ? WHERE owner_id = ? AND dismissed_at IS NULL`).run(at, ownerId).changes;
   }
+
+  // ---- instruction files near OpenClaw's limits (HB-0518) ------------------
+
+  /**
+   * Of the last stored token health per agent, only what says its instruction
+   * files: their sizes, how they were counted, which have setup pending, the
+   * limits set, and the OpenClaw that read them. What the agent list's alert
+   * reads on every request, without the rest of each reading; a row that is
+   * not JSON, or has no files, reads as none.
+   */
+  instructionSizes(agentIds: string[]): Map<string, InstructionSizes> {
+    const out = new Map<string, InstructionSizes>();
+    if (!agentIds.length) return out;
+    const parts = ['files', 'ocv', 'fv', 'fover', 'pending', 'lim'] as const;
+    const rows = this.db.prepare(`SELECT agent_id, at, ${parts.map((k) => `CASE WHEN json_valid(health) THEN json_extract(health, '$.${k}') END AS ${k}`).join(', ')}
+      FROM agent_token_health WHERE agent_id IN (SELECT value FROM json_each(?))`)
+      .all(JSON.stringify(agentIds)) as Array<Record<string, unknown> & { agent_id: string; at: string }>;
+    const parsed = (v: unknown): unknown => { try { return typeof v === 'string' ? JSON.parse(v) : undefined; } catch { return undefined; } };
+    const record = (v: unknown) => (v && typeof v === 'object' && !Array.isArray(v) ? v : undefined);
+    for (const r of rows) {
+      const files = record(parsed(r.files));
+      if (!files) continue;
+      const fover = record(parsed(r.fover)), lim = record(parsed(r.lim)), pending = parsed(r.pending);
+      out.set(r.agent_id, {
+        files: files as InstructionSizes['files'], at: r.at,
+        ...(typeof r.ocv === 'string' ? { ocv: r.ocv } : {}),
+        ...(r.fv === 2 ? { fv: 2 as const } : {}),
+        ...(fover ? { fover: fover as InstructionSizes['fover'] } : {}),
+        ...(Array.isArray(pending) ? { pending: pending.filter((d): d is string => typeof d === 'string') } : {}),
+        ...(lim ? { lim: lim as InstructionSizes['lim'] } : {}),
+      });
+    }
+    return out;
+  }
+}
+
+/** UsageStore.instructionSizes: a stored reading's instruction parts (TokenHealthRaw) and when it was read. */
+export interface InstructionSizes {
+  files: Record<string, Record<string, number>>;
+  ocv?: string;
+  fv?: 2;
+  fover?: Record<string, string[]>;
+  pending?: string[];
+  lim?: Record<string, { max?: number; total?: number }>;
+  at: string;
 }

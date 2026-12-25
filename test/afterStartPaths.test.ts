@@ -795,7 +795,7 @@ const RUNNING_WRITERS: Array<{ at: string; sites: number } & ({ handOff: Array<{
     { in: 'orchestrator/lifecycle/hibernation.ts#createHibernation > afterWake', call: 'deps.afterUp(a)' },
     { in: 'api/routes.ts#buildRouteServices', call: 'afterUp: (a) => clearPinsWhenUp(a)' }] },
   { at: 'orchestrator/lifecycle/power.ts#createPower > startStopped > markRunning', sites: 1,
-    handOff: [{ in: 'orchestrator/lifecycle/power.ts#createPower > startStopped', call: 'clearPinsWhenUp(r.agent)' }] },
+    handOff: [{ in: 'orchestrator/lifecycle/power.ts#createPower > startStopped', call: 'clearPinsWhenUp(started)' }] },
   { at: 'orchestrator/lifecycle/operationsResume.ts#resumeBackground', sites: 1,
     reason: 'an unverified replacement leaves the already running container alone and owes a rebuild' },
   // Its other caller, an interrupted setup's or rebuild's resume (operationsResume.ts), settles a container that answers by the setup's or rebuild's own end first, so it marks none running.

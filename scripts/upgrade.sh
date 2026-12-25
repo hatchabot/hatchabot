@@ -7,7 +7,8 @@
 #   hatchabot upgrade v2.31.3      # exactly that release — also how you roll back
 #
 # Same resolution as the installer: stable and beta are named in channels.json
-# on main, latest is the newest tag. A channel only ever moves forward; naming a
+# on main, latest is the newest release GitHub has published
+# (scripts/release-target.sh). A channel only ever moves forward; naming a
 # version is how to go back. If the new release does not come up, the previous
 # one is restored.
 #
@@ -52,7 +53,7 @@ DIR="$PWD"
 # put_line, put_dir, put_failed (the records); proc_start, proc_start_utc,
 # started_as, lock_left_over, take_lock, lock_short, lock_in_way (the lock);
 # deps_holder_gone, deps_take, deps_lock, deps_unlock, restore_deps;
-# kept_tries, kept_record; checkout_recorded; git_running_here,
+# kept_tries, kept_record; checkout_recorded, release_ref; git_running_here,
 # clear_own_index_lock, save_other_edits, repair_tree (a run cut off
 # part-way); repair_failed (a repair that stopped, 7); older_release,
 # left_ran, unmark_rolled_back (the rollback's note).
@@ -61,7 +62,7 @@ DIR="$PWD"
 # (HB-1634): mark_rolled_back, rolled_back_note (the rollback's note),
 # systemd_major, env_named (.env as the service reads it), service_port
 # (the listener's port).
-HELPERS_BLOB=681586d3410441866f73ff2b74495c3e73645964
+HELPERS_BLOB=916f0bad8f13aa09b3dc522f30b285c5020ef5f4
 SERVICE_ENV_BLOB=b29487697d4feed52ad370824b3445f5e08a9f36
 if [ -z "${HATCHABOT_UPGRADE_COPY:-}" ]; then
   # This file by its own folder: "$0" names it from where it was started, and
@@ -204,11 +205,41 @@ remember_channel() {
     put_line "$CHANNEL_FILE" "$1"
   fi
 }
+# But not when the lookup of what it names then refuses it (find_target, 1):
+# the file is put back as it was (unname), so nothing is changed. A refused
+# `hatchabot upgrade latest` (an origin that is not a GitHub repository's, a
+# fork with no releases, HB-1958) left the channel timer following latest and
+# failing on every tick (S102 review 1). One that could not be looked up (no
+# network, GitHub not answering) is kept, as before, and said (named_kept):
+# the timer, or the next upgrade, tries it again.
+NAMED=0; NAMED_HAD=0; NAMED_WAS=""
 if [ "${HATCHABOT_UPGRADE_BY_TIMER:-}" != 1 ]; then
 case "$ARG" in
-  stable|beta|latest) PRC=0; remember_channel "$ARG" || PRC=$?; [ "$PRC" = 0 ] || put_failed "$PRC" "Could not write which channel this machine follows (a full disk, or no permission?), so nothing was changed. Free some space, then try again." ;;
+  stable|beta|latest)
+    if [ -e "$CHANNEL_FILE" ] || [ -L "$CHANNEL_FILE" ]; then NAMED_HAD=1; NAMED_WAS="$(file_channel "$CHANNEL_FILE")"; fi
+    PRC=0; remember_channel "$ARG" || PRC=$?; [ "$PRC" = 0 ] || put_failed "$PRC" "Could not write which channel this machine follows (a full disk, or no permission?), so nothing was changed. Free some space, then try again."
+    NAMED=1 ;;
 esac
 fi
+unname() {
+  local now
+  [ "$NAMED" = 1 ] || return 0
+  NAMED=0
+  [ "$NAMED_WAS" != "$ARG" ] || return 0
+  if [ "$NAMED_HAD" = 0 ]; then rm -f "$CHANNEL_FILE" 2>/dev/null || true
+  elif [ -z "$NAMED_WAS" ] || ! put_line "$CHANNEL_FILE" "$NAMED_WAS"; then
+    echo "Could not put $CHANNEL_FILE back as it was, ${NAMED_WAS:-a file naming none}: this install now follows $ARG. Name the channel meant: hatchabot upgrade stable"
+    return 0
+  fi
+  now="$(remembered_channel)"
+  echo "This install still follows ${now:-stable}, as before: nothing was changed."
+}
+named_kept() {
+  [ "$NAMED" = 1 ] || return 0
+  NAMED=0
+  [ "$NAMED_WAS" != "$ARG" ] || return 0
+  echo "This install now follows $ARG, as named: it is tried again once the release can be looked up."
+}
 # A version named by hand is a pin: the channel timer leaves this machine
 # alone until a channel is named again (a rollback used to be undone within
 # ten minutes; use-case audit, 2026-09-27). Written once that release is known
@@ -293,14 +324,17 @@ find_target() {
       *) echo "Not a release: $HATCHABOT_UPGRADE_TARGET"; exit 2 ;;
     esac
   else
-    TARGET="$("$DIR/scripts/release-target.sh" "$CHANNEL")" || trc=$?
-    [ "$trc" != 1 ] || exit 2
+    # This install's own checkout, whatever the shell exported: the release
+    # named is checked out here.
+    TARGET="$(HATCHABOT_RELEASE_CHECKOUT= "$DIR/scripts/release-target.sh" "$CHANNEL")" || trc=$?
+    [ "$trc" != 1 ] || { unname; exit 2; }
     if [ "$trc" != 0 ]; then
+      named_kept
       if [ -z "$LOCK" ] && [ -d "$LOCK_PATH" ] && ! lock_left_over; then echo "Another upgrade of $DIR is running (lock $LOCK_PATH)."; exit 4; fi
       echo "Could not find which release $CHANNEL names now — try again later."; exit 3
     fi
   fi
-  [ "$REPAIR_ONLY" = 1 ] || [ -n "$TARGET" ] || { echo "Could not find which release $CHANNEL names (no network to github.com?)."; exit 3; }
+  [ "$REPAIR_ONLY" = 1 ] || [ -n "$TARGET" ] || { named_kept; echo "Could not find which release $CHANNEL names (no network to github.com?)."; exit 3; }
   LOOKED=1
 }
 # Before the lock, unless scripts/ is not here to look with: a rollback cut
@@ -1116,16 +1150,49 @@ fi
 # this shell's DOCKER_CONTEXT, DOCKER_TLS_VERIFY and DOCKER_CERT_PATH, and its
 # DOCKER_HOST when .env names none, pointed the look and the fetch at another
 # daemon (HB-1354), and so did its DOCKER_CONFIG, whose config.json's
-# currentContext names one too. They go once .env is read through, or when
-# there is none (the service then has none).
-DAEMON_SETTINGS="DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONFIG"
+# currentContext names one too, and its DOCKER_TLS, which turns TLS on as
+# DOCKER_TLS_VERIFY does (and one only .env set was lost: review of HB-0472,
+# point 12). They go once .env is read through, or when there is none (the
+# service then has none). A .env that cannot be read through leaves the
+# service's daemon unknown: the image is then neither checked nor fetched,
+# where this shell's daemon was asked, and fetched into, in its place
+# (HB-1381; review of HB-0472).
+DAEMON_SETTINGS="DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONFIG"
+# deadline SECONDS CMD...: CMD, given SECONDS to finish, then ended (TERM,
+# and KILL 2 seconds on); 124 when it was. timeout or gtimeout when here;
+# else a watcher in the background, as a stock Mac has neither: a daemon that
+# took the connection and never answered held the look (and the probe after
+# it) for good, and the upgrade's lock with it (review of HB-0472, point 13).
+deadline() {
+  local secs="$1" t pid watcher rc=0
+  shift
+  t="$(command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null || true)"
+  if [ -n "$t" ]; then
+    "$t" -k 2 "$secs" "$@" || rc=$?
+  else
+    "$@" &
+    pid=$!
+    ( exec >/dev/null 2>&1
+      trap 'kill "${s:-}" 2>/dev/null; exit 0' TERM
+      sleep "$secs" & s=$!; wait "$s"
+      kill -TERM "$pid" 2>/dev/null || exit 0
+      sleep 2 & s=$!; wait "$s"
+      kill -KILL "$pid" 2>/dev/null
+      exit 0 ) &
+    watcher=$!
+    wait "$pid" || rc=$?
+    kill -TERM "$watcher" 2>/dev/null || true
+    wait "$watcher" 2>/dev/null || true
+    [ "$rc" != 143 ] || rc=124
+  fi
+  [ "$rc" != 137 ] || rc=124
+  return "$rc"
+}
 if [ "${HATCHABOT_UPGRADE_IMAGE:-1}" = 1 ] && command -v docker >/dev/null 2>&1; then
-  ENV_READ=1
+  ENV_READ=1; DAEMON_UNKNOWN=0
   if [ -f .env ]; then
     env_named $DAEMON_SETTINGS HATCHABOT_IMAGE HATCHABOT_IMAGE_REGISTRY
-    # Not read through (on Linux with no node, a line only systemd reads so):
-    # said, where the shell's settings were taken in silence (HB-1381).
-    [ -n "$ENV_READ" ] || echo "⚠ Could not read $DIR/.env as the service reads it (on Linux, with no node on this PATH, only plain NAME=value lines can be), so the runtime image is checked with this shell's DOCKER_HOST, DOCKER_CONTEXT, DOCKER_TLS_VERIFY, DOCKER_CERT_PATH, DOCKER_CONFIG, HATCHABOT_IMAGE and HATCHABOT_IMAGE_REGISTRY, which may not be the service's."
+    [ -n "$ENV_READ" ] || DAEMON_UNKNOWN=1
   fi
   if [ -n "$ENV_READ" ]; then for v in $DAEMON_SETTINGS; do unset "$v"; done; fi
   for v in $DAEMON_SETTINGS HATCHABOT_IMAGE HATCHABOT_IMAGE_REGISTRY; do
@@ -1148,6 +1215,12 @@ if [ "${HATCHABOT_UPGRADE_IMAGE:-1}" = 1 ] && command -v docker >/dev/null 2>&1;
     [ -z "$SERVICE_DB" ] || service_docker_context "$SERVICE_DB" || true
   fi
   WANT="$(sed -n 's/^ARG OPENCLAW_VERSION=//p' docker/Dockerfile.runtime | sed -n 1p)"
+  # Not read through (on Linux with no node, a line only systemd reads so):
+  # said, where the shell's settings were taken in silence (HB-1381).
+  if [ "$DAEMON_UNKNOWN" = 1 ]; then
+    echo "⚠ Could not read $DIR/.env as the service reads it (on Linux, with no node on this PATH, only plain NAME=value lines can be), so the Docker the service runs its agents on is not known: the runtime image was neither checked nor fetched (this release's default is OpenClaw ${WANT:-unknown}). With the service's settings, run ./scripts/build-runtime-image.sh, or use Settings → Images."
+    WANT=""
+  fi
   IMAGE="${HATCHABOT_IMAGE:-hatchabot-runtime:latest}"
   # The fetch moves :latest of the image's repository (build-runtime-image.sh,
   # REPO), so that is the one looked at. An image named by another tag (or a
@@ -1163,8 +1236,39 @@ if [ "${HATCHABOT_UPGRADE_IMAGE:-1}" = 1 ] && command -v docker >/dev/null 2>&1;
   if [ -n "$WANT" ] && [ -n "${HATCHABOT_IMAGE_REPO:-}" ] && [ "$HATCHABOT_IMAGE_REPO" != "$IMAGE_REPO" ]; then
     echo "⚠ HATCHABOT_IMAGE_REPO (set in this shell) names $HATCHABOT_IMAGE_REPO, not the fleet's repository $IMAGE_REPO (HATCHABOT_IMAGE): the runtime image is looked at and fetched there, where the app and its image list do not look. To use one fetched there, run the upgrade without HATCHABOT_IMAGE_REPO, or tag it in:  docker tag $HATCHABOT_IMAGE_REPO:latest $IMAGE_REPO:latest"
   fi
-  HAVE=""
-  [ -z "$WANT" ] || HAVE="$(docker image inspect "${HATCHABOT_IMAGE_REPO:-$IMAGE_REPO}:latest" --format '{{ index .Config.Labels "org.agentclaw.openclaw-version" }}' 2>/dev/null || true)"
+  HAVE=""; LOOK_RC=0
+  DOCKER_WAIT="${HATCHABOT_UPGRADE_DOCKER_WAIT_SECS:-20}"
+  case "$DOCKER_WAIT" in
+    ''|*[!0-9]*|0) DOCKER_WAIT=20 ;;
+  esac
+  [ -z "$WANT" ] || HAVE="$(deadline "$DOCKER_WAIT" docker image inspect "${HATCHABOT_IMAGE_REPO:-$IMAGE_REPO}:latest" --format '{{ index .Config.Labels "org.agentclaw.openclaw-version" }}' 2>/dev/null)" || LOOK_RC=$?
+  # A look that failed is no image there, or no daemon there to ask. It was
+  # taken for the first: the fetch ran against a daemon that did not answer,
+  # and failed with the fetch's own advice, never that the daemon .env names
+  # was not up (HB-0472). So the daemon is asked, before any fetch, and one
+  # that does not answer is said, by where it is, and nothing is fetched.
+  # Both have 20 seconds (deadline; HATCHABOT_UPGRADE_DOCKER_WAIT_SECS, for
+  # the tests). It answered when it names its version: a docker CLI can say
+  # it could not connect and still exit 0, with no version (review of
+  # HB-0472, point 6). A look that ran out of time is no answer, and the
+  # daemon is not asked again. Best effort, as the rest of this step.
+  if [ -n "$WANT" ] && [ "$LOOK_RC" != 0 ]; then
+    DRC=0; DOUT=""; DVER=""
+    if [ "$LOOK_RC" = 124 ]; then DRC=124
+    else
+      DOUT="$(deadline "$DOCKER_WAIT" docker info --format 'server={{.ServerVersion}}' 2>&1)" || DRC=$?
+      DVER="$(printf '%s\n' "$DOUT" | sed -n 's/^server=//p' | sed -n 1p)"
+    fi
+    if [ "$DRC" != 0 ] || [ -z "$DVER" ]; then
+      if [ "$DRC" = 124 ]; then DERR="no answer in $DOCKER_WAIT seconds"
+      else DERR="$(printf '%s\n' "$DOUT" | sed '/^server=/d; /^[[:space:]]*$/d' | sed -n '$p')"; DERR="${DERR:0:300}"; fi
+      if [ -n "${DOCKER_HOST:-}" ]; then WHERE="DOCKER_HOST=$DOCKER_HOST"
+      elif [ -n "${DOCKER_CONTEXT:-}" ]; then WHERE="the docker context $DOCKER_CONTEXT"
+      else WHERE="the docker client's current context"; fi
+      echo "⚠ The Docker daemon the service runs its agents on ($WHERE) did not answer${DERR:+: $DERR}. The runtime image was neither checked nor fetched (this release's default is OpenClaw $WANT). Start that Docker, or correct DOCKER_HOST or DOCKER_CONTEXT in $DIR/.env; then run ./scripts/build-runtime-image.sh, or use Settings → Images."
+      WANT=""
+    fi
+  fi
   # No version label (an old or hand-built image) is what docker prints as
   # "<no value>": OpenClaw unknown, so older, as setup-host.sh has it (HB-0041).
   # Compared as a version, sort -V put every real version before it, and the

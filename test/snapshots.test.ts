@@ -2,15 +2,15 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { existsSync } from 'node:fs';
 import Database from 'better-sqlite3';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   AUTO_KEEP,
   MAX_FILE_BYTES,
   captureSnapshot,
+  readCoreFile,
   readCoreFiles,
-  removeCoreFile,
   workspacePath,
   restoreSnapshot,
   recoverSnapshotRestore,
@@ -23,6 +23,14 @@ import { Store } from '../src/store/store.js';
 import type { TemplateParam } from '../src/domain/types.js';
 import { fixtureShell, putPath } from './helpers/scriptEnv.js';
 import { quietOperations } from './helpers/quietOperations.js';
+import { onShell } from './helpers/modelCommands.js';
+
+/**
+ * A core-file read: `head -c N` of the file, or the checked read a snapshot
+ * makes (`node - …`, HB-2041), which reads one byte past the cap as head did.
+ */
+const isRead = (script: string) => script.startsWith('head -c') || script.startsWith('node - ');
+const readCap = (script: string) => script.startsWith('node - ') ? MAX_FILE_BYTES + 1 : Number(script.match(/^head -c (\d+)/)?.[1] ?? Infinity);
 
 /** MockProvider.execShell returns a canned 'sh' response; drive it per call. */
 function fileWorld(initial: Record<string, string>) {
@@ -34,10 +42,10 @@ function fileWorld(initial: Record<string, string>) {
     provider.execLog.push(['sh', script]);
     const m = script.match(/agents\/[^/]+\/agent\/([A-Za-z.]+)/);
     const name = m?.[1] ?? '';
-    if (script.startsWith('head -c')) {
+    if (isRead(script)) {
       // Model the real `head -c N` truncation, so a test can tell the
       // difference between reading N and reading N+1 bytes.
-      const n = Number(script.match(/^head -c (\d+)/)?.[1] ?? Infinity);
+      const n = readCap(script);
       return { code: 0, stdout: (files[name] ?? '').slice(0, n), stderr: '' };
     }
     const b64 = script.match(/echo "([^"]+)"/)?.[1] ?? '';
@@ -194,9 +202,9 @@ describe('restoreSnapshot', () => {
     w.files['MEMORY.md'] = 'mangled';
     const tail = 'x'.repeat(173);
     const identity = ['owner-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
-    const write = (w.provider as any).execShell;
-    (w.provider as any).execShell = async (ref: string, script: string) =>
-      script.includes('/MEMORY.md') && !script.startsWith('head -c') ? { code: 1, stdout: '', stderr: identity + tail } : write(ref, script);
+    const write = w.provider.execShell.bind(w.provider);
+    onShell(w.provider, async (ref, script, opts) =>
+      script.includes('/MEMORY.md') && !isRead(script) ? { code: 1, stdout: '', stderr: identity + tail } : write(ref, script, opts));
     const order = Object.keys(w.store.getSnapshot('a1', good.id)!.files);
     const before = order.slice(0, order.indexOf('MEMORY.md'));
     const err = await restoreSnapshot(w.deps, 'a1', good.id).catch((e) => e);
@@ -205,8 +213,14 @@ describe('restoreSnapshot', () => {
     expect(err.userMessage).toContain(before.length ? `${before.join(', ')} ${before.length === 1 ? 'was' : 'were'} already restored` : 'Nothing was changed');
     expect(err.userMessage).toContain('"before restoring before the mess"');
     expect(w.files['MEMORY.md']).toBe('mangled');
-    await expect(removeCoreFile(w.provider, 'mock://a1', 'a1', 'MEMORY.md'))
-      .rejects.toThrow("Couldn't remove MEMORY.md: <redacted>" + tail);
+    // A removal that fails says it the same way: a snapshot taken with no MEMORY.md, restored while there is one.
+    delete w.files['MEMORY.md'];
+    const none = await captureSnapshot(w.deps, 'a1', { label: 'no memory' });
+    w.files['MEMORY.md'] = 'mangled';
+    const removing = await restoreSnapshot(w.deps, 'a1', none.id).catch((e) => e);
+    expect(removing).toBeInstanceOf(SnapshotError);
+    expect(removing.userMessage).toContain("Couldn't remove MEMORY.md: <redacted>" + tail);
+    expect(w.files['MEMORY.md']).toBe('mangled');
   });
 
   it('rejects an unknown snapshot id and a stopped agent', async () => {
@@ -226,13 +240,17 @@ describe('restoreSnapshot', () => {
   });
 });
 
-/** The real read and write scripts, run by bash against a local folder standing in for the workspace. */
+/**
+ * The real read and write scripts, run by bash against a local folder standing in for the workspace.
+ * At its real path, as the agent's own is: the checked read compares the file it opened with the
+ * path it was given (HB-2041).
+ */
 function folderWorld() {
-  const dir = mkdtempSync(join(tmpdir(), 'hb-snap-'));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'hb-snap-')));
   const w = fileWorld({});
-  const shell = fixtureShell(dir, ['bash', 'head', 'base64', 'mv', 'sha256sum', 'cut', 'wc', 'rm']);
+  const shell = fixtureShell(dir, ['bash', 'head', 'node', 'base64', 'mv', 'sha256sum', 'cut', 'wc', 'rm']);
   (w.provider as any).execShell = async (_ref: string, script: string) => {
-    const local = putPath(script, workspacePath('a1', ''), './');
+    const local = putPath(script, workspacePath('a1', ''), `${dir}/`);
     const r = spawnSync('bash', ['-c', local], { ...shell, encoding: 'utf8' });
     if (r.error) throw r.error;
     return { code: r.status ?? 1, stdout: r.stdout, stderr: r.stderr };
@@ -254,10 +272,19 @@ describe('reading the core files', () => {
     const w = folderWorld(); dirs.push(w.dir);
     writeFileSync(join(w.dir, 'SOUL.md'), 'soul\n');
     writeFileSync(join(w.dir, 'AGENTS.md'), 'agents\n');
-    mkdirSync(join(w.dir, 'MEMORY.md')); // there, but head cannot read it
-    await expect(readCoreFiles(w.provider, 'mock://a1', 'a1')).rejects.toThrow(/MEMORY\.md is there but could not be read/);
-    await expect(captureSnapshot(w.deps, 'a1')).rejects.toBeInstanceOf(SnapshotError);
-    expect(w.store.listSnapshots('a1')).toHaveLength(0);
+    mkdirSync(join(w.dir, 'MEMORY.md')); // there, but not a file
+    // The checked read (every read of a core file since HB-2051) refuses anything but a plain file (HB-2041).
+    await expect(readCoreFile(w.provider, 'mock://a1', 'a1', 'MEMORY.md')).rejects.toThrow(/^MEMORY\.md is a folder/);
+    await expect(readCoreFiles(w.provider, 'mock://a1', 'a1')).rejects.toThrow(/^MEMORY\.md is a folder, which a snapshot does not read — ask the agent to move it aside/);
+    // A snapshot leaves a folder out and names it (HB-2062): it holds no text of the file.
+    expect(await captureSnapshot(w.deps, 'a1')).toMatchObject({ label: 'manual snapshot — MEMORY.md was a folder, not kept', folders: ['MEMORY.md'] });
+    // A plain file the read cannot open (its exit 3) still refuses the snapshot rather than leave it out.
+    rmSync(join(w.dir, 'MEMORY.md'), { recursive: true });
+    writeFileSync(join(w.dir, 'MEMORY.md'), 'memory\n');
+    const run = w.provider.execShell.bind(w.provider);
+    onShell(w.provider, async (ref, script) => script.includes('/MEMORY.md') ? { code: 3, stdout: '', stderr: '' } : run(ref, script));
+    await expect(captureSnapshot(w.deps, 'a1')).rejects.toThrow(new SnapshotError('MEMORY.md is there but could not be read.'));
+    expect(w.store.listSnapshots('a1')).toHaveLength(1);
   });
 
   it('a failed read is not a missing file (#66)', async () => {
@@ -363,7 +390,7 @@ describe('a restore and the setup-values layer (#68)', () => {
       const result = action === 'restore' ? restoreSnapshot(w.deps, 'a1', snap.id) : recoverSnapshotRestore(w.deps, op!.id, action);
       await expect(result).rejects.toThrow(/style.*file field/);
     }
-    expect(w.provider.execLog.every(([, script]) => script?.startsWith('head -c'))).toBe(true);
+    expect(w.provider.execLog.every(([, script]) => script !== undefined && isRead(script))).toBe(true);
     expect(w.provider.written).toEqual([]);
     expect(w.files).toEqual(before);
     expect(w.store.getAgent('a1')).toMatchObject({ parameters: fields, paramValues: values, paramFiles: layer });

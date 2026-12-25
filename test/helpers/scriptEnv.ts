@@ -31,6 +31,17 @@ export function sandboxedScript(path: string): string {
 }
 
 /**
+ * Variables a test read from somewhere else (a settings file it wrote, a
+ * workflow's env lines, an agent's env file), to merge over a fixture's
+ * environment: refused when they name PATH, so the fixture's PATH is the
+ * one the process gets (HB-1915).
+ */
+export function pathFree<T extends Record<string, string | undefined>>(vars: T): T {
+  if (Object.hasOwn(vars, 'PATH')) throw new Error('These variables would set PATH over the fixture\'s own');
+  return vars;
+}
+
+/**
  * The environment for a test that runs one of the real shell scripts, built
  * from scratch. Never spread process.env into it: a HATCHABOT_DB or
  * HATCHABOT_BACKUP_DIR exported in the shell that ran `npm test` reached the
@@ -61,24 +72,88 @@ function checkedEnvironment<T extends { env: NodeJS.ProcessEnv }>(home: string, 
   return { ...options, env: { ...options.env, NODE_V8_COVERAGE: '' } };
 }
 
-/** Keep executable files on the fixture's mount. A symlink supplies a single PATH entry if its name contains a colon. */
-export function fixtureBin(root: string, cleanup: string[]): string {
-  let bin = join(root, 'bin');
-  mkdirSync(bin, { mode: 0o700 });
-  if (bin.includes(':')) {
-    const alias = mkdtempSync('/tmp/hb-bin-');
-    cleanup.push(alias);
-    symlinkSync(bin, join(alias, 'bin'));
-    bin = join(alias, 'bin');
+/**
+ * The temp folder a fixture's folders are made in, as this process found it
+ * (test/support/tempFolder.ts makes it absolute and without a `:` before any
+ * test file loads this): a folder pathEntry takes is inside it.
+ */
+const TEST_TEMP = realpathSync(tmpdir());
+/** This process's user, read once as the helpers load: a test may mock process.getuid for its own reasons (usageLogLines). */
+const OWN_UID = process.getuid?.();
+
+/**
+ * Whether `dir` is a folder a test made: inside the tests' temp folder (not
+ * it, and not reached through a link from there to a folder elsewhere), and
+ * it and each folder above it there this process's user's.
+ */
+function madeByTheTest(dir: string): boolean {
+  let real: string;
+  try { real = realpathSync(dir); } catch { return false; }
+  if (!real.startsWith(TEST_TEMP + sep)) return false;
+  for (let at = real; at !== TEST_TEMP; at = dirname(at)) {
+    const st = statSync(at);
+    if (!st.isDirectory() || (OWN_UID !== undefined && st.uid !== OWN_UID)) return false;
   }
-  // X_OK alone does not prove a script can run here. Fail before PATH can fall through to a host command.
-  const probe = join(bin, '.exec-probe');
-  writeFileSync(probe, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  return true;
+}
+
+/**
+ * A folder a fixture made, as one PATH entry (HB-1915). Put on a PATH, a
+ * folder whose path holds a `:` split in two: its shims were not found, and
+ * a script under test ran the machine's own command from the folders after
+ * it. Refused, with nothing written there: a relative folder (another one
+ * from another cwd), and one the test did not make (madeByTheTest).
+ *
+ * A folder whose path has a `:` is given as a link to it, `bin` in a new
+ * folder of the fixture's own in the tests' temp folder (which has no `:`,
+ * test/support/tempFolder.ts). That folder goes in `cleanup`, the list the
+ * fixture removes at its teardown, so the link goes with the fixture; with no
+ * such list, the folder is refused.
+ *
+ * Before it is used, a command is put there under a name no file has
+ * (made exclusively: a file already there is left as it was) and run by that
+ * name with this entry alone on PATH: it is found there, and the mount lets
+ * it run, or the fixture fails before a script can fall through to a host
+ * command.
+ */
+export function pathEntry(dir: string, cleanup?: string[]): string {
+  if (!isAbsolute(dir)) throw new Error(`Expected an absolute folder for PATH, got ${dir}`);
+  if (!madeByTheTest(dir)) throw new Error(`Not a folder this test made under ${TEST_TEMP}: ${dir}`);
+  let entry = dir;
+  if (dir.includes(':')) {
+    if (!cleanup) throw new Error(`A folder whose path has a ":" would be two entries on PATH, and with no cleanup list for a link to it, it is refused: ${dir}`);
+    if (TEST_TEMP.includes(':')) throw new Error(`The tests' temp folder has a ":": ${TEST_TEMP}`);
+    const links = mkdtempSync(join(TEST_TEMP, 'hb-bin-'));
+    cleanup.push(links);
+    entry = join(links, 'bin');
+    symlinkSync(dir, entry);
+  }
+  let probe = '';
+  for (let n = 0; !probe; n++) {
+    const name = `.hb-path-probe-${process.pid}${n ? `.${n}` : ''}`;
+    try {
+      writeFileSync(join(dir, name), '#!/bin/sh\nexit 0\n', { mode: 0o700, flag: 'wx' });
+      probe = name;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST' || n >= 100) throw err;
+    }
+  }
   try {
-    const options = { stdio: 'ignore' as const, cwd: root, env: scriptEnv(root, bin, { TMPDIR: root }) };
-    childProcess.execFileSync(probe, [], checkedEnvironment(root, bin, options));
-  } finally { rmSync(probe); }
-  return bin;
+    const options = { stdio: 'ignore' as const, cwd: entry, env: scriptEnv(entry, entry, { TMPDIR: entry }) };
+    childProcess.execFileSync(probe, [], checkedEnvironment(entry, entry, options));
+  } finally { rmSync(join(dir, probe), { force: true }); }
+  return entry;
+}
+
+/**
+ * A new folder for a fixture's executables, `bin` in `root`, as one PATH
+ * entry (pathEntry; a link to it in a folder added to `cleanup` when its
+ * path has a `:`).
+ */
+export function fixtureBin(root: string, cleanup?: string[]): string {
+  const bin = join(root, 'bin');
+  mkdirSync(bin, { mode: 0o700 });
+  return pathEntry(bin, cleanup);
 }
 
 /** Resolve a system tool without starting a shell or inheriting the runner's PATH. */
@@ -128,14 +203,18 @@ export function cliScriptPath(bin: string): string {
     'ln', 'ls', 'mkdir', 'mkfifo', 'mktemp', 'ps', 'readlink', 'rm', 'rmdir', 'sed', 'sort', 'tr', 'uname', 'wc']);
 }
 
-/** Run container commands in the fixture home, with only its named tools on PATH. */
-export function fixtureShell(home: string, tools: string[], systemRoot = '/') {
+/**
+ * Run container commands in the fixture home, with only its named tools on
+ * PATH. `cleanup`, the list the fixture removes, is needed only for a home
+ * whose path has a `:` (pathEntry).
+ */
+export function fixtureShell(home: string, tools: string[], systemRoot = '/', cleanup?: string[]) {
   const bin = join(home, 'bin');
   mkdirSync(bin);
   for (const tool of tools) {
     symlinkSync(systemTool(tool, systemRoot), join(bin, tool));
   }
-  return { cwd: home, env: scriptEnv(home, bin, { TMPDIR: home, NODE_V8_COVERAGE: '' }), timeout: 10_000 };
+  return { cwd: home, env: scriptEnv(home, pathEntry(bin, cleanup), { TMPDIR: home, NODE_V8_COVERAGE: '' }), timeout: 10_000 };
 }
 
 /**
@@ -159,9 +238,11 @@ export function hangingStep(started: string): string {
 /**
  * A folder of links to everything in /usr/bin and /bin but `names`, to put on
  * a script's PATH in their place: a machine without those commands (a Mac's
- * PATH with no `timeout`, HB-1208). Made in `dir`, which the caller removes.
+ * PATH with no `timeout`, HB-1208). Made in `dir`, which the caller removes;
+ * given as one PATH entry (pathEntry, with `cleanup` for a link when `dir`
+ * has a `:`).
  */
-export function systemPathWithout(dir: string, names: string[]): string {
+export function systemPathWithout(dir: string, names: string[], cleanup?: string[]): string {
   mkdirSync(dir, { recursive: true });
   for (const from of ['/usr/bin', '/bin']) {
     let entries: string[] = [];
@@ -171,7 +252,7 @@ export function systemPathWithout(dir: string, names: string[]): string {
       try { symlinkSync(join(from, f), join(dir, f)); } catch { /* there already (/bin is often /usr/bin) */ }
     }
   }
-  return dir;
+  return pathEntry(dir, cleanup);
 }
 
 /**

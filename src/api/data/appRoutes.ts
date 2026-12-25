@@ -2,7 +2,7 @@ import { redactConsoleIdentities } from '../../domain/consoleIdentityShape.js';
 import { ownerReplyLookup } from '../ownerReplies.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { AppError } from '../../orchestrator/apps/apps.js';
+import { AppError, FULL_COMMIT } from '../../orchestrator/apps/apps.js';
 import type { SourceRefusal } from '../../orchestrator/apps/dataSources.js';
 import { isPublicGitUrl, PUBLIC_REPO_READ_ONLY } from '../../orchestrator/apps/gitSource.js';
 import type { PublicAccessApi } from '../publicAccess.js';
@@ -22,8 +22,15 @@ const VALUES_REFUSAL = 'values must be an object of setting names and their valu
 const InspectApp = z.object({ source: z.string().nullish(), ref: z.string().nullish(), name: z.unknown().optional() });
 const SharedCheck = z.object({ app: z.string().min(1).max(200), connectionId: z.string().min(1).max(200), agentId: z.string().max(200).nullish() });
 
-/** POST /v1/agents/:id/app and …/app/pending (HB-0814): the repo, its ref, its settings, and the owner's yes to a second copy on one account. */
-const InstallApp = z.object({ fromCreation: z.boolean().optional(), requestId: z.string().optional(), source: z.string().nullish(), ref: z.string().nullish(), values: AppValues, allowShared: z.boolean().nullish() });
+/**
+ * POST /v1/agents/:id/app and …/app/pending (HB-0814): the repo, its ref, its settings, and the owner's yes to a second
+ * copy on one account. `commit`: the one an inspection read (a new agent's), installed whatever the ref points to by
+ * then; the ref is kept for Update (HB-1939). Left out, as an older client does, the ref's commit at the install.
+ */
+const InstallApp = z.object({
+  fromCreation: z.boolean().optional(), requestId: z.string().optional(), source: z.string().nullish(), ref: z.string().nullish(),
+  commit: z.string().regex(FULL_COMMIT, 'must be a full commit id, as Inspect gives it').nullish(), values: AppValues, allowShared: z.boolean().nullish(),
+});
 
 /** POST /v1/agents/:id/app/update (HB-0814): a ref, new settings, and the same yes. */
 const UpdateApp = z.object({ ref: z.string().nullish(), values: AppValues, allowShared: z.boolean().nullish() });
@@ -162,7 +169,7 @@ export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext, gate?
     const body = appBody(InstallApp, req, reply); if (!body) return reply;
     // A waiting install it supersedes goes once it is in; one saved while it runs goes in after it (installNow).
     try {
-      const done = await installNow(a, body.source ?? '', body.ref || 'HEAD', body.values ?? {}, body.allowShared === true, ownerIdOf(req), body.fromCreation);
+      const done = await installNow(a, body.source ?? '', body.ref || 'HEAD', body.values ?? {}, body.allowShared === true, ownerIdOf(req), body.fromCreation, body.commit ?? undefined);
       return { app: appView(a), test: done.test ?? null };
     } catch (e) { return appFail(reply, e, 'The install'); }
   });
@@ -183,7 +190,7 @@ export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext, gate?
     }
     try {
       const ref = body.ref || 'HEAD';
-      const r = await savePending(a, { source: body.source ?? '', ref, values: body.values ?? {}, allowShared: body.allowShared === true, fromCreation: body.fromCreation });
+      const r = await savePending(a, { source: body.source ?? '', ref, commit: body.commit ?? undefined, values: body.values ?? {}, allowShared: body.allowShared === true, fromCreation: body.fromCreation });
       if ('missing' in r) return reply.code(400).send({ error: `Needs a value for: ${r.missing.join(', ')}.` });
       if (!r.saved) return reply.code(409).send({ error: 'It was deleted or archived meanwhile, so nothing was saved.' });
       return { pending: true, app: r.app, name: r.name };

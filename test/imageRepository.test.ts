@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { imageRepository } from '../src/domain/imageRepository.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 /**
  * An image name's repository, a default pinned by digest too (review of
@@ -28,7 +29,7 @@ describe('imageRepository', () => {
     const dir = mkdtempSync(join(tmpdir(), 'hb-image-repo-')); dirs.push(dir);
     const bin = join(dir, 'bin'); mkdirSync(bin);
     symlinkSync(process.execPath, join(bin, 'node'));
-    vi.stubEnv('HOME', dir); vi.stubEnv('PATH', bin);
+    vi.stubEnv('HOME', dir); vi.stubEnv('PATH', pathEntry(bin));
     const log = join(dir, 'docker.log');
     const docker = join(bin, 'docker');
     writeFileSync(docker, `#!${process.execPath}

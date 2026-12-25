@@ -32,6 +32,7 @@ import { routesWorld } from './helpers/routesWorld.js';
 import { until } from './helpers/until.js';
 import { queuesIdle, turnWatch } from './helpers/lockTurns.js';
 import { quietOperations } from './helpers/quietOperations.js';
+import { agentsMdSyncAnswer, isAgentsMdSyncRead } from './helpers/agentsMdReads.js';
 
 const OPUS55 = 'claude-opus-5-5', SONNET = 'claude-sonnet-5', HAIKU = 'claude-haiku-4-5';
 const WHO = { ownerId: 'user-owner', chatId: 7, fromUserId: 7, role: 'operator' as const };
@@ -307,7 +308,7 @@ describe('class edits and memory (HB-0560, HB-0561, HB-0596, HB-0599)', () => {
     const shell = w.provider.execShell.bind(w.provider);
     w.provider.execShell = async (ref, script, opts) => {
       // Read as bytes by the budget sync (base64), as text by the others.
-      if (script.startsWith('cat ') && script.includes('/AGENTS.md')) return { code: 0, stdout: script.endsWith('| base64') ? Buffer.from(playbook).toString('base64') : playbook, stderr: '' };
+      if (isAgentsMdSyncRead(script)) return agentsMdSyncAnswer(script, playbook);
       // Staged, checked and renamed in one shell (a guarded write), or written in one go.
       const written = /echo "([A-Za-z0-9+/=]+)" \| base64 -d (?:> "[^"]*AGENTS\.md\.tmp-[0-9a-f]+"; \[ "\$\(sha256sum|>&3; ours "\$T"; mv -fT -- "[^"]*AGENTS\.md")/.exec(script)?.[1];
       if (written) { playbook = Buffer.from(written, 'base64').toString(); return { code: 0, stdout: '', stderr: '' }; }
@@ -572,14 +573,14 @@ describe('the class fixes, reviewed', () => {
     const staged = new Map<string, string>();
     const shell = w.provider.execShell.bind(w.provider);
     w.provider.execShell = async (ref, script, opts) => {
-      if (script.startsWith('cat ') && script.includes('/AGENTS.md')) {
+      if (isAgentsMdSyncRead(script)) {
         // The file as it was when read, answered after the hold.
         const text = book.text;
         book.reads++;
         book.reading.resolve();
         if (book.reads === 1 && hold.read) await hold.read;
         // Read as bytes by the budget sync (base64), as text by the others.
-        return { code: 0, stdout: script.endsWith('| base64') ? Buffer.from(text).toString('base64') : text, stderr: '' };
+        return agentsMdSyncAnswer(script, text);
       }
       // A guarded write: staged to a file of its own, checked and renamed, in one shell (writeFileInAgent).
       const stage = /echo "([A-Za-z0-9+/=]+)" \| base64 -d > "([^"]*AGENTS\.md\.tmp-[0-9a-f]+)"/.exec(script);
@@ -982,9 +983,9 @@ describe('the class fixes, reviewed', () => {
     const staged = new Map<string, Buffer>();
     const shell = w.provider.execShell.bind(w.provider);
     w.provider.execShell = async (ref, script, opts) => {
-      if (script.startsWith('cat ') && script.includes('/AGENTS.md')) {
+      if (isAgentsMdSyncRead(script)) {
         // As bytes; as text, the way a shell's output is read, the byte is lost.
-        return { code: 0, stdout: script.endsWith('| base64') ? bytes.toString('base64') : bytes.toString('utf8'), stderr: '' };
+        return agentsMdSyncAnswer(script, bytes);
       }
       const stage = /echo "([A-Za-z0-9+/=]+)" \| base64 -d > "([^"]*AGENTS\.md\.tmp-[0-9a-f]+)"/.exec(script);
       if (stage) staged.set(stage[2]!, Buffer.from(stage[1]!, 'base64'));

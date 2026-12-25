@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 
 /**
@@ -43,7 +43,7 @@ case ${JSON.stringify(mode)} in
   hang) sleep 120 >/dev/null 2>&1 & wait ;;
 esac
 `, { mode: 0o755 });
-  const child = spawn(process.execPath, [SCRIPT], { cwd: resolve('.'), env: scriptEnv(home, `${bin}:/usr/bin:/bin`, { TMPDIR: tmp, CONTAINER_CLI: cli }), stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, [SCRIPT], { cwd: resolve('.'), env: scriptEnv(home, `${pathEntry(bin)}:/usr/bin:/bin`, { TMPDIR: tmp, CONTAINER_CLI: cli }), stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   child.stdout.on('data', (b) => { out += b; });
   child.stderr.on('data', (b) => { out += b; });

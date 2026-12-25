@@ -42,20 +42,25 @@ command -v docker >/dev/null || { echo "docker is required — install Docker En
 command -v node >/dev/null || { echo "node is required — install Node.js 22+."; exit 1; }
 node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' \
   || { echo "Node 22+ required (found $(node --version))."; exit 1; }
-DAEMON_SETTINGS="DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONFIG"
+DAEMON_SETTINGS="DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONFIG"
 if [ -f .env ]; then NAMED_IN=.env; env_named $DAEMON_SETTINGS
 else
   NAMED_IN=HATCHABOT_SETUP_ENV; SETUP_DIR="$PWD"
   ENV_TMP="$(mktemp -d)" && printf '%s\n' "${HATCHABOT_SETUP_ENV:-}" > "$ENV_TMP/.env" || { echo "Could not write a temporary file to read HATCHABOT_SETUP_ENV from (a full disk?), so nothing was set up."; exit 1; }
-  CDPATH= cd -- "$ENV_TMP"; env_named DOCKER_HOST; CDPATH= cd -- "$SETUP_DIR"; rm -rf "$ENV_TMP"
+  CDPATH= cd -- "$ENV_TMP"; env_named $DAEMON_SETTINGS; CDPATH= cd -- "$SETUP_DIR"; rm -rf "$ENV_TMP"
 fi
 [ -n "$ENV_READ" ] || echo "⚠ Could not read $NAMED_IN as the service reads it, so this shell's Docker daemon is checked, which may not be the service's."
-# A re-run on an install: the daemon is the service's alone, read from .env as
-# upgrade.sh reads it (HB-1354): this shell's daemon settings go once .env is
-# read through, and .env's are exported. Its DOCKER_CONTEXT went unread: set
-# there, a re-run still went to the record, and this shell's skipped it
-# (HB-1732 review 2).
-if [ "$NAMED_IN" = .env ] && [ -n "$ENV_READ" ]; then
+# The daemon is the service's alone, read from .env as upgrade.sh reads it
+# (HB-1354), or, on a first install, from the lines HATCHABOT_SETUP_ENV gives
+# the new .env: this shell's daemon settings go once that is read through,
+# and its are exported, DOCKER_TLS with them, as upgrade.sh has it (HB-1973).
+# A re-run's DOCKER_CONTEXT went unread: set in .env, it still went to the
+# record, and this shell's skipped it (HB-1732 review 2). A first install
+# read DOCKER_HOST alone, and kept this shell's others: a TLS daemon named
+# there with DOCKER_TLS was asked without it, and this shell's context or
+# certificates went with it (review of HB-1973); the service has none of the
+# shell's.
+if [ -n "$ENV_READ" ]; then
   for v in $DAEMON_SETTINGS; do
     unset "$v"; set_in="ENVSET_$v"; val="ENV_$v"
     if [ -n "${!set_in:-}" ] && [ -n "${!val}" ]; then export "$v=${!val}"; fi
@@ -78,7 +83,7 @@ else
     [ -z "$SERVICE_DB" ] || service_docker_context "$SERVICE_DB" || true
   fi
   if [ -n "${DOCKER_CONTEXT:-}" ] && ! docker info >/dev/null 2>&1; then
-    echo "The Docker of the docker context $DOCKER_CONTEXT, the one Hatchabot's service runs its agents on, is not answering — start it, or set DOCKER_CONTEXT=<another context> in .env, then re-run."; exit 1
+    echo "The Docker of the docker context $DOCKER_CONTEXT, the one Hatchabot's service runs its agents on, is not answering — start it, or set DOCKER_CONTEXT=<another context> in $NAMED_IN, then re-run."; exit 1
   fi
   docker info >/dev/null 2>&1 || { echo "docker is installed but not usable by this user (try: sudo usermod -aG docker \$USER, then re-login)."; exit 1; }
 fi

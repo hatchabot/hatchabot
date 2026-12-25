@@ -83,7 +83,9 @@ export const HOLDS_AFTER_ROLLBACK: Record<AgentHoldKind, { fate: 'drop' | 'keep'
   'setup-purged': { fate: 'drop', why: 'served late, it hides a volume an older release\'s Retry made from the hold, the doctor and the nightly backup; dropped, the agent\'s state decides again, and a false hold "Rebuild here, empty" gets past is the worst (HB-1733 review 2)' },
   'owed-hook-attempt': { fate: 'keep', why: 'a receipt for a consumed hook obligation: recovery reports the unknown outcome without running the hook again' },
   'capability-alerts': { fate: 'keep', why: 'the last confirmed missing features stay on the agent until a later read clears them' },
+  'instruction-alert': { fate: 'keep', why: 'what the agent\'s trail last said of its instruction files near OpenClaw\'s limits (HB-0518), held down to 80% of a limit (HB-1977): an older release never reads it, and kept, the next usage pass after it says only a finding that changed' },
   'judged-image': { fate: 'keep', why: 'a guard: served, it only has a rebuild judge the image it would land on again against the agent\'s model, and refuse one that cannot run it; the rebuild that makes its container clears it, as the next source switch does' },
+  'pending-image': { fate: 'drop', why: 'a guard tied to an import or move under way: an older release ends those without clearing it' },
   'owner-start': { fate: 'drop', why: 'served, it ends the agent\'s budget pause as its owner\'s Start: an older release may have paused it again since, or its owner stopped it' },
 };
 /** The kinds a rollback lets go of (HOLDS_AFTER_ROLLBACK). */

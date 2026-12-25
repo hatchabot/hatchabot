@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { archivedBotLine } from '../src/cli.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 /**
  * HB-0476 on the CLI: `hatchabot archive` always said "its bot is back in the
@@ -15,7 +16,7 @@ import { archivedBotLine } from '../src/cli.js';
  */
 
 const sandbox = mkdtempSync(join(tmpdir(), 'hb-cli-archive-'));
-const emptyPath = mkdtempSync(join(sandbox, 'bin-'));
+const emptyPath = pathEntry(mkdtempSync(join(sandbox, 'bin-')));
 afterAll(() => rmSync(sandbox, { recursive: true, force: true }));
 
 const AGENT = { id: 'agent-0001-test', name: 'Pantry Helper', slug: 'pantry-helper', state: 'RUNNING', botUsername: 'made_up_pantry_bot' };

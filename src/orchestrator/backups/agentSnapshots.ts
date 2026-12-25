@@ -5,7 +5,7 @@ import { agentWorkState } from '../../store/agentWorkState.js';
 import { operationRefusalFor } from '../coordination/agentWork.js';
 import { whileBusy } from '../coordination/busy.js';
 import { FILES_REPLACED_BY, filesReplacingCount, type OperationRecorder } from '../coordination/operations.js';
-import { captureSnapshot, restoreSnapshot, SnapshotError, snapshotsInUse, type SnapshotSummary } from '../files/snapshots.js';
+import { captureSnapshot, restoreSnapshot, SnapshotError, snapshotsInUse, type MovedAside, type SnapshotSummary } from '../files/snapshots.js';
 
 /**
  * An agent's snapshots (HB-0808): the
@@ -32,9 +32,10 @@ export interface AgentSnapshots {
   /**
    * Put its core files back as the snapshot holds them, in its files turn
    * and under the busy flag. The function returned runs it (the route runs
-   * it now or in the background); its refusals are thrown.
+   * it now or in the background); its refusals are thrown. A folder named
+   * like a core file is moved aside, and named in `movedAside` (HB-2058).
    */
-  restore(agent: Agent, snapshotId: string, requestedBy: string): (onOperation?: (id: string) => void) => Promise<{ restored: string[]; safetySnapshotId?: string }>;
+  restore(agent: Agent, snapshotId: string, requestedBy: string): (onOperation?: (id: string) => void) => Promise<{ restored: string[]; safetySnapshotId?: string; movedAside?: MovedAside[] }>;
   /** Delete one: refused while a restore that has not finished needs it. */
   remove(agentId: string, snapshotId: string): 'in-use' | 'not-found' | 'deleted';
 }
@@ -52,6 +53,8 @@ export interface AgentSnapshotsDeps {
   agentGone: (id: string) => boolean;
   /** Is a setup or rebuild in flight for the agent? (The routes' setup and rebuild queue.) */
   inFlight: (agentId: string) => boolean;
+  /** Is a rebuild of the agent pending, here or kept queued in its record? (The rebuild queue's rebuildPending.) */
+  rebuildPending: (agentId: string) => boolean;
   /** Is an archive of this agent under way? */
   isArchiving: (agentId: string) => boolean;
   /**
@@ -115,6 +118,12 @@ export function createAgentSnapshots(deps: AgentSnapshotsDeps): AgentSnapshots {
       if (!fresh || agentGone(agent.id)) throw new SnapshotError(AGENT_GONE);
       if (fresh.ownerId !== requestedBy) throw new SnapshotError('Not found');
       if (fresh.hostId !== agent.hostId || fresh.runtimeRef !== agent.runtimeRef) throw new SnapshotError('It moved while this waited; restore again.');
+      // Not under a rebuild waiting its turn (HB-0489 review, 18): at its
+      // turn it saw this restore's operation and was called off, and as the
+      // agent still runs, nothing owed it to the next start: its change was
+      // lost. Asked in the agent's reservation, in the tick the operation
+      // begins; no rebuild is queued once it has (kickRebuild).
+      if (deps.rebuildPending(agent.id)) throw new SnapshotError('A rebuild of this agent is not over yet. Restore the snapshot once that is done.');
       return restoreSnapshot({ ...snapshotDeps(fresh), operations: deps.operations, requestedBy, onOperation }, agent.id, snapshotId);
     }));
 

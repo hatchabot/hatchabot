@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { CURATED_SKILLS } from '../src/openclaw/skills.js';
 import { buildWorkspaceSeed } from '../src/openclaw/workspace.js';
 import { mutateSkillFile, readSkillFile } from '../src/orchestrator/skills/skillFiles.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 const input = { agentName: 'Garden Notes', slug: 'garden-notes', persona: '', sharedMemory: true };
 const sha = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -39,7 +40,7 @@ describe('initial catalog version baselines', () => {
     }
     const execute = async (_ref: string, script: string) => {
       const result = spawnSync('/bin/sh', [], { input: script.replace("const root = '/home/node';", `const root = ${JSON.stringify(home)};`),
-        cwd: home, env: { HOME: home, PATH: bin, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' },
+        cwd: home, env: { HOME: home, PATH: pathEntry(bin), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' },
         encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024 });
       return { code: result.status ?? -1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
     };

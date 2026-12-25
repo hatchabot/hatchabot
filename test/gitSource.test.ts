@@ -10,6 +10,7 @@ import { makeWorld, seedRunningAgent, as } from './support/world.js';
 import { MAX_DATA_SOURCES } from '../src/orchestrator/apps/dataSourceLimits.js';
 import * as gitSource from '../src/orchestrator/apps/gitSource.js';
 import { exportTemplate, parseTemplate } from '../src/orchestrator/transfer/template.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 describe('runtime directories cannot become repo clones or removals (HB-0707)', () => {
   it('refuses reserved names at both clone script builders', () => {
@@ -31,7 +32,7 @@ describe('runtime directories cannot become repo clones or removals (HB-0707)', 
       const bin = join(dir, 'bin'); mkdirSync(bin);
       writeFileSync(join(bin, 'rm'), '#!/bin/sh\nfor p in "$@"; do case "$p" in -f|"$FIXTURE_BASE"/.ssh/agents_deploy*) ;; *) exit 88;; esac; done\nexec /bin/rm "$@"\n', { mode: 0o755 });
       const script = buildGitRemovalScript('agents', 'git@git.example.org:example-owner/agents.git').split('/home/node/.openclaw').join(dir);
-      const r = spawnSync('/bin/sh', ['-c', script], { env: { PATH: bin, HOME: dir, FIXTURE_BASE: dir }, encoding: 'utf8' });
+      const r = spawnSync('/bin/sh', ['-c', script], { env: { PATH: pathEntry(bin), HOME: dir, FIXTURE_BASE: dir }, encoding: 'utf8' });
       expect(r.status, r.stderr).toBe(0);
       expect(readFileSync(join(dir, 'agents', 'MEMORY.md'), 'utf8')).toBe('# keep runtime memory');
       expect(readdirSync(join(dir, '.ssh'))).toEqual([]);
@@ -364,7 +365,7 @@ describe('the git host key is trusted on first use only (#202)', () => {
       if (knownHosts !== undefined) writeFileSync(join(base, '.ssh', 'known_hosts'), knownHosts);
       const line = buildGitSyncScript({ mountName: 'defs', sshUrl: 'git@git.example.org:example-owner/defs.git', host: 'git.example.org' }, 'QkFTRTY0', { name: 'Stock Watcher', email: 'stock-watcher@example.org' })
         .split('\n').find((l) => l.includes('ssh-keyscan'))!.split('/home/node/.openclaw').join(base);
-      execFileSync('bash', ['-c', `set -e\n${line}`], { env: { PATH: `${bin}:/usr/bin:/bin`, HOME: base }, stdio: ['ignore', 'pipe', 'pipe'] });
+      execFileSync('bash', ['-c', `set -e\n${line}`], { env: { PATH: `${pathEntry(bin)}:/usr/bin:/bin`, HOME: base }, stdio: ['ignore', 'pipe', 'pipe'] });
       return readFileSync(join(base, '.ssh', 'known_hosts'), 'utf8');
     } finally { rmSync(base, { recursive: true, force: true }); }
   };

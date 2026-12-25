@@ -4,7 +4,7 @@ import Database from 'better-sqlite3';
 import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer, request, type IncomingHttpHeaders, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { connect, type AddressInfo } from 'node:net';
 import { LOCAL_OWNER } from '../src/domain/localOwner.js';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
@@ -22,6 +22,7 @@ import { installImageFixture } from './helpers/controlUiImage.js';
 import { consoleConfigBatch } from './helpers/consoleConfigBatch.js';
 import { until } from './helpers/until.js';
 import { testWorld } from './helpers/testWorld.js';
+import { AppShutdown } from '../src/util/appShutdown.js';
 
 /**
  * The console with identities, end to end through the real routes: who may
@@ -204,6 +205,10 @@ async function world(opts: {
   liveList?: { reloadMs: number };
   /** What the sign-out waits for before it answers (a loaded machine, a slow store). */
   logoutWaits?: (req: FastifyRequest) => Promise<void>;
+  /** The stop's owner, when the test watches the stop. */
+  shutdown?: AppShutdown;
+  /** Runs before each shell the agent's container is asked to run, and may hold it (a slow Docker probe). */
+  beforeShell?: (script: string) => Promise<void>;
 } = {}) {
   const gw = await fakeGateway();
   const db = new Database(':memory:');
@@ -231,13 +236,14 @@ async function world(opts: {
   setListed(initial);
   /** Each list written, with when it was written and when it took effect. */
   const writes: Array<{ names: string[]; at: number; effective?: number }> = [];
-  if (opts.liveList) {
-    gw.allow = new Set(initial);
+  if (opts.liveList) gw.allow = new Set(initial);
+  if (opts.liveList || opts.beforeShell) {
     const origExec = provider.execShell.bind(provider);
     provider.execShell = async (ref, script, options) => {
+      await opts.beforeShell?.(script);
       const r = await origExec(ref, script, options);
       const names = consoleConfigBatch(script)?.find(b => b.path === 'gateway.auth.trustedProxy.allowUsers')?.value;
-      if (r.code === 0 && names) {
+      if (opts.liveList && r.code === 0 && names) {
         setListed(names);
         const w: { names: string[]; at: number; effective?: number } = { names, at: Date.now() };
         writes.push(w);
@@ -264,7 +270,7 @@ async function world(opts: {
   };
   const machine = testWorld({ store, provider, app });
   if (opts.localProvider) machine.providers.set('local-docker', opts.localProvider);
-  const routes = await machine.register({ sessions: { principalFromCookieHeader }, consoleImageCacheRoot: image.cache, ...(opts.authMode ? { authMode: opts.authMode } : {}) });
+  const routes = await machine.register({ sessions: { principalFromCookieHeader }, consoleImageCacheRoot: image.cache, ...(opts.authMode ? { authMode: opts.authMode } : {}), ...(opts.shutdown ? { shutdown: opts.shutdown } : {}) });
   app.post('/v1/logout', async (req) => { await opts.logoutWaits?.(req); return { ok: true }; }); // stateless-cookie logout; hooks must still retire console access
   await app.listen({ port: 0, host: '127.0.0.1' });
   toClose.push({ close: () => { const raw = app.server as Server; raw.closeAllConnections?.(); raw.close(); } });
@@ -651,6 +657,147 @@ describe('console access after asynchronous waits', () => {
     controller.abort();
     expect(await response).toBeInstanceOf(Error);
     await upstreamClosed;
+  });
+});
+
+/**
+ * A stop in the middle of a console's handshake (HB-1698, item 8). The
+ * stop's sweep closed the consoles open, but not one still being let in:
+ * when its wait ended it went on, opened its gateway connection, and for a
+ * guest started its time to connect and the guests' sweep again, after the
+ * stop had ended them; its socket then held the stop to its deadline. Each
+ * test holds the handshake's own dependency across the stop, and sees what
+ * the stop closed while that dependency is still held.
+ */
+describe("a stop in the middle of a console's handshake (HB-1698)", () => {
+  function gate() {
+    let reached!: () => void, release!: () => void;
+    return { reached: new Promise<void>((r) => { reached = r; }), held: new Promise<void>((r) => { release = r; }), arrive: () => reached(), release: () => release() };
+  }
+  /** A world whose stop is the test's: what it reports (a `drain` report is its deadline) and when its last step ran. */
+  async function stoppingWorld(opts: Parameters<typeof world>[0] = {}) {
+    const reported: string[] = [];
+    const shutdown = new AppShutdown((name) => { reported.push(name); });
+    const w = await world({ ...opts, shutdown });
+    return { ...w, shutdown, reported, stop: () => shutdown.stop() };
+  }
+  /** The gateway's side of a held handshake has closed. */
+  const gatewaySawClose = (w: { gw: FakeGateway }) => w.gw.held.length > 0 && w.gw.held.every((s) => s.destroyed);
+
+  it.each([OWNER, GUEST])('a WebSocket handshake waiting on readiness is closed by the stop at once; when the wait ends it opens nothing (%s)', async (user) => {
+    const w = await stoppingWorld(), g = gate();
+    const limits = connectLimits();
+    const intervals = vi.spyOn(globalThis, 'setInterval');
+    onTestFinished(() => { vi.restoreAllMocks(); });
+    const ready = await w.access.ensureReady(w.store.getAgent('a1')!);
+    vi.spyOn(w.access, 'ensureReady').mockImplementation(async () => { g.arrive(); await g.held; return ready; });
+    const c = openConsole(w.port, user);
+    await g.reached;
+    // The gateway connections so far: the readiness check's own, before the console asked.
+    const before = w.gw.upgrades.length;
+    const stopped = w.stop();
+    // Closed while its wait is still held, and not by the deadline.
+    await until('the console to be closed by the stop', () => c.isClosed());
+    expect(w.reported).toEqual([]);
+    g.release();
+    await stopped;
+    expect(w.reported).toEqual([]);
+    expect(w.gw.upgrades.slice(before)).toEqual([]);
+    expect(limits.started()).toBe(0);
+    // Nor the guests' 30-second sweep, which a guest let in starts.
+    expect(intervals.mock.calls.filter(([, ms]) => ms === 30_000)).toEqual([]);
+    expect(w.access.openGuests()).toBe(0);
+  });
+
+  it.each([OWNER, GUEST])('a WebSocket handshake whose gateway never answers is closed at both ends by the stop (%s)', async (user) => {
+    const w = await stoppingWorld();
+    await w.access.ensureReady(w.store.getAgent('a1')!);
+    w.gw.holdFor = user === GUEST ? w.guestId : w.ownerId;
+    const c = openConsole(w.port, user);
+    await until("the agent to hold the console's upgrade", () => w.gw.held.length > 0);
+    await w.stop();
+    expect(w.reported).toEqual([]);
+    await until('the console to be closed', () => c.isClosed());
+    // The gateway, still silent, sees the request it was holding closed.
+    await until("the gateway to see the handshake's request closed", () => gatewaySawClose(w));
+  });
+
+  it.each([OWNER, GUEST])('a browser that leaves while the gateway is silent takes the request to the gateway with it (%s, HB-1995)', async (user) => {
+    const w = await world();
+    await w.access.ensureReady(w.store.getAgent('a1')!);
+    w.gw.holdFor = user === GUEST ? w.guestId : w.ownerId;
+    // The browser's side as bytes, so that leaving is its connection closing.
+    const browser = connect(w.port, '127.0.0.1');
+    browser.on('error', () => {});
+    browser.write(`GET /v1/agents/a1/console-ui HTTP/1.1\r\nHost: 127.0.0.1:${w.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+      `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}\r\nSec-WebSocket-Version: 13\r\nCookie: hbu=${user}\r\n\r\n`);
+    await until("the agent to hold the console's upgrade", () => w.gw.held.length > 0);
+    browser.destroy();
+    await until("the gateway to see the handshake's request closed", () => gatewaySawClose(w));
+  });
+
+  it('readiness itself sees the stop: a gateway settings probe that returns after it writes nothing and opens no connection', async () => {
+    // A cold start: nothing known of the gateway, and a guest its list does not name yet, so readiness would write it.
+    const probe = gate(), writes: string[] = [];
+    let holding = true;
+    const w = await stoppingWorld({
+      allowUsers: 'missing-guest',
+      beforeShell: async (script) => {
+        if (holding && script.includes('HB_CONSOLE_STATE_JS')) { probe.arrive(); await probe.held; }
+        if (consoleConfigBatch(script)) writes.push(script);
+      },
+    });
+    const c = openConsole(w.port, OWNER);
+    await probe.reached;
+    const before = w.gw.upgrades.length;
+    const stopped = w.stop();
+    await until('the console to be closed by the stop', () => c.isClosed());
+    expect(w.reported).toEqual([]);
+    holding = false;
+    probe.release();
+    await stopped;
+    expect(w.reported).toEqual([]);
+    expect(writes).toEqual([]);
+    expect(w.gw.upgrades.slice(before)).toEqual([]);
+  });
+
+  it.each([
+    ["an owner's voice offer", OWNER, { method: 'POST' as const, url: '/v1/agents/a1/console-ui/plugins/openai/realtime/calls', headers: { 'content-type': 'application/sdp' }, payload: 'synthetic offer' }],
+    ["a guest's console settings", GUEST, { method: 'GET' as const, url: '/v1/agents/a1/console-ui/control-ui-config.json', headers: { 'sec-fetch-site': 'same-origin' } }],
+  ])('%s waiting on readiness when the stop begins is refused, and nothing reaches the gateway', async (_what, user, request) => {
+    const w = await stoppingWorld(), g = gate();
+    const ready = await w.access.ensureReady(w.store.getAgent('a1')!);
+    vi.spyOn(w.access, 'ensureReady').mockImplementation(async () => { g.arrive(); await g.held; return ready; });
+    const asked = w.gw.urls.length;
+    const response = w.app.inject({ ...request, headers: { ...request.headers, 'x-hatchabot-owner': user } }).then((r) => r);
+    await g.reached;
+    const stopped = w.stop();
+    g.release();
+    const r = await response;
+    expect(r.statusCode).toBe(503);
+    expect(r.json()).toEqual({ error: 'Hatchabot is stopping. Try again in a moment.' });
+    await stopped;
+    expect(w.reported).toEqual([]);
+    expect(w.gw.urls.slice(asked)).toEqual([]);
+    expect(w.gw.offers).toEqual([]);
+  });
+
+  it("an owner's console page whose image is being read when the stop begins is refused before its settings are asked of the gateway", async () => {
+    const w = await stoppingWorld(), g = gate();
+    await w.access.ensureReady(w.store.getAgent('a1')!);
+    const copy = w.image.copyControlUi.getMockImplementation()!;
+    w.image.copyControlUi.mockImplementation(async (id, dest) => { g.arrive(); await g.held; return copy(id, dest); });
+    const asked = w.gw.urls.length;
+    const response = w.app.inject({ url: '/v1/agents/a1/console-ui/chat', headers: { 'x-hatchabot-owner': OWNER } }).then((r) => r);
+    await g.reached;
+    const stopped = w.stop();
+    g.release();
+    const r = await response;
+    expect(r.statusCode).toBe(503);
+    expect(r.json()).toEqual({ error: 'Hatchabot is stopping. Try again in a moment.' });
+    await stopped;
+    expect(w.reported).toEqual([]);
+    expect(w.gw.urls.slice(asked)).toEqual([]);
   });
 });
 

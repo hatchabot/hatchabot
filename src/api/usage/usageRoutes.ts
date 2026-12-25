@@ -8,7 +8,7 @@ import { computeUsagePeriod, USAGE_PERIODS, type UsagePeriod } from '../../orche
 import { rightSizeSavings } from '../../orchestrator/usage/modelLedger.js';
 import { buildScorecard } from '../../orchestrator/usage/modelScorecard.js';
 import { foldPractice, practiceSummary } from '../../orchestrator/usage/practiceUsage.js';
-import { CACHE_READ_DEFAULT, CACHE_WRITE_MULTIPLIER, priceList, PRICES_CHECKED, PRICES_SOURCE } from '../../orchestrator/usage/pricing.js';
+import { CACHE_READ_DEFAULT, CACHE_WRITE_1H_MULTIPLIER, CACHE_WRITE_MULTIPLIER, priceList, PRICES_CHECKED, PRICES_SOURCE } from '../../orchestrator/usage/pricing.js';
 import { summarizeSourceUsage } from '../../orchestrator/usage/sourceUsage.js';
 import { buildTokenHealth } from '../../orchestrator/usage/tokenHealth.js';
 import { agentUsage } from '../../orchestrator/usage/usage.js';
@@ -140,7 +140,7 @@ export function registerUsageRoutes(app: FastifyInstance, ctx: RouteContext): vo
   app.get('/v1/model-prices', async (req) => {
     return {
       checked: PRICES_CHECKED, source: PRICES_SOURCE,
-      cacheWrite: CACHE_WRITE_MULTIPLIER, cacheReadDefault: CACHE_READ_DEFAULT,
+      cacheWrite: CACHE_WRITE_MULTIPLIER, cacheWrite1h: CACHE_WRITE_1H_MULTIPLIER, cacheReadDefault: CACHE_READ_DEFAULT,
       models: priceList(),
       ...modelsWithoutPricesFor(store, ownerIdOf(req)),
     };
@@ -221,7 +221,7 @@ export function registerUsageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     const machineChatNote = ownsLocalHost(req) ? chatNoteOf(me) : '';
     return {
       month, tz, agents,
-      ...(ownsLocalHost(req) ? { machine: { ...machineBudgetView(now), ...(machineNote ? { priceNote: machineNote } : {}), ...(machineChatNote ? { chatNote: machineChatNote } : {}) } } : {}),
+      ...(ownsLocalHost(req) ? { machine: { ...machineBudgetView(now, ownerIdOf(req)), ...(machineNote ? { priceNote: machineNote } : {}), ...(machineChatNote ? { chatNote: machineChatNote } : {}) } } : {}),
       notes: [
         'A model with no known price (OpenAI\'s and Google\'s have none here) is not $0: such an agent carries unpriced (tokens) and priceNote, its use is left out of the dollars, and a limit or alert cannot be enforced on it.',
         'Dollars at API list prices, the same as the cost badges; on a Claude plan they are an equivalent, not a bill. A month is the calendar month in the machine\'s time zone; spend is read every 10 minutes.',
@@ -353,7 +353,7 @@ export function registerUsageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     const PERIOD_HOURS: Record<string, number> = { hour: 1, '3h': 3, '6h': 6, '9h': 9, '12h': 12, day: 24, week: 168 };
     let pricing: ReturnType<typeof windowPricing> | undefined;
     try { pricing = windowPricing(store, ownerId, PERIOD_HOURS[period] ?? 24); } catch (err) { app.log.warn({ err: String(err) }, 'usage.pricing_failed'); }
-    return { ...computeUsagePeriod(store, ownerId, period as UsagePeriod, Date.now(), (id) => pricing?.agents[id]?.cost), sampledAt: sampler.sampledAt(), alerts, ...(rightSize ? { rightSize } : {}), ...(pricing ? { pricing } : {}) };
+    return { ...computeUsagePeriod(store, ownerId, period as UsagePeriod, Date.now(), (id) => pricing?.agents[id]?.api), sampledAt: sampler.sampledAt(), alerts, ...(rightSize ? { rightSize } : {}), ...(pricing ? { pricing } : {}) };
   });
 
   /** Daily fleet-usage snapshots for the trend chart, oldest → newest, with a

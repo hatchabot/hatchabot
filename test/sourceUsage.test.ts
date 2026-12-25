@@ -4,7 +4,7 @@ import type { Store } from '../src/store/store.js';
 import { testWorld } from './helpers/testWorld.js';
 import { logKey, parseModelCalls, sampleAgentUsage, sampleSourceUsage, summarizeSourceUsage } from '../src/orchestrator/usage/sourceUsage.js';
 import { aiSourceHealth } from '../src/orchestrator/health/health.js';
-import { totalOf } from './helpers/usageFake.js';
+import { fakeWindowModel, totalOf } from './helpers/usageFake.js';
 import { runBudgets } from '../src/orchestrator/usage/budgets.js';
 import { HOUR_FIELDS } from '../src/orchestrator/usage/usage.js';
 
@@ -93,13 +93,13 @@ describe('the log cursor, and samples that overlap (#107, #108, #109)', () => {
     const deps = { store, providerFor: () => provider };
     provider.modelCallLines = '';
     // Calls in the 15:30 and 15:50 slots, on the plan.
-    provider.usage.set('*', { ...totalOf(1000), callSlots: { '2026-09-15T15:35:00.000Z': 3, '2026-09-15T15:55:00.000Z': 2 } });
+    provider.usage.set('*', { ...totalOf(1000, 0, 5), callSlots: { '2026-09-15T15:35:00.000Z': 3, '2026-09-15T15:55:00.000Z': 2 } });
     await sampleAgentUsage(deps, store.getAgent('a')!, Date.parse('2026-09-15T16:00:00Z'));
     // The rebuild switches it to the key at 16:02; it calls once more after (the 16:05 slot), and is refused once.
     store.setAgentAIProfile('a', 'key2');
     store.setAgentApplied('a', 'key2', 'claude-opus-4-8', '2026-09-15T16:02:00.000Z');
     expect(store.getAgent('a')).toMatchObject({ appliedProfileId: 'key2', appliedProfilePrevId: 'max', appliedProfileAt: '2026-09-15T16:02:00.000Z' });
-    provider.usage.set('*', { ...totalOf(1500), callSlots: { '2026-09-15T15:35:00.000Z': 3, '2026-09-15T15:55:00.000Z': 2, '2026-09-15T16:10:00.000Z': 1 } });
+    provider.usage.set('*', { ...totalOf(1500, 0, 6), callSlots: { '2026-09-15T15:35:00.000Z': 3, '2026-09-15T15:55:00.000Z': 2, '2026-09-15T16:10:00.000Z': 1 } });
     provider.modelCallLines = [line('2026-09-15T16:01:00.000Z', 429), line('2026-09-15T16:06:00.000Z', 429)].join('\n');
     await sampleAgentUsage(deps, store.getAgent('a')!, Date.parse('2026-09-15T16:12:00Z'));
     await sampleAgentUsage(deps, store.getAgent('a')!, Date.parse('2026-09-15T16:20:00Z')); // a repeat changes nothing
@@ -184,9 +184,9 @@ it.each([
 describe('sampleSourceUsage + summarizeSourceUsage', () => {
   const NOW = Date.parse('2026-09-15T18:00:00Z');
   const budgetReading = (input: number, bad = 0) => ({
-    ...totalOf(input, NOW - 3_600_000), bad,
+    ...totalOf(input, NOW - 3_600_000, input / 1_000_000), bad,
     window: { since: NOW - 30 * 86_400_000, hourly: true, models: {
-      'claude-opus-4-8': { input, output: 0, cacheRead: 0, cacheWrite: 0, h: { '2026-09-15T17': HOUR_FIELDS.map((f) => f === 'input' ? input : 0) } },
+      'claude-opus-4-8': fakeWindowModel({ input, h: { '2026-09-15T17': HOUR_FIELDS.map((f) => f === 'input' ? input : 0) } }),
     } },
     callSlots: { '2026-09-15T17:05:00.000Z': input / 1_000_000 },
   });
@@ -252,7 +252,7 @@ describe('sampleSourceUsage + summarizeSourceUsage', () => {
       line('2026-09-15T15:48:58.345Z', 429),               // limited…
       line('2026-09-15T15:49:10.000Z', 429),
     ].join('\n');
-    provider.usage.set('*', { ...totalOf(1000), callSlots: {
+    provider.usage.set('*', { ...totalOf(1000, 0, 2), callSlots: {
       '2026-09-10T12:05:00.000Z': 1,                        // 6 days ago: 7-day window only
       '2026-09-15T14:35:00.000Z': 1,                        // inside 5 h
     } });
@@ -277,7 +277,7 @@ describe('sampleSourceUsage + summarizeSourceUsage', () => {
     expect(summarizeSourceUsage(store, OWNER, NOW + 5 * 3_600_000)[0]!.status).toBe('ok');
     expect(summarizeSourceUsage(store, OWNER, NOW + 2 * 3_600_000)[0]!.status).toBe('limited');
     // a later success clears it
-    provider.usage.set('*', { ...totalOf(1000), last: Date.parse('2026-09-15T18:01:30.000Z'), callSlots: {
+    provider.usage.set('*', { ...totalOf(1000, 0, 3), last: Date.parse('2026-09-15T18:01:30.000Z'), callSlots: {
       '2026-09-10T12:05:00.000Z': 1, '2026-09-15T14:35:00.000Z': 1, '2026-09-15T18:05:00.000Z': 1,
     } });
     await sampleSourceUsage(deps, NOW + 120_000);
@@ -332,7 +332,7 @@ describe('sampleSourceUsage + summarizeSourceUsage', () => {
     // Before: the log saw only the slow calls — 1 in this slot.
     for (const id of agentIds) store.addModelCallSlots(id, store.getAgent(id)!.aiProfileId, new Map([['2026-09-15T14:30', { ok: 1, limited: 0, failed: 0 }]]));
     provider.modelCallLines = '';
-    provider.usage.set('*', { ...totalOf(1000), callSlots: { '2026-09-15T14:35:00.000Z': 4 } });
+    provider.usage.set('*', { ...totalOf(1000, 0, 4), callSlots: { '2026-09-15T14:35:00.000Z': 4 } });
     await sampleSourceUsage(deps, NOW);
     await sampleSourceUsage(deps, NOW + 600_000);
     const [src] = summarizeSourceUsage(store, OWNER, NOW + 600_000);

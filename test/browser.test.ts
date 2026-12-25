@@ -12,6 +12,7 @@ import { buildConfigCommands } from '../src/openclaw/configWriter.js';
 import { browserImage, browserSweep, containerOf, browserRefreshDate } from '../src/orchestrator/console/browser.js';
 import { BROWSER_CDP_URL, BROWSER_START_SCRIPT, BROWSER_FENCE_SCRIPT, BROWSER_FENCE_VERSION, BROWSER_FENCED_V4, BROWSER_FENCED_V6, BROWSER_UID } from '../src/providers/browserContainer.js';
 import { makeWorld, seedRunningAgent, as } from './support/world.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 /**
  * Each agent's own browser (src/orchestrator/console/browser.ts, docs/browser.md):
@@ -423,7 +424,7 @@ printf '%s\\n' "$*" >> "$HOME/${tool}.log"
 case "$*" in *--ctorigdstport*) [ "\${FAIL_DNS:-0}" = 0 ] || exit 2 ;; esac
 `, { mode: 0o755 });
       writeFileSync(join(dir, 'cat'), '#!/bin/sh\necho 0\n', { mode: 0o755 });
-      const run = (fail = '0') => spawnSync('/bin/sh', ['-c', BROWSER_FENCE_SCRIPT], { encoding: 'utf8', env: { HOME: dir, PATH: dir, FAIL_DNS: fail } });
+      const run = (fail = '0') => spawnSync('/bin/sh', ['-c', BROWSER_FENCE_SCRIPT], { encoding: 'utf8', env: { HOME: dir, PATH: pathEntry(dir), FAIL_DNS: fail } });
       const r = run();
       expect(r.status, r.stderr).toBe(0);
       expect(r.stdout).toContain('FENCED');

@@ -59,7 +59,7 @@ describe('redacting a failure', () => {
       [String.raw`{'password': 'it\'s-made-up'}`, `{'password': '***'}`],
       [String.raw`\"password\":\"Made` + '\r' + String.raw`9x\"`, String.raw`\"password\":\"***\"`],
       ['“password”: “made-up-1”', '“password”: “***”'], ['‘token’: ‘made-up-1’', '‘token’: ‘***’'], ['password：made-up-1', 'password：***'], ['"password"：“made-up-1”', '"password"：“***”'],
-      ['password => !Made2up', 'password => ***'], ['password => (made-up)', 'password => ***)'],
+      ['password => !Made2up', 'password => ***'], ['password => (made-up)', 'password => (***)'],
       ["x ? 'password': 'made-up'", "x ? 'password': '***'"],
     ];
     for (const [text, want] of cases) expect(redactSecrets(text), text).toBe(want);
@@ -85,8 +85,19 @@ describe('redacting a failure', () => {
       ['TOKEN2=made-up', 'TOKEN2=***'], ['PASSWORD1=made-up', 'PASSWORD1=***'], ['API_KEY_2=made-up', 'API_KEY_2=***'], ['SECRET_KEY_BASE=made-up', 'SECRET_KEY_BASE=***'],
       ['clone failed: glpat-made-up-12', 'clone failed: ***'], ['hub said no to hf_MadeUp1234', 'hub said no to ***'], ['push with gho_MadeUp12', 'push with ***'],
     ];
+    // A whole Hugging Face token is under the long rule's 40 characters, and one in lowercase only has no capital to tell it.
+    cases.push([`hub said no to ${['h', 'f_'].join('')}${'qwertyuiop'.repeat(3)}asdf`, 'hub said no to ***']);
     for (const [text, want] of cases) expect(redactSecrets(text), text).toBe(want);
-    for (const text of ['token_count=5', 'pip install hf_transfer', 'hf_hub_download failed', 'the password1 field']) expect(redactSecrets(text), text).toBe(text);
+    for (const text of ['token_count=5', 'pip install hf_transfer', 'hf_hub_download failed', 'the password1 field', 'hf_xet_downloads']) expect(redactSecrets(text), text).toBe(text);
+  });
+  it("Hugging Face's thresholds, each on its own: a capital alone or a digit alone from 8, lowercase alone from 20 (HB-0499)", () => {
+    const hf = (rest: string) => `the hub said no to ${['h', 'f_'].join('')}${rest} today`;
+    const lower = (n: number) => 'qwertyuiopasdfghjklzxcvbnm'.slice(0, n);
+    const at = (n: number, extra: string) => `${lower(n - 1)}${extra}`;
+    for (const [rest, goes] of [
+      [at(7, 'Q'), false], [at(8, 'Q'), true], [at(7, '7'), false], [at(8, '7'), true],
+      [lower(19), false], [lower(20), true], [`Q${lower(6)}`, false], [`7${lower(7)}`, true],
+    ] as const) expect(redactSecrets(hf(rest)), rest).toBe(goes ? 'the hub said no to *** today' : hf(rest));
   });
   it("the shell's PWD holds a folder, not a password: only a value that starts like a path, and only by that exact name", () => {
     expect(redactSecrets('PWD=/srv/Smith Family/x ; USER=root')).toBe('PWD=/srv/Smith Family/x ; USER=root');
@@ -192,6 +203,9 @@ describe('quoted values in logs, after the final review of HB-0501', () => {
     expect(redactSecrets('level=info user=bob token="abc\\" def" next=1')).toBe('level=info user=bob token="***" next=1');
     expect(redactSecrets('password="p@ss\\" token="x"')).toBe('password="***" token="***"');
     expect(redactSecrets('error: invalid token: ‘expired’ (code 401)')).toBe('error: invalid token: ‘***’ (code 401)');
+  });
+  it("the next setting's quoted value after a spaced colon stays masked (review of stream S72, point 1)", () => {
+    expect(redactSecrets('password : TOKEN="plum pie"')).not.toContain('plum');
   });
 });
 

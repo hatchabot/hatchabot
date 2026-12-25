@@ -5,7 +5,7 @@ import Database from 'better-sqlite3';
 import { gzipSync } from 'node:zlib';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { exportTemplate, importTemplate, parseTemplate, resolveParamValues } from '../src/orchestrator/transfer/template.js';
+import { checkedFileHashes, exportTemplate, importTemplate, NOT_CHECKED_REASON, originalState, parseTemplate, resolveParamValues } from '../src/orchestrator/transfer/template.js';
 import { templateFileHashes, TemplateParamSchema } from '../src/domain/templateParams.js';
 import { buildWorkspaceSeed } from '../src/openclaw/workspace.js';
 
@@ -447,9 +447,10 @@ describe('an export says what it cannot carry (workflow audit, 2026-10-10)', () 
     store.setAgentParameters('a1', [{ key: 'style', label: 'Style', required: true, type: 'choice', options: ['calm', 'brisk'], target: 'soul' }]);
     // The live files are rendered with this agent's own answer…
     provider.execResponses.set('sh', { code: 0, stdout: 'A calm advisor.', stderr: '' });
-    // …the layer keeps the placeholders (and, from a master's first edit, the managed sections).
+    // …the layer keeps the placeholders (and, from a master's first edit, the managed sections),
+    // checked as a first Apply or an import since v2.209.0 marks it (HB-1948).
     const layer = { soul: 'A {{style}} advisor.', agents: 'Answer in a {{style}} voice.\n\n## Memory policy\n- shared\n', persona: 'a {{style}} one' };
-    store.setAgentParamState('a1', { style: 'calm' }, { ...layer, originalHashes: templateFileHashes(layer) }, layer.persona);
+    store.setAgentParamState('a1', { style: 'calm' }, { ...layer, originalHashes: checkedFileHashes(layer) }, layer.persona);
     const { data } = await exportTemplate({ store, provider }, 'a1', { includeMemory: false });
     const m = parseTemplate(data);
     expect(m.files['SOUL.md']).toBe('A {{style}} advisor.');
@@ -464,7 +465,7 @@ describe('an export says what it cannot carry (workflow audit, 2026-10-10)', () 
     const { store, provider } = await world();
     store.setAgentParameters('a1', [{ key: 'style', label: 'Style', required: true, type: 'choice', options: ['calm', 'brisk'], target: 'soul' }]);
     const layer = { soul: 'A {{style}} advisor.', agents: 'Answer in a {{style}} voice.\n' };
-    store.setAgentParamState('a1', { style: 'calm' }, { ...layer, originalHashes: templateFileHashes(layer) });
+    store.setAgentParamState('a1', { style: 'calm' }, { ...layer, originalHashes: checkedFileHashes(layer) });
     const live: Record<string, string> = {
       'SOUL.md': 'A calm advisor.',
       // What the layer renders, plus what Hatchabot writes for this machine and some spacing: not an edit.
@@ -485,12 +486,55 @@ describe('an export says what it cannot carry (workflow audit, 2026-10-10)', () 
     expect(parseTemplate(out.data).files['AGENTS.md']).toBe('Answer in a {{style}} voice.\n');
     // A code fence above that does not close the way it opens: the "Scheduled results" Hatchabot wrote is still not an edit (ninth review).
     const fenced = { ...layer, agents: 'Answer in a {{style}} voice.\n```bash\nls\n````\n' };
-    store.setAgentParamState('a1', { style: 'calm' }, { ...fenced, originalHashes: templateFileHashes(fenced) });
+    store.setAgentParamState('a1', { style: 'calm' }, { ...fenced, originalHashes: checkedFileHashes(fenced) });
     live['AGENTS.md'] = 'Answer in a calm voice.\n```bash\nls\n````\n\n## Scheduled results\n- web chat\n';
     expect((await exportTemplate({ store, provider }, 'a1', { includeMemory: false })).edited).toEqual([]);
     // Removing the last declaration preserves the verified layer.
     store.setAgentParameters('a1', null);
     expect((await exportTemplate({ store, provider }, 'a1', { includeMemory: false })).edited).toEqual([]);
+  });
+});
+
+describe("a saved original's checked mark under every write, an older release's too (HB-1948)", () => {
+  it('each write keeps the mark, drops it or moves off its text: none vouches for other text, and Download and Send go by it', async () => {
+    const { store, provider } = await world();
+    store.setAgentParameters('a1', [{ key: 'style', label: 'Style', required: true, type: 'choice', options: ['calm', 'brisk'], target: 'soul' }]);
+    const layer = { soul: 'A {{style}} advisor.', agents: 'Answer in a {{style}} voice.\n' };
+    const states = () => {
+      const a = store.getAgent('a1')!;
+      return { soul: originalState(a, 'soul'), agents: originalState(a, 'agents') };
+    };
+    const share = async () => {
+      const out = await exportTemplate({ store, provider }, 'a1', { includeMemory: false });
+      return { files: Object.keys(parseTemplate(out.data).files), filesNotCopied: out.filesNotCopied };
+    };
+    // A first Apply or an import here: both checked, both shared.
+    store.setAgentParamState('a1', { style: 'calm' }, { ...layer, originalHashes: checkedFileHashes(layer) });
+    expect(states()).toEqual({ soul: 'checked', agents: 'checked' });
+    expect(await share()).toEqual({ files: ['SOUL.md', 'AGENTS.md'], filesNotCopied: undefined });
+    // The values-only write, and a snapshot restore's (files, no fingerprints): the store keeps the map.
+    store.setAgentParamState('a1', { style: 'brisk' });
+    store.setAgentParamState('a1', { style: 'brisk' }, { ...layer });
+    expect(states()).toEqual({ soul: 'checked', agents: 'checked' });
+    // The Files editor writes one file of the layer: other text is not the checked one; the same text back is.
+    store.setAgentParamFile('a1', 'soul', 'A {{style}} gardener.');
+    expect(states().soul).toBe('not-verified');
+    store.setAgentParamFile('a1', 'soul', layer.soul);
+    expect(states().soul).toBe('checked');
+    // A push from v2.209.0 or v2.210.0 spreads the child's map and replaces one fingerprint:
+    // the mark it keeps names the text before, so the pushed text is not checked.
+    const pushed = { ...layer, soul: 'A {{style}} planner.' };
+    store.setAgentParamState('a1', { style: 'brisk' }, { ...pushed, originalHashes: { ...store.getAgent('a1')!.templateFileHashes, soul: templateFileHashes(pushed).soul } });
+    expect(states()).toEqual({ soul: 'not-checked', agents: 'checked' });
+    expect(await share()).toEqual({ files: ['AGENTS.md'], filesNotCopied: [`SOUL.md (${NOT_CHECKED_REASON})`] });
+    // Their first Apply and import write fingerprints alone, and their restore's reader strips the mark.
+    store.setAgentParamState('a1', { style: 'calm' }, { ...layer, originalHashes: templateFileHashes(layer) });
+    expect(states()).toEqual({ soul: 'not-checked', agents: 'not-checked' });
+    expect((await share()).files).toEqual([]);
+    // Their own Clone and Derive likewise (an export's fingerprints, no mark): carried, not checked.
+    const { agent } = importTemplate({ store, provider }, parseTemplate((await exportTemplate({ store, provider }, 'a1', { copyForOwner: 'owner-a' })).data),
+      { ownerId: 'owner-a', name: 'Older copy', originalHashes: templateFileHashes(layer), values: { style: 'calm' } });
+    expect({ soul: originalState(agent, 'soul'), agents: originalState(agent, 'agents') }).toEqual({ soul: 'not-checked', agents: 'not-checked' });
   });
 });
 

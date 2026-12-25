@@ -8,7 +8,7 @@ import {
   type OperationRow, type SpendAlertRow, type TokenActionRow,
 } from '../src/store/store.js';
 import type { BudgetStore } from '../src/store/budgetStore.js';
-import type { Agent, AgentState, AIProfile, Channel } from '../src/domain/types.js';
+import type { Agent, AgentState, AIProfile, Channel, LocalAccount } from '../src/domain/types.js';
 import type { ModelApplied } from '../src/domain/sourceRules.js';
 import type { RuntimeProvider } from '../src/providers/provider.js';
 import type { AppShutdown } from '../src/util/appShutdown.js';
@@ -205,6 +205,9 @@ type PassLedger = 'closeBudgetPause' | 'addBudgetMark' | 'markBudgetTold' | 'bud
 interface PassSupport {
   listAllActiveAgents(): Agent[];
   getAgent(id: string): Agent | undefined;
+  /** The account the machine's 100% message names, beside the agent with most of the month (HB-2025). */
+  localAccount(id: string): LocalAccount | undefined;
+  emailForOwner(ownerId: string): string | undefined;
   getAIProfile(id: string): AIProfile | undefined;
   modelProfiles(agentIds: string[]): Map<string, { profile: unknown; at: string }>;
   setCostDays(agentId: string, days: Map<string, number>, partialDay?: string, unpriced?: Map<string, number>): void;

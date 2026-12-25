@@ -5,13 +5,13 @@ import { MockProvider } from '../../src/providers/mockProvider.js';
 /**
  * One running agent (x) on subscription source A, beside source B, owner
  * 'user-o', on a mock provider whose usage a test sets; deps is what the usage
- * sampler is given.
+ * sampler is given. A test that reopens its store gives a file's database.
  */
 
 const OWNER = 'user-o';
 
-export async function world() {
-  const store = new Store(new Database(':memory:'));
+export async function world(db: Database.Database = new Database(':memory:')) {
+  const store = new Store(db);
   const provider = new MockProvider();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   for (const id of ['A', 'B']) {

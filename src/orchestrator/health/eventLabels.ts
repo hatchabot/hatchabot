@@ -1,4 +1,7 @@
-import { defaultLabel, type SnapshotReason } from '../files/snapshots.js';
+import { defaultLabel, notKeptNote, notPlainWords, type SnapshotReason } from '../files/snapshots.js';
+
+/** A list of names an event holds, as strings. */
+const namesIn = (v: unknown): string[] | undefined => Array.isArray(v) ? v.map(String) : undefined;
 
 /** A setup or a rebuild refused before it made the agent's volume (HB-1733, HB-1739): why, by its `why`. */
 function heldLabel(what: 'setup' | 'rebuild', why: unknown): string {
@@ -95,6 +98,8 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'memory.budget_not_told': (d) => `its new memory budget was not written to AGENTS.md${d.why === 'busy' ? ' (it stayed busy)' : d.why ? ` (${String(d.why)})` : ''} — a rebuild writes it`,
   'snapshot.captured': 'memory files snapshotted',
   'snapshot.unchanged': 'memory files unchanged since the last snapshot, so no new one',
+  'snapshot.left_out': (d) => `a snapshot left out what it could not read: ${notKeptNote({ leftOut: namesIn(d.leftOut), folders: namesIn(d.folders), others: namesIn(d.others) }) || 'a core file was a link, not kept'}`,
+  'snapshot.moved_aside': (d) => `${String(d.name ?? 'a core file')} was a folder: a restore moved it aside to ${String(d.to ?? 'a dated name')}, not deleted`,
   // Not "the change went ahead": an adopt is judged again after it, and may be refused then.
   'snapshot.auto_failed': (d) => `the snapshot ${typeof d.reason === 'string' && d.reason.startsWith('pre-') ? defaultLabel(d.reason as SnapshotReason) : 'before the change'} could not be taken`,
   'memory.checkpointed': 'conversation written to memory',
@@ -180,6 +185,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'bot.kept_for_restore': (d) => `its ${d.kind === 'slack' ? 'Slack app' : 'Discord bot'} was kept for its restore alone, and nobody was told it no longer answers there: ${d.why === 'held' ? "Hatchabot held the agent while its Docker had none of this machine's agents, so its container may still answer on it from the other Docker" : 'a downloaded copy may answer on it'}`,
   'bot.retire_failed': (d) => `its bot ${d.accountId ? `@${String(d.accountId)} ` : ''}could not be taken out of the pool, so it stays held: ${String(d.error ?? '')}`.trim(),
   'import.folders_not_here': (d) => `imported without ${Array.isArray(d.folders) ? d.folders.length : 'its'} folder(s) this machine does not have`,
+  'import.folder_to_confirm': (d) => `its copy asked for the folder ${String(d.path ?? '')} of this machine (${d.access === 'rw' ? 'read and write' : 'read-only'}): it was not given; add it on its Data tab if it should have it`,
   'import.repos_refused': (d) => `imported without ${Array.isArray(d.names) ? d.names.length : 'its'} repo(s) whose folder name or address is not allowed`,
   'import.parts_dropped': (d) => `imported without its ${Array.isArray(d.parts) ? d.parts.map((p) => ({ setup: 'setup fields', switches: 'switches', app: 'app record' } as Record<string, string>)[String(p)] ?? String(p)).join(', ') : 'unreadable parts'}: they did not pass their checks`,
   'data_source.checked': (d) => `data source tested: ${d.ok ? 'reachable' : `not reachable${d.reason ? ` (${String(d.reason)})` : ''}`}`,
@@ -231,6 +237,18 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'agentsmd.sync_error': 'AGENTS.md did not sync',
   'agentsmd.sync_failed': 'AGENTS.md did not sync',
   'agentsmd.sync_raced': 'AGENTS.md changed while it was being synced — read again',
+  // An AGENTS.md that is not a plain file of its own is left as it is (HB-2061).
+  'agentsmd.sync_skipped': (d) => {
+    const { what, fix } = notPlainWords('AGENTS.md', d.kind);
+    // The budget's sync runs at every start and wake, and once at Hatchabot's start, not only for a new cap.
+    const left = d.heading === '## Memory budget' ? 'its memory budget could not be checked or written there'
+      : 'the sections it keeps there (data sources, memory, operator, Google accounts, peers) were not brought up to date';
+    return `AGENTS.md is ${what}, which Hatchabot does not read, so ${left}, and nothing of it was changed — ${fix}, then rebuild the agent`;
+  },
+  'installdocs.skipped': (d) => {
+    const { what, fix } = notPlainWords('TOOLS.md', d.kind);
+    return `TOOLS.md is ${what}, which Hatchabot does not read, so the old install notes in it were left as they are — ${fix}`;
+  },
   'agentsmd.sync_unsure': 'its memory budget was not written into AGENTS.md: a code fence above "Memory budget" does not close the way it opens. Close that fence (the same backticks on a line of their own)',
   'runner_key.public_unchecked': (d) => `the runner key's public half (${String(d.key ?? 'the .pub file')}) was used without checking it against the key: ${String(d.error || 'ssh-keygen did not answer').trim()}`,
   'app.public_url_written': (d) => `links now use ${String(d.url ?? 'the new address')}`,
@@ -403,6 +421,8 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'token.compaction_interrupted': (d) => d.sent ? 'its compaction was cut off by a restart; it may have finished' : 'its compaction was cut off by a restart before it started',
   'token.compaction_started': (d) => d.mode === 'lines' ? 'compacting its conversation (keeping the last lines)' : `compacting its conversation (a summary${d.retryLoop ? ', after its stuck message\'s next retry' : ''})`,
   'token.compaction_done': (d) => d.outcome === 'ok' ? `conversation compacted${d.afterK !== undefined ? ` to ${String(d.afterK)}K tokens` : ''}` : `compaction ${String(d.outcome ?? 'failed')}`,
+  // Its instruction files near what OpenClaw puts in every turn (tokenHealth.ts instructionPressure, HB-0518).
+  'instructions.near_limit': (d) => typeof d.line === 'string' && d.line ? d.line.charAt(0).toUpperCase() + d.line.slice(1) : 'its instruction files are near what OpenClaw puts in every turn — under Alerts',
   // Recommended (recommendations.ts): a button pressed on an item, and Not now.
   'recommendation.acted': (d) => `done from Recommended (${String(d.route ?? 'a change').replace(/^\w+ \/v1\/(agents\/:id\/)?/, '').replace(/\/:\w+/g, '') || 'a change'})`,
   'recommendation.dismissed': (d) => `a recommendation put away until its cause changes (${String(d.kind ?? 'advice')})`,
@@ -411,14 +431,15 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'budget.started_by_hand': () => 'started by hand while its budget had it paused — it runs on until the 1st',
   'budget.pause_disowned': () => "stopped by hand while its budget's pause was still open — the end of that pause will not start it",
   'budget.paused': (d) => `paused: ${d.scope === 'machine' ? "the machine's" : 'its'} monthly budget is used up${d.spent ? ` ($${d.spent} of $${d.usd})` : ''}`,
-  'budget.resumed': (d) => `started again: ${d.why === 'new-month' ? 'a new month' : 'its budget was raised'}`,
+  // 'budget-raised' is logged for a budget raised past the spend, set to warn (or a cheaper model) or removed: each ends the pause (HB-2025 review).
+  'budget.resumed': (d) => `started again: ${d.why === 'new-month' ? 'a new month' : 'its budget was raised, or no longer pauses it'}`,
   'budget.resume_called_off': (d) => (d.stopped === false
     ? `its budget's start was called off as ${d.rebuilt ? 'its rebuild ended' : 'it started'} (its budget pause is in force again), but it could not be stopped again: its budget's next check stops it`
     : `its budget's start was called off as ${d.rebuilt ? 'its rebuild ended' : 'it started'}, and it was stopped again: its budget pause is in force again`)
     + (d.hookOutcomeUnknown ? '. The rebuild hook may have taken effect. Check its effects before rebuilding again.' : ''),
-  'budget.pause_closed': (d) => `its budget's pause record closed, with no start (it was stopped by hand, or asleep): ${d.why === 'new-month' ? 'a new month' : 'its budget was raised'}`,
+  'budget.pause_closed': (d) => `its budget's pause record closed, with no start (it was stopped by hand, or asleep): ${d.why === 'new-month' ? 'a new month' : 'its budget was raised, or no longer pauses it'}`,
   'budget.downgraded': (d) => `moved to ${String(d.to ?? 'a cheaper model').replace(/^.*\//, '')}: its monthly budget is used up (until the 1st)`,
-  'budget.model_restored': (d) => `back on its own model: ${d.why === 'new-month' ? 'a new month' : d.why === 'archived' ? 'it was archived' : d.why === 'budget-changed' ? 'its budget was changed' : 'its budget was raised'}`,
+  'budget.model_restored': (d) => `back on its own model: ${d.why === 'new-month' ? 'a new month' : d.why === 'archived' ? 'it was archived' : d.why === 'budget-changed' ? 'its budget was changed' : 'its budget was raised, or no longer moves it to a cheaper model'}`,
   'budget.paused_reply': () => 'told someone who wrote to it that it is paused for its budget',
   'budget.paused_reply_queue_full': () => "100 messages wait for it on Telegram: whoever writes after them gets no paused reply until it is back",
   'budget.step_set': (d) => d.every ? `spending alert: tell the owner every $${d.every}` : 'spending alert removed',
@@ -440,7 +461,9 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
     ? "the manager's door opened once Docker answered"
     : "the manager's door stopped waiting for Docker: Hatchabot stopped",
   'ops.mcp_error': 'a manager tool call failed',
+  'ops.key_check_failed': "the door could not check a manager's key, and asked it to try again",
   'ops.peer_refused': 'a peer was refused at the door',
+  'ops.peer_unread': 'a peer was asked to try again: the door had not yet read who its doormen are',
   'ops.proxy_busy': 'the door was busy',
   'ops.proxy_refused': 'a request was refused at the door',
   'ops.suggest_asked': 'the manager was asked for suggestions',
@@ -516,7 +539,11 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'search.switched': 'the fleet moved to another web search',
   'search.test_failed': (d) => (d.why === 'not-brave'
     ? `a test of this agent's web search worked, but through ${d.provider ? String(d.provider) : 'another provider'}, not the Brave it has a key for — Rebuild it to install and load the Brave plugin`
-    : `a test of this agent's web search failed${d.provider ? ` (${String(d.provider)})` : ''}${d.via === 'gateway' ? ', asked of its running gateway' : ''}`),
+    : d.why === 'turned-away'
+      ? "a test of this agent's web search was turned away by DuckDuckGo: it answered with a challenge page, not results"
+      : d.why === 'refused' && d.provider === 'duckduckgo'
+        ? "a test of this agent's web search was refused by DuckDuckGo (no key is wrong: it takes none)"
+        : `a test of this agent's web search failed${d.provider ? ` (${String(d.provider)})` : ''}${d.via === 'gateway' ? ', asked of its running gateway' : ''}`),
   'connection.test_failed': "a test of this agent's Gmail failed",
   'rollback.failed': 'rolling back the failed rebuild did not work',
   'schedule.already_present': 'its tasks were already in place',
@@ -595,6 +622,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'usage.sample_incomplete': (d) => `the usage reading ran out of time: ${String(d.remaining ?? 'some')} agents not read this round`,
   'usage.sample_log_failed': 'its usage could not be read from its log this round',
   'usage.sample_partial': 'part of its usage log could not be read: its last complete reading is kept',
+  'usage.sample_refused': (d) => `its usage reading did not hold together (${String(d.field ?? 'a field')}): its last good reading is kept`,
   'usage.spike': (d) => `used ${String(d.tokens ?? 'many')} tokens, against about ${String(d.usual ?? '?')} usually${d.told ? ' — the owner was told' : d.coveredBy ? ' — part of a loop already reported' : ' — the owner could not be told'}`,
 };
 

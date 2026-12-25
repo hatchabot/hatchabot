@@ -45,7 +45,7 @@ const RebuildImage = z.object({ base: z.string().optional(), withoutBasePackages
 export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): void {
   const { deps, store, trace, providerFor, ownsLocalHost, memorySearch } = ctx;
   const { defaultBase: DEFAULT_BASE, runtimeRepo: RUNTIME_REPO, dataDir: buildDataDir } = ctx.machines.images;
-  const { isBuilding, localImageTurn, ownsCheckTag, buildDerived, readBuildPage, forgetDerived, readImagesInUse, defaultRefusal, derivedBase, imageBlockers, baseBuildNow, startBaseBuild, distTags } = ctx.machines.images;
+  const { isBuilding, localImageTurn, ownsCheckTag, buildDerived, readBuildPage, pendingBuild, shownRecord, listDerived, copyOf, derivedOfTag, leftBehind, forgetDerived, readImagesInUse, defaultRefusal, derivedBase, imageBlockers, baseBuildNow, startBaseBuild, distTags } = ctx.machines.images;
 
   /** Fleet runtime images: every tag on the local daemon, who is pinned where, what :latest points at. */
   app.get<{ Querystring: { runnerDefaults?: string } }>('/v1/runtime/images', async (req, reply) => {
@@ -71,7 +71,7 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
       ? await ctx.machines.promotion.runnerDefaults(latestRow?.fullImageId ?? latestId) : undefined;
     // Human answer to "what does :latest point to?": the version tags sharing its image id.
     const resolvesTo = tags.filter((t) => t.tag !== base && t.imageId === latestId && !t.tag.includes(':derived-')).map((t) => t.tag);
-    const derived = new Map(store.listDerivedImages().map((d) => [d.tag, d]));
+    const derived = new Map(store.listDerivedImages().map((d) => [d.tag, shownRecord(d)]));
     const me = ownerIdOf(req);
     const active = store.listAllActiveAgents().filter((a) => a.state !== 'ARCHIVED' && (!localHost || a.hostId === localHost.id)); // local daemon only
     const agentRow = (a: Agent) => ({ id: a.id, name: a.name, state: a.state, mine: a.ownerId === me, classId: a.classId ?? null, runner: localHost && a.hostId !== localHost.id ? store.getHost(a.hostId)?.name ?? 'a runner' : null });
@@ -108,17 +108,29 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
       unpinned: active.filter((a) => !a.image).map(agentRow),
       tags: tags
         .sort((x, y) => (x.tag === base ? -1 : y.tag === base ? 1 : 0) || (y.createdAt ?? '').localeCompare(x.createdAt ?? '') || x.tag.localeCompare(y.tag))
-        .map((t) => ({
-          ...t,
-          isDefault: t.tag === base,
-          isLatest: !!latestId && t.imageId === latestId,
-          exists: !!t.imageId,
-          relation: relation(t),
-          derived: derived.get(t.tag) ? { name: derived.get(t.tag)!.name, status: derived.get(t.tag)!.status, base: derived.get(t.tag)!.base, summary: derived.get(t.tag)!.dockerfile.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#')).join(' ; ').slice(0, 160) } : null,
-          pinned: everyAgent.filter((a) => a.image === t.tag).map(agentRow),
-          classes: store.listAllAgentClasses().filter((c) => c.image === t.tag).map((c) => ({ id: c.id, name: c.name, mine: c.ownerId === me })),
-          blockers: imageBlockers(t.tag, me, localHost, inUse, managedChecks.has(t.tag)),
-        })),
+        .map((t) => {
+          const rec = derived.get(t.tag);
+          const summary = rec?.dockerfile.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#')).join(' ; ').slice(0, 160);
+          // This machine's image of a runner's derived image is a copy (`copyOf`):
+          // run, and held back, only by this machine's agents and one moving here,
+          // and deleted as a tag (HB-1572). Its record's status and base stay in
+          // the row for a page or a CLI from before, which read them; this
+          // release's read copyOf first.
+          const copy = rec ? copyOf(rec) : undefined;
+          const blockers = imageBlockers(t.tag, me, localHost, inUse, managedChecks.has(t.tag), { copy: !!copy });
+          const runsIt = (a: Agent) => a.image === t.tag && (!copy || blockers.some((b) => b.kind === 'pin' && b.agentId === a.id));
+          return {
+            ...t,
+            isDefault: t.tag === base,
+            isLatest: !!latestId && t.imageId === latestId,
+            exists: !!t.imageId,
+            relation: relation(t),
+            derived: !rec ? null : { name: rec.name, status: rec.status, base: rec.base, summary, ...(copy ? { copyOf: copy } : {}) },
+            pinned: everyAgent.filter(runsIt).map(agentRow),
+            classes: store.listAllAgentClasses().filter((c) => c.image === t.tag).map((c) => ({ id: c.id, name: c.name, mine: c.ownerId === me })),
+            blockers,
+          };
+        }),
     };
   });
 
@@ -150,15 +162,16 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     // Dockerfile. But an image whose row is gone has no row to delete it from —
     // that was a dead end: the Derived images tab showed nothing and this route
     // refused (seen live 2026-09-19). A leftover like that is deletable here.
-    if (!cleanup && tag.includes(':derived-')) {
-      const derivedName = tag.split(':derived-')[1] ?? '';
-      if (store.getDerivedImage(derivedName)) {
-        return reply.code(400).send({
-          error: `"${derivedName}" is a derived image: delete it under Settings → Derived images, which also forgets its Dockerfile.`,
-        });
-      }
-      // falls through: a leftover image with no row of its own
+    // So is this machine's copy of a runner's derived image: its record and the
+    // runner's image stay, and only this machine's agents hold it back. It was
+    // sent to Derived images, whose Delete forgets the runner's record (HB-1572).
+    const ofRecord = !cleanup && tag.includes(':derived-') ? derivedOfTag(tag) : undefined;
+    if (ofRecord && !ofRecord.copyOf) {
+      return reply.code(400).send({
+        error: `"${ofRecord.name}" is a derived image: delete it under Settings → Derived images, which also forgets its Dockerfile.`,
+      });
     }
+    // falls through: a leftover image with no row of its own, or a copy
     const result = await turn.run(async () => {
       const me = ownerIdOf(req);
       const localHost = store.listHosts(me).find((h) => h.kind === 'local');
@@ -167,9 +180,17 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
         return { status: 409, body: { error: 'Cannot confirm this is still an interrupted build. Refresh Runtime images.' } };
       }
       if (!localHost) return { status: 400, body: { error: 'No local host.' } };
+      // Read again in the tag's turn, after the read of Docker: a copy, or a
+      // leftover, whose record is no longer a runner's is refused as above, and
+      // one whose record went is a leftover (HB-1572).
+      const now = cleanup || !tag.includes(':derived-') ? undefined : derivedOfTag(tag);
+      if (now && !now.copyOf) {
+        return { status: 409, body: { error: `"${now.name}" is a derived image: delete it under Settings → Derived images, which also forgets its Dockerfile.` } };
+      }
+      const copy = !!now?.copyOf;
       const check = checkTag(tag);
       const removeCheck = (!inUse || inUse.tags.some(t => t.tag === check)) && await ownsCheckTag(tag, localHost.id);
-      const blockers = imageBlockers(tag, me, localHost, inUse, removeCheck);
+      const blockers = imageBlockers(tag, me, localHost, inUse, removeCheck, { copy });
       if (blockers.length) return { status: 409, body: { error: blockedMessage(tag, blockers) } };
       // The name a stopped build of it left (checkTag) is not counted as
       // another of the image's tags, so it goes first, or the image lives on
@@ -192,7 +213,7 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
       catch (err) {
         if (removedCheck && absent(err)) return { status: 200, body: { removed: tag } };
         // Docker's refusal names no one: a look now can, when the first could not or the container is new.
-        const now = imageBlockers(tag, me, localHost, await readImagesInUse(localHost), removeCheck);
+        const now = imageBlockers(tag, me, localHost, await readImagesInUse(localHost), removeCheck, { copy });
         if (now.length) return { status: 409, body: { error: blockedMessage(tag, now) } };
         return { status: 409, body: { error: err instanceof ProviderError ? err.userMessage : String((err as Error).message) } };
       }
@@ -232,11 +253,22 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
    * The app's build asks it, and the CLI's (GET /v1/runtime/build/check):
    * the CLI saw only the pins its own listing showed (HB-1428 review).
    */
+  /**
+   * What stops a build writing `tag` just now, read without a wait: an
+   * import of an agent on it, or a build or Delete of it, in the tag's turn
+   * here, or an agent or class pinned to it. The base build asks it again in
+   * the tick it takes the tag's turn (HB-1966).
+   */
+  const tagRefusal = (tag: string | undefined): string | null => {
+    if (!tag) return null;
+    if (localImageTurn(tag).busy()) return `${tag} is in use here just now: an import of an agent on it, or a build or deletion of it, is under way. Try again once that is done.`;
+    const pinnedBy = [...store.listAllActiveAgents().filter((a) => a.image === tag).map((a) => a.name), ...store.listAllAgentClasses().filter((c) => c.image === tag).map((c) => `class ${c.name}`)];
+    if (pinnedBy.length) return `${tag} is pinned by ${pinnedBy.slice(0, 5).join(', ')}${pinnedBy.length > 5 ? ` and ${pinnedBy.length - 5} more` : ''}; rebuilding it would change what they run. Unpin them first, or build another version.`;
+    return null;
+  };
   const buildRefusal = async (repo: string, tag: string | undefined, outVersion: string | undefined, candidate: boolean, ownerId: string): Promise<string | null> => {
-    if (tag) {
-      const pinnedBy = [...store.listAllActiveAgents().filter((a) => a.image === tag).map((a) => a.name), ...store.listAllAgentClasses().filter((c) => c.image === tag).map((c) => `class ${c.name}`)];
-      if (pinnedBy.length) return `${tag} is pinned by ${pinnedBy.slice(0, 5).join(', ')}${pinnedBy.length > 5 ? ` and ${pinnedBy.length - 5} more` : ''}; rebuilding it would change what they run. Unpin them first, or build another version.`;
-    }
+    const now = tagRefusal(tag);
+    if (now) return now;
     if (!candidate) {
       const latest = `${repo}:latest`;
       const localHost = store.listHosts(ownerId).find((h) => h.kind === 'local');
@@ -327,7 +359,8 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     // runs, as the script does, never a HATCHABOT_IMAGE pinned to another
     // tag: asked now (buildRefusal), and again as it ends (makeDefault, HB-1187).
     const outTag = baseBuildTag(baseBuildEnv({ version: outVersion, packages: packages.value, engine, candidate }), dockerfileVersion);
-    const refused = await buildRefusal(RUNTIME_REPO, outTag ? `${RUNTIME_REPO}:${outTag}` : undefined, outVersion, candidate, ownerIdOf(req));
+    const writes = outTag ? `${RUNTIME_REPO}:${outTag}` : undefined;
+    const refused = await buildRefusal(RUNTIME_REPO, writes, outVersion, candidate, ownerIdOf(req));
     if (refused) return reply.code(409).send({ error: refused });
     let makeDefault: MakeDefault | undefined;
     if (!candidate) {
@@ -338,7 +371,12 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
       if (baseBuildNow().running) return reply.code(409).send({ error: 'A base image build is already running.' });
       if (localHost && outTag) makeDefault = { hostId: localHost.id, tag: `${repo}:${outTag}`, latest, version: outVersion, engine };
     }
-    startBaseBuild({ version: outVersion, candidate, packages: packages.value, engine, forOwner: ownerIdOf(req), makeDefault });
+    // Asked again in the tick the build takes the tag's turn: an import may
+    // have pinned the tag, or taken its turn, while the checks above were
+    // awaited. Then an import of it waits for the build (HB-1966).
+    const now = tagRefusal(writes);
+    if (now) return reply.code(409).send({ error: now });
+    startBaseBuild({ version: outVersion, candidate, packages: packages.value, engine, forOwner: ownerIdOf(req), makeDefault, tag: writes });
     return reply.code(202).send({ building: true, version: outVersion, candidate, packages: packages.value, engine });
   });
 
@@ -356,12 +394,10 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
   // one a co-tenant must never get, so EVERY route here is ownsLocalHost-gated.
   app.get('/v1/images', async (req, reply) => {
     if (!ownsLocalHost(req)) return reply.code(403).send({ error: MACHINE_OWNER_ONLY });
-    // Annotate each with how many agents pin it, so the UI can gate delete.
-    const images = store.listDerivedImages().map(({ buildId: _buildId, ...img }) => ({
-      ...img,
-      pinnedBy: store.agentsPinnedToImage(img.tag).length,
-    }));
-    return { base: DEFAULT_BASE, images };
+    // Annotated with how many agents pin each, so the UI can gate delete. A
+    // build that writes its record only as it ends shows as building, and the
+    // machine of each one's own build is said (HB-1572).
+    return { base: DEFAULT_BASE, images: await listDerived() };
   });
 
   app.post(
@@ -445,13 +481,16 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
       const drop = body.data.withoutBasePackages === true && had.length > 0;
       const buildErr = derivedBuildProblem(rec.dockerfile, drop ? [] : rec.basePackages);
       if (buildErr) return reply.code(400).send({ error: buildErr });
+      // Once the record is written, as before (its build starts with no line of its own on the timeline):
+      // a record built elsewhere is written only as this build succeeds, and lets them go only then (HB-1572 review).
       const build = buildDerived({
         name: rec.name, tag: rec.tag, base, dockerfile: rec.dockerfile, createdBy: rec.createdBy,
         ...(drop ? { basePackages: [] } : {}),
-      });
-      // Once the record is written, as before (its build starts with no line of its own on the timeline).
-      if (drop) trace()('derived.base_packages_dropped', { name: rec.name, packages: had.length });
-      return reply.code(202).send({ building: true, build, tag: rec.tag, ...(drop ? { droppedBasePackages: had } : {}) });
+      }, { onWritten: () => { if (drop) trace()('derived.base_packages_dropped', { name: rec.name, packages: had.length }); } });
+      // A record built elsewhere: this build is here, and writes it only as it succeeds (rebuildingHere, HB-1572).
+      const here = !!pendingBuild(rec.name);
+      const dropped = drop && !here;
+      return reply.code(202).send({ building: true, build, tag: rec.tag, ...(dropped ? { droppedBasePackages: had } : {}), ...(here ? { rebuildingHere: true } : {}) });
     },
   );
 
@@ -470,7 +509,8 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
       // missing image (night review), and Docker refuses while a container holds it.
       const me = ownerIdOf(req);
       const localHost = store.listHosts(me).find((h) => h.kind === 'local');
-      const blockers = imageBlockers(rec.tag, me, localHost, await readImagesInUse(localHost));
+      const inUse = await readImagesInUse(localHost);
+      const blockers = imageBlockers(rec.tag, me, localHost, inUse);
       if (blockers.length) return { status: 409, body: { error: blockedMessage(rec.tag, blockers) } };
       if (rec.status === 'BUILDING') return { status: 409, body: { error: 'Cannot delete while it is building.' } };
       // Take the image away FIRST, and only forget the row if that worked.
@@ -487,7 +527,9 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
       }
       // Its build logs go with it: they were kept for ever (HB-1190).
       await forgetDerived(rec.name);
-      return { status: 200, body: { deleted: true } };
+      // A runner's image is not this machine's to remove: said, with how (HB-1572).
+      const note = leftBehind(rec, inUse);
+      return { status: 200, body: { deleted: true, ...(note ? { note } : {}) } };
     });
     return reply.code(result.status).send(result.body);
   });
@@ -498,26 +540,33 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     const rec = store.getDerivedImage(req.params.name);
     if (!rec) return reply.code(404).send({ error: 'Not found' });
     const { build, after = '0' } = req.query;
+    // A Rebuild here of a record built elsewhere writes the record only as it
+    // succeeds (HB-1572): until then, or once it failed, the build says how it is.
+    const pending = pendingBuild(rec.name);
+    const now = pending ? { build: pending.id, status: pending.status, error: pending.error } : { build: rec.buildId ?? null, status: rec.status, error: rec.error };
     if (build !== undefined) {
       if (!z.string().uuid().safeParse(build).success) return reply.code(400).send({ error: 'build must be a UUID.' });
       const position = Number(after);
       if (typeof after !== 'string' || !/^\d+$/.test(after) || !Number.isSafeInteger(position)) {
         return reply.code(400).send({ error: 'after must be a non-negative safe integer byte position.' });
       }
-      const state = { build: rec.buildId ?? null, status: rec.status };
+      const state = { build: now.build, status: now.status };
       const empty = { log: '', missed: 0, more: false };
-      if (rec.buildId !== build) return { ...state, ...empty, done: true };
+      // Another build's: how the record now is, and no other build's diagnostic,
+      // but for a READY record's error, which says a Rebuild here of a record
+      // built elsewhere did not finish (a restart cut it off) (HB-1572).
+      if (now.build !== build) return { ...state, ...(now.status === 'READY' && now.error ? { error: now.error } : {}), ...empty, done: true };
       const page = readBuildPage(rec.name, build, position);
-      if (page && page !== 'unopened') return { ...state, error: rec.error, ...page };
-      const done = rec.status !== 'BUILDING';
-      return { ...state, error: rec.error, ...empty, done,
+      if (page && page !== 'unopened') return { ...state, error: now.error, ...page };
+      const done = now.status !== 'BUILDING';
+      return { ...state, error: now.error, ...empty, done,
         ...(!done || page === 'unopened' ? { end: position } : {}),
         ...(done && page === 'unopened' ? { unopened: true } : {}) };
     }
     // Its end only, read from there: a build log can be large (HB-0884).
     let log = '';
     try { log = await readLogTail(buildLogPath(rec.name, buildDataDir), 20_000); } catch { /* no log yet */ }
-    return { status: rec.status, error: rec.error, log };
+    return { status: now.status, error: now.error, log };
   });
 
   // ---- runtime image / OpenClaw version status ----------------------------

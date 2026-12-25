@@ -102,6 +102,7 @@ function world(): World {
     channel: { kind: 'telegram', pool: { availableCount: () => 0, owns: () => false }, release: async () => {}, discardPending: () => {} } as never,
     embedder: () => undefined as never,
     isInFlight: () => false,
+    rebuildPending: () => false,
     peerFetch: async (url: string, init?: RequestInit) => {
       if (url.endsWith('/v1/agents/restore') && init?.body) w.receivedCopy = Buffer.from(init.body as Uint8Array);
       w.peerCalls.push(url);

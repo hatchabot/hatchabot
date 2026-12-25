@@ -120,7 +120,8 @@ const RAW_FETCHES = {
   find: rawFetches,
   name: 'RAW_FETCH_CEILING',
   instead: 'Make the request with api() (web/app/core.js), or sfFetch (web/app/signin.js) for what api() cannot carry (a file up or down): both ask the second factor when the server wants it, which a fetch( of its own does not.',
-  ceiling: { 'channels.js': 2, 'join.js': 7, 'operations.js': 1, 'signin.js': 5 },
+  // join.js: the join page loads no core.js, so no api(); its eighth is the sign-out before another account signs in (HB-0457 review).
+  ceiling: { 'channels.js': 2, 'join.js': 8, 'operations.js': 1, 'signin.js': 5 },
 };
 /** Markup put in unescaped with raw(…) (web-sinks.mjs): each one only for markup known to be safe, with a comment saying why. */
 const RAW_MARKUP = {

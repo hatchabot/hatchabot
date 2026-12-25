@@ -11,7 +11,9 @@ export default defineConfig({
     exclude: [...configDefaults.exclude, '.claude/**', 'review-artifacts/**'],
     // No test reaches the real Telegram (test/support/noTelegram.ts, HB-1437),
     // and each starts with no agent held (test/support/freshReservations.ts, HB-0873).
-    setupFiles: ['test/support/ownDataFolder.ts', 'test/support/noTelegram.ts', 'test/support/freshReservations.ts', 'test/support/freshSettings.ts'],
+    // First, before anything reads it: a temp folder that is one PATH entry,
+    // absolute and with no `:` (test/support/tempFolder.ts, HB-1915).
+    setupFiles: ['test/support/tempFolder.ts', 'test/support/ownDataFolder.ts', 'test/support/noTelegram.ts', 'test/support/freshReservations.ts', 'test/support/freshSettings.ts'],
     // A run that leaves a new file in the checkout fails, naming it (HB-1550).
     globalSetup: ['test/support/checkoutStaysClean.ts'],
     // Thirty seconds for every test, not Vitest's five. CI's runners share this

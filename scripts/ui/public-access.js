@@ -111,6 +111,30 @@
         tailnet = null; setupOpen = false; renderSetup();
       }
     },
+    // HB-2057 (S109 review 1): with Hatchabot listening on a LAN address alone, serve's entry at 127.0.0.1:8080 is
+    // another program's. The step says so and gives the command that serves Hatchabot on another HTTPS port; it never
+    // says the tailnet shares one sign-in limit, and offers no button that would take that program's address.
+    setupGuideLeavesAnotherProgramsServe: async () => {
+      const DNS = 'box.example-tailnet.ts.net';
+      const why = 'Tailscale serve sends ' + DNS + ":443 to 127.0.0.1:8080, but Hatchabot listens on 192.0.2.20:8080 only, so that is another program's, and Hatchabot leaves it as it is. To reach Hatchabot on your tailnet too, serve it on another HTTPS port.";
+      const beside = 'tailscale serve --bg --https=8444 http://127.0.0.1:8094';
+      window.__override['/v1/tailscale'] = { installed: true, up: true, dns: DNS, serving: false, others: [{ where: DNS + ':443', target: '127.0.0.1:8080' }],
+        port: 8080, proxyPort: 8094, serveCommand: beside, othersWhy: why, proxyListening: true };
+      const setup = () => document.getElementById('setup').textContent.replace(/\s+/g, ' ');
+      try {
+        tailnet = null;
+        openSetupGuide();
+        await until(() => setup().includes('Not on your tailnet yet.'));
+        ok('says whose it is: ' + setup().slice(0, 700), setup().includes('Not on your tailnet yet. ' + why));
+        ok('and the command beside it', setup().includes('Run: ' + beside));
+        ok('no shared sign-in limit, no move', !setup().includes('shares one sign-in limit') && !setup().includes('Point Tailscale serve at its own port'));
+        ok('no button that takes its address', !document.getElementById('tsServeBtn') && !setup().includes('Turn on HTTPS'));
+        ok('not done', !setup().includes('Reachable at'));
+      } finally {
+        delete window.__override['/v1/tailscale'];
+        tailnet = null; setupOpen = false; renderSetup();
+      }
+    },
     reachSwitchRetriesIncompleteOff: async () => {
       const off = { on: false, serving: false, listening: false, safeguards: [], failing: [] };
       const warning = 'Public cleanup is incomplete. Run hatchabot reach off.';
@@ -167,6 +191,27 @@
         ok('a recovered Off allows a confirmed On', !$('reachOnBtn').disabled && !$('reachOnBtn').hidden);
         reachRender(off);
         eq('and is gone when it is', $('reachErr').textContent, '');
+      } finally { window.__answer = {}; delete window.__override['/v1/public-access']; $('reachErr').textContent = ''; }
+    },
+    publicAccessOtherProgramIsSaid: async () => {
+      // HB-1862: another program listens at the public port and Funnel publishes it: left alone, and said with its command.
+      const off = { on: false, serving: false, safeguards: [], failing: [], invitedOnly: false };
+      const notice = "Another program on this machine listens on port 8092, Hatchabot's public port, and Tailscale Funnel publishes it: Hatchabot left that forward alone. If you did not publish it yourself, remove it with tailscale funnel --https=10000 --set-path=/ off.";
+      window.__override['/v1/public-access'] = off;
+      try {
+        window.__answer = { 'POST /v1/public-access/on': [{ status: 409, body: { error: 'Open public listener (EADDRINUSE)', notice } }] };
+        await reachTurnOn(document.createElement('button'));
+        const err = $('reachErr').textContent;
+        ok('a failed On says why: ' + err, err.includes('EADDRINUSE'));
+        ok('and what it left alone, with the command', err.includes('left that forward alone') && err.includes('tailscale funnel --https=10000 --set-path=/ off'));
+        reachRender({ ...off, recovered: { notice } });
+        eq('found on looking, it is said', $('reachErr').textContent, notice);
+        ok('it is not a failure: public access reads as off', $('reachStatus').textContent.includes('Off.') && !$('reachStatus').textContent.includes('incomplete'));
+        const cleanup = 'Public cleanup is incomplete. Run hatchabot reach off.';
+        reachRender({ ...off, recovered: { warning: cleanup, notice } });
+        eq('a warning comes first', $('reachErr').textContent, cleanup);
+        reachRender(off);
+        eq('and it is gone when the forward is', $('reachErr').textContent, '');
       } finally { window.__answer = {}; delete window.__override['/v1/public-access']; $('reachErr').textContent = ''; }
     },
   });

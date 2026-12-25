@@ -55,7 +55,8 @@ export function runUsageReader(home: string, root: string, { before = '', fixtur
     .replace(/const OC_PACKAGE = \[[^\]]*\];/, () => lookup);
   expect(script).toContain(JSON.stringify(root));
   expect(script).toContain(lookup);
-  const r = spawnSync(process.execPath, ['--no-warnings', '-e', `${fixtureOnly(home)}${before}\n${script}`], readerOptions(home));
+  // Bounded: a reader held by what it opened (a FIFO, HB-2012) fails its test with ETIMEDOUT instead of holding the run.
+  const r = spawnSync(process.execPath, ['--no-warnings', '-e', `${fixtureOnly(home)}${before}\n${script}`], { ...readerOptions(home), timeout: 30_000 });
   if (r.error) throw r.error;
   const outside = r.stderr.split('\n').filter((l) => l.startsWith(OUTSIDE)).map((l) => JSON.parse(l.slice(OUTSIDE.length)) as string);
   expect(outside, 'what the reader asked for outside its fixture').toEqual([]);

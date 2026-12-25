@@ -516,10 +516,21 @@ export function scriptDeadline(child: ChildProcess, afterMs: number, graceMs: nu
     if (killed) return;
     killed = true;
     signal('SIGKILL');
-    // During shutdown the actual close/error callback records the outcome and
-    // releases the drain. A normal script timeout still settles a stuck run.
-    if (!owner?.stopping) on.stopped();
+    // A normal script timeout settles a stuck run, and lets go of its stop
+    // and its place in the drain with it: kept until its output closed, a
+    // descendant holding that open made a later stop, with nothing else
+    // running, wait its whole deadline (HB-1698).
+    if (!owner?.stopping) { finalize(); return; }
+    // During shutdown the close or error callback records the outcome, if it
+    // comes within half of what is left of the stop's deadline. One that
+    // does not (a descendant holding the output open) is settled here, once,
+    // before the store closes: it was left running, and a late close wrote
+    // to the closed store (HB-1698 review).
+    const left = Math.floor(owner.remainingMs() / 2);
+    if (left <= 0) finalize();
+    else hard = setTimeout(finalize, left).unref();
   };
+  const finalize = () => { on.stopped(); callOff(); };
   const soft = setTimeout(() => {
     term('timeout');
     hard = setTimeout(kill, graceMs).unref();
@@ -533,14 +544,15 @@ export function scriptDeadline(child: ChildProcess, afterMs: number, graceMs: nu
     if (wait <= 0) kill();
     else hard = setTimeout(kill, wait).unref();
   };
-  const unregister = owner && !owner.stopping ? owner.onStop('backup or drill script', stop) : undefined;
+  let unregister = owner && !owner.stopping ? owner.onStop('backup or drill script', stop) : undefined;
   if (owner?.stopping) stop();
-  const callOff = () => {
+  function callOff() {
     clearTimeout(soft);
     clearTimeout(hard);
     unregister?.();
+    unregister = undefined;
     finished?.();
-  };
+  }
   return callOff;
 }
 
@@ -637,7 +649,7 @@ export function startBackup(
 
 export class RestoreError extends Error {
   /** Coded preflight messages describe the backup or agent state the machine owner can act on. */
-  constructor(public userMessage: string, public code?: 'other_key' | 'agent_missing' | 'backup_running' | 'archive_unreadable' | 'no_runtime' | 'not_restorable_state') {
+  constructor(public userMessage: string, public code?: 'other_key' | 'agent_missing' | 'backup_running' | 'archive_unreadable' | 'no_runtime' | 'not_restorable_state' | 'rebuild_waiting') {
     super(userMessage);
     this.name = 'RestoreError';
   }
@@ -795,6 +807,12 @@ export interface RestoreDeps {
   /** Put this installation's current settings (bot, members, model) back over the restored config, as Import and Move do. */
   reapply?: (runtimeRef: string) => Promise<void>;
   /**
+   * A rebuild of the agent pending, in flight here or kept queued in its
+   * record (the rebuild queue's rebuildPending): the restore does not begin
+   * under it (HB-0489).
+   */
+  rebuildWaiting?: () => boolean;
+  /**
    * What a Start runs once it is up (the routes' clearPinsWhenUp): Google
    * accounts detached or queued for removal come off, web chat and pins
    * follow. A restored volume needs it as much as a started one (B022).
@@ -838,6 +856,14 @@ export async function restoreAgentFromBackup(
 
   // Its volume must not change under tonight's copy of it (HB-0385 review).
   if (backupRunning()) throw new RestoreError(BACKUP_UNDER_WAY, 'backup_running');
+  // Nor under a rebuild waiting its turn, as a move to another machine is
+  // refused (HB-0489): at its turn the restore had stopped the agent, so the
+  // rebuild was called off and owed to its next start; the restore's reapply
+  // cleared that as applied, and an undo after it put back the volume from
+  // before with nothing owed, the rebuild's change lost. No new one is queued
+  // once the restore's operation has begun (kickRebuild). Asked in the tick
+  // the operation begins.
+  if (deps.rebuildWaiting?.()) throw new RestoreError('A rebuild of this agent is not over yet. Restore it once that is done.', 'rebuild_waiting');
 
   const wasRunning = agent.state === 'RUNNING';
   const runtimeRef = agent.runtimeRef;

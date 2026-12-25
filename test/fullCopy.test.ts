@@ -5,7 +5,7 @@
  * provisioning writes into its config (#007).
  */
 import { describe, expect, it, afterEach, onTestFinished, vi } from 'vitest';
-import { chmodSync, existsSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomBytes } from 'node:crypto';
@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import type { PortableCopyConfig } from '../src/providers/provider.js';
+import { portableArchiveArgs, PORTABLE_IMAGE_CONFIG } from '../src/providers/portableConfig.js';
 import { fixtureToolPath, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 import Database from 'better-sqlite3';
 import { gunzipSync, gzipSync } from 'node:zlib';
@@ -43,37 +44,45 @@ function smallLegacyAllowance() {
     write(provider, ref, config, manifest, 1_100_000, signal, db));
 }
 
-function portableVolume(layout: 'modern' | 'legacy', stateOverride?: string) {
+/**
+ * What Docker says of the agent's container and image (HB-1855). `container`: the environment
+ * `docker container inspect` shows past HOME (Hatchabot's settings at its last build, over its
+ * image's ENV). `image`: the archive helper's own environment, its image's ENV (it runs with no
+ * `-e`). `mounts`: the container's other mounts. `imageId`: what `docker inspect` says of its
+ * image ('' when it says nothing, null when that one inspect fails).
+ */
+interface DockerSays { container?: readonly string[]; image?: Readonly<Record<string, string>>; mounts?: readonly object[]; imageId?: string | null }
+
+function portableVolume(layout: 'modern' | 'legacy', says: DockerSays = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'garden-volume-'));
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
-  const volume = join(dir, 'volume'), bin = join(dir, 'bin');
+  const volume = join(dir, 'volume'), bin = join(dir, 'bin'), runs = join(dir, 'runs');
   mkdirSync(layout === 'modern' ? join(volume, '.openclaw') : volume, { recursive: true });
   mkdirSync(bin);
   const path = fixtureToolPath(bin, ['tar', 'gzip']);
   const docker = join(bin, 'docker');
+  const mounts = [{ Destination: layout === 'modern' ? '/home/node' : '/home/node/.openclaw', Type: 'volume', Name: 'hatchabot-kitchen-helper-df918a55-vol' }, ...says.mounts ?? []];
   writeFileSync(docker, `#!/bin/bash
 set -eu
 [[ "$1" = volume && "$2" = inspect ]] && exit 0
 if [[ "$1" = container && "$2" = inspect && "$4" = *'.State.StartedAt'* ]]; then echo 'No such container' >&2; exit 1; fi
 if [[ "$1" = container && "$2" = inspect && "$3" = --format ]]; then
-  echo '${JSON.stringify([{ Destination: layout === 'modern' ? '/home/node' : '/home/node/.openclaw', Type: 'volume', Name: 'hatchabot-kitchen-helper-df918a55-vol' }])}'
+  echo ${shellWord(JSON.stringify(mounts))}
   echo '"HOME=/home/node"'
-  if [[ "$4" == *'"OPENCLAW_STATE_DIR"'* ]]; then
-    ${stateOverride ? 'echo ' + shellWord(JSON.stringify('OPENCLAW_STATE_DIR=' + stateOverride)) : ':'}
-  fi
-  if [[ "$4" == *'"OPENCLAW_CONFIG_PATH"'* ]]; then
-    ${stateOverride ? `echo '"OPENCLAW_CONFIG_PATH=/home/node/.openclaw/openclaw.json"'` : ':'}
-  fi
+  ${(says.container ?? []).map(line => 'echo ' + shellWord(JSON.stringify(line))).join('\n  ')}
   echo end
   exit 0
 fi
-if [[ "$1" = inspect ]]; then echo 'fixture-running-image'; exit 0; fi
+if [[ "$1" = inspect ]]; then ${says.imageId === null ? "echo 'Cannot connect to the Docker daemon' >&2; exit 1" : 'echo ' + shellWord(says.imageId ?? 'fixture-running-image') + '; exit 0'}; fi
 [[ "$1" = run ]]
+echo run >> ${shellWord(runs)}
 while [[ "$1" != --entrypoint ]]; do shift; done
 [[ "$2" = node && "$3" = fixture-running-image && "$4" = -e ]]
 script=$5; shift 5
 [[ "$1" = /vol ]]; shift
+echo "$1" >> ${shellWord(runs)}
 export TMPDIR=${shellWord(dir)} HOME=${shellWord(dir)} PATH=${shellWord(path)}
+${Object.entries(says.image ?? {}).map(([name, value]) => `export ${name}=${shellWord(value)}`).join('\n')}
 if [[ "$1" != write && -f ${shellWord(join(dir, 'writer.cjs'))} ]]; then export NODE_OPTIONS=${shellWord('--require=' + join(dir, 'writer.cjs'))}; fi
 exec ${shellWord(process.execPath)} -e "$script" ${shellWord(volume)} "$@"
 `, { mode: 0o700 });
@@ -88,6 +97,8 @@ exec ${shellWord(process.execPath)} -e "$script" ${shellWord(volume)} "$@"
   };
   return {
     dir, volume,
+    /** Each helper run: `run`, then its mode (inspect, measure or write) once its image was the container's. */
+    runs: () => existsSync(runs) ? readFileSync(runs, 'utf8').trim().split('\n') : [],
     primary: layout === 'modern' ? '.openclaw/openclaw.json' : 'openclaw.json',
     write: (name: string, data: string) => writeFileSync(join(volume, name), data),
     rawArchive: async () => (await tar(['czf', '-', '-C', volume, '.'])).stdout,
@@ -405,7 +416,8 @@ describe('download purpose decides which bots archive and delete can reuse', () 
       await w.secrets.put('env/' + name, value);
       w.store.insertAgentEnv({ id: name, agentId: id, name, secretRef: 'env/' + name, createdAt: 'now' });
     }
-    const fixture = portableVolume(layout);
+    // Hatchabot's setting was built into the container: the gateway reads the file it names.
+    const fixture = portableVolume(layout, customPath ? { container: ['OPENCLAW_CONFIG_PATH=/home/node/garden.json'] } : {});
     const checkPairing = fixture.seedPairing('kitchenfixturebot');
     const workspace = bot === 'house' ? '/home/node/.openclaw/agents/kitchen/agent' : '/home/node/garden-' + layout;
     const config = { commands: { ownerAllowFrom: ['telegram:9876', 'slack:gardenowner', 'discord:gardenowner'] }, agents: { entries: { kitchen: { workspace } } },
@@ -589,7 +601,7 @@ describe('download purpose decides which bots archive and delete can reuse', () 
   });
 
   it('exports when the inspected state directory uses the standard home shorthand', async () => {
-    const f = portableVolume('modern', '~/.openclaw');
+    const f = portableVolume('modern', { container: ['OPENCLAW_STATE_DIR=~/.openclaw', 'OPENCLAW_CONFIG_PATH=/home/node/.openclaw/openclaw.json'] });
     f.write(f.primary, '{}');
     const w = await world(), id = await seedRunningAgent(w);
     f.useDocker(w);
@@ -598,7 +610,7 @@ describe('download purpose decides which bots archive and delete can reuse', () 
   });
 
   it('refuses an image-provided state override even with a separately selected standard config', async () => {
-    const f = portableVolume('modern', '/home/node/garden');
+    const f = portableVolume('modern', { container: ['OPENCLAW_STATE_DIR=/home/node/garden', 'OPENCLAW_CONFIG_PATH=/home/node/.openclaw/openclaw.json'] });
     f.write(f.primary, '{}');
     f.mkdir('garden/credentials');
     f.write('garden/credentials/slack-allowFrom.json', 'private garden fixture');
@@ -734,7 +746,9 @@ describe('download purpose decides which bots archive and delete can reuse', () 
       await response;
       await until('the aborted inspection to release the source', () => !w.store.agentHold(id, 'download-stop'));
       const pid = Number(readFileSync(inspecting, 'utf8'));
-      expect(() => process.kill(pid, 0)).toThrow();
+      // Ended, not left running: a killed child still answers signal 0 until
+      // Node has reaped it, which a loaded machine can do after the release.
+      await until('the aborted inspection to end', () => { try { process.kill(pid, 0); return false; } catch { return true; } });
       expect(stop).not.toHaveBeenCalled();
       await until('the route to answer the closed request', () => answered.length > 0);
       expect(answered).toHaveLength(1);
@@ -957,5 +971,283 @@ describe('download purpose decides which bots archive and delete can reuse', () 
       await expect(nextLease(source, pool)).rejects.toThrow(/exhausted/);
       expect(calls, kind).not.toContain('sendMessage');
     }
+  });
+});
+
+describe('a copy is made only of the settings file Hatchabot can account for (HB-1855)', () => {
+  const slack = 'garden slack fixture value';
+  const garden = (marker: string) => JSON.stringify({ agents: { defaults: { marker } }, channels: { slack: { botToken: slack } } });
+  const download = (w: World, id: string, query = '') => w.f.inject({ method: 'GET', url: `/v1/agents/${id}/backup${query}`, headers: as() });
+  async function setting(w: World, id: string, value: string) {
+    await w.secrets.put('env/garden-config', value);
+    w.store.insertAgentEnv({ id: 'garden-config', agentId: id, name: 'OPENCLAW_CONFIG_PATH', secretRef: 'env/garden-config', createdAt: 'now' });
+  }
+  /** A download refused before the stop: the agent still runs, no archive was written, and the refusal says what to do. */
+  async function refused(f: ReturnType<typeof portableVolume>, w: World, id: string, words: string[], modes: string[] = []) {
+    const stop = vi.spyOn(w.provider, 'stop');
+    const response = await download(w, id, '?purpose=keep');
+    const made = () => {
+      try { return `a copy was made, ${gunzipSync(Buffer.from(JSON.parse(gunzipSync(response.rawPayload).toString()).state, 'base64')).includes(slack) ? 'with' : 'without'} the Slack value`; }
+      catch { return 'a copy was made'; }
+    };
+    expect(response.statusCode, response.statusCode === 200 ? made() : response.body).toBeGreaterThanOrEqual(400);
+    for (const word of words) expect(response.body).toContain(word);
+    expect(response.body).not.toContain(slack);
+    expect(stop).not.toHaveBeenCalled();
+    expect(w.store.getAgent(id)?.state).toBe('RUNNING');
+    expect(f.runs().filter(line => line !== 'run')).toEqual(modes);
+  }
+  /** A move to another Hatchabot; what it sent to the other side, if it sent anything. */
+  function move(w: World, id: string) {
+    let received: Buffer | undefined;
+    const moved = w.secrets.put('garden-peer', 'fixture-peer-value').then(() => migrateAgent({ afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, provider: w.provider, channel: w.channel, sleep: async () => {},
+      peerFetch: async (url, init) => {
+        if (url.endsWith('/preflight')) return Response.json({ ok: true, reasons: [], ownerId: 'garden-owner' });
+        if (url.includes('/v1/moves/')) return Response.json({ state: 'unknown' });
+        if (url.endsWith('/restore')) {
+          if (!init?.body || typeof init.body === 'string') throw Error('Expected the portable file in the restore request.');
+          received = Buffer.from(init.body);
+          return Response.json({ id: 'garden-copy', state: 'RUNNING' }, { status: 201 });
+        }
+        throw Error('Unexpected peer request');
+      } }, id, { id: 'garden', name: 'Garden', url: 'https://garden.example.invalid', secretRef: 'garden-peer' }));
+    return { moved, received: () => received };
+  }
+  const DIFFERS = ['differs from what Hatchabot set', 'Rebuild it', 'take OPENCLAW_CONFIG_PATH out of its image'];
+  const OUTSIDE = ['The selected OpenClaw configuration must be a file inside the agent home.'];
+  const IMAGE_CHOOSES = ['Its image chooses its own OpenClaw settings file', 'OPENCLAW_CONFIG_PATH out of its image'];
+
+  it.each([
+    '/home/node/.openclaw/garden.json', '/etc/openclaw/garden.json', 'garden.json',
+  ])('an image ENV that picks %s is refused before the stop, in words naming the image, with no archive (1)', async chosen => {
+    const f = portableVolume('modern', { container: ['OPENCLAW_CONFIG_PATH=' + chosen], image: { OPENCLAW_CONFIG_PATH: chosen } });
+    f.write(f.primary, '{}');
+    f.write('.openclaw/garden.json', garden('image'));
+    const w = await world(), id = await seedRunningAgent(w);
+    f.useDocker(w);
+    await refused(f, w, id, DIFFERS);
+    expect(f.runs()).toEqual([]);
+  });
+
+  it('an image ENV hidden behind a Hatchabot setting naming the same file is refused by the helper (2)', async () => {
+    const chosen = '/home/node/.openclaw/garden.json';
+    const f = portableVolume('modern', { container: ['OPENCLAW_CONFIG_PATH=' + chosen], image: { OPENCLAW_CONFIG_PATH: chosen } });
+    f.write(f.primary, '{}');
+    f.write('.openclaw/garden.json', garden('image'));
+    const w = await world(), id = await seedRunningAgent(w);
+    await setting(w, id, chosen);
+    f.useDocker(w);
+    await refused(f, w, id, IMAGE_CHOOSES, ['inspect']);
+  });
+
+  it.each([
+    ['naming the same file', '/home/node/.openclaw/garden.json'],
+    ['at the default', '/home/node/.openclaw/openclaw.json'],
+  ])('a move of an agent with Hatchabot\'s setting %s and an image ENV that picks garden.json is refused before the stop, nothing carried (2)', async (_case, row) => {
+    const f = portableVolume('modern', { container: ['OPENCLAW_CONFIG_PATH=' + row], image: { OPENCLAW_CONFIG_PATH: '/home/node/.openclaw/garden.json' } });
+    f.write(f.primary, '{}');
+    f.write('.openclaw/garden.json', garden('image'));
+    const w = await world(), id = await seedRunningAgent(w);
+    await setting(w, id, row);
+    f.useDocker(w);
+    const stop = vi.spyOn(w.provider, 'stop');
+    const { moved, received } = move(w, id);
+    await expect(moved).rejects.toThrow(IMAGE_CHOOSES[0]);
+    expect(received()).toBeUndefined();
+    expect(stop).not.toHaveBeenCalled();
+    expect(w.store.getAgent(id)?.state).toBe('RUNNING');
+    expect(f.runs().filter(line => line !== 'run')).toEqual(['measure']);
+  });
+
+  it('the helper refuses its image\'s choice when it writes, too (2)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'garden-write-'));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    mkdirSync(join(dir, 'volume', '.openclaw'), { recursive: true });
+    writeFileSync(join(dir, 'volume', '.openclaw', 'openclaw.json'), garden('write'));
+    writeFileSync(join(dir, 'volume', '.openclaw', 'garden.json'), garden('image'));
+    const args = portableArchiveArgs(join(dir, 'volume'), { slug: 'kitchen', purpose: 'keep', registrationOnly: false }, false, '/home/node/.openclaw');
+    expect(args[3]).toBe('write');
+    const env = { HOME: '/home/node', TMPDIR: dir, OPENCLAW_CONFIG_PATH: '/home/node/.openclaw/garden.json' };
+    const failed = await promisify(execFile)(process.execPath, args, { env, encoding: 'buffer' }).then(() => undefined, (err: { code?: number; stdout: Buffer; stderr: Buffer }) => err);
+    expect(failed?.code).toBe(1);
+    expect(failed?.stderr.toString()).toBe(PORTABLE_IMAGE_CONFIG);
+    expect(failed?.stdout.length).toBe(0);
+  });
+
+  it('a Hatchabot setting whose stored value is missing keeps its own words, not a Rebuild (4)', async () => {
+    const chosen = '/home/node/garden.json';
+    const f = portableVolume('modern', { container: ['OPENCLAW_CONFIG_PATH=' + chosen] });
+    f.write(f.primary, '{}');
+    f.write('garden.json', garden('garden'));
+    const w = await world(), id = await seedRunningAgent(w);
+    w.store.insertAgentEnv({ id: 'garden-config', agentId: id, name: 'OPENCLAW_CONFIG_PATH', secretRef: 'env/gone', createdAt: 'now' });
+    f.useDocker(w);
+    await refused(f, w, id, ['Env var \\"OPENCLAW_CONFIG_PATH\\" has no stored value (its secret is missing). Remove it in Settings → Environment, then export again.']);
+  });
+
+  it.each([
+    ['set with no value in the container', '/home/node/garden.json', undefined],
+    ['changed since the build', '/home/node/garden.json', '/home/node/old.json'],
+    ['removed since the build', undefined, '/home/node/garden.json'],
+  ])('a Hatchabot setting %s is refused with the one message (3)', async (_case, row, built) => {
+    const f = portableVolume('modern', { container: built ? ['OPENCLAW_CONFIG_PATH=' + built] : [] });
+    f.write(f.primary, '{}');
+    f.write('garden.json', garden('garden'));
+    f.write('old.json', garden('old'));
+    const w = await world(), id = await seedRunningAgent(w);
+    if (row) await setting(w, id, row);
+    f.useDocker(w);
+    await refused(f, w, id, DIFFERS);
+  });
+
+  it('on a legacy mount the setting is found where the container reads it, and a file of the same name below travels unchanged (4)', async () => {
+    const chosen = '/home/node/.openclaw/next.json';
+    const f = portableVolume('legacy', { container: ['OPENCLAW_CONFIG_PATH=' + chosen] });
+    f.write('openclaw.json', '{}');
+    f.write('next.json', garden('next'));
+    f.write('next.json.bak.1', garden('next backup'));
+    f.mkdir('.openclaw');
+    const decoy = JSON.stringify({ note: 'garden decoy file' });
+    f.write('.openclaw/next.json', decoy);
+    const w = await world(), id = await seedRunningAgent(w);
+    await setting(w, id, chosen);
+    f.useDocker(w);
+    const response = await download(w, id, '?purpose=keep');
+    expect(response.statusCode, response.body).toBe(200);
+    const archive = Buffer.from(JSON.parse(gunzipSync(response.rawPayload).toString()).state, 'base64');
+    const config = JSON.parse(await f.entry(archive, f.primary));
+    expect(config.agents.defaults.marker).toBe('next');
+    expect(config.channels?.slack).toBeUndefined();
+    expect(await f.entry(archive, './.openclaw/next.json')).toBe(decoy);
+    expect(gunzipSync(archive).includes(slack)).toBe(false);
+  });
+
+  it.each([
+    ['modern', { env: { OPENCLAW_CONFIG_PATH: '~/garden.json' } }, 'garden.json'],
+    ['modern', { env: { vars: { OPENCLAW_CONFIG_PATH: '/home/node/garden.json' } } }, 'garden.json'],
+    ['legacy', { env: { vars: { OPENCLAW_CONFIG_PATH: '~/.openclaw/next.json' } } }, 'next.json'],
+    ['legacy', { env: { OPENCLAW_CONFIG_PATH: '/home/node/.openclaw/next.json' } }, 'next.json'],
+  ] as const)('a selector declared in the %s config %j is read from the volume as %s (5)', async (layout, primary, name) => {
+    const f = portableVolume(layout);
+    f.write(f.primary, JSON.stringify(primary));
+    f.write(name, garden('declared'));
+    const w = await world(), id = await seedRunningAgent(w);
+    f.useDocker(w);
+    const response = await download(w, id, '?purpose=keep');
+    expect(response.statusCode, response.body).toBe(200);
+    const archive = Buffer.from(JSON.parse(gunzipSync(response.rawPayload).toString()).state, 'base64');
+    const config = JSON.parse(await f.entry(archive, f.primary));
+    expect(config.agents.defaults.marker).toBe('declared');
+    expect(config.env?.OPENCLAW_CONFIG_PATH ?? config.env?.vars?.OPENCLAW_CONFIG_PATH).toBeUndefined();
+    expect(gunzipSync(archive).includes(slack)).toBe(false);
+  });
+
+  it.each([
+    ['legacy', { env: { OPENCLAW_CONFIG_PATH: '~/garden.json' } }],
+    ['modern', { env: { OPENCLAW_CONFIG_PATH: '/home/node/../x.json' } }],
+    ['modern', { env: { vars: { OPENCLAW_CONFIG_PATH: '/etc/x.json' } } }],
+    ['legacy', { env: { OPENCLAW_CONFIG_PATH: '/home/node/.openclaw/../x.json' } }],
+    ['modern', { env: { OPENCLAW_CONFIG_PATH: './garden.json' } }],
+    ['modern', { env: { vars: { OPENCLAW_CONFIG_PATH: 'garden.json' } } }],
+  ] as const)('a selector declared in the %s config %j that is not on the volume is refused before the stop (5)', async (layout, primary) => {
+    const f = portableVolume(layout);
+    f.write(f.primary, JSON.stringify(primary));
+    f.write('garden.json', garden('outside'));
+    // Beside the volume: what a `..` that got past the check would reach.
+    writeFileSync(join(f.dir, 'x.json'), garden('beside the volume'));
+    const w = await world(), id = await seedRunningAgent(w);
+    f.useDocker(w);
+    await refused(f, w, id, OUTSIDE, ['inspect']);
+  });
+
+  it.each([
+    ['a relative path', 'garden.json', [], true],
+    ['a relative path, not built yet, at once (no Rebuild first)', 'garden.json', [], false],
+    ['a path under another mount', '/home/node/shared/garden.json', [{ Destination: '/home/node/shared', Type: 'bind', Source: '/srv/garden' }], true],
+    ['a path under another mount, not built yet', '/home/node/shared/garden.json', [{ Destination: '/home/node/shared', Type: 'bind', Source: '/srv/garden' }], false],
+  ])('a Hatchabot setting naming %s is refused before the stop (6)', async (_case, chosen, mounts, built) => {
+    const f = portableVolume('modern', { container: built ? ['OPENCLAW_CONFIG_PATH=' + chosen] : [], mounts });
+    f.write(f.primary, '{}');
+    f.write('garden.json', garden('relative'));
+    f.mkdir('shared');
+    f.write('shared/garden.json', garden('hidden by the mount'));
+    const w = await world(), id = await seedRunningAgent(w);
+    await setting(w, id, chosen);
+    f.useDocker(w);
+    await refused(f, w, id, OUTSIDE);
+  });
+
+  it('an agent whose image Docker cannot name is refused, not read with the default image (7)', async () => {
+    const f = portableVolume('modern', { imageId: '' });
+    f.write(f.primary, JSON.stringify({ channels: { slack: { botToken: slack } } }));
+    const w = await world(), id = await seedRunningAgent(w);
+    f.useDocker(w);
+    await refused(f, w, id, ['which image this agent runs on']);
+    expect(f.runs()).toEqual([]);
+  });
+
+  it('an agent whose image Docker does not answer for (a hiccup, a machine going down) is refused with words to try again, not to Rebuild (7)', async () => {
+    const f = portableVolume('modern', { imageId: null });
+    f.write(f.primary, JSON.stringify({ channels: { slack: { botToken: slack } } }));
+    const w = await world(), id = await seedRunningAgent(w);
+    f.useDocker(w);
+    await refused(f, w, id, ['Docker did not answer when asked which image this agent runs on', 'Try again once its machine answers']);
+    expect(f.runs()).toEqual([]);
+  });
+
+  it.each([
+    ['a Hatchabot setting naming a folder', 'modern', 'The OpenClaw configuration must be a regular file.'],
+    ['an OpenClaw folder that is a link', 'legacy', 'The OpenClaw directory is a symbolic link.'],
+  ] as const)('%s is refused in its own words (9)', async (_case, layout, words) => {
+    const f = portableVolume(layout, layout === 'modern' ? { container: ['OPENCLAW_CONFIG_PATH=/home/node/garden'] } : {});
+    f.write(f.primary, garden('primary'));
+    f.mkdir('garden');
+    if (layout === 'legacy') symlinkSync(join(f.volume, 'garden'), join(f.volume, '.openclaw'));
+    const w = await world(), id = await seedRunningAgent(w);
+    if (layout === 'modern') await setting(w, id, '/home/node/garden');
+    f.useDocker(w);
+    await refused(f, w, id, [words], ['inspect']);
+  });
+
+  it.each([
+    ['~/garden.json', true], ['/home/node/garden.json', true], ['/home/node//garden.json', true], ['garden.json', false],
+  ] as const)('the mock reads a Hatchabot setting %s as the provider does (7)', async (row, copies) => {
+    const f = portableVolume('modern');
+    f.write(f.primary, '{}');
+    f.write('garden.json', garden('mock'));
+    const w = await world(), id = await seedRunningAgent(w);
+    await setting(w, id, row);
+    await w.provider.importState(w.store.getAgent(id)!.runtimeRef!, await f.rawArchive());
+    if (!copies) return refused(f, w, id, OUTSIDE);
+    const response = await download(w, id, '?purpose=keep');
+    expect(response.statusCode, response.body).toBe(200);
+    const archive = Buffer.from(JSON.parse(gunzipSync(response.rawPayload).toString()).state, 'base64');
+    expect(JSON.parse(await f.entry(archive, f.primary)).agents.defaults.marker).toBe('mock');
+    expect(gunzipSync(archive).includes(slack)).toBe(false);
+  });
+
+  it.each([
+    ['modern', {}], ['legacy', {}],
+    ['modern', { container: ['OPENCLAW_CONFIG_PATH=~/.openclaw/openclaw.json'], image: { HOME: '/home/node', OPENCLAW_CONFIG_PATH: '~/.openclaw/openclaw.json' } }],
+  ] as const)('an ordinary %s agent %j downloads and moves (8)', async (layout, says) => {
+    const f = portableVolume(layout, says);
+    f.write(f.primary, garden('ordinary'));
+    f.write('MEMORY.md', 'ordinary garden memory');
+    const w = await world(), id = await seedRunningAgent(w);
+    f.useDocker(w);
+    const response = await download(w, id, '?purpose=keep');
+    expect(response.statusCode, response.body).toBe(200);
+    const archive = Buffer.from(JSON.parse(gunzipSync(response.rawPayload).toString()).state, 'base64');
+    expect(JSON.parse(await f.entry(archive, f.primary)).agents.defaults.marker).toBe('ordinary');
+    expect(gunzipSync(archive).includes(slack)).toBe(false);
+    expect(f.runs()).toContain('write');
+    // A move to another Hatchabot: the same checks, then the bounded copy.
+    await w.provider.start(w.store.getAgent(id)!.runtimeRef!);
+    w.store.setAgentState(id, 'RUNNING');
+    const { moved: result, received } = move(w, id);
+    expect((await result).remoteAgentId).toBe('garden-copy');
+    const moved = Buffer.from(JSON.parse(gunzipSync(received()!).toString()).state, 'base64');
+    expect(JSON.parse(await f.entry(moved, f.primary)).agents.defaults.marker).toBe('ordinary');
+    expect(await f.entry(moved, './MEMORY.md')).toBe('ordinary garden memory');
   });
 });

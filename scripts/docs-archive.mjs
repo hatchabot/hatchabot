@@ -325,7 +325,7 @@ Known problems, as the person running Hatchabot sees them, with what causes them
 The entries are in the files of \`docs/troubleshooting/\`, a file per area, listed below in order, each with what the area covers.
 Search those files for the exact text you see (an error, a \`hatchabot doctor\` line, a tile or log message).
 Each entry says how to **confirm** it before acting: run that check first, since several symptoms share their wording.
-**Fixed in** names the release that fixed it in code: on an older install the fix is to upgrade (\`hatchabot upgrade\`); \`—\` means a setting, the machine, or an explicitly unreleased fix.
+**Fixed in** names the release that fixed it in code: on an older install the fix is to upgrade (\`hatchabot upgrade\`); \`—\` means a setting or the machine; \`— (unreleased, HB-NNNN)\` a fix no release has yet, which the release that ships it names in its place (\`scripts/fixed-in.mjs\`).
 **Code** names the file to read to go deeper.
 A new entry goes in its area's file and changes nothing here; a new area is a new file there with a \`Covers:\` line under its title, which \`node scripts/docs-archive.mjs playbook\` lists here.
 

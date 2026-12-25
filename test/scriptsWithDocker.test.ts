@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { sandboxedScript, scriptEnv, systemPathWithout } from './helpers/scriptEnv.js';
+import { pathEntry, sandboxedScript, scriptEnv, shellWord, systemPathWithout } from './helpers/scriptEnv.js';
 
 // Every test here runs a real shell script in a sandbox; one waits out the
 // probe's 5 s deadline, and the machine may be loaded.
@@ -58,7 +58,7 @@ function launcher(docker: string, opts: { noTimeout?: boolean; group?: string; s
     const stretch = opts.stretch ? `[ "$*" != ${opts.stretch} ] || set -- 60\n` : '';
     shim(bin, 'sleep', `echo "$$ $*" >> '${sleepsAt}'\n${stretch}exec '${real}' "$@"`);
   }
-  const run = () => spawnSync('bash', [sandboxedScript(join(app, 'scripts', 'with-docker.sh')), join(bin, 'app'), 'serve'], { cwd: app, encoding: 'utf8', timeout: RUN_LIMIT_MS, env: scriptEnv(home, `${bin}:${system}`) });
+  const run = () => spawnSync('bash', [sandboxedScript(join(app, 'scripts', 'with-docker.sh')), join(bin, 'app'), 'serve'], { cwd: app, encoding: 'utf8', timeout: RUN_LIMIT_MS, env: scriptEnv(home, `${pathEntry(bin)}:${system}`) });
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
   /** The sleeps started, the watcher's and a probe's, that are still running. */
   const asked = () => (existsSync(sleepsAt) ? readFileSync(sleepsAt, 'utf8').split('\n').filter(Boolean).map((l) => l.split(' ')) : []);
@@ -174,7 +174,7 @@ echo "permission denied while trying to connect to the Docker daemon socket at u
     shim(bin, 'app', `echo "app ran (in docker group: \${HATCHABOT_IN_DOCKER_GROUP:-no}; DOCKER_CONTEXT=\${DOCKER_CONTEXT:-unset})" >> '${log}'`);
     const system = opts.noTimeout ? systemPathWithout(join(root, 'system'), ['timeout', 'gtimeout']) : '/usr/bin:/bin';
     const run = (extra: Record<string, string> = {}, cwd = app) => spawnSync('bash', [sandboxedScript(join(app, 'scripts', 'with-docker.sh')), join(bin, 'app')], {
-      cwd, encoding: 'utf8', timeout: RUN_LIMIT_MS, env: scriptEnv(home, `${bin}:${system}`, extra),
+      cwd, encoding: 'utf8', timeout: RUN_LIMIT_MS, env: scriptEnv(home, `${pathEntry(bin)}:${system}`, extra),
     });
     const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
     return { app, bin, log, run, calls };
@@ -241,6 +241,25 @@ echo "permission denied while trying to connect to the Docker daemon socket at u
     writeFileSync(join(own.app, '.env'), 'DOCKER_HOST=unix:///made-up/engine.sock\n');
     expect(own.run({ DOCKER_CONTEXT: 'desktop-linux' }, elsewhere).status).toBe(0);
     expect(own.calls()).toEqual(['docker info on desktop-linux', 'app ran (in docker group: no; DOCKER_CONTEXT=desktop-linux)']);
+  });
+
+  it.each(['timeout', 'gtimeout', 'neither'] as const)('run by hand, the probe asks the Docker .env names with its DOCKER_TLS too, as upgrade.sh carries it, with %s on the PATH; this shell\'s own, even exported empty, wins; the command\'s settings are left as they were (HB-1973)', (tool) => {
+    const elsewhere = mkdtempSync(join(tmpdir(), 'hb-with-docker-tls-')); dirs.push(elsewhere);
+    for (const [shell, seen] of [
+      [{}, 'host=tcp://192.0.2.20:2376 tls=1'],
+      [{ DOCKER_TLS: '' }, 'host=tcp://192.0.2.20:2376 tls='],
+    ] as const) {
+      // Neither timeout nor gtimeout from the system: a shim for the one this run has, which notes it ran.
+      const i = install(undefined, { noTimeout: true });
+      if (tool !== 'neither') shim(i.bin, tool, `echo ${tool} >> ${shellWord(i.log)}\n[ "$1" = -k ] && shift 2\nshift\nexec "$@"`);
+      shim(i.bin, 'docker', `echo "docker $1 host=\${DOCKER_HOST-unset} tls=\${DOCKER_TLS-unset}" >> ${shellWord(i.log)}`);
+      shim(i.bin, 'app', `echo "app ran host=\${DOCKER_HOST-unset} tls=\${DOCKER_TLS-unset}" >> ${shellWord(i.log)}`);
+      writeFileSync(join(i.app, '.env'), 'DOCKER_HOST=tcp://192.0.2.20:2376\nDOCKER_TLS=1\n');
+      const r = i.run(shell, elsewhere);
+      expect(r.status, r.stdout + r.stderr).toBe(0);
+      const ran = 'DOCKER_TLS' in shell ? 'app ran host=unset tls=' : 'app ran host=unset tls=unset';
+      expect(i.calls(), JSON.stringify(shell)).toEqual([...(tool === 'neither' ? [] : [tool]), `docker info ${seen}`, ran]);
+    }
   });
 
   it('with no record, or DOCKER_HOST or DOCKER_CONTEXT set (the units give .env\'s), the probe asks what it did before', () => {

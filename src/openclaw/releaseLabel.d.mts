@@ -20,6 +20,7 @@ export function atLeast(label: string | undefined, minimum: ReleaseNumbers, form
 export declare const FIRST_ENGINELESS_OPENCLAW: readonly [2026, 8, 0];
 export function supportsSessionMemoryHook(label: string | undefined): boolean;
 export function needsSharedEmbedder(label: string | undefined): boolean | undefined;
+export function pastMemoryPort(label: string | undefined): boolean | undefined;
 export function needsPortHeal(label: string | undefined): boolean;
 export function memoryKeyPrefix(label: string | undefined): 'memory.search' | 'agents.defaults.memorySearch';
 export declare const UNREPORTED_SEARCH_ACTIVATION_RELEASE: string;

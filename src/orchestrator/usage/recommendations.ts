@@ -3,9 +3,9 @@ import type { Store, TokenIncidentRow } from '../../store/store.js';
 import type { PendingConfirm } from '../../mgmt/pendingStore.js';
 import type { TokenHealthRaw } from './usage.js';
 import { agentCost, costsFor, type CostsStore } from './agentCosts.js';
-import { budgetLine, budgetView, MACHINE, monthElapsed, monthKey, monthName, monthSpend, stepView, suggestBudget, type BudgetView } from './budgets.js';
+import { budgetLine, budgetView, MACHINE, machineMostly, monthElapsed, monthKey, monthName, monthSpend, stepView, suggestBudget, type BudgetView, type MostlyStore } from './budgets.js';
 import { assessModelChange, type ModelCheckStore, type ModelFigures } from './modelLedger.js';
-import { modelOption } from '../../domain/modelOptions.js';
+import { priceMix } from '../../domain/modelOptions.js';
 import { practiceMixes, type PracticeMixStore } from './practiceUsage.js';
 import { buildScorecard, type ScorecardStore, type StoredProfile } from './modelScorecard.js';
 import { summarizeSourceUsage, type SourceUsageSummaryStore } from './sourceUsage.js';
@@ -249,12 +249,17 @@ function budgetItems(c: Ctx, machineOwner: boolean): Recommendation[] {
     // A pause or a switch that has ended, still owed its start or its own
     // model (HB-1011, HB-1496), is not this budget's doing now: its Alerts
     // line says so, and raising the budget does nothing for it.
-    const v: BudgetView = { ...seen, ...(seen.paused?.ended ? { paused: undefined } : {}), ...(seen.downgraded?.ended ? { downgraded: undefined } : {}) };
+    // The machine's, reached: an agent with most of its month is named, as on its line (HB-2025).
+    const mostly = !agent && seen.level === 100 ? machineMostly(c.store, spend, c.ownerId) : undefined;
+    const v: BudgetView = { ...seen, ...(seen.paused?.ended ? { paused: undefined } : {}), ...(seen.downgraded?.ended ? { downgraded: undefined } : {}), ...(mostly ? { mostly } : {}) };
     const whose = agent ? agent.name : 'This Hatchabot (every agent)';
     const pace = v.onPace ?? (agent ? rates[agent.id]?.monthly : undefined);
     const raiseTo = suggestBudget(Math.max(pace ?? 0, v.spent));
     const raise: RecAction = { kind: 'set-budget', label: `Raise it to ${whole(raiseTo)}`, method: 'PUT', path: agent ? `/v1/agents/${agent.id}/budget` : '/v1/budgets/machine', body: { usd: raiseTo, atLimit: b.atLimit } };
     const open: RecAction = agent ? { kind: 'open-usage', label: 'Details', agentId: agent.id } : { kind: 'open-budgets', label: 'Details' };
+    // Most of it one agent's figures: warn comes first, not only a raise sized on a pace those figures make.
+    // Warn stays until it is set back (nothing does on the 1st): the effect says so.
+    const warn: RecAction | undefined = mostly && b.atLimit !== 'warn' ? { kind: 'set-budget', label: 'Set it to warn', method: 'PUT', path: '/v1/budgets/machine', body: { usd: b.usd, atLimit: 'warn' } } : undefined;
     const evidence = [
       `${money(v.spent)} of ${whole(v.usd)} in ${monthName(month)} (${v.pct}%)${v.onPace ? `, on pace for ${money(v.onPace)}` : ''}`,
       b.atLimit === 'pause' ? 'At the limit it pauses until the 1st' : b.atLimit === 'cheaper' ? 'At the limit it moves to the cheapest model its source offers until the 1st' : 'At the limit it only warns',
@@ -264,14 +269,20 @@ function budgetItems(c: Ctx, machineOwner: boolean): Recommendation[] {
       const daysLeft = Math.max(0, Math.round((1 - elapsed) * 30));
       const stays = v.paused?.staysStopped;
       const title = stays ? `${whose} is stopped, and has used its budget` : v.paused ? `${whose} is paused by its budget` : v.downgraded ? `${whose} was moved to ${bare(v.downgraded.to)} by its budget` : `${whose} passed its ${whole(v.usd)} budget`;
-      const leave = stays ? 'Left as it is, it stays stopped until you start it' : v.paused ? `Left as it is, it stays paused until ${v.resetsOn} (about ${daysLeft} day${daysLeft === 1 ? '' : 's'})`
+      const days = `about ${daysLeft} day${daysLeft === 1 ? '' : 's'}`;
+      // The machine's view has no pause or switch of its own (they are each agent's): said by what the budget does.
+      const machinePaused = !agent && b.atLimit === 'pause', machineMoved = !agent && b.atLimit === 'cheaper';
+      const leave = stays ? 'Left as it is, it stays stopped until you start it' : v.paused ? `Left as it is, it stays paused until ${v.resetsOn} (${days})`
         : v.downgraded ? `Left as it is, it runs on ${bare(v.downgraded.to)} until ${v.resetsOn}`
+        : machinePaused ? `Left as it is, the agents it paused stay paused until ${v.resetsOn} (${days})`
+        : machineMoved ? `Left as it is, the agents it moved run on a cheaper model until ${v.resetsOn}`
         : `Left as it is, it keeps working${v.onPace && v.onPace > v.usd ? ` and ends the month near ${money(v.onPace)}, ${money(v.onPace - v.usd)} over` : ''}`;
+      const warned = warn ? `Set to warn${b.atLimit === 'cheaper' ? ', in place of "cheaper model",' : ','} it starts what only it paused, and puts back what only it moved, now, and stays at warn until you set it back (to ${b.atLimit === 'cheaper' ? '"cheaper model"' : 'pause'} on ${v.resetsOn}); r` : 'R';
       out.push({
         id: `budget:${scope}`, kind: 'budget-limit', agents: agent ? [ref(agent)] : [], ...(agent ? {} : { machine: true as const }),
         title, concern: budgetLine(v, agent ? 'it' : 'this Hatchabot'), evidence,
-        effect: { text: `${leave}. Raising it to ${whole(raiseTo)} ${stays ? 'leaves room when you start it' : v.paused ? 'starts it again now' : v.downgraded ? 'switches it back now' : 'gives it room for the rest of the month'}`, billing: agent && c.billing(agent) === 'plan' ? 'plan' : 'api' },
-        action: raise, secondary: [open], alert: true,
+        effect: { text: `${leave}. ${warned}aising it to ${whole(raiseTo)} ${stays ? 'leaves room when you start it' : v.paused ? 'starts it again now' : v.downgraded ? 'switches it back now' : machinePaused ? 'starts them again now' : machineMoved ? 'switches them back now' : 'gives it room for the rest of the month'}`, billing: agent && c.billing(agent) === 'plan' ? 'plan' : 'api' },
+        action: warn ?? raise, secondary: warn ? [raise, open] : [open], alert: true,
         rank: { group: GROUP['budget-limit'], money: Math.max(0, (pace ?? v.spent) - v.usd) },
         fingerprint: `${month}:100:${v.usd}:${v.paused ? 'p' : v.downgraded ? 'c' : 'w'}`,
       });
@@ -434,9 +445,12 @@ function conversationItems(c: Ctx): Recommendation[] {
     const raw = raws.get(a.id)?.health;
     const days = raw ? Math.max(1, Math.min(30, (c.now - raw.since) / DAY)) : 30;
     const callsPerMonth = (conv.calls * 30) / days;
-    const o = modelOption(row.model);
-    // Context is carried as cache reads: the saving is priced at the model's cache-read rate (a lower bound).
-    const usd = o ? r2((perCall * callsPerMonth * o.input * o.cacheRead) / 1e6) : 0;
+    // Context is carried as cache reads: a call before and after, each priced at its own
+    // tier (Haiku 5.5's long-prompt rate over 100,000 tokens, review of HB-1922), the
+    // difference a call's saving, at the cache-read rate (a lower bound).
+    const call = (tok: number) => priceMix(row.model, { input: 0, output: 0, cacheRead: tok, cacheWrite: 0, calls: 1 });
+    const was = call(beforeTok), is = call(after);
+    const usd = was !== undefined && is !== undefined ? r2(Math.max(0, was - is) * callsPerMonth) : 0;
     const tokens = Math.round(perCall * callsPerMonth);
     const pct = Math.round((perCall / beforeTok) * 100);
     const capAction: RecAction = { kind: 'context-cap', label: `Cap it at ${Math.round(THRESHOLDS.suggestedCap / 1000)}K`, method: 'PUT', path: `/v1/agents/${a.id}/context-cap`, body: { tokens: THRESHOLDS.suggestedCap } };
@@ -553,7 +567,7 @@ function matchCard(items: Recommendation[], p: PendingConfirm): Recommendation |
 export type RecommendationsStore = Pick<Store, 'listAgents' | 'getAIProfile' | 'modelProfiles' | 'listTokenIncidents'
   | 'getBudget' | 'getBudgetPause' | 'getSpendAlert' | 'usageAlertsSince' | 'getModelChange' | 'listModelChanges'
   | 'tokenHealths' | 'listMgmtProposals' | 'recommendationDismissals' | 'pruneRecommendationDismissals' | 'costBetween'>
-  & Parameters<typeof budgetView>[0] & SourceUsageSummaryStore & ScorecardStore & ModelCheckStore & TokenHealthStore
+  & Parameters<typeof budgetView>[0] & MostlyStore & SourceUsageSummaryStore & ScorecardStore & ModelCheckStore & TokenHealthStore
   & CostsStore & PracticeMixStore;
 /**
  * The owner's list, ranked (the design's order, then money within it), one

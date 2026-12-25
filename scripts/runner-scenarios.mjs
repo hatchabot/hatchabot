@@ -10,7 +10,7 @@
  *
  *   node scripts/runner-scenarios.mjs --runner "<name or id>" [--keep] [--no-image]
  *                                     [--old-image <an image on the runner older than 2026.8>]
- *
+ * *
  * Phase A runs only while the runner's image is older than 2026.8 (the
  * cases a laptop left on an old image meets): a current agent may not move
  * there, and an old agent moves here and is migrated. Then the runner gets
@@ -28,12 +28,35 @@
  * run it when nobody is doing that. A phase that cannot run prints SKIP, and
  * live.mjs records the run as a skip, not a pass.
  *
+ * Install image is checked in every run (design S91 §3.6, HB-2032), on the
+ * name Install publishes: this machine's default as the install answers it
+ * (GET /v1/runtime/images `default`, what HATCHABOT_IMAGE names), never
+ * `hatchabot-runtime:latest` by itself. I0, always, changes no name an agent
+ * uses: this machine's image under that name, named by its id under a
+ * scratch name (`hatchabot-runtime-check:<uuid>`), is saved and loaded onto
+ * the runner as Install copies it, read there and removed from both; the
+ * copy must be the image read here, with the same id when both machines have
+ * Docker's classic image store (printed, not asserted, when either has the
+ * containerd snapshotter). I, Install image through the app, runs when the
+ * runner is behind (phase B needs it; that Install changes what its agents
+ * are rebuilt onto), and on a current runner only when the runner's image
+ * under that very name is this machine's image by id, or the same build by
+ * its labels (OpenClaw, extra packages, build inputs, user; on another CPU
+ * the published image of that OpenClaw with the same extra packages, run as
+ * node), which it says; otherwise it prints SKIP I and installs nothing.
+ * --no-image skips I, not I0. The summary's "Install image check:" line
+ * says what was checked, and live.mjs records it in docs/live-test-runs.md
+ * (a pass without it is not one). --install-image is accepted and changes
+ * nothing (the checks run in every run).
+ *
  * It touches only agents it creates ("zz runner test …"), and deletes them at
  * the end unless --keep. Reads HATCHABOT_URL / HATCHABOT_TOKEN from the
  * environment (as `hatchabot` does: ~/.config/hatchabot/env).
  */
 import { BASE, requireRoom } from './live-lib.mjs';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { createGzip } from 'node:zlib';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -86,6 +109,51 @@ function docker(hostId, argv, timeoutMs = 10 * 60_000) {
 function inAgent(agent, argv, timeoutMs) {
   const name = String(agent.runtimeRef || '').replace(/^docker:\/\//, '');
   return docker(agent.hostId, ['exec', name, ...argv], timeoutMs);
+}
+/** An Install's stage (src/orchestrator/machines/imageInstalls.ts INSTALL_STAGE). */
+const STAGE = /-check:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const stagesOn = (hostId) => docker(hostId, ['image', 'ls', '--format', '{{.Repository}}:{{.Tag}}']).out.split('\n').map((n) => n.trim()).filter((n) => STAGE.test(n));
+/** A machine's image store: the containerd snapshotter, or Docker's classic one. */
+const imageStore = (hostId) => (/io\.containerd\.snapshotter/.test(docker(hostId, ['info', '--format', '{{json .DriverStatus}}']).out) ? 'containerd' : 'classic');
+/** What Install compares of an image: its id, CPU, OpenClaw, extra packages, build inputs and user. */
+function imageFacts(hostId, ref) {
+  const r = docker(hostId, ['image', 'inspect', '--format', '{{.Id}}|{{.Os}}/{{.Architecture}}|{{ index .Config.Labels "org.agentclaw.openclaw-version" }}|{{ index .Config.Labels "org.hatchabot.extra-packages" }}|{{ index .Config.Labels "org.hatchabot.build-inputs" }}|{{.Config.User}}', ref]);
+  const [id, platform, version, extras, inputs, user] = r.code === 0 ? r.out.trim().split('|') : [];
+  return { id, platform, version, extras: extras === '<no value>' ? '' : extras ?? '', inputs: inputs === '<no value>' ? '' : inputs ?? '', user };
+}
+/**
+ * The name Install image publishes: this machine's default, as the install
+ * answers it (GET /v1/runtime/images `default`: HATCHABOT_IMAGE, with a tag),
+ * read once at the start.
+ */
+let defaultName;
+const short = (id) => String(id ?? '?').replace(/^sha256:/, '').slice(0, 12);
+/** The CPU a machine's Docker runs, as Install asks it (dockerImages.ts daemonPlatform). */
+function daemonPlatform(hostId) {
+  const r = docker(hostId, ['version', '--format', '{{.Server.Os}}/{{.Server.Arch}}']);
+  const p = r.out.trim();
+  return r.code === 0 && /^[a-z0-9]+\/[a-z0-9]+$/.test(p) ? p : undefined;
+}
+/**
+ * Whether the runner's default is the build Install would put there: on the
+ * same CPU, this machine's image (its OpenClaw, extra packages, user and
+ * build inputs); on another, the published image of that OpenClaw with the
+ * same extra packages, run as node (what Install pulls and builds there).
+ */
+function sameBuild(here, there, cpu) {
+  if (!here.version || !there.platform || there.platform !== cpu) return false;
+  if (here.platform !== cpu) return there.version === here.version && there.extras === here.extras && there.user === 'node';
+  return ['version', 'extras', 'inputs', 'user'].every((k) => here[k] === there[k]);
+}
+const described = (img) => (img.id ? `${short(img.id)}: OpenClaw ${img.version || 'unknown'}, extra packages "${img.extras}", ${img.platform}` : 'none');
+/** What the run checked of Install image, for the summary and the row live.mjs records in docs/live-test-runs.md. */
+const installNotes = [];
+/** The scratch name of the copy check, until it is removed on both machines (at its end, or on Ctrl-C). */
+let scratch;
+function dropScratch() {
+  if (!scratch) return;
+  for (const hostId of scratch.hosts) docker(hostId, ['rmi', scratch.name]);
+  scratch = undefined;
 }
 const versionOf = (agent) => (/(\d{4}\.\d+\.\d+(?:-\d+)?)/.exec(inAgent(agent, ['openclaw', '--version'], 120_000).out) || [])[1];
 const below2026_8 = (v) => { const m = /^(\d+)\.(\d+)/.exec(v || ''); return !!m && (Number(m[1]) < 2026 || (Number(m[1]) === 2026 && Number(m[2]) < 8)); };
@@ -190,13 +258,142 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.on(sig, () => {
     log(`${sig}: stopping`);
     pointBack();
+    dropScratch();
     if (made.length) log(`test agents left behind (delete them before the next run): ${made.map((id) => id.slice(0, 8)).join(', ')}`);
     process.exit(130);
   });
 }
+/**
+ * `docker save <name> | gzip | docker <conn> load`, as Install copies
+ * (src/providers/imageCopy.ts), in this process (no shell): whether both
+ * exited 0, and the last of what they said.
+ */
+function copyByPipe(name, connArgs, timeoutMs = 3 * 3600_000) {
+  return new Promise((resolve) => {
+    let said = '';
+    const note = (c) => { said = (said + String(c)).slice(-2000); };
+    const save = spawn('docker', ['save', name], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const load = spawn('docker', [...connArgs, 'load'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const gzip = createGzip({ level: 1 });
+    for (const out of [save.stderr, load.stdout, load.stderr]) out.on('data', note);
+    for (const pipe of [gzip, load.stdin]) pipe.on('error', (e) => note(` ${e.message}`));
+    save.stdout.pipe(gzip).pipe(load.stdin);
+    const codes = {};
+    const timer = setTimeout(() => { note(' stopped: too slow'); save.kill(); load.kill(); }, timeoutMs);
+    const ended = (who) => (code) => {
+      if (who in codes) return;
+      codes[who] = code ?? -1;
+      if ('save' in codes && 'load' in codes) { clearTimeout(timer); resolve({ ok: codes.save === 0 && codes.load === 0, said }); }
+    };
+    save.on('error', (e) => { note(` ${e.message}`); ended('save')(-1); gzip.end(); });
+    load.on('error', (e) => { note(` ${e.message}`); ended('load')(-1); });
+    save.on('close', ended('save'));
+    load.on('close', ended('load'));
+  });
+}
+
+/**
+ * I0: this machine's image under the name Install publishes (`name`), named by its id under a scratch name
+ * (`hatchabot-runtime-check:<uuid>`, a stage's shape), saved and loaded onto
+ * the runner as Install copies it (docker save | gzip | docker -H … load),
+ * read there, then removed from both. No name an agent uses is written. The
+ * copy must be the image read here; between two classic image stores it
+ * keeps its id (asserted); a containerd store on either side may give it an
+ * id of its own (printed, not asserted). Each side's store is recorded.
+ */
+async function scratchCopy(local, runner, name = defaultName) {
+  await scenario(`I0 a copy of this machine's image to ${runner.name} under a scratch name, by its id (no name an agent uses changes)`, async () => {
+    const here = imageFacts(local.id, name);
+    if (!here.id) return [[`this machine has no ${name}`, false]];
+    const stores = { here: imageStore(local.id), there: imageStore(runner.id) };
+    const cpu = daemonPlatform(runner.id);
+    if (!cpu) return [[`${runner.name}'s Docker did not say which CPU it runs (docker version)`, false]];
+    if (cpu !== here.platform) {
+      installNotes.push(`copy check not run: the image is ${here.platform}, the runner ${cpu}`);
+      return [[`nothing to copy: this machine's image is built for ${here.platform} and ${runner.name} runs ${cpu}, so Install pulls the published image there (checked in I when it runs)`, true]];
+    }
+    const scratchName = `hatchabot-runtime-check:${randomUUID()}`;
+    scratch = { name: scratchName, hosts: [local.id, runner.id] };
+    const checks = [];
+    try {
+      const tagged = docker(local.id, ['tag', here.id, scratchName]);
+      if (tagged.code !== 0) return [[`naming the image ${scratchName} here: ${tagged.out.slice(-200)}`, false]];
+      const t0 = Date.now();
+      const copied = await copyByPipe(scratchName, conn(runner.id));
+      const there = imageFacts(runner.id, scratchName);
+      const classic = stores.here === 'classic' && stores.there === 'classic';
+      const sameId = !!there.id && there.id === here.id;
+      installNotes.push(`copy check from a ${stores.here} store to a ${stores.there} store, ids ${sameId ? 'the same' : 'not the same'}${classic ? ' (asserted)' : ' (not asserted)'}`);
+      checks.push(
+        [`${name} copied in ${Math.round((Date.now() - t0) / 60_000)} min`, copied.ok && !!there.id, copied.said.slice(-300)],
+        [`the copy is the image read here: OpenClaw ${there.version}, extra packages "${there.extras}", user ${there.user}, built from the same inputs, for ${there.platform}`,
+          !!there.id && sameBuild(here, there, cpu), JSON.stringify({ here, there })],
+        classic
+          ? [`the same image id on both (two classic stores): ${short(here.id)}`, sameId, `this machine ${here.id}, ${runner.name} ${there.id ?? 'none'}`]
+          : [`image ids ${sameId ? 'the same' : 'not the same'}: ${short(here.id)} here, ${short(there.id)} on ${runner.name} (this machine ${stores.here}, ${runner.name} ${stores.there}: a containerd store may give a copy its own id, so not asserted)`, true],
+      );
+    } finally { dropScratch(); }
+    const left = [local, runner].filter((h) => stagesOn(h.id).includes(scratchName)).map((h) => h.name);
+    checks.push(['the scratch name is gone from both machines', !left.length, `${scratchName} on ${left.join(', ')}`]);
+    return checks;
+  });
+}
+
+/**
+ * I: Install image through the app, followed to its end (`why`: the runner
+ * behind, or how its image under `name` was this machine's already); the
+ * runner's `name` must then be the image read here (`here`), built for the CPU the
+ * runner's Docker runs, with no stage left on either machine. Between two
+ * classic stores a copy keeps its id (asserted); a pull, or a containerd
+ * store, does not (printed).
+ */
+async function installImage(local, runner, here, why, name = defaultName) {
+  await scenario(`I  ${runner.name} gets this machine's image (Install image)`, async () => {
+    const stagedBefore = { here: stagesOn(local.id), there: stagesOn(runner.id) };
+    // The copy runs on the server; it is followed, not waited on (a request held
+    // open for many minutes is dropped while the copy goes on).
+    const r = await api(`/v1/hosts/${runner.id}/install-image`, { method: 'POST', body: {} });
+    if (r.status !== 202) return [[`install: ${r.status} ${r.json.error ?? ''}`, false]];
+    let j = r.json, lastLog = 0;
+    while (!j.done) {
+      await sleep(10_000);
+      j = (await api(`/v1/hosts/${runner.id}/install-image`)).json;
+      if (Date.now() - lastLog > 60_000) { lastLog = Date.now(); log(`   copying… ${(j.bytes / 1e9).toFixed(2)}${j.total ? ` of ${(j.total / 1e9).toFixed(2)}` : ''} GB`); }
+    }
+    const mins = Math.round((Date.parse(j.finishedAt) - Date.parse(j.startedAt)) / 60_000);
+    const p = (await api(`/v1/hosts/${runner.id}/ping`)).json;
+    // By the image's id (HB-2032): the runner's default is the image read here, and no stage is left.
+    const there = imageFacts(runner.id, name);
+    const cpu = daemonPlatform(runner.id);
+    const left = { here: stagesOn(local.id).filter((n) => !stagedBefore.here.includes(n)), there: stagesOn(runner.id).filter((n) => !stagedBefore.there.includes(n)) };
+    const stores = { here: imageStore(local.id), there: imageStore(runner.id) };
+    const sameId = !!here.id && here.id === there.id;
+    const asserted = !j.pulled && stores.here === 'classic' && stores.there === 'classic';
+    installNotes.push(`Install image of ${name} (${why}) ${j.ok ? (j.pulled ? 'pulled there' : 'copied') : 'failed'} from a ${stores.here} store to a ${stores.there} store, ids ${sameId ? 'the same' : 'not the same'}${asserted ? ' (asserted)' : ' (not asserted)'}`);
+    const same = (k) => here[k] === there[k];
+    return [
+      [`copied in ${mins} min${j.ok ? '' : `: ${j.error}`}`, !!j.ok],
+      [`runner now on ${p.imageVersion}`, p.imageVersion === p.currentVersion],
+      [`${runner.name}'s ${name} is the image read here: OpenClaw ${there.version}, extra packages "${there.extras}", user ${there.user}${j.pulled ? ' (the published image, pulled)' : ', built from the same inputs'}`,
+        !!here.version && same('version') && same('extras') && (j.pulled ? there.user === 'node' : same('user') && same('inputs')),
+        JSON.stringify({ here, there })],
+      // Pulled or copied, the image must be built for the CPU the runner's Docker runs.
+      [`${runner.name}'s ${name} is built for ${there.platform ?? 'a CPU docker did not say'}, and its Docker runs ${cpu ?? 'a CPU docker did not say'}`, !!there.platform && there.platform === cpu],
+      ['no stage left on this machine', !left.here.length, left.here.join(', ')],
+      [`no stage left on ${runner.name}`, !left.there.length, left.there.join(', ')],
+      asserted
+        ? [`the same image id on both (a copy between two classic stores): ${short(here.id)}`, sameId, `this machine ${here.id}, ${runner.name} ${there.id ?? 'none'}`]
+        : [`image ids ${sameId ? 'the same' : 'not the same'}: ${short(here.id)} here, ${short(there.id)} on ${runner.name} (${j.pulled ? 'pulled there' : `this machine ${stores.here}, ${runner.name} ${stores.there}`}: not asserted)`, true],
+    ];
+  });
+}
+
 async function main() {
   if (!TOKEN) throw new Error('No HATCHABOT_TOKEN (see ~/.config/hatchabot/env).');
   hosts = (await api('/v1/hosts')).json;
+  // The name Install publishes, as the install answers it: never this machine's settings file.
+  defaultName = (await api('/v1/runtime/images')).json?.default;
+  if (typeof defaultName !== 'string' || !defaultName) throw new Error('The install did not say its default image name (GET /v1/runtime/images).');
   const local = hosts.find((h) => h.kind === 'local');
   const want = opt('runner');
   const runner = hosts.find((h) => h.kind !== 'local' && (h.id === want || h.name === want)) ?? (want ? undefined : hosts.find((h) => h.kind !== 'local'));
@@ -267,22 +464,34 @@ async function main() {
 
   // ---- the runner gets this machine's image -----------------------------------
   if (borrowing) pointBack();
-  else if (!flag('no-image') && (!ping.hasImage || ping.imageVersion !== ping.currentVersion)) {
-    await scenario(`I  ${runner.name} gets this machine's image (Install image)`, async () => {
-      // The copy runs on the server; it is followed, not waited on (a request held
-      // open for many minutes is dropped while the copy goes on).
-      const r = await api(`/v1/hosts/${runner.id}/install-image`, { method: 'POST', body: {} });
-      if (r.status !== 202) return [[`install: ${r.status} ${r.json.error ?? ''}`, false]];
-      let j = r.json, lastLog = 0;
-      while (!j.done) {
-        await sleep(10_000);
-        j = (await api(`/v1/hosts/${runner.id}/install-image`)).json;
-        if (Date.now() - lastLog > 60_000) { lastLog = Date.now(); log(`   copying… ${(j.bytes / 1e9).toFixed(2)}${j.total ? ` of ${(j.total / 1e9).toFixed(2)}` : ''} GB`); }
-      }
-      const mins = Math.round((Date.parse(j.finishedAt) - Date.parse(j.startedAt)) / 60_000);
-      const p = (await api(`/v1/hosts/${runner.id}/ping`)).json;
-      return [[`copied in ${mins} min${j.ok ? '' : `: ${j.error}`}`, !!j.ok], [`runner now on ${p.imageVersion}`, p.imageVersion === p.currentVersion]];
-    });
+  const behind = !ping.hasImage || ping.imageVersion !== ping.currentVersion;
+  // The copy by the image's id under a name of its own, by hand, on real
+  // Docker (design S91 §3.6, HB-2032), in every run: it changes no name an agent uses.
+  await scratchCopy(local, runner);
+  const hereImg = imageFacts(local.id, defaultName);
+  if (flag('no-image')) installNotes.push('Install image not run (--no-image)');
+  else if (!borrowing && behind) {
+    // The runner is behind: phase B needs this machine's image there.
+    await installImage(local, runner, hereImg, 'the runner behind');
+  } else if (defaultName.includes('@')) {
+    installNotes.push('Install image not run: the default is named by its digest');
+    log(`SKIP I: this machine's default is named by its digest (${defaultName}), which Install image refuses (a runner pulls it from its registry). Nothing was installed.`);
+  } else {
+    // Installed only when the runner's image under the name Install publishes
+    // is this machine's already, by id or as the same build by its labels:
+    // the publication then changes nothing that agents there which follow
+    // the default are rebuilt onto (review of HB-2032).
+    const runnerImg = imageFacts(runner.id, defaultName);
+    const how = runnerImg.id && runnerImg.id === hereImg.id ? 'the same image, by id'
+      : sameBuild(hereImg, runnerImg, daemonPlatform(runner.id)) ? 'the same build, by its labels' : undefined;
+    if (how) {
+      log(`   ${runner.name}'s ${defaultName} is this machine's image (${how}): Install image changes nothing its agents are rebuilt onto`);
+      await installImage(local, runner, hereImg, how);
+    } else {
+      installNotes.push(`Install image not run: the runner's ${defaultName} is another build`);
+      log(`SKIP I: ${runner.name}'s ${defaultName} (${described(runnerImg)}) is not this machine's image (${described(hereImg)}), by id or as the same build by its labels, and installing it would change what the agents there that follow their default are rebuilt onto. ` +
+        'Nothing was installed. The copy check (I0) changed no name; check Install itself once the two match, or Install image from the app when that change is wanted.');
+    }
   }
 
   // ---- Phase B: the runner on the current image -------------------------------
@@ -367,10 +576,14 @@ main()
     for (const r of results) console.log(`  ${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.secs !== undefined ? `  (${r.secs}s)` : ''}`);
     // The ledger reads the output tail. A long later phase can displace the original SKIP.
     for (const phase of skippedPhases) console.log(`  SKIP  phase ${phase}`);
+    // What Install image was checked on, for the row live.mjs records.
+    if (installNotes.length) console.log(`Install image check: ${installNotes.join('; ')}`);
     // Nothing ran is not a pass: [].every() is true, and a run that skipped
     // both phases was recorded as one (review, 2026-10-09).
-    if (!results.length) console.log('  FAIL  nothing was tested (both phases skipped)');
-    const passed = results.length > 0 && results.every((r) => r.ok);
+    // The copy check (I0) runs in every run: a run of it alone tested neither phase.
+    const phaseRan = results.some((r) => /^[AB]\d /.test(r.name));
+    if (!phaseRan) console.log('  FAIL  nothing was tested (both phases skipped)');
+    const passed = phaseRan && results.every((r) => r.ok);
     if (passed && !skippedPhases.length) console.log('Runner phases A and B passed');
     process.exitCode = passed ? 0 : 1;
   });

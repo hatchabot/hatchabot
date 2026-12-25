@@ -58,6 +58,47 @@ it('selects the config mounted by the target container, including legacy volume 
   }
 });
 
+it('reads the state folder and the settings file in one parse, and a portable copy takes only the file Hatchabot set (HB-1855)', async () => {
+  const { gatewayPaths, portableConfig } = await import('../src/providers/gatewayConfigPath.js');
+  const volume = 'fixture-volume';
+  const modern = { Name: volume, Destination: '/home/node', Type: 'volume' };
+  const legacy = { ...modern, Destination: '/home/node/.openclaw' };
+  const inspect = (env: string[], mounts: object[] = [modern]) => [JSON.stringify(mounts), ...['HOME=/home/node', ...env].map(e => JSON.stringify(e)), 'end'].join('\n');
+  const paths = gatewayPaths(inspect(['OPENCLAW_CONFIG_PATH=~/garden.json']), volume)!;
+  expect(paths).toMatchObject({ state: '/home/node/.openclaw', config: '/home/node/garden.json' });
+  expect(paths.onVolume('/home/node/garden.json')).toBe('/home/node/garden.json');
+  expect(gatewayPaths(inspect([], [legacy]), volume)).toMatchObject({ state: '/home/node', config: '/home/node/openclaw.json' });
+  expect(gatewayPaths(inspect(['OPENCLAW_CONFIG_PATH=/home/node/.openclaw/next.json'], [legacy]), volume)?.config).toBe('/home/node/next.json');
+  for (const output of ['', 'malformed', inspect([], null as never), JSON.stringify([modern]), `[null]\n"OPENCLAW_CONFIG_PATH=/home/node/x.json"\nend`]) {
+    expect(gatewayPaths(output, volume)?.config).toBeUndefined();
+  }
+  const copy = (env: string[], setting?: string, mounts?: object[]) => portableConfig(gatewayPaths(inspect(env, mounts), volume)!, setting);
+  // The same file, however it is spelled: the helper is told it by its place on the volume, and only for Hatchabot's setting.
+  expect(copy([])).toEqual({ selector: undefined });
+  expect(copy(['OPENCLAW_CONFIG_PATH=~/.openclaw/openclaw.json'])).toEqual({ selector: undefined });
+  expect(copy([], '/home/node/.openclaw/openclaw.json')).toEqual({ selector: '/home/node/.openclaw/openclaw.json' });
+  expect(copy(['OPENCLAW_CONFIG_PATH=/home/node/garden.json'], '~/garden.json')).toEqual({ selector: '/home/node/garden.json' });
+  expect(copy(['OPENCLAW_CONFIG_PATH=/home/node/.openclaw/next.json'], '/home/node/.openclaw/next.json', [legacy])).toEqual({ selector: '/home/node/next.json' });
+  // A file Hatchabot did not set: its image's ENV, a setting not built yet, changed, or removed.
+  expect(copy(['OPENCLAW_CONFIG_PATH=/home/node/garden.json'])).toEqual({ refused: 'differs' });
+  expect(copy([], '/home/node/garden.json')).toEqual({ refused: 'differs' });
+  expect(copy(['OPENCLAW_CONFIG_PATH=/home/node/old.json'], '/home/node/garden.json')).toEqual({ refused: 'differs' });
+  // An image's choice off the volume, or relative, with no Hatchabot setting: the image chose, so its words say so.
+  expect(copy(['OPENCLAW_CONFIG_PATH=/etc/garden.json'])).toEqual({ refused: 'differs' });
+  expect(copy(['OPENCLAW_CONFIG_PATH=garden.json'])).toEqual({ refused: 'differs' });
+  // Hatchabot's own choice is judged first: a relative one is never copied, built or not (one round trip).
+  expect(copy(['OPENCLAW_CONFIG_PATH=/home/node/garden.json'], 'garden.json')).toEqual({ refused: 'outside' });
+  expect(copy([], 'garden.json')).toEqual({ refused: 'outside' });
+  expect(copy([], '/home/node/shared/garden.json', [modern, { Destination: '/home/node/shared', Type: 'bind' }])).toEqual({ refused: 'outside' });
+  // Not on the volume: relative, under another mount, or `~` with no HOME to read it by.
+  expect(copy(['OPENCLAW_CONFIG_PATH=garden.json'], 'garden.json')).toEqual({ refused: 'outside' });
+  expect(copy(['OPENCLAW_CONFIG_PATH=/home/node/shared/garden.json'], '/home/node/shared/garden.json',
+    [modern, { Destination: '/home/node/shared', Type: 'bind' }])).toEqual({ refused: 'outside' });
+  expect(copy(['OPENCLAW_CONFIG_PATH=/home/node/garden.json'], undefined, [{ ...modern, Name: 'another-volume' }])).toEqual({ refused: 'outside' });
+  const noHome = [JSON.stringify([modern]), JSON.stringify('OPENCLAW_STATE_DIR=/home/node/.openclaw'), JSON.stringify('OPENCLAW_CONFIG_PATH=~/garden.json'), 'end'].join('\n');
+  expect(portableConfig(gatewayPaths(noHome, volume)!, '~/garden.json')).toEqual({ refused: 'outside' });
+});
+
 it('verifies the selected file on the mounted volume even when the default file has the expected token', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hb-gateway-path-'));
   try {

@@ -6,8 +6,9 @@ import { Worker } from 'node:worker_threads';
 import { testWorld } from './helpers/testWorld.js';
 import { cpuMs } from './helpers/cpuTime.js';
 import { until } from './helpers/until.js';
-import { boundInput, buildReport, endpointIdentity, issueUrl, knownProblems, matchKnownProblems, newerRelease, readSource, redactForPublic, searchSource, searchesRunning, sourcePath, type ReportFacts } from '../src/orchestrator/diagnostics/problemReport.js';
+import { boundInput, buildReport, endpointIdentity, issueUrl, knownProblems, lastPass, maskCredentialLayouts, matchKnownProblems, newerRelease, readSource, redactForPublic, redactForView, redactReportSecrets, searchSource, searchesRunning, sourcePath, type ReportFacts } from '../src/orchestrator/diagnostics/problemReport.js';
 import { playbookText } from '../src/orchestrator/diagnostics/playbook.js';
+import { redactSecrets } from '../src/domain/redact.js';
 import { entryChunks } from '../src/orchestrator/diagnostics/headings.mjs';
 
 /**
@@ -337,8 +338,14 @@ describe('the second review: what stayed, and what went too far (HB-0405)', () =
       ['http://recipe-helper:8080/a/b', 'http://{name}:8080{path}'], ['http://mybox:8080/Family', 'http://{host}:8080/Family'], ['/v1/files?path=/srv/a/b', '/v1/files?path={path}'], ['/x/y?file=a.pdf', '{path}'], ['/v1/x?file=a.pdf', '/v1/x?file={path}'],
       ['~/.ssh/pat at work.pem', '~/{path}'], ['/usr/lib/smith/JaneRoe.pdf', '/usr/lib/smith/{path}'], ['/etc/ssl/certs/x.pem', '/etc/ssl/certs/{path}'], ['/usr/share/x', '/usr/share/{path}'], ['/proc/1/root/home/x', '/proc/1/root/{path}'],
       ['\\\\NAS', '{path}'], ['\\Device\\x', '{path}'], ['C%3A%5Cx%5Cy', '{path}'], ['s3://a/b', 's3://{path}'], ['vscode://file/a/b', 'vscode://file{path}'], ['$HOME\\x', '$HOME\\{path}'], ['~\\x', '~\\{path}'], ['$env:USERPROFILE\\x', '$env:USERPROFILE\\{path}'], ['-v$PWD/x', '-v$PWD/{path}'], ['mnt-Smith.mount', '{path}.mount'], ['PWD=/srv/a/b', 'PWD={path}'],
+      ['groups=1000(will)', 'groups=1000({user})'], ['-vD:\\x\\y', '-v{path}'], [String.raw`"\/srv\/Smith\/x.pdf"`, '"{path}"'], ['/srv/Smith*Family/x.pdf', '{path}'], ['/srv/logs/*.log', '{path}'],
+      ['/srv/Smith|Jones/x.pdf', '{path}|Jones/x.pdf'], ['/srv/x.conf: permission denied while saving backup.tar', '{path}: permission denied while saving backup.tar'], ['token: /srv/Smith Family/x.pdf', 'token: ***'],
+      ['?path=~%2Fx', '?path={path}'], ['--mount type=bind,source=/srv/a/b,target=/data', '--mount type=bind,source={path},target=/data'],
+      ['/srv/archive,owner=Smith/x.pdf', '{path}'], ['token: [/srv/Smith Family/x.pdf]', 'token: [***]'], ['token: /srv/x/key.pem failed while saving backup.tar', 'token: *** failed while saving backup.tar'],
+      ['/srv/Archive.zip: Smith/x.pdf', '{path}'], ['groups=1000(will),27(sudo)', 'groups=1000({user}),27(sudo)'], ['?path=~%252Fx', '?path={path}'],
+      ['--mount "type=bind,source=/srv/Smith Family/x,target=/data"', '--mount "type=bind,source={path},target=/data"'], [String.raw`"path=\/srv\/Smith\/x.pdf"`, '"path={path}"'],
     ], doc);
-    stays(['it will fail', 'a brown fox', 'rose', 'jack', 'bill', 'page', 'max', 'mark', 'living room', 'Telegram User', 'telegram user', 'Key', 'http://mybox2:2375', '/v1.41/containers', '/v1/hosts', "'/join/:code'", '~/.ssh/known_hosts.old', '~/.ssh/environment', '~/.ssh/rc', '~/.ssh/id_rsa.pub', '/usr/lib/smith/x', '/srv'], doc);
+    stays(['it will fail', 'a brown fox', 'rose', 'jack', 'bill', 'page', 'max', 'mark', 'living room', 'Telegram User', 'telegram user', 'Key', 'http://mybox2:2375', '/v1.41/containers', '/v1/hosts', "'/join/:code'", '~/.ssh/known_hosts.old', '~/.ssh/environment', '~/.ssh/rc', '~/.ssh/id_rsa.pub', '/usr/lib/smith/x', '/srv', 'BROWN', 'MAX', 'hf_transfer'], doc);
   });
   it('every new mask holds on a second pass', () => {
     const c = { ...ctx, hosts: ['studio-laptop'], users: ['will'], people: ['Bo Li', "Mary O'Brien"] };
@@ -917,7 +924,9 @@ describe('how long masking takes (HB-0405)', () => {
 
 describe('how long masking takes on what the third review added (HB-0405)', () => {
   const c = { home: '/home/pat', user: 'will', users: ['max', 'page'], people: ['Will Page', 'Rose Brown'] };
-  for (const unit of ['-', '---BEGIN ', '---BEGIN A---\n', '---BEGIN A---\nabcDEF12\n', '---BEGIN A---\\n', 'a@', 'a@/', '/a a@a@', '{host}.a', '{host}.a/', '/a?b=', '/v1/a?b=c ', '?a=b/c&', 'home-', 'home-a.service', 'x\\x20', 'a\\x20.mount ', 'for will ', 'user will ', 'chown ', 'su -a ', '-rw-r--r-- 1 a b ', 'usermod a ', '$HOME\\', '~\\a ', '-v$A/', '%2Fa', 'a%5C', '/a/b c ', '/a/b. c ', '/a/b: c ', '/usr/lib/a b ', 'Aa1/']) {
+  for (const unit of ['-', '---BEGIN ', '---BEGIN A---\n', '---BEGIN A---\nabcDEF12\n', '---BEGIN A---\\n', 'a@', 'a@/', '/a a@a@', '{host}.a', '{host}.a/', '/a?b=', '/v1/a?b=c ', '?a=b/c&', 'home-', 'home-a.service', 'x\\x20', 'a\\x20.mount ', 'for will ', 'user will ', 'chown ', 'su -a ', '-rw-r--r-- 1 a b ', 'usermod a ', '$HOME\\', '~\\a ', '-v$A/', '%2Fa', 'a%5C', '/a/b c ', '/a/b. c ', '/a/b: c ', '/usr/lib/a b ', 'Aa1/',
+    // HB-0497, HB-0499: a folder's punctuation, an escaped slash, a credential's path, a mount's options, a groups list.
+    '/a*', 'a*/', '/a|b', '/a<', '*', '\\/a', '\\\\/a\\/', '\\/a b', 'token: /a b ', 'token: /a/b ', 'pass=/a b ', ',a=/b ', '/a,b=', 'groups=1(will),', '-vC:\\a ', 'hf_a', '/a.b: c ']) {
     it(`60,000 characters of ${JSON.stringify(unit)} take well under a second`, () => {
       const text = unit.repeat(Math.ceil(60_000 / unit.length)).slice(0, 60_000);
       expect(cpuMs(() => redactForPublic(text, c), 3000)).toBeLessThan(3000);
@@ -986,6 +995,203 @@ describe('credential shapes in JSON, hashes and key files (HB-0501, HB-0499, HB-
       [`${ppk.slice(6).join('\n')}\nDone`, '{key}\nDone'],
     ]);
   });
+});
+
+// What the masking still let through after the third review (HB-0497, HB-0499), and a line it lost for nothing.
+describe('what the third review left: credential paths, folder punctuation, escaped and stuck paths (HB-0497, HB-0499)', () => {
+  const table = (rows: ReadonlyArray<readonly [string, string]>, c: Parameters<typeof redactForPublic>[1] = {}) => { for (const [a, b] of rows) expect(redactForPublic(a, c), a).toBe(b); };
+  const stays = (rows: readonly string[], c: Parameters<typeof redactForPublic>[1] = {}) => { for (const a of rows) expect(redactForPublic(a, c), a).toBe(a); };
+  it('a path after a credential name goes whole, past its spaces, as a path is read (HB-0497)', () => {
+    table([
+      ['token: /srv/Smith Family/x.pdf', 'token: ***'],
+      ['TOKEN: /srv/Smith Family/x.pdf could not be read', 'TOKEN: *** could not be read'],
+      ['GARDEN_TOKEN=/srv/Smith Family/x.pdf done', 'GARDEN_TOKEN=*** done'],
+      ['password = /srv/Smith Family/x.pdf', 'password = ***'],
+      ['api_key: ~/Smith Family/key.txt', 'api_key: ***'],
+      ['--token /srv/Smith Family/x.pdf', '--token ***'],
+      ['db_pass=/srv/Smith Family/x.pdf', 'db_pass=***'],
+      ['GARDEN_KEY=/srv/Smith Family/x.pdf', 'GARDEN_KEY=***'],
+      ['dbPass=/srv/Smith Family/x.pdf', 'dbPass=***'],
+      ['token: C:\\Users\\Smith Family\\x.pdf', 'token: ***'],
+      ['password=/srv/Smith Family', 'password=***'],
+      // Unchanged: a value with no space, a one-name value, and the shell's folders.
+      ['token: /srv/x/y', 'token: ***'], ['password=/hunter2', 'password=***'],
+      ['PWD=/srv/Smith Family/x ; USER=root', 'PWD={path} ; USER=root'], ['OLDPWD=/srv/Smith Family/x', 'OLDPWD={path}'],
+    ]);
+  });
+  it("a * in a folder's name: the path goes on while more of it follows in the same word (HB-0497)", () => {
+    table([
+      ['open /srv/Smith*Family/x.pdf failed', 'open {path} failed'],
+      ['open /srv/*Smith/x.pdf failed', 'open {path} failed'],
+      ['ls /srv/logs/*.log', 'ls {path}'],
+      ['open /srv/Smith Family*Jones/x.pdf failed', 'open {path} failed'],
+      ['C:\\Users\\Smith*Jones\\x.pdf', '{path}'],
+    ]);
+    // Not a regex's .* \s* ]*, a comment's end, or a bold mark. A glob with no more path after it goes with the path,
+    // and is shown after its mask (HB-2004).
+    stays(['/compaction-diag\\] start .*trigger=manual/', String.raw`/Cache reads\s*851M\s*85%/`, '/** POST /v1/apps/inspect */', '**/v1/hosts**', 'ls /usr/lib/*.so']);
+    table([['rm -rf /srv/x/*', 'rm -rf {path}*']]);
+  });
+  it('a | ; < > ends a path, as the guide says: a pipe, a separator, a redirect, a tag or a regex far more often (HB-0497)', () => {
+    table([
+      ['open /srv/Smith|Jones/x.pdf failed', 'open {path}|Jones/x.pdf failed'], ['open /srv/Smith;Jones/x.pdf failed', 'open {path};Jones/x.pdf failed'],
+      ['open /srv/Smith<Jones/x.pdf failed', 'open {path}<Jones/x.pdf failed'], ['cat /srv/a/b|grep x', 'cat {path}|grep x'], ['cd /srv/a/b;ls -l', 'cd {path};ls -l'],
+      ['<td>/srv/a/b</td>', '<td>{path}</td>'], ['cat /srv/a/b 2>/dev/null', 'cat {path} 2>/dev/null'],
+    ]);
+    stays(['PATH=/usr/local/bin;/usr/bin', 'cat /tmp/a.log|/usr/bin/sort', "if (!/offline maintenance|could not be read/.test(out)) break;", '<key>RunAtLoad</key><true/>']);
+  });
+  it("Hugging Face's tokens under 40 characters in any case; a package or a function stays (HB-0499)", () => {
+    const hf = ['h', 'f_'].join('');
+    const lower = 'qwertyuiop'.repeat(3) + 'asdf';
+    table([[`${hf}${lower}`, '***'], [`login with ${hf}${lower.slice(0, 20)}`, 'login with ***'], [`${hf}MadeUp12`, '***']]);
+    stays([`pip install ${hf}transfer`, `${hf}hub_download failed`, `from huggingface_hub import ${hf}hub_url`, `${hf}xet`]);
+  });
+  it('a path in a --mount option, escaped in JSON, stuck to -v as a drive, or after ~%2F in a query (HB-0499)', () => {
+    table([
+      ['docker run --mount "type=bind,source=/srv/Quincy Family/x,target=/data" img', 'docker run --mount "type=bind,source={path},target=/data" img'],
+      ['--mount type=bind,source=/srv/Quincy Family,target=/data', '--mount type=bind,source={path},target=/data'],
+      ['--mount type=bind,src=/srv/Quincy/x,dst=/data,readonly', '--mount type=bind,src={path},dst=/data,readonly'],
+      [String.raw`{"path":"\/srv\/Quincy\/x.pdf"}`, '{"path":"{path}"}'],
+      [String.raw`{"msg":"open \/srv\/Quincy Family\/x.pdf failed"}`, '{"msg":"open {path} failed"}'],
+      [String.raw`{\"path\":\"\\\/srv\\\/Quincy\\\/x.pdf\"}`, String.raw`{\"path\":\"{path}\"}`],
+      [JSON.stringify({ path: String.raw`\/srv\/Quincy\/x.pdf` }).slice(1, -1), String.raw`"path":"{path}"`],
+      [String.raw`{"path":"\/usr\/share\/Quincy\/x.pdf"}`, String.raw`{"path":"\/usr\/share\/{path}"}`],
+      [String.raw`{"path":"\/.config\/smith\/x"}`, '{"path":"{path}"}'],
+      ['docker run -vD:\\Quincy Family:/data img', 'docker run -v{path}:/data img'],
+      ['GET /v1/files?path=~%2FQuincy 500', 'GET /v1/files?path={path} 500'],
+      ['GET /v1/files?path=$HOME%2FQuincy 500', 'GET /v1/files?path={path} 500'],
+    ]);
+    // A regex's escaped slashes are code: after ^ ( : = ' or a slash they start no path.
+    stays([String.raw`{"bin":"\/usr\/bin\/docker","route":"\/v1\/hosts"}`, String.raw`const re = /^\/v1\/hosts\/[a-z]+$/;`, String.raw`a \/ b`,
+      String.raw`x = s.replace(/\/+$/, '')`, String.raw`const re = /^\/home\/[^/]+\/hatchabot/;`, String.raw`/(?<=\/agents\/)[a-z0-9_-]+(?=\/)/g`, String.raw`/-vol:\/home\/node:ro /`, String.raw`/a|cp '\/seed\/|b/`,
+      String.raw`/^rm -f "\/home\/node\/AGENTS\.md\.tmp-[0-9a-f]+"$/`, String.raw`/rm -r \/srv\/backups\/2026-10-01$/`, String.raw`/notes -> \/srv\/shared\/notes/.test(x)`]);
+  });
+  it("a common-word username in id's groups list (HB-0499)", () => {
+    table([
+      ['uid=1000(will) gid=1000(will) groups=1000(will),27(sudo),999(docker)', 'uid=1000({user}) gid=1000({user}) groups=1000({user}),27(sudo),999(docker)'],
+      ['groups=27(sudo),1000(will)', 'groups=27(sudo),1000({user})'],
+    ], { users: ['will'] });
+    stays(['groups=1000(staff),27(sudo)', 'it will fail'], { users: ['will'] });
+  });
+  it("a file's path and a colon end the path: the message after it stays, even with a file named in it (HB-0499)", () => {
+    table([
+      ['/srv/data/x.conf: permission denied while saving backup.tar', '{path}: permission denied while saving backup.tar'],
+      ['open /srv/Smith/x.conf: denied, see /srv/y.log', 'open {path}: denied, see {path}'],
+      // A folder's name can still hold a colon, and one ending like a file a space.
+      ['/srv/Project: Roe Family/x.pdf', '{path}'], ['/srv/Mr.and Mrs Smith/x.pdf', '{path}'],
+    ]);
+    stays(['/app/src/x.ts: failed reading config.json', '/tmp/x.log: could not write out.txt']);
+  });
+});
+
+// The review of that fix (S68): what it let through that main masked, and what it left of HB-0497 and HB-0499.
+describe('the review of the third-review fix: nothing main masked goes out, and the rest of HB-0497 and HB-0499', () => {
+  const table = (rows: ReadonlyArray<readonly [string, string]>, c: Parameters<typeof redactForPublic>[1] = {}) => { for (const [a, b] of rows) expect(redactForPublic(a, c), a).toBe(b); };
+  const stays = (rows: readonly string[], c: Parameters<typeof redactForPublic>[1] = {}) => { for (const a of rows) expect(redactForPublic(a, c), a).toBe(a); };
+  it('a , and a name and = are more of an ordinary path; only a mount list ends a field there, its source read whole', () => {
+    table([
+      ['backup /srv/archive,owner=Fernsby/records.pdf done', 'backup {path} done'],
+      ['C:\\Backups\\archive,owner=Fernsby\\records.pdf', '{path}'],
+      ['docker run --mount "type=bind,source=/srv/household fernsby,target=/data" img', 'docker run --mount "type=bind,source={path},target=/data" img'],
+      ["docker run --mount 'type=bind,src=/srv/Fernsby Family/x,readonly' img", "docker run --mount 'type=bind,src={path},readonly' img"],
+      ['docker run --mount=type=bind,source=/srv/Fernsby Family/x,target=/data img', 'docker run --mount=type=bind,source={path},target=/data img'],
+    ]);
+    stays(['docker run --mount type=volume,src=garden,dst=/data img', 'docker run --mount "type=bind,source=/var/run/docker.sock" img']);
+  });
+  it('a file name, a colon and a message end the path only when the message reads as one: a capital or a separator goes on as before', () => {
+    table([
+      ['/srv/Archive.zip: Fernsby/records.pdf', '{path}'], ['/srv/Archive.zip: fernsby family/records.pdf', '{path}'],
+      ['/srv/data/x.conf: permission denied while saving Fernsby.tar', '{path}'], ['/app/src/x.ts: failed reading Config.json', '{path}'],
+      ['/srv/data/x.conf: permission denied while saving backup.tar', '{path}: permission denied while saving backup.tar'],
+    ]);
+  });
+  it('a credential\'s path and a log\'s message after it: the message stays, as it did, word for word', () => {
+    table([
+      ['token: /srv/config/key.pem failed while saving backup.tar', 'token: *** failed while saving backup.tar'],
+      ['token: /srv/data/x.conf: permission denied while saving backup.tar', 'token: *** permission denied while saving backup.tar'],
+      ['token: /srv/Fernsby Family/key.pem failed while saving backup.tar', 'token: *** failed while saving backup.tar'],
+    ]);
+  });
+  it('a query value that is a written home path is read past its spaces; an encoded one is judged decoded, twice at most', () => {
+    table([
+      // As main read them: the path goes on to the line's next space or option, the next parameter with it.
+      ['GET /v1/files?path=~\\Fernsby Family\\notes.pdf&x=1', 'GET /v1/files?path=~\\{path}'],
+      ['GET /v1/files?path=~/Fernsby Family/notes.pdf&x=1', 'GET /v1/files?path=~/{path}'],
+      ['GET /f?path=~%252FFernsby&x=1', 'GET /f?path={path}&x=1'], ['GET /f?path=%252Fsrv%252FFernsby&x=1', 'GET /f?path={path}&x=1'],
+      ['GET /f?to=ottoline%2540example.org&x=1', 'GET /f?to={email}&x=1'],
+    ]);
+    stays(['GET /f?limit=${Math.trunc(n)}&x=1', 'GET /f?q=~tilde&x=1']);
+  });
+  it('a credential\'s path on the next line or in brackets goes whole, the brackets kept', () => {
+    table([
+      ['token:\n    /srv/Fernsby Family/key.pem', 'token:\n    ***'],
+      ['token: [/srv/Fernsby Family/key.pem]', 'token: [***]'], ['password = (/srv/Fernsby Family/key.pem)', 'password = (***)'],
+      ['token: [/srv/Fernsby Family/key.pem] and more', 'token: [***] and more'],
+    ]);
+  });
+  it('a report masked before the fix: what its mask left of a credential\'s path goes, a message after one stays', () => {
+    table([['token: *** Family/x.pdf', 'token: ***'], ['password: *** Fernsby Family/taxes/x.pdf now', 'password: *** now']]);
+    stays(['token: *** failed while saving backup.tar', 'token: ***', 'see `token: ***` here']);
+  });
+  it('a path in a JSON string is judged as the string reads: after = ( [, mixed slashes, \\u escapes, one level down', () => {
+    table([
+      [String.raw`{"msg":"path=\/srv\/Fernsby\/x.pdf"}`, '{"msg":"path={path}"}'],
+      [String.raw`{"msg":"open(\/srv\/Fernsby\/x.pdf) failed"}`, '{"msg":"open({path}) failed"}'],
+      [String.raw`{"msg":"cp [\/srv\/Fernsby\/x.pdf]"}`, '{"msg":"cp [{path}]"}'],
+      [String.raw`{"p":"\/srv/Fernsby\/x.pdf"}`, '{"p":"{path}"}'],
+      [String.raw`{"p":"\u002fsrv\u002fFernsby\u002fx.pdf"}`, '{"p":"{path}"}'],
+      [String.raw`{"msg":"open \/srv\/Fernsby Family\/x.pdf: permission denied"}`, '{"msg":"open {path}: permission denied"}'],
+      [String.raw`"{\"msg\":\"open \\\/srv\\\/Fernsby Family\\\/x.pdf: permission denied\"}"`, String.raw`"{\"msg\":\"open {path}: permission denied\"}"`],
+      [String.raw`"{\"msg\":\"path=\\\/srv\\\/Fernsby\\\/x.pdf\"}"`, String.raw`"{\"msg\":\"path={path}\"}"`],
+      [String.raw`{"msg":"saved\n/srv/Fernsby/x.pdf"}`, String.raw`{"msg":"saved\n{path}"}`],
+    ]);
+    // A kept path stays as it was written, a script's \n too; a regex's escapes are not JSON's, nor a shell's string.
+    stays([String.raw`{"bin":"\/usr\/bin\/docker","route":"\/v1\/hosts"}`, String.raw`/^rm -f "\/home\/node\/AGENTS\.md\.tmp-[0-9a-f]+"$/`,
+      String.raw`{"script":"#!/bin/sh\ntrap '' TERM\nexec /bin/sleep 30\n"}`, String.raw`if [ "$(awk '$1 !~ /^\/dev\/zram/' "$f")" ]; then`]);
+  });
+  it('a * after a combining mark, an astral letter or a shell\'s backslash still joins the path', () => {
+    table([
+      ['open /srv/Cafe\u0301*Fernsby/x.pdf failed', 'open {path} failed'],
+      ['open /srv/\u{1D4D5}ernsby*Family/x.pdf failed', 'open {path} failed'],
+      ['open /srv/Fernsby\\*Family/x.pdf failed', 'open {path} failed'],
+    ]);
+    stays([String.raw`/Cache reads\s*851M/`]);
+  });
+  it("each entry of id's groups on its own, for every configured user, in any case", () => {
+    const c = { users: ['will', 'mark'] };
+    table([
+      ['groups=12345,1000(will),27(sudo)', 'groups=12345,1000({user}),27(sudo)'],
+      ['groups=1002(domain users),1001(mark)', 'groups=1002(domain users),1001({user})'],
+      ['groups=1000(Will),1001(MARK)', 'groups=1000({user}),1001({user})'],
+    ], c);
+    stays(['groups=27(sudo),1002(domain users)'], c);
+  });
+  it('a value of three stars and more is a value: only a closing backtick of inline code is the text\'s', () => {
+    table([['PASSWORD=***!?', 'PASSWORD=***'], ['see `token: plum22` here', 'see `token: ***` here'], ['see `token: /srv/Fernsby Family/x.pdf` here', 'see `token: ***` here']]);
+  });
+});
+
+// Each read is bounded by its own token or field (S68 review): four times the text costs about four times the CPU.
+describe('how long masking takes on what the review of the third-review fix found quadratic', () => {
+  const c = { home: '/home/pat', user: 'will', users: ['max', 'page'], people: ['Will Page', 'Rose Brown'] };
+  const make = (unit: string) => (n: number) => unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
+  const families: Record<string, (n: number) => string> = {
+    'credential paths in a query': make('token=/a/b&'), 'mixed credential paths in a query': make('pass=/c/d&token=/a/b&'),
+    'globs a ; separates': make('/a/*.b;'), 'globs a : separates': make('/a/*.b:'),
+    'a quoted path in a string ending in backslashes': (n) => `\\"/a${'\\'.repeat(n)}x"`,
+    'escaped JSON strings': make('"\\/a\\/b" '), 'mount lists': make('--mount "source=/a b,'), 'old masks': make('token: *** a/b '),
+    'credentials in brackets': make('token: [/a b '), 'groups': (n) => `groups=${make('1(a b),')(n)}`,
+    // Credential names chained in one value (the release review of wave 5): each name begins inside the value before it.
+    'pw= chains': make('pw='), 'pw= chains then a space': (n) => `${make('pw=')(n)} x`, 'token= chains then a space': (n) => `${make('token=')(n)} /a b`,
+    'token: chains then a space': (n) => `${make('token:')(n)} x`, 'KEY= chains then a space': (n) => `${make('KEY=')(n)} x.pdf`,
+    'pw= chains of paths then a space': (n) => `${make('pw=/a/')(n)} b c`,
+  };
+  for (const [name, text] of Object.entries(families)) {
+    it(`${name}: 60,000 characters cost at most about four times 15,000`, () => {
+      const small = cpuMs(() => redactForPublic(text(15_000), c)), big = cpuMs(() => redactForPublic(text(60_000), c));
+      expect(big).toBeLessThan(8 * Math.max(small, 2) + 20);
+    });
+  }
 });
 
 // The review of the first fix (HB-0501): two of its changes let a credential through, and some masks went too far.
@@ -1256,6 +1462,464 @@ describe('how long masking takes on what HB-0501 added', () => {
   }
 });
 
+// Stream S72: what the review of stream S68 and the release review of wave 5 found the masking still let through.
+describe("leaks a review of stream S72 found stay masked, as main masks them", () => {
+  // Main's masking of each, which no change may show more of: a spaced colon before the next setting's quoted value,
+  // a dotted password after `: `, a path field whose words after a colon start like a message, a one-letter share
+  // host after an option, and a file URL's drive with nothing after it.
+  it.each([
+    ['password : TOKEN="plum pie"', 'password : TOKEN="***"'],
+    ['DB_PASS: plum.pie', 'DB_PASS: ***'],
+    ['{"path":"/srv/archive.zip: is a family album.pdf"}', '{"path":"{path}"}'],
+    ['gcc -I\\\\a\\Kitchen\\plans x.c', 'gcc -I{path} x.c'],
+    ['file:///C:/', 'file://{path}'],
+  ])('%s', (text, masked) => {
+    expect(redactForPublic(text, {})).toBe(masked);
+  });
+  it('the shared masking keeps the next setting\'s quoted value masked after a spaced colon', () => {
+    expect(redactSecrets('password : TOKEN="plum pie"')).not.toContain('plum');
+  });
+  // The release review of the wave: a personal file's name before a trailing glob, judged with the glob; another
+  // path's lead after an escaped separator; an escaped-slash path before one; and a quoted message whose words go on
+  // past the twelve the message's start is read by, into a folder.
+  it.each([
+    ['ls /tmp/scan-2026.pdf*', 'ls {path}*'], ['ls /app/uploads/fernsby.jpg*', 'ls {path}*'], ['rm /home/node/fernsby.docx*', 'rm {path}*'],
+    ['ls ~/.cache/fernsby.pdf*', 'ls ~/{path}*'], ['ls /tmp/fernsby.pdf.*', 'ls {path}.*'], ['ls /tmp/scan.pdf** x', 'ls {path}** x'],
+    ['ls /usr/lib/fernsby.pdf*', 'ls /usr/lib/{path}*'], ['ls /usr/share/doc/x.pdf.*', 'ls /usr/share/doc/{path}.*'],
+    ['ls /opt/homebrew/fernsby.pdf*', 'ls /opt/homebrew/{path}*'], ['ls /home/node/uploads/fernsby-passport.jpg*', 'ls {path}*'],
+    // Between quotes the glob was the path's, and stays masked with it.
+    ['see `/srv/Fernsby/x.*`', 'see `{path}`'], ['"~/Fernsby/*"', '"~/{path}"'],
+    ['ls /srv/Albums\\;C:/Fernsby.pdf', 'ls {path};{path}'], ['cp /srv/a\\>C:/Taxes.pdf', 'cp {path}>{path}'],
+    ['ls /srv/a\\;C:\\Fernsby.pdf', 'ls {path};{path}'], ['ls /srv/a\\;smb://nas/Fernsby.pdf', 'ls {path};smb://{path}'],
+    ['ls /srv/a\\;/srv/Fernsby.pdf', 'ls {path}'],
+    ['\\/srv\\/Fernsby\\/x.pdf \\;C:/', '{path} \\;C:/'], ['\\/srv\\/Fernsby\\/x.pdf \\;b/c', '{path} \\;b/c'],
+    // Older (main showed it too): a * before a drive's colon, which the path cannot read past.
+    ['ls /srv/a*C:/Fernsby.pdf', 'ls {path}*{path}'],
+    ['"/srv/backup.tar: failed a b c d e f g h i j k l Smith Family/x.pdf"', '"{path}"'],
+    ['"/srv/backup.tar: failed a b c d e f g h i j k l m n /srv/x"', '"{path}"'],
+  ])('%s', (text, masked) => {
+    expect(redactForPublic(text, {})).toBe(masked);
+  });
+});
+
+describe('paths stuck to an option, in a file URL, with an escaped separator, and a surname in a name field (HB-1997)', () => {
+  const table = (rows: ReadonlyArray<readonly [string, string]>, c: Parameters<typeof redactForPublic>[1] = {}) => { for (const [a, b] of rows) expect(redactForPublic(a, c), a).toBe(b); };
+  const stays = (rows: readonly string[], c: Parameters<typeof redactForPublic>[1] = {}) => { for (const a of rows) expect(redactForPublic(a, c), a).toBe(a); };
+  it('a UNC path stuck to an option, a host of one character too, and a drive in a file URL, its root too', () => {
+    table([
+      ['gcc -I\\\\nas\\Fernsby\\headers x.c', 'gcc -I{path} x.c'], ['-I\\\\nas\\Fernsby\\headers', '-I{path}'], ['-I\\\\a\\Kitchen\\plans', '-I{path}'],
+      ['file:///C:/Fernsby%20Family', 'file://{path}'], ['see file:///C:/Fernsby%20Family/x.pdf now', 'see file://{path} now'],
+      ['open file://D:/Fernsby Family/x.pdf failed', 'open file://{path} failed'], ['see file:///C:/ now', 'see file://{path} now'],
+    ]);
+    // A file URL with no drive and nothing after it is no path.
+    stays(['the page opens here as file://, where no address names it', "lead === 'file://' || x"]);
+  });
+  it('a ; | < or > a backslash escapes is more of the folder; one standing alone still ends the path', () => {
+    table([
+      ['ls /srv/Albums\\;Fernsby/photos', 'ls {path}'], ['ls /srv/My Albums\\;Fernsby/photos', 'ls {path}'],
+      ['cat /srv/Albums\\|Fernsby/x.pdf', 'cat {path}'], ['cp /srv/a\\<b\\>/Fernsby x', 'cp {path} x'], ['ls /srv/Albums\\;Fernsby.pdf', 'ls {path}'],
+      // The shell's word: an escaped space is in it, and an odd run of backslashes escapes the ; (an even one does not).
+      ['open /srv/a\\;Fernsby\\ Family/folder', 'open {path}'], ['ls /srv/a\\\\\\;Fernsby/c', 'ls {path}'], ['ls /srv/a\\\\;Fernsby/c', 'ls {path};Fernsby/c'],
+      ['/srv/Smith|Jones/x.pdf', '{path}|Jones/x.pdf'],
+    ]);
+    // A regex's \| and \> at a word's end are the regex's.
+    stays(['cat /var/run/docker.sock | grep x', 'cmd 2>/dev/null; ls', String.raw`yaml.match(/- name: Pull\n\s+run: \|\n((?: {10}[^\n]+\n)+)/)`, String.raw`sed 's/a\|b/c/' x`]);
+  });
+  it("a household member's everyday-word name part in capitals, in a field named for a person's name", () => {
+    const c = { people: ['Rose Brown', 'Will Page'] };
+    table([
+      ['surname=BROWN', 'surname={name}'], ['"last_name": "BROWN"', '"last_name": "{name}"'], ['first_name: WILL', 'first_name: {name}'],
+      ['displayName=WILL', 'displayName={name}'], ['family-name = BROWN, given-name = ROSE', 'family-name = {name}, given-name = {name}'],
+    ], c);
+    // Alone, and in any other field, capitals stay: code and logs write words that way.
+    stays(['BROWN', 'PAGE_SIZE=40', 'status=WILL_RETRY', 'colour=BROWN', 'name=PAGE_SIZE'], c);
+  });
+});
+
+describe('a message after a file name: told by a known error phrase, kept inside quotes, any extension (HB-1998, HB-2004)', () => {
+  const table = (rows: ReadonlyArray<readonly [string, string]>, c: Parameters<typeof redactForPublic>[1] = {}) => { for (const [a, b] of rows) expect(redactForPublic(a, c), a).toBe(b); };
+  const stays = (rows: readonly string[], c: Parameters<typeof redactForPublic>[1] = {}) => { for (const a of rows) expect(redactForPublic(a, c), a).toBe(a); };
+  it('a quoted JSON message keeps its diagnostic, the path masked', () => {
+    table([
+      ['{"message":"/srv/data/x.conf: permission denied while saving backup.tar"}', '{"message":"{path}: permission denied while saving backup.tar"}'],
+      ['{"message":"/srv/Fernsby Family/x.conf: no such file or directory"}', '{"message":"{path}: no such file or directory"}'],
+      ["log('/srv/data/x.json: unexpected token at line 3')", "log('{path}: unexpected token at line 3')"],
+      // Words that are no message, or a separator: the whole quoted text is the path, as before.
+      ['"/srv/Archive.zip: Fernsby/records.pdf"', '"{path}"'], ['"/srv/Archive.zip: the fernsby tax returns.pdf"', '"{path}"'],
+    ]);
+  });
+  it('a field named for a path is the path whole; only a whole error phrase starts a message, never `is a` alone', () => {
+    // The same text in a path field and in a message field.
+    table([
+      ['{"path":"/srv/x.conf: is a directory"}', '{"path":"{path}"}'], ['{"message":"/srv/x.conf: is a directory"}', '{"message":"{path}: is a directory"}'],
+      ['{"path":"/srv/archive.zip: is a family album.pdf"}', '{"path":"{path}"}'], ['{"message":"/srv/archive.zip: is a family album.pdf"}', '{"message":"{path}"}'],
+      ['{"file":"/srv/x.conf: permission denied"}', '{"file":"{path}"}'], ['{\\"path\\":\\"/srv/x.conf: permission denied\\"}', '{\\"path\\":\\"{path}\\"}'],
+      [String.raw`{\\"path\\":\\"/srv/x.conf: permission denied\\"}`, String.raw`{\\"path\\":\\"{path}\\"}`],
+      ['/srv/x.zip: is a family album.pdf', '{path}'], ['/srv/x.zip: is not a fernsby album.pdf', '{path}'], ['/srv/x.zip: not an album.pdf', '{path}'],
+      ['/srv/x.conf: is a directory', '{path}: is a directory'], ['/srv/x.conf: is not a directory', '{path}: is not a directory'],
+      ['/srv/x.conf: not a regular file', '{path}: not a regular file'],
+    ]);
+  });
+  it('an extension in capitals is no file\'s name before a message: the folder may go on, in any field, as main had it (HB-2021)', () => {
+    table([
+      ['/srv/data/x.CONF: permission denied while saving backup.tar', '{path}'],
+      ['{"message":"/srv/data/x.CONF: permission denied while saving backup.tar"}', '{"message":"{path}"}'],
+      ['{"message":"/srv/data/IMG_0001.JPG: no space left on device"}', '{"message":"{path}"}'],
+      ['"/srv/x.CONF: failed family photos.zip"', '"{path}"'], ['"/srv/x.CONF: failed"', '"{path}"'],
+      ['/srv/Fernsby.Family: permission denied while saving backup.tar', '{path}'],
+    ]);
+  });
+  it('only a known error phrase starts a message: other lowercase words with a file after them are more of the path', () => {
+    table([
+      ['/srv/backup.tar: the fernsby tax returns.pdf', '{path}'], ['/srv/backup.tar: for holly roe/records.pdf', '{path}'],
+      ['/srv/archive.zip: with fernsby family photos.zip', '{path}'],
+    ]);
+    stays(['/app/src/x.ts: failed reading config.json', '/tmp/x.log: could not write out.txt', '/tmp/x.json: unexpected token in config.json',
+      '/tmp/run.sh: line 3: tar: command not found', '/tmp/x.conf: no such file or directory: y.conf']);
+    table([['/srv/data/x.conf: permission denied while saving backup.tar', '{path}: permission denied while saving backup.tar']]);
+  });
+  it('a trailing * goes with its path, an extension\'s glob too, shown after the mask, and the path reads on past a space after it', () => {
+    table([
+      ['rm -rf /srv/Fernsby/*', 'rm -rf {path}*'], ['ls /srv/Fernsby* Family/x.pdf', 'ls {path}'], ['ls /srv/logs/*.', 'ls {path}*.'],
+      ['ls /srv/logs/** done', 'ls {path}** done'], ['(see /srv/Fernsby/*)', '(see {path}*)'], ['rm /srv/Fernsby/*; ls', 'rm {path}*; ls'],
+      ['rm /srv/Fernsby/x.*', 'rm {path}.*'], ['rm /srv/Fernsby/x.* now', 'rm {path}.* now'],
+      // A quoted message is kept only when all of it is: a capital or a separator past the first twelve words is more path.
+      ['"/srv/backup.tar: failed to read the fernsby folder"', '"{path}: failed to read the fernsby folder"'],
+    ]);
+    // A regex's .* with more of the pattern after it stays the regex's.
+    stays(['ls /usr/lib/*', 'ls /tmp/build/*', String.raw`/Cache reads\s*851M/`, '**bold** and *em*', 'grep "^/a.*$" x', String.raw`sed 's/a.*b/c/' x`,
+      'expect(x).toMatch(/Restore and rebuild it.* or delete it/);']);
+  });
+});
+
+describe('a name field read to its closing quote or the next assignment, and only the old words start a message (HB-2019, HB-2021)', () => {
+  const table = (rows: ReadonlyArray<readonly [string, string]>, c: Parameters<typeof redactForPublic>[1] = {}) => { for (const [a, b] of rows) expect(redactForPublic(a, c), a).toBe(b); };
+  const stays = (rows: readonly string[], c: Parameters<typeof redactForPublic>[1] = {}) => { for (const a of rows) expect(redactForPublic(a, c), a).toBe(a); };
+  const c = { people: ['Rose Brown', 'Will Page'] };
+  it('a quoted name field is read to its closing quote, past escaped and doubled ones, whatever is between', () => {
+    table([
+      ['displayName="BROWN, ROSE"', 'displayName="{name}, {name}"'], ['"full_name": "BROWN, ROSE"', '"full_name": "{name}, {name}"'],
+      ["surname='BROWN; ROSE'", "surname='{name}; {name}'"], ['display_name="PAGE (WILL)" status=ok', 'display_name="{name} ({name})" status=ok'],
+      ['nickname="O\'BROWN, ROSE"', 'nickname="O\'{name}, {name}"'],
+      // JSON's escaped quotes and backslashes, and YAML's doubled quote.
+      ['{"displayName":"BROWN \\"alias\\", ROSE"}', '{"displayName":"{name} \\"alias\\", {name}"}'],
+      ['{"displayName":"BROWN \\\\\\" x", "given_name":"ROSE"}', '{"displayName":"{name} \\\\\\" x", "given_name":"{name}"}'],
+      ['{"displayName":"BROWN \\\\", "status":"WILL"}', '{"displayName":"{name} \\\\", "status":"WILL"}'],
+      ["displayName: 'O''BROWN, ROSE'", "displayName: 'O''{name}, {name}'"], ["surname='' status=WILL", "surname='' status=WILL"],
+    ], c);
+    // A long name, its escapes and its parts at both ends: read to its closing quote, not to a count of characters.
+    const long = `PAGE ${'\\"the elder\\" of the house, '.repeat(6)}WILL`;
+    expect(long.length).toBeGreaterThan(150);
+    expect(redactForPublic(`{"displayName":"${long}", "status":"WILL"}`, c)).toBe(`{"displayName":"{name} ${'\\"the elder\\" of the house, '.repeat(6)}{name}", "status":"WILL"}`);
+    // Past the bound with no closing quote yet, the rest of the line is the name's, as far as anyone can tell.
+    const longer = `BROWN ${'of the house '.repeat(20)}ROSE`;
+    expect(redactForPublic(`displayName="${longer}" status=WILL`, c)).toBe(`displayName="{name} ${'of the house '.repeat(20)}{name}" status={name}`);
+    // A quote with no match on the line: read as one with none, to a separator after `=`, to the line's end after a colon.
+    table([['displayName="BROWN, ROSE', 'displayName="{name}, ROSE'], ['displayName: "BROWN, ROSE', 'displayName: "{name}, {name}']], c);
+  });
+  it('an unquoted name field ends at the next assignment, at its start too, and the next field is read on its own', () => {
+    table([
+      ['surname=BROWN status=WILL', 'surname={name} status=WILL'], ['last_name: BROWN level: WILL', 'last_name: {name} level: WILL'],
+      ['surname=BROWN given_name=ROSE', 'surname={name} given_name={name}'], ['surname=BROWN  given-name = ROSE', 'surname={name}  given-name = {name}'],
+      ['surname= status=WILL', 'surname= status=WILL'], ['surname=\tstatus=WILL', 'surname=\tstatus=WILL'], ['surname=BROWN\tstatus=WILL', 'surname={name}\tstatus=WILL'],
+      ['"displayName": null, "status": "WILL"', '"displayName": null, "status": "WILL"'],
+      // A part of the name written like a field's name is still the name's, a part of a hyphenated one too.
+      ['full_name=BROWN ROSE: admins', 'full_name={name} {name}: admins'], ['surname=BROWN at 10:30', 'surname={name} at 10:30'],
+      // A URL's scheme or a host's port is no assignment.
+      ['surname=BROWN https://example.org/WILL', 'surname={name} https://example.org/{name}'], ['surname=BROWN desk:443 WILL', 'surname={name} desk:443 {name}'],
+      // The next field's name can be two words, with any spaces between, the first before the assignment the value ends at.
+      ['surname=BROWN given name: ROSE', 'surname={name} given name: {name}'], ['surname=BROWN display name=WILL x=1', 'surname={name} display name={name} x=1'],
+      ['surname=BROWN given  name: ROSE', 'surname={name} given  name: {name}'], ['surname=BROWN given\tname: ROSE', 'surname={name} given\tname: {name}'],
+      ['surname=BROWN family \t name: ROSE', 'surname={name} family \t name: {name}'],
+      // A key that ends in `name` does not end the value: it may be the end of a field's name written another way.
+      [String.raw`surname=BROWN family \t name: ROSE`, String.raw`surname={name} family \t name: {name}`], ['surname=BROWN name=WILL', 'surname={name} name={name}'],
+      ['surname=BROWN filename=WILL.txt', 'surname={name} filename={name}.txt'],
+      // After a colon (YAML), the value runs to the line's end or the next assignment: a comma is the name's.
+      ['displayName: BROWN, ROSE', 'displayName: {name}, {name}'], ['displayName: BROWN, status: WILL', 'displayName: {name}, status: WILL'],
+    ], c);
+    table([['full_name=MAY BROWN-PAGE: guests', 'full_name={name} {name}-{name}: guests'], ['full_name=MAY BROWN-PAGE guests', 'full_name={name} {name}-{name} guests']],
+      { people: ['Rose May Brown-Page'] });
+    stays(['status=WILL', 'colour=BROWN mode=WILL', 'displayName=Quincy'], c);
+  });
+  it('a field named for a message has no rule of its own: only main\'s words in lowercase, after a lowercase extension, start one', () => {
+    const later = 'smith photos.zip';
+    for (const word of ['unrecognized', 'unrecognised', 'undefined', 'illegal', 'forbidden', 'unauthorized', 'unreadable', 'aborted', 'interrupted', 'killed',
+      "didn't", 'expected', 'stale', 'read-only', 'readonly', 'overflow', 'exceeded', 'mismatch', 'access denied', 'PERMISSION DENIED', 'Permission denied']) {
+      table([[`/srv/x.zip: ${word} ${later}`, '{path}'], [`"/srv/x.zip: ${word} ${later}"`, '"{path}"'], [`{"message":"/srv/x.zip: ${word} ${later}"}`, '{"message":"{path}"}'],
+        [`{"error":"/srv/x.zip: ${word} ${later}"}`, '{"error":"{path}"}']]);
+    }
+    table([
+      ['{"message":"/srv/x.conf: Permission denied while saving backup.tar"}', '{"message":"{path}"}'],
+      ['{"error":"/srv/data/x.conf: Is a directory"}', '{"error":"{path}"}'],
+      ['{"message":"/srv/x.conf: failed while saving /srv/backup/y.tar"}', '{"message":"{path}"}'],
+      ['{"message":"/srv/x.conf: permission denied while saving backup.tar"}', '{"message":"{path}: permission denied while saving backup.tar"}'],
+      ['{"msg":"/srv/a.conf: Failed for member will on host desk:443"}', '{"msg":"{path}"}'],
+    ]);
+    // With nothing later like a file, the path ends at the colon whatever the word, as it did.
+    table([['/srv/x.js: undefined is not a function', '{path}: undefined is not a function'], ['/srv/data/IMG_0001.JPG: failed', '{path}: failed']]);
+    table([['/srv/x.conf: permission denied while saving backup.tar', '{path}: permission denied while saving backup.tar'], ['"/srv/x.conf: no such file or directory"', '"{path}: no such file or directory"'],
+      ['/srv/x.conf:\tpermission denied while saving backup.tar', '{path}:\tpermission denied while saving backup.tar']]);
+  });
+  it('a file URL is one with its scheme in any case, one slash or a host before its drive, and so is every other scheme', () => {
+    table([
+      ['File:///C:/Quincy', 'file://{path}'], ['FILE:///C:/Fernsby%20Family/x.pdf', 'file://{path}'], ['see File:///C:/ now', 'see file://{path} now'],
+      ['open FILE://D:/Fernsby Family/x.pdf failed', 'open file://{path} failed'], ['File:///srv/Fernsby/x.pdf', 'file://{path}'],
+      ['FILE://nas/Fernsby/x.pdf', 'file://{path}'], ['fIlE:///C:/Quincy', 'file://{path}'], ['fIlE:///srv/Fernsby/x.pdf', 'file://{path}'],
+      ['FILE:/C:/Quincy', 'file://{path}'], ['file:/C:/Quincy', 'file://{path}'], ['FILE://localhost/C:/Quincy', 'file://{path}'],
+      ['file://localhost/C:/Quincy/x.pdf', 'file://{path}'], ['see file://localhost/C:/ now', 'see file://{path} now'],
+      ['SMB://nas/Fernsby/x.pdf', 'SMB://{path}'], ['S3://bucket/Fernsby/x.pdf', 'S3://{path}'], ['Sftp://h/Fernsby/x', 'Sftp://{path}'],
+      ['WebDavs://h/Fernsby/x', 'WebDavs://{path}'], ['NFS://h/Fernsby', 'NFS://{path}'], ['UNIX:///run/Fernsby/x.sock', 'UNIX://{path}'],
+    ]);
+    stays(['File:///usr/lib/x.so', 'the page opens here as FILE://, where no address names it', 'https://example.org/Fernsby/x']);
+  });
+});
+
+describe('a field read as its escaped form says, its key carried to the value, and paths joined or long masked whole (HB-2024)', () => {
+  const table = (rows: ReadonlyArray<readonly [string, string]>, c: Parameters<typeof redactForPublic>[1] = {}) => { for (const [a, b] of rows) expect(redactForPublic(a, c), a).toBe(b); };
+  const stays = (rows: readonly string[], c: Parameters<typeof redactForPublic>[1] = {}) => { for (const a of rows) expect(redactForPublic(a, c), a).toBe(a); };
+  const c = { people: ['Rose Brown', 'Will Page'] };
+  it('a person\'s name field in escaped JSON is read as the JSON it stands for, to its own closing quote, a level down too', () => {
+    table([
+      [String.raw`{\"displayName\":\"BROWN, ROSE\"}`, String.raw`{\"displayName\":\"{name}, {name}\"}`],
+      [String.raw`"{\"displayName\":\"BROWN, ROSE\"}"`, String.raw`"{\"displayName\":\"{name}, {name}\"}"`],
+      [String.raw`"{\\\"surname\\\":\\\"BROWN; ROSE\\\"}"`, String.raw`"{\\\"surname\\\":\\\"{name}; {name}\\\"}"`],
+      // A quote escaped inside the escaped value is the value's; its own closing quote ends it, and the next field is not a name's.
+      [String.raw`{\"displayName\":\"BROWN \\\"alias\\\", ROSE\"}`, String.raw`{\"displayName\":\"{name} \\\"alias\\\", {name}\"}`],
+      [String.raw`{\"displayName\":\"BROWN\", \"status\":\"WILL\"}`, String.raw`{\"displayName\":\"{name}\", \"status\":\"WILL\"}`],
+      [String.raw`{\"displayName\":\"BROWN \\\\\", \"status\":\"WILL\"}`, String.raw`{\"displayName\":\"{name} \\\\\", \"status\":\"WILL\"}`],
+      // The value's own closing quote has its level's backslash after an escaped backslash: WILL is past it.
+      [String.raw`{\"displayName\":\"BROWN \\\\\" WILL\"}`, String.raw`{\"displayName\":\"{name} \\\\\" WILL\"}`],
+    ], c);
+  });
+  it('a name field with an escaped quote after a plain key\'s colon is read to the line\'s end, as main read it', () => {
+    table([
+      [String.raw`displayName: \"BROWN\" ROSE`, String.raw`displayName: \"{name}\" {name}`],
+      [String.raw`displayName:\"\"BROWN\"`, String.raw`displayName:\"\"{name}\"`],
+      [String.raw`displayName:\"\"BROWN\" ROSE`, String.raw`displayName:\"\"{name}\" {name}`],
+      [String.raw`surname: \'BROWN\' ROSE`, String.raw`surname: \'{name}\' {name}`],
+      [String.raw`displayName: \"BROWN\" # ROSE`, String.raw`displayName: \"{name}\" # {name}`],
+      [String.raw`displayName:\"BROWN \"alias\" ROSE\"`, String.raw`displayName:\"{name} \"alias\" {name}\"`],
+      [String.raw`displayName: \\\"BROWN\\\" ROSE`, String.raw`displayName: \\\"{name}\\\" {name}`],
+      [`displayName:${' '.repeat(40)}\\"BROWN\\" ROSE`, `displayName:${' '.repeat(40)}\\"{name}\\" {name}`],
+      [String.raw`"displayName": \"BROWN\" ROSE`, String.raw`"displayName": \"{name}\" {name}`],
+    ], c);
+  });
+  it('a person\'s name field\'s value on the lines below its key, as a YAML block or a value on the next line, is the field\'s', () => {
+    table([
+      ['displayName: |\n  BROWN, ROSE\nstatus: WILL\n', 'displayName: |\n  {name}, {name}\nstatus: WILL\n'],
+      ['displayName: >-\n    BROWN,\n    ROSE\n', 'displayName: >-\n    {name},\n    {name}\n'],
+      ['- displayName: |\n    BROWN\n  status: WILL\n', '- displayName: |\n    {name}\n  status: WILL\n'],
+      ['  displayName: |2 # was ROSE\n\n     ROSE\n  status: WILL', '  displayName: |2 # was {name}\n\n     {name}\n  status: WILL'],
+      // A comment on the key's own line is the field's too, as main read it.
+      ['displayName: # was BROWN\n  WILL\n', 'displayName: # was {name}\n  {name}\n'], ['displayName: | # BROWN\n  WILL\n', 'displayName: | # {name}\n  {name}\n'],
+      ['- displayName: # BROWN, ROSE\n    WILL\n', '- displayName: # {name}, {name}\n    {name}\n'], ['displayName: >-   # ROSE\n\n  PAGE\n', 'displayName: >-   # {name}\n\n  {name}\n'],
+      ['displayName:\n  BROWN, ROSE\nstatus: WILL', 'displayName:\n  {name}, {name}\nstatus: WILL'],
+      ['{\n  "displayName":\n    "BROWN, ROSE",\n  "status": "WILL"\n}', '{\n  "displayName":\n    "{name}, {name}",\n  "status": "WILL"\n}'],
+    ], c);
+    // A key with nothing under it, or a setting with `=`, takes nothing from the next line.
+    stays(['displayName:\nstatus: WILL', 'displayName: |\nstatus: WILL', 'surname=\n  WILL'], c);
+  });
+  it('a path field in an escaped JSON string has this install\'s folders and its home masked first, as everywhere', () => {
+    table([[String.raw`{"file":"\/opt\/homebrew\/var\/rivergate\/nightly.tar"}`, String.raw`{"file":"{path}\/nightly.tar"}`]], { paths: ['/opt/homebrew/var/rivergate'] });
+    table([[String.raw`{"file":"\/tmp\/rivergate"}`, '{"file":"{path}"}'], [String.raw`"{\"path\":\"\/tmp\/rivergate\\/nightly.tar\"}"`, String.raw`"{\"path\":\"{path}\\\/nightly.tar\"}"`]], { paths: ['/tmp/rivergate'] });
+    table([[String.raw`{"path":"\/usr\/lib\/rivergate\/Quincy Family\/x.pdf"}`, '{"path":"{path}"}']], { paths: ['/usr/lib/rivergate'] });
+    table([[String.raw`{"path":"\/nix\/store\/rivergate\/x.pdf"}`, String.raw`{"path":"{path}\/x.pdf"}`]], { paths: ['/nix/store/rivergate'] });
+    table([[String.raw`{"cwd":"\/home\/pat"}`, '{"cwd":"~"}'], [String.raw`{"path":"/home/pat/hatchabot-data/x.db\n"}`, '{"path":"~/hatchabot-data/{path}"}']], { home: '/home/pat' });
+  });
+  it('a path field\'s JSON string kept whole is read as any string, so a second path in it is masked as main masked it', () => {
+    table([
+      [String.raw`{"PYTHONPATH":"\/usr\/lib\/python3:\/srv\/rivergate\/scripts"}`, String.raw`{"PYTHONPATH":"\/usr\/lib\/{path}"}`],
+      [String.raw`{"mount":"\/nix\/store\/abc:\/mnt\/rivergate"}`, String.raw`{"mount":"\/nix\/store\/{path}"}`],
+      [String.raw`{"dir":"\/tmp\/abc:\/srv\/rivergate\/x"}`, String.raw`{"dir":"\/tmp\/abc:{path}"}`],
+      [String.raw`{"path":"/usr/lib/python3:\n/srv/rivergate/x"}`, '{"path":"/usr/lib/{path}"}'],
+      [String.raw`{"path":"\/opt\/homebrew\/lib:\/srv\/Rivergate\/x"}`, String.raw`{"path":"\/opt\/homebrew\/{path}"}`],
+      [String.raw`{"dir":"\/usr\/lib\/abc:\\\\nas\\fernsby"}`, String.raw`{"dir":"\/usr\/lib\/{path}"}`],
+      [String.raw`{"path":"\u002fopt\u002fhomebrew\u002flib?~\u002fFernsby\u002fx"}`, String.raw`{"path":"\u002fopt\u002fhomebrew\u002flib?~\{path}"}`],
+      [String.raw`{"msg":"{\"path\":\"\\/usr\\/lib\\/python3:\\/srv\\/rivergate\\/scripts\"}"}`, String.raw`{"msg":"{\"path\":\"\\\/usr\\\/lib\\\/{path}\"}"}`],
+      [String.raw`path: "\/usr\/lib\/python3:\/srv\/rivergate\/scripts"`, String.raw`path: "\/usr\/lib\/{path}"`],
+    ]);
+  });
+  it('a path field\'s key is carried to its value across spaces, newlines and a JSON writer\'s escapes', () => {
+    table([
+      [`"error_path":${' '.repeat(40)}"/srv/x.conf: failed family photos.zip"`, `"error_path":${' '.repeat(40)}"{path}"`],
+      ['"error_path":\n  "/srv/x.conf: failed family photos.zip"', '"error_path":\n  "{path}"'],
+      [String.raw`{"error_path":"\/srv\/x.conf: failed family photos.zip"}`, String.raw`{"error_path":"{path}"}`],
+      [String.raw`{"error_path": "\/srv\/x.conf: failed family photos.zip"}`, String.raw`{"error_path": "{path}"}`],
+      [String.raw`"{\"error_path\":\"\\/srv\\/x.conf: failed family photos.zip\"}"`, String.raw`"{\"error_path\":\"{path}\"}"`],
+      [String.raw`{\"error_path\":\"\\/srv\\/x.conf: failed family photos.zip\"}`, String.raw`{\"error_path\":\"{path}\"}`],
+      // A JSON string's \t or \n between the name and the value, read as the string reads.
+      [String.raw`"{\"error_path\":\t\"\/srv\/x.conf: failed family photos.zip\"}"`, String.raw`"{\"error_path\":\t\"{path}\"}"`],
+      [String.raw`"{\"error_path\":\n  \"/srv/x.conf: failed family photos.zip\"}"`, String.raw`"{\"error_path\":\n  \"{path}\"}"`],
+    ]);
+    // A field named for a message has no rule of its own (HB-2019): the same message reads the same quoted, unquoted or escaped.
+    const kept = '{path}: permission denied while saving backup.tar';
+    table([
+      [String.raw`{"message":"\/srv\/x.conf: permission denied while saving backup.tar"}`, `{"message":"${kept}"}`],
+      ['message=/srv/x.conf: permission denied while saving backup.tar', `message=${kept}`],
+      [String.raw`{\"message\":\"/srv/x.conf: permission denied while saving backup.tar\"}`, String.raw`{\"message\":\"` + kept + String.raw`\"}`],
+    ]);
+  });
+  it('a path field\'s quoted value is read to its matching quote, an apostrophe or the other quote inside it too, and masked whole, a file URL in any case', () => {
+    table([
+      [`{"error_path":"/srv/Team's autumn collection"}`, '{"error_path":"{path}"}'],
+      [String.raw`{\"error_path\":\"/srv/Team's autumn collection\"}`, String.raw`{\"error_path\":\"{path}\"}`],
+      [`path: '/srv/Team"s autumn collection'`, `path: '{path}'`], [`path: '/srv/Team''s autumn collection'`, `path: '{path}'`],
+      [String.raw`{"path":"/srv/a \"Quincy\" club"}`, '{"path":"{path}"}'], ['dir: `~/Team\'s autumn collection`', 'dir: `~/{path}`'],
+      ['dir: `/srv/Team\'s autumn collection`', 'dir: `{path}`'],
+      // Escaped JSON a level down and two: the closing quote is the one with as many backslashes as the opening one.
+      [String.raw`{\\\"error_path\\\":\\\"/srv/Team's autumn collection\\\"}`, String.raw`{\\\"error_path\\\":\\\"{path}\\\"}`],
+      [`{${'\\'.repeat(7)}"error_path${'\\'.repeat(7)}":${'\\'.repeat(7)}"/srv/Team's autumn collection${'\\'.repeat(7)}"}`, `{${'\\'.repeat(7)}"error_path${'\\'.repeat(7)}":${'\\'.repeat(7)}"{path}${'\\'.repeat(7)}"}`],
+      ['{"path":"FILE:///C:/Quincy art club"}', '{"path":"file://{path}"}'], ['{"path":"file:///srv/Quincy art club"}', '{"path":"file://{path}"}'],
+      // Written back as the string was, its slashes escaped.
+      ['{"path":"smb://nas/Quincy art club"}', '{"path":"smb://{path}"}'], [String.raw`{"path":"file:\/\/\/C:\/Quincy art club"}`, String.raw`{"path":"file:\/\/{path}"}`],
+      // What follows the closing quote is read as before.
+      [`{"path":"/srv/Team's x", "note":"see /srv/Roe Family/y.pdf"}`, '{"path":"{path}", "note":"see {path}"}'],
+    ]);
+    stays(['{"path":"file:///usr/lib/x.so"}', '{"path":"/usr/lib/x.so"}', '{"path":"/v1/hosts"}', `{"path":"/login"}`, `{"path":"it's /srv"}`]);
+    // A scheme's URL at those levels: masked whole. (What follows the mask loses its backslashes, as on main.)
+    for (const n of [3, 7]) {
+      const b = '\\'.repeat(n);
+      for (const [url, mask] of [['FILE:///C:/Quincy art club', 'file://{path}'], ['smb://nas/Quincy art club', 'smb://{path}']]) {
+        const out = redactForPublic(`{${b}"path${b}":${b}"${url}${b}"}`, {});
+        expect(out, url).toContain(mask);
+        expect(out, url).not.toMatch(/Quincy|art|club/);
+      }
+    }
+  });
+  it('a word with many escaped separators is one path, masked whole however long', () => {
+    for (const n of [10, 100, 400]) {
+      table([[`ls /srv/a${'\\;b'.repeat(n)}/c`, 'ls {path}'], [`ls /srv/a${'\\;b'.repeat(n)}.pdf`, 'ls {path}'], [`ls /a\\;${'b\\ '.repeat(n)}c/d`, 'ls {path}']]);
+    }
+  });
+  it('two paths joined by punctuation with no space, the second a drive or a scheme\'s URL, are each masked whole', () => {
+    table([
+      ['paths=file:/C:/a,smb://nas/Rivergate', 'paths=file://{path},smb://{path}'], ['/srv/x,C:/Rivergate', '{path},{path}'],
+      ['/srv/x)C:/Rivergate', '{path}){path}'], ["/srv/x',C:/Rivergate", "{path}',{path}"], ['/srv/x]smb://nas/Rivergate', '{path}]smb://{path}'],
+      ['/srv/x}C:/Rivergate', '{path}}{path}'], ['/srv/x&C:/Rivergate', '{path}&{path}'], ['/srv/x+C:/Rivergate', '{path}+{path}'],
+      ['/srv/x=smb://nas/Rivergate', '{path}=smb://{path}'], ['C:\\a,D:\\Rivergate', '{path},{path}'], ['see (/srv/x)C:/Rivergate', 'see ({path}){path}'],
+      ['/srv/x,file:/C:/Rivergate', '{path},file://{path}'], ['/srv/x,SMB://nas/Rivergate', '{path},SMB://{path}'],
+      // A first path kept alone but not with the joiner and the lead main read on to: masked, as main masked it.
+      ['/tmp/x,C:/Rivergate', '{path},{path}'], ['/tmp/x)FILE:///C:/Rivergate', '{path})file://{path}'],
+    ]);
+    // One main kept on to that colon stays.
+    table([['/usr/lib/libx.so,smb://nas/Rivergate', '/usr/lib/libx.so,smb://{path}']]);
+    // An apostrophe joins nothing: between quotes it would part what is read as one quoted path, masked to its end.
+    table([
+      [`"/usr/lib/x.so'C:/Users/rose/tax returns"`, '"/usr/lib/{path}"'], [`"/usr/lib/x.so'smb://nas/quillon/x fernsby"`, '"/usr/lib/{path}"'],
+      [`{"msg":"/usr/lib/x.so'C:/quillon/x fernsby"}`, '{"msg":"/usr/lib/{path}"}'],
+    ]);
+  });
+});
+
+describe('each scan stays linear (HB-1997, HB-1998, HB-2004)', () => {
+  const make = (unit: string) => (n: number) => unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
+  const scales = (f: (n: number) => unknown, small: number) => {
+    const a = cpuMs(() => f(small)), b = cpuMs(() => f(4 * small));
+    // Four times the text, about four times the CPU: never sixteen.
+    expect(b).toBeLessThan(8 * Math.max(a, 2) + 20);
+  };
+  it('the draft edit\'s cut walks back over a long word once, whether the cut is at a space or deep in a word', () => {
+    // A space at the cut: the pattern main used (/\S*$/) started again at every character of the word before it.
+    scales((n) => boundInput(`${'x'.repeat(n - 1)} and more`, n), 15_000);
+    // The cut deep in a word: the walk back goes over n - 2 characters, once.
+    expect(boundInput(`a ${'x'.repeat(2 * 15_000)}`, 15_000)).toBe('a ');
+    scales((n) => boundInput(`a ${'x'.repeat(2 * n)}`, n), 15_000);
+    expect(boundInput('plum pie tart', 7)).toBe('plum ');
+    expect(boundInput('plum pie tart', 9)).toBe('plum pie ');
+    expect(boundInput('plum pie', 20)).toBe('plum pie');
+  });
+  const c = { home: '/home/pat', user: 'will', users: ['max'], people: ['Rose Brown', 'Will Page'] };
+  // Each family's output first, then its cost: a family the masking does not read as meant would time nothing.
+  // Each: the measured text, a sample, the sample masked, and what the measured text's masked start and end hold, when
+  // it is not the sample's mask.
+  const families: Record<string, [(n: number) => string, string, string, ([string, string] | null)?]> = {
+    'UNC paths stuck to options': [make('-I\\\\a\\bc '), '-I\\\\a\\bc ', '-I{path} '],
+    'file URL drives': [make('file:///C:/a '), 'file:///C:/a ', 'file://{path} '],
+    'file URL drive roots': [make('file:///C:/ '), 'file:///C:/ ', 'file://{path} '],
+    'escaped separators': [make('/a\\;b'), '/a\\;b/c', '{path}'],
+    'escaped separators before a folder': [make('/a\\;b/'), '/a\\;b/', '{path}'],
+    // One word of escaped separators however long, with a separator at its end: one path, masked whole (HB-2024).
+    'escaped separators in a word': [(n) => `/a${make('\\;b')(n)}/c`, '/a\\;b\\;b/c', '{path}'],
+    'escaped spaces after an escaped separator': [(n) => `/a\\;${make('b\\ ')(n)}c/d`, '/a\\;b\\ c/d', '{path}'],
+    'escaped separators before a file\'s end': [(n) => `/s/a${make('\\;b')(n)}.pdf`, '/s/a\\;b\\;b.pdf', '{path}'],
+    'runs of backslashes': [(n) => `/a/b${make('\\\\\\;')(n)}`, '/a/b\\\\\\;c/d', '{path}', ['{path}', '\\\\\\;']],
+    'name fields': [make('surname=BROWN '), 'surname=BROWN ', 'surname={name} '],
+    'quoted messages': [make('"/a/b.c: failed d.e" '), '"/a/b.c: failed d.e" ', '"{path}: failed d.e" '],
+    'colons in a quoted path': [(n) => `"/a/${make('b.c: x ')(n)}"`, '"/a/b.c: x "', '"{path}"'],
+    'path fields': [make('{"path":"/a/b.c: is a directory"} '), '{"path":"/a/b.c: is a directory"} ', '{"path":"{path}"} '],
+    'articles in a message': [make('"/a/b.c: is a d.e" '), '"/a/b.c: is a d.e" ', '"{path}" '],
+    'trailing stars': [make('/a/b* '), '/a/b* ', '{path}* '],
+    'extension globs': [make('/a/b.* '), '/a/b.* ', '{path}.* '],
+    'globs after a file\'s name': [make('/tmp/a.pdf* '), '/tmp/a.pdf* ', '{path}* '],
+    'escaped separators before a drive': [make('/a/b\\;C:/d '), '/a/b\\;C:/d ', '{path};{path} '],
+    'escaped separators before a drive\'s colon later': [make('/a/b\\;c,C:/d '), '/a/b\\;c,C:/d ', '{path};c,{path} '],
+    'escaped-slash paths before an escaped separator': [make('\\/a\\/b \\;c/d '), '\\/a\\/b \\;c/d ', '{path} \\;c/d '],
+    'long quoted messages': [(n) => `"/a/b.c: failed ${make('d ')(n)}E/f"`, '"/a/b.c: failed d d E/f"', '"{path}"'],
+    'long quoted messages, all prose': [(n) => `"/a/b.c: failed ${make('d ')(n)}e"`, '"/a/b.c: failed d e"', '"{path}: failed d e"', ['{path}', 'd d e"']],
+    'stars': [make('/a*'), '/a/b*/c', '{path}'],
+    // One long word each: a run of stops before a letter, after a file's name and a colon, quoted and not, and as a
+    // credential's value.
+    'a long word of stops in a message': [(n) => `/a/b.c: no a${'.'.repeat(n)}x`, '/a/b.c: no such file', '{path}: no such file', ['{path}: no a..', '...x']],
+    'a long word of stops in a quoted message': [(n) => `"/a/b.c: no a${'.'.repeat(n)}x"`, '"/a/b.c: no such file"', '"{path}: no such file"'],
+    'a long word of stops as a first word': [(n) => `/a/b.c: a${'.'.repeat(n)}x`, '/a/b.c: failed', '{path}: failed', ['{path}: a..', '...x']],
+    'a long credential value of stops': [(n) => `token: /a/b${'.'.repeat(n)}x failed`, 'token: /a/b.c failed', 'token: *** failed'],
+    // HB-2019, HB-2021.
+    'quoted name fields': [make('displayName="BROWN, ROSE" '), 'displayName="BROWN, ROSE" ', 'displayName="{name}, {name}" '],
+    'escaped quotes in quoted name fields': [make('displayName="BROWN \\"x\\", ROSE" '), 'displayName="BROWN \\"x\\", ROSE" ', 'displayName="{name} \\"x\\", {name}" '],
+    'a long quoted name field of escaped quotes': [(n) => `displayName="BROWN ${make('\\" ')(n)}ROSE"`, 'displayName="BROWN \\" \\" ROSE"', 'displayName="{name} \\" \\" {name}"'],
+    'doubled quotes in quoted name fields': [make("displayName: 'O''BROWN, ROSE' "), "displayName: 'O''BROWN, ROSE' ", "displayName: 'O''{name}, {name}' "],
+    'a long quoted name field of doubled quotes': [(n) => `displayName: 'BROWN ${make("'' ")(n)}ROSE'`, "displayName: 'BROWN '' '' ROSE'", "displayName: '{name} '' '' {name}'"],
+    'unclosed quoted name fields': [make('displayName="BROWN '), 'displayName="BROWN ', 'displayName="{name} '],
+    'unquoted name fields before an assignment': [make('surname=BROWN status=WILL '), 'surname=BROWN status=WILL ', 'surname={name} status=WILL '],
+    'assignments at a name field\'s start': [make('surname= status=WILL '), 'surname= status=WILL ', 'surname= status=WILL ', ['surname= status=WILL ', 'surname= status=WILL ']],
+    'a long name field of assignments': [(n) => `surname=BROWN ${make('a=b ')(n)}`, 'surname=BROWN a=b a=b ', 'surname={name} a=b a=b ', ['surname={name} a=b', 'a=b a=b ']],
+    // Past 200 characters the field is read no further, as main read it.
+    'a long name field of name parts written as keys': [(n) => `surname=BROWN ${make('ROSE: ')(n)}`, 'surname=BROWN ROSE: ROSE: ', 'surname={name} {name}: {name}: ', ['surname={name} {name}: {name}:', 'ROSE: ROSE: ']],
+    'spaces in an unquoted name field': [(n) => make('surname=BROWN' + ' '.repeat(190) + 'x=y ')(n), `surname=BROWN${' '.repeat(190)}x=y `, `surname={name}${' '.repeat(190)}x=y `],
+    'two-word field names after spaces': [make('surname=BROWN given\t\tname: ROSE '), 'surname=BROWN given\t\tname: ROSE ', 'surname={name} given\t\tname: {name} '],
+    'YAML name fields': [make('displayName: BROWN, ROSE\n'), 'displayName: BROWN, ROSE\n', 'displayName: {name}, {name}\n'],
+    'URLs in a name field': [make('surname=BROWN https://example.org/WILL '), 'surname=BROWN https://example.org/WILL ', 'surname={name} https://example.org/{name} '],
+    'file URLs in capitals': [make('File:///C:/a '), 'File:///C:/a ', 'file://{path} '],
+    'file URLs with a host before a drive': [make('FILE://localhost/C:/a '), 'FILE://localhost/C:/a ', 'file://{path} '],
+    'a long file URL host': [(n) => `file://${'h'.repeat(n)}/C:/a`, 'file://hh/C:/a', 'file://{path}'],
+    'schemes in capitals': [make('SMB://a/b '), 'SMB://a/b ', 'SMB://{path} '],
+    // HB-2024.
+    'escaped JSON name fields': [make('{\\"displayName\\":\\"BROWN, ROSE\\"} '), '{\\"displayName\\":\\"BROWN, ROSE\\"} ', '{\\"displayName\\":\\"{name}, {name}\\"} '],
+    'unclosed escaped name fields': [make('displayName=\\"BROWN '), 'displayName=\\"BROWN ', 'displayName=\\"{name} '],
+    'YAML block name fields': [make('displayName: |\n  BROWN, ROSE\n'), 'displayName: |\n  BROWN, ROSE\n', 'displayName: |\n  {name}, {name}\n'],
+    'a long YAML block name field': [(n) => `displayName: |\n${make('  ROSE\n')(n)}`, 'displayName: |\n  ROSE\n  ROSE\n', 'displayName: |\n  {name}\n  {name}\n', ['{name}', 'ROSE']],
+    'name keys with nothing under them': [make('displayName:\n'), 'displayName:\n', 'displayName:\n', ['displayName:', 'displayName:']],
+    // One long line of keys whose rest is a comment: each reads 256 characters of it at most, and its line's start once.
+    'name keys in one long comment line': [make('surname: # x: surname: # ROSE: '), 'surname: # x: surname: # ROSE: ', 'surname: # x: surname: # {name}: '],
+    'name fields in one long comment line': [make('displayName: # status=WILL '), 'displayName: # status=WILL ', 'displayName: # status=WILL ', null],
+    'path fields with an apostrophe': [make('{"path":"/a/b\'s c"} '), '{"path":"/a/b\'s c"} ', '{"path":"{path}"} '],
+    'path fields across spaces': [make('"path":     "/a/b c: failed d.e" '), '"path":     "/a/b c: failed d.e" ', '"path":     "{path}" '],
+    'escaped path fields': [make('{"path":"\\/a\\/b: failed c.d"} '), '{"path":"\\/a\\/b: failed c.d"} ', '{"path":"{path}"} '],
+    // With no closing quote on the line, left to the other rules: each value read to its line's end, once.
+    'unclosed path fields': [make('path: "/a/b c\n'), 'path: "/a/b c\n', 'path: "{path} c\n'],
+    'unclosed escaped path fields of each level': [make('path:\\"/a/b c\npath:\\\\\\"/a/b c\n'), 'path:\\"/a/b c\npath:\\\\\\"/a/b c\n', 'path:\\"{path} c\npath:\\\\\\"{path} c\n'],
+    'a long unclosed path field': [(n) => `path: "/a/b ${make('c ')(n)}`, 'path: "/a/b c c ', 'path: "{path} c c ', ['{path}', 'c c ']],
+    'a long path field': [(n) => `{"path":"/a/${make("b'c ")(n)}"}`, '{"path":"/a/b\'c b\'c "}', '{"path":"{path}"}'],
+    'a path field\'s key across a long run of spaces and newlines': [(n) => `"path":${make(' \n')(n)}"/a/b'c d"`, '"path": \n "/a/b\'c d"', '"path": \n "{path}"', ['"path":', '{path}']],
+    'joined paths': [make('/a/b,C:/d '), '/a/b,C:/d ', '{path},{path} '],
+    'joined scheme URLs': [make('/a/b)smb://c/d '), '/a/b)smb://c/d ', '{path})smb://{path} '],
+  };
+  // The mask a family's sample is masked with, and so the measured text near its start and its end (review point 15):
+  // a scan that gave up on a long text would time nothing.
+  const marker = (masked: string) => /\{[a-z-]+\}|\*\*\*/.exec(masked)![0];
+  for (const [name, [text, sample, masked, ends]] of Object.entries(families)) {
+    it(`${name}: masked as meant, near the start and the end of what is measured, and 60,000 characters cost at most about four times 15,000`, () => {
+      expect(redactForPublic(sample, c)).toBe(masked);
+      if (ends !== null) {
+        const out = redactForPublic(text(60_000), c), [head, tail] = ends ?? [marker(masked), marker(masked)];
+        expect(out.slice(0, 400), name).toContain(head);
+        expect(out.slice(-400), name).toContain(tail);
+      }
+      scales((n) => redactForPublic(text(n), c), 15_000);
+    });
+  }
+});
+
 describe('the masks and GitHub markdown (HB-0405)', () => {
   it('a mask outside a code fence is not shaped like an HTML tag, which GitHub would drop', () => {
     const r = buildReport({ title: 'Fails on kitchen-box', whatHappened: 'open /srv/a/b failed for sam@example.org at 203.0.113.7 on old-nas.local', by: 'person' },
@@ -1346,6 +2010,20 @@ describe('the installed source, read-only', () => {
     const real = "HTTP 400 'request format rejected' on every request when model = claude-opus-5-5\n### What happened\nWhen the chat was switched to claude-opus-5-5, every message failed with 'LLM request failed (request format rejected, HTTP 400).'";
     expect(knownProblems(process.cwd(), real).map((k) => k.title)[0]).toMatch(/request format rejected, HTTP 400/);
     expect(knownProblems(process.cwd(), 'The garden agent planted tomatoes in "the wrong raised bed again" today.')).toEqual([]);
+  });
+
+  it('a long run of dots or commas in a draft takes time in step with it, on each GET (release review C of wave 11)', () => {
+    // The end's punctuation was trimmed by a pattern tried from each character of the run, read to its end each time.
+    knownProblems(process.cwd(), 'warm the cache');
+    for (const u of ['.', '. ', ',;', ': ']) {
+      const draft = (n: number) => `It stopped ${u.repeat(n / u.length)}x`;
+      let a = Infinity, b = Infinity;
+      for (let round = 0; round < 3 && !(b < 8 * Math.max(a, 1) + 10); round++) {
+        a = Math.min(a, cpuMs(() => knownProblems(process.cwd(), draft(4000))));
+        b = Math.min(b, cpuMs(() => knownProblems(process.cwd(), draft(16_000))));
+      }
+      expect(b, JSON.stringify(u)).toBeLessThan(8 * Math.max(a, 1) + 10);
+    }
   });
 
   it('searches the code and docs, capped', async () => {
@@ -1882,5 +2560,744 @@ describe('the report routes mask private names and known credentials, on every w
     expect(d.body).toContain('runtime.failed');
     expect(d.body).toContain('login refused for *** at the gate');
     expect(`${d.body}\n${decodeURIComponent(d.issueUrl)}`).not.toContain('seedling');
+  });
+});
+
+describe('the last pass, on what the rules give, which only adds masks (HB-1996, HB-2048, HB-2049)', () => {
+  // Only as text leaves (redactForView): redactForPublic, which makes the kept draft, is the rules' alone.
+  const pub = (s: string) => redactForView(s, ctx);
+  // Each row is masked as shown, and a second read (a kept draft read again) changes nothing.
+  const table = (rows: ReadonlyArray<readonly [string, string]>) => {
+    for (const [a, b] of rows) { expect(pub(a), a).toBe(b); expect(pub(b), `read again: ${a}`).toBe(b); }
+  };
+  const stays = (rows: readonly string[]) => { for (const a of rows) expect(pub(a), a).toBe(a); };
+
+  it('a setting with spaces around its separator is masked as it would be without them; the next setting stays', () => {
+    table([
+      ['PASSWORD= plum MODE=zqdev', 'PASSWORD= *** MODE=zqdev'], ['password : plum MODE=zqdev', 'password : *** MODE=zqdev'],
+      ['PASSWORD=\tplum MODE=zqdev', 'PASSWORD=\t*** MODE=zqdev'], ['db_pass= plum MODE=zqdev', 'db_pass= *** MODE=zqdev'],
+      ['GARDEN_KEY= plum MODE=zqdev', 'GARDEN_KEY= *** MODE=zqdev'], ['dbPass : pl4m MODE=zqdev', 'dbPass : *** MODE=zqdev'],
+      ['Uid=garden;PWD= plum;', 'Uid=garden;PWD= ***;'], ['PASSWORD= "plum(pie" MODE=zqdev', 'PASSWORD= *** MODE=zqdev'],
+      ['PASSWORD= plum|echo', 'PASSWORD= ***|echo'], ['your password : hunter2', 'your password : ***'],
+      ['PASSWORD= plum\\ pie MODE=zqdev', 'PASSWORD= *** MODE=zqdev'], ['password : plum # note', 'password : *** # note'],
+      // Main's own forms stay as main gives them.
+      ['password : TOKEN="plum pie"', 'password : TOKEN="***"'], ['DB_PASS: plum.pie', 'DB_PASS: ***'], ['PWD= /srv/app', 'PWD= {path}'],
+      // A mask main wrote is left whole, never cut at its closing brace.
+      ['PASSWORD= /srv/Rivergate family/x', 'PASSWORD= {path}'], ['password : /home/pat/Rivergate/x.pdf', 'password : ~/{path}'],
+      ['api_key : sam@example.org', 'api_key : {email}'], ['secret : 10.0.0.7', 'secret : {private-ip}'], ['GARDEN_KEY= {path} MODE=zqdev', 'GARDEN_KEY= {path} MODE=zqdev'],
+      // A JSON string's written tab before the colon.
+      ['{"e":"password\\t: plum MODE=zqdev"}', '{"e":"password\\t: *** MODE=zqdev"}'],
+    ]);
+    expect(redactForView('token : Rose Brown', { ...ctx, people: ['Rose Brown'] })).toBe('token : {name}');
+    // What the rules keep without the spaces stays with them: a sentence, a test's count, a reference, code.
+    stays(['the token : expired', 'pass : ok', 'PASSWORD= $DB_PASSWORD MODE=zqdev', 'PASSWORD= getPass() MODE=zqdev', 'password : # none']);
+  });
+
+  it('a value the rules masked part of goes whole; one of more than 256 characters goes but where it starts as an option, a comment or the next setting', () => {
+    // A credential known since the draft was kept: the rules mask it inside the word, and the rest of the word goes.
+    table([['your password : plum***', 'your password : ***'], ['export privateKey  :\tZqtart/***.pdf --verbose', 'export privateKey  :\t*** --verbose']]);
+    const long = 'a-b.'.repeat(80);
+    expect(maskCredentialLayouts(`the token : ${long} ok`)).toBe('the token : *** ok');
+    for (const s of [`PASSWORD= --${long}`, `PASSWORD= #${long}`, `PASSWORD= MODE=${long}`]) expect(maskCredentialLayouts(s), s).toBe(s);
+  });
+
+  it("the lines of a credential's YAML block go, real or written breaks; the next setting stays", () => {
+    table([
+      ['password: |\n  plum\n  pie\nMODE=zqdev', 'password: ***\n  ***\n  ***\nMODE=zqdev'], ['DB_PASS: |\n  plum\nMODE=zqdev', 'DB_PASS: ***\n  ***\nMODE=zqdev'],
+      ['GARDEN_KEY: >-\n  plum\nMODE=zqdev', 'GARDEN_KEY: >-\n  ***\nMODE=zqdev'], ['pass: |\n  plum\nMODE=zqdev', 'pass: |\n  ***\nMODE=zqdev'],
+      ['password : |\n  plum\nMODE=zqdev', 'password : |\n  ***\nMODE=zqdev'], ['- password: |\n    plum\n  next: 1', '- password: ***\n    ***\n  next: 1'],
+      ['password: |\r\n  plum\r\nMODE=zqdev', 'password: ***\r\n  ***\r\nMODE=zqdev'], ['password: # was plum\n  pie\nMODE=zqdev', 'password: *** ***\n  ***\nMODE=zqdev'],
+      ['password:\n  plum\n\n  pie\nMODE=zqdev', 'password:\n  ***\n\n  ***\nMODE=zqdev'], ['password: |\n  plum', 'password: ***\n  ***'],
+      // Written inside a string, as a failure's details are: main leaves `***  plum` on the name's line.
+      ['{"error":"password: |\\n  plum\\n  pie\\nMODE=zqdev"}', '{"error":"password: ***  ***\\n  ***\\nMODE=zqdev"}'],
+      ['{"error":"config read:\\npassword: |\\n  plum\\nMODE=zqdev"}', '{"error":"config read:\\npassword: ***  ***\\nMODE=zqdev"}'],
+      ['{"error":"password: |\\r\\n  plum\\r\\nMODE=zqdev"}', '{"error":"password: ***  ***\\r\\nMODE=zqdev"}'],
+      ['{"error":"pass: |\\n  plum\\nMODE=zqdev"}', '{"error":"pass: |\\n  ***\\nMODE=zqdev"}'], ['{"error":"password: |\\n  plum"}', '{"error":"password: ***  ***"}'],
+    ]);
+    // A level down, in a JSON string inside another (read again, the rules make `***\\nMODE=…` a path's mask: theirs).
+    const twice = (s: string) => JSON.stringify({ e: JSON.stringify({ e: s }) });
+    expect(pub(twice('config read:\npassword: |\n  plum\n  pie\nMODE=zqdev'))).toBe(twice('config read:\npassword: ***  ***\n  ***\nMODE=zqdev'));
+    stays(['pass: word\n  more\nMODE=zqdev', 'notes: |\n  plum\nMODE=zqdev']);
+  });
+
+  it("an option's value goes as the whole shell word, with what main left of it after its mask", () => {
+    const people = { ...ctx, people: ['May Quincy'] };
+    table([
+      ["--password 'first''second' MODE=zqdev", '--password *** MODE=zqdev'], ['--password "plum"pie"tart" MODE=zqdev', '--password *** MODE=zqdev'],
+      ['--password "ab\\"cd ef" MODE=zqdev', '--password *** *** MODE=zqdev'], ['--password "ab\\"cd ef gh" MODE=zqdev', '--password *** ***" MODE=zqdev'],
+      ['--password plum\\ pie\\ tart MODE=zqdev', '--password *** *** MODE=zqdev'], ['--password=plum\\ pie MODE=zqdev', '--password=*** *** MODE=zqdev'],
+      ['--password plum\\ pie,x', '--password *** ***'], ["--password 'a''b' Fernsby Family/x.pdf", '--password *** ***'],
+      ['--password \\"plum pie\\" MODE=zqdev', '--password *** ***\\" MODE=zqdev'], ['--token abc123def now', '--token *** ***'],
+    ]);
+    expect(redactForView('run --password plum\\ Quincy Fernsby/taxes.pdf', people)).toBe('run --password *** ***');
+    // An enclosing quote ends the word; an option, a setting, a comment and a reference stay.
+    stays(['"--password ***", "--x"', "'--password ***', '--x'", '--password $DB_PASSWORD now', '--password *** # note', '--token *** --verbose']);
+    table([['"--password plum", "--x"', '"--password ***", "--x"'], ['--password plum MODE=zqdev', '--password *** MODE=zqdev']]);
+  });
+
+  it("an option's quoted value inside a JSON string goes, a level or more down too, with every later field on its line (HB-2048)", () => {
+    for (const depth of [1, 2, 3]) {
+      const nest = (s: string) => { let t = s; for (let i = 0; i < depth; i++) t = JSON.stringify({ cmd: t }); return t; };
+      // The rules leave `***"plum pie\"…`: the last pass reads that quote as opened there, so the line's rest goes.
+      for (const a of [nest('--password "plum pie" MODE=zqdev'), nest('run --password "plum pie"')]) {
+        const b = pub(a);
+        expect(b, a).not.toMatch(/plum|pie/);
+        expect(b, a).toMatch(/--password \*\*\*/);
+        // Read again, the rules' option rule may take a backslash after the *** (theirs); no word comes back.
+        expect(pub(b), `read again: ${a}`).not.toMatch(/plum|pie/);
+      }
+      table([[nest('--password plum\\ pie MODE=zqdev'), nest('--password *** *** MODE=zqdev')]]);
+    }
+    table([['{"cmd":"--password \\"plum pie\\" MODE=zqdev"}', '{"cmd":"--password ***'], ['{"cmd":"run --password \\"plum pie\\" now"}', '{"cmd":"run --password ***']]);
+    // Compact JSON, as a failure's detail is kept: the fields after it go too, to the line's end (the cost, all words main showed).
+    table([['{"cmd":"restic --password \\"plum pie\\" backup","error":"repository locked","code":17}', '{"cmd":"restic --password ***']]);
+  });
+
+  it("a later field the rules mask by its key stays masked after an option's quoted value, at escape levels 1, 3, 7 and 15", () => {
+    const people = { ...ctx, people: ['Rose Brown', 'Will Page'] };
+    const wrap = (raw: string, n: number) => { let t = raw; for (let i = 0; i < n; i++) t = JSON.stringify({ log: t }); return t; };
+    // Each row: what main masks (an auth field's value, a path field's folders, a person field's names), which must not show.
+    const rows: ReadonlyArray<readonly [string, RegExp]> = [
+      ['{"cmd":"run --password \\"abc","auth":"\\/srv\\/x\\" zqpw zqpw2 zqpw3"}', /zqpw/],
+      ['{"cmd":"run --token \\"abc","path":"\\/srv\\/x\\" Rivergate family photos"}', /Rivergate|family|photos/],
+      ['{"cmd":"run --api-key \\"abc","displayName":"\\/srv\\/x\\" ROSE x WILL y"}', /ROSE|WILL/],
+      ['{"cmd":"run --password \\"zqv zqw\\" ","path":"/srv/Rivergate family/x.pdf"}', /zqv|zqw|Rivergate|family/],
+      ['{"cmd":"run --password \\"zqv zqw\\" ","auth":"zqa1 zqa2"}', /zqv|zqw|zqa/],
+      ['{"cmd":"run --password \\"zqv zqw\\" ","cwd":"C:\\\\Users\\\\Rose\\\\Rivergate family"}', /zqv|zqw|Rose|Rivergate|family/],
+    ];
+    for (const [raw, shown] of rows) for (const n of [0, 1, 2, 3]) {
+      const a = wrap(raw, n), b = redactForView(a, people);
+      expect(b, a).not.toMatch(shown);
+      expect(redactForView(b, people), `read again: ${a}`).not.toMatch(shown);
+    }
+  });
+
+  it("a setting's *** takes the word after it, and a YAML line's rest, which is what an escaped space or a mask over another name left (HB-2049, HB-2060)", () => {
+    table([
+      // An escaped space: the rules' mask took `plum\`, and `pie` was the same value.
+      ['PASSWORD=plum\\ pie MODE=zqdev', 'PASSWORD=*** *** MODE=zqdev'], ['export PASSWORD=plum\\ pie\\ tart now', 'export PASSWORD=*** *** now'],
+      ['{"e":"PASSWORD=plum\\\\ pie MODE=zqdev"}', '{"e":"PASSWORD=*** *** MODE=zqdev"}'], ['password = plum\\ pie MODE=zqdev', 'password = *** *** MODE=zqdev'],
+      // A colon setting first on its line is YAML: its value is the rest of the line, to a comment, a setting or a key.
+      ['password: plum pie garden', 'password: *** ***'], ['- token: plum pie garden # was set by hand', '- token: *** *** # was set by hand'],
+      ['db:\n  password: plum pie garden\n  user: x', 'db:\n  password: *** ***\n  user: x'], ['password: plum pie MODE=zqdev', 'password: *** *** MODE=zqdev'],
+      ['{"e":"db:\\n  password: plum pie garden\\n  user: x"}', '{"e":"db:\\n  password: *** ***\\n  user: x"}'],
+      // The mask of a value with a space took the next setting's name: its value is the word after the ***.
+      ['password=C:/x y/Fernsby),password: hunter2 MODE=zqdev', 'password=*** *** MODE=zqdev'], ['password=/srv/x y/fernsby}password: hunter2', 'password=*** ***'],
+      ['password=C:/x y/Fernsby),token : hunter2', 'password=*** ***'],
+      // After a spaced separator too.
+      ['I set WIFI_PASS= plum pie garden and it cannot join', 'I set WIFI_PASS= *** *** garden and it cannot join'],
+    ]);
+    // What is no part of the value stays: a sentence's word, an option, a setting, a key, a comment, an operator, a bracket.
+    stays(['PASSWORD=*** in .env', 'token=*** --verbose', 'token=*** MODE=zqdev', 'token=*** note: kept', 'token=*** # note', 'token=*** | grep x', 'log token: *** (expired)']);
+    // A setting written with spaces round its separator keeps its name (re-check D of wave 11, F3).
+    table([['PASSWORD=plum api_key = quince', 'PASSWORD=*** api_key = ***'], ['export PASSWORD=plum token = medlar user=zqdev', 'export PASSWORD=*** token = *** user=zqdev']]);
+  });
+
+  it("a quoted value left open after a name goes to its line's end, and a YAML value quoted over lines goes whole (HB-2063, HB-2050)", () => {
+    table([
+      ['PASSWORD="plum pie', 'PASSWORD="***'], ["token: 'plum pie", "token: '***"], ['log: PASSWORD="plum', 'log: PASSWORD="***'],
+      ['log: password = "plum pie', 'log: password = "***'], ["say \"hi\" password = 'plum", "say \"hi\" password = '***"],
+      // An escaped quote inside: the rules read `"plum\"` as closed, so the word after the mask in quotes goes.
+      ['password="plum\\" pie', 'password="***" ***'], ['log: password: "plum\\" pie\nnext: zqdev', 'log: password: "***" ***\nnext: zqdev'],
+      // A level down, in a failure's details: to the end of the string it is in.
+      ['{"e":"password : \\"{name} plum"}', '{"e":"password : ***"}'],
+      // A single quote in a JSON string: to the string's end.
+      ['{"e":"token=\'plum pie","code":17}', '{"e":"token=\'***","code":17}'],
+      // A YAML value quoted over lines goes to its close, however its lines are indented (as a YAML reader takes it).
+      ['password: "plum\n  pie"\nnext: 1', 'password: "***\n  ***"\nnext: 1'], ["- token: 'plum\n    pie'\n  next: 1", "- token: '***\n    ***'\n  next: 1"],
+      ['db:\n  password: "plum\npie"\n  more: zqdev', 'db:\n  password: "***\n***"\n  more: zqdev'], ["  password: 'plum\r\n\tpie'", "  password: '***\r\n\t***'"],
+      ['password: "plum\n\npie"', 'password: "***\n\n***"'], ['password:\n  "plum\n  pie"', 'password:\n  ***\n  ***'],
+      // A value on the line below a name with nothing after its colon, of which the rules masked a part.
+      ['  password:\n  plum pie\nMODE=zqdev', '  password:\n  *** ***\nMODE=zqdev'],
+    ]);
+    // A key or a setting that starts a line first ends the look: the value was the line's.
+    table([['password: "plum\nkey: x\nzqdev"', 'password: "***\nkey: x\nzqdev"'], ['x password: "plum\nzqdev"', 'x password: "***\nzqdev"']]);
+    // Written in a string, as a failure's details are (read again, the rules' block rule takes the written break: theirs).
+    const written = '{"e":"password: \\"plum\\n  pie\\"\\nnext: 1"}';
+    expect(pub(written)).toBe('{"e":"password: ***\\n  ***\\nnext: 1"}');
+    expect(pub(pub(written))).not.toMatch(/plum|pie/);
+    // Read again, the spaced setting's rule (stream S104) takes the fields after a spaced mask in a JSON string: its cost.
+    const field = '{"e":"password= \\"{name} plum","code":"zqdev"}';
+    expect(pub(field)).toBe('{"e":"password= ***","code":"zqdev"}');
+    expect(pub(pub(field))).not.toContain('plum');
+    // A reference, and a value closed on its line, are the rules' to judge.
+    stays(['PASSWORD="$DB_PASSWORD', 'password: "***"', 'if password == "zqdev', 'password += "zqdev', 'password != "zqdev', 'password="***" in .env', 'password="***" --verbose',
+      'password: "***" # c', '{"password": "***" }', 'PASSWORD="***" failed']);
+  });
+
+  it("a setting's value the rules cut at a JSON string's escaped quote or written tab goes whole, at each escape level (HB-2064)", () => {
+    for (const depth of [1, 2, 3]) {
+      const nest = (s: string) => { let t = s; for (let i = 0; i < depth; i++) t = JSON.stringify({ msg: t }); return t; };
+      for (const a of [nest('password=zq4sent"zqsentb" MODE=zqdev'), nest('password=\t"plum pie" MODE=zqdev'), nest('api_key=\t"plum" now'), nest('PASSWORD="plum pie'), nest('password = "plum')]) {
+        const b = pub(a);
+        expect(b, a).not.toMatch(/zq4sent|zqsentb|plum|pie/);
+        expect(pub(b), `read again: ${a}`).not.toMatch(/zq4sent|zqsentb|plum|pie/);
+      }
+    }
+    // The rest of the JSON string goes with it; its close and the fields after it stay, and the JSON is whole again.
+    table([['{"msg":"password=zq4sent\\"zqsentb\\"","code":17}', '{"msg":"password=***","code":17}']]);
+    expect(JSON.parse(pub('{"msg":"password=zq4sent\\"zqsentb\\"","code":17}'))).toEqual({ msg: 'password=***', code: 17 });
+    // A failure's details, as kept (redactReportSecrets) and then read.
+    const detail = redactReportSecrets(JSON.stringify({ error: 'login failed: password=\t"plum pie"' }));
+    expect(detail).toContain('pie');
+    const built = buildReport({ title: 'It failed', whatHappened: 'It failed.', by: 'person' }, { ...facts, failures: [{ at: '2026-10-06T10:00:00Z', event: 'runtime.failed', detail }] }, ctx);
+    expect(redactForView(built.body, ctx)).not.toMatch(/plum|pie/);
+  });
+
+  it('a value in braces a person wrote goes; a value of masks alone with an escaped space after it, a level down, goes on past it (HB-2066)', () => {
+    table([['PASSWORD= {plum} MODE=zqdev', 'PASSWORD= *** MODE=zqdev'], ['db_pass= {plum-pie}', 'db_pass= ***'], ['--password {plum} now', '--password *** ***'], ['password : {secret-plum}', 'password : ***'],
+      // The word after it is read as after a mask, and after the `***}` the rules leave of `PASSWORD={plum}`.
+      ['PASSWORD= {plum} pie', 'PASSWORD= *** ***'], ['PASSWORD={plum} pie', 'PASSWORD=***} ***'], ['PASSWORD= {plum} in .env', 'PASSWORD= *** in .env']]);
+    for (const a of ['{"log":"{\\"cmd\\":\\"--password \'{name}\'\\\\\\\\ plum\\"}"}', '--password \'{name}\'\\ plum']) expect(pub(a), a).not.toContain('plum');
+    // One shaped like a mask the rules write cannot be told from theirs (nothing marks theirs): it stays, as before.
+    stays(['PASSWORD= {path} MODE=zqdev']);
+  });
+
+  it("reads what the view's other steps gave, so their reads are as before: nothing they mask shows", () => {
+    // Read before the option's rule, the token's word took the line's quotes, and the option's rule then read less.
+    table([['{"cmd":"run --password \\"plum pie\\" token=zqt9 tart","path":"/srv/x y/a.pdf"}', '{"cmd":"run --password ***'],
+      // A YAML line's value ends at a written break: the block rule takes the lines below it, the setting's too.
+      ['- password: # note\\n   /srv/plum\\npie Photos/x.pdf\\n  MODE=zqdev', '- password: *** ***\\n   ***']]);
+  });
+
+  it('reads no further than the close of the JSON string a setting or an option is in: the fields after it stay, and the JSON stays whole', () => {
+    const rows: Array<[string, string]> = [
+      // The word after a setting's ***, after an escaped space, after a spaced separator, and a YAML line's rest.
+      ['{"error":"login failed","detail":"token: abc123 expired","code":401}', '{"error":"login failed","detail":"token: *** ***","code":401}'],
+      ['{"msg":"PASSWORD=plum\\\\ pie","code":17,"more":"ok"}', '{"msg":"PASSWORD=*** ***","code":17,"more":"ok"}'],
+      ['{"e":"db:\\n  password: plum pie","code":1}', '{"e":"db:\\n  password: *** ***","code":1}'],
+      // A value in braces a person wrote, and the word after it.
+      ['{"e":"PASSWORD= {plum} pie","code":1}', '{"e":"PASSWORD= *** ***","code":1}'],
+      // An option's value, and the word after it.
+      ['{"cmd":"run;--password plum","exit":1}', '{"cmd":"run;--password ***","exit":1}'], ['{"cmd":"run;--password plum pie","exit":1}', '{"cmd":"run;--password *** ***","exit":1}'],
+      // A string a level down closes at its escaped quote.
+      [JSON.stringify({ log: JSON.stringify({ msg: 'token: abc123 expired', code: 401 }), code: 2 }), JSON.stringify({ log: JSON.stringify({ msg: 'token: *** ***', code: 401 }), code: 2 })],
+      [JSON.stringify({ log: JSON.stringify({ cmd: 'run;--password plum pie', exit: 1 }) }), JSON.stringify({ log: JSON.stringify({ cmd: 'run;--password *** ***', exit: 1 }) })],
+    ];
+    // A spaced setting first on a written line (read again, the spaced setting's rule, stream S104's, takes the fields
+    // after a spaced mask in a JSON string, as it does on main: its cost, no value shown).
+    const spaced = '{"e":"x\\n  password : plum pie","code":1}';
+    expect(pub(spaced)).toBe('{"e":"x\\n  password : ***","code":1}');
+    expect(pub(pub(spaced))).not.toMatch(/plum|pie/);
+    table(rows);
+    for (const [a] of [...rows, [spaced]]) expect(Object.keys(JSON.parse(pub(a!))), a).toEqual(Object.keys(JSON.parse(a!)));
+    // A mask with nothing after it but the string's close is left as it is.
+    stays(['{"msg":"api_key = *** ","code":401,"status":"failed"}']);
+    // A quote left open in a string a level or two down goes to that string's close at its own level, and a quote
+    // written further down than its string with no close goes to the close of the string it is in; a mask never takes
+    // the backslash from an escaped quote after it (release review C of wave 11). Each string, at every level, stays JSON.
+    const nested = (o: unknown) => JSON.stringify(o);
+    const deep: Array<[string, string]> = [
+      [nested({ log: nested({ msg: "token: 'plum pie", code: 401, more: 'ok' }), n: 2 }), nested({ log: nested({ msg: "token: '***", code: 401, more: 'ok' }), n: 2 })],
+      [nested({ log: nested({ log: nested({ msg: "token: 'plum pie", code: 401 }), n: 2 }) }), nested({ log: nested({ log: nested({ msg: "token: '***", code: 401 }), n: 2 }) })],
+      [nested({ log: nested({ cmd: "run;--client-secret='plum -h x", code: 2 }) }), nested({ log: nested({ cmd: "run;--client-secret='***", code: 2 }) })],
+      [nested({ e: 'DB_PASS = \\"plum pie', c: 'ok' }), nested({ e: 'DB_PASS = ***', c: 'ok' })],
+      [nested({ e: nested({ e: 'DB_PASS = \\"plum pie', c: 'ok' }) }), nested({ e: nested({ e: 'DB_PASS = ***', c: 'ok' }) })],
+      [nested({ cmd: 'x]--secret \u2018plum pie\u2019"', exit: 1, k: 'ok' }), nested({ cmd: 'x]--secret ***"', exit: 1, k: 'ok' })],
+      // What the rules left glued to a mask, then the string's close.
+      [nested({ detail: "dbPassword: plum'pie tart'", code: 401, more: 'ok' }), nested({ detail: 'dbPassword: ***', code: 401, more: 'ok' })],
+    ];
+    table(deep);
+    // A quote that closes the string after a setting, with what ends a field after it, opens no value (F2); one with a
+    // letter after it still does (HB-2063).
+    stays(['{"code":401,"msg":"login refused: empty password="} retrying in 5 s', '{"code":401,"msg":"empty token: "} retry in 5 s', 'warn: {"code":401,"msg":"secret="} (attempt 3)']);
+    table([['log "x PASSWORD="plum pie', 'log "x PASSWORD="***']]);
+    const parsesAll = (t: string): boolean => { const v = JSON.parse(t) as Record<string, unknown>; return Object.values(v).every((x) => typeof x !== 'string' || !/^[{[]/.test(x) || parsesAll(x)); };
+    for (const [a] of deep) expect(parsesAll(pub(a)), a).toBe(true);
+    // HB-2064's form a level or two down: to the escaped close of the string the setting was in, not the outer one's
+    // (re-check D of wave 11, F1). Read again, main's rules take the backslash after a mask (`***\"` becomes `***"`), as
+    // from their own text in that shape: nothing more shows.
+    for (const [a, b] of [
+      [nested({ stderr: nested({ cmd: 'login password="plum" failed', code: 1 }), code: 500 }), nested({ stderr: nested({ cmd: 'login password=***', code: 1 }), code: 500 })],
+      [nested({ e: nested({ e: nested({ msg: 'token: plum"pie" tart', code: 17 }), code: 500 }), code: 501 }), nested({ e: nested({ e: nested({ msg: 'token: ***', code: 17 }), code: 500 }), code: 501 })],
+    ] as Array<[string, string]>) {
+      expect(pub(a), a).toBe(b);
+      expect(parsesAll(pub(a)), a).toBe(true);
+      expect(pub(pub(a)), a).not.toMatch(/plum|pie|tart/);
+    }
+    // A written block's line two strings down, as the last pass's own run of the block rule reads it. Read again, stream
+    // S104's run (as it wrote it, which ends a written line only at a quote no backslash escapes) takes the rest of the
+    // outer string, as it does from main's own text in that shape: nothing more shows.
+    const block = nested({ log: nested({ log: nested({ e: 'x\n  PASSWORD : $SECRET ***  user: plum', code: 1 }), n: 2 }), n: 3 });
+    expect(pub(block)).toBe(nested({ log: nested({ log: nested({ e: 'x\n  PASSWORD : ***  ***', code: 1 }), n: 2 }), n: 3 }));
+    expect(parsesAll(pub(block))).toBe(true);
+    expect(pub(pub(block))).not.toContain('plum');
+  });
+
+  it("an open quote after a YAML name in a person's words masks no line of the report's own: its sections, the doctor's lines and the footer stay", () => {
+    for (const whatHappened of ["I put this in the file:\ntoken: 'abc\nThe bot stopped after that.", 'password: "plum\nIt stopped.', "token: 'plum\nIt doesn't start, it's stuck."]) {
+      const body = buildReport({ title: 'It stopped', whatHappened, by: 'person' }, facts, ctx).body;
+      const view = redactForView(body, ctx);
+      expect(view, whatHappened).not.toMatch(/abc|plum/);
+      for (const kept of ['### Environment', '### hatchabot doctor', 'Docker 29', '### Recent failures', '<sub>', 'The bot stopped after that.', 'It stopped.', "It doesn't start, it's stuck."].filter((k) => body.includes(k))) {
+        expect(view, `${whatHappened}: ${kept}`).toContain(kept);
+      }
+      expect(view.split('\n').length).toBe(body.split('\n').length);
+    }
+    // The look for its close stops at a heading, a fence or a tag, and after six lines.
+    table([['password: "plum\n### Next\nx"', 'password: "***\n### Next\nx"'], ['password: "plum\n```\nx"', 'password: "***\n```\nx"'],
+      ['password: "plum\n<sub>x"', 'password: "***\n<sub>x"'], [`password: "plum\n${'a\n'.repeat(6)}pie"`, `password: "***\n${'a\n'.repeat(6)}pie"`],
+      [`password: "plum\n${'a\n'.repeat(5)}pie"`, `password: "***\n${'***\n'.repeat(5)}***"`]]);
+  });
+
+  it('a spaced colon setting first on a written line after an indent has its value masked, as on a real line', () => {
+    table([['{"e":"x\\n  password : plum"}', '{"e":"x\\n  password : ***"}'], ['{"e":"x\\r\\n  token : plum"}', '{"e":"x\\r\\n  token : ***"}'],
+      ['{"e":"db:\\n  password : hunter"}', '{"e":"db:\\n  password : ***"}'], ['{"e":"x\\n  password : plum pie # c\\n  user: x"}', '{"e":"x\\n  password : *** # c\\n  user: x"}'],
+      ['{"e":"x\\n\\t  password : plum"}', '{"e":"x\\n\\t  password : ***"}']]);
+    // A sentence's word after it, and a written tab with a word before it on its line (as a real one is), stay.
+    stays(['{"e":"the\\n  password : is wrong"}', '{"e":"x\\t  password : plum"}']);
+  });
+
+  it('keeps each line break in what it masks: a word that goes on after a backslash at a line end loses no line', () => {
+    table([['db_pass\t：\t“plum pie” \\\r\nnext: 1', 'db_pass\t：\t*** ***\r\nnext: 1'], ['token: “plum pie” \\\nnext: 1', 'token: “***” \\\nnext: 1']]);
+    for (const s of ['db_pass\t：\t“plum pie” \\\r\nnext: 1', 'token=*** pie\\\r\nx', 'run;--password plum\\\r\nx', '"x": "token=***\\\r\npie"']) {
+      for (const br of ['\n', '\r']) expect(maskCredentialLayouts(s).split(br).length, JSON.stringify(s)).toBe(s.split(br).length);
+    }
+  });
+
+  it("an option after punctuation or a written break, or with a written tab after it, has its value masked (HB-2060's second credential)", () => {
+    table([
+      ['password=C:/x y/Fernsby;--password hunter2', 'password=***;--password ***'], ['run;--password plum', 'run;--password ***'], ['x)|--token plum', 'x)|--token ***'],
+      ['FLAGS=--password plum', 'FLAGS=--password ***'], ['{"e":"x\\n--token plum"}', '{"e":"x\\n--token ***"}'], ['{"cmd":"mysql --password\\tplum -h db"}', '{"cmd":"mysql --password\\t*** -h db"}'],
+      // A written tab a level down.
+      [JSON.stringify({ log: JSON.stringify({ cmd: 'mysql --password\\tplum -h db' }) }), JSON.stringify({ log: JSON.stringify({ cmd: 'mysql --password\\t*** -h db' }) })],
+      // Each mark MORE_OPTION reads before an option, and a written \r.
+      ['x,--password plum', 'x,--password ***'], ['x&--token plum', 'x&--token ***'], ['x}--password plum', 'x}--password ***'], ['x]--password plum', 'x]--password ***'],
+      ['x`--password plum', 'x`--password ***'], ['x[--password plum', 'x[--password ***'], ['{"e":"x\\r--token plum"}', '{"e":"x\\r--token ***"}'],
+    ]);
+  });
+
+  it('a draft kept before, in the forms main stored, loses the rest of each value as it is read', () => {
+    table([
+      ["--password ***'second' MODE=zqdev", '--password *** MODE=zqdev'], ['--password ***"tart" MODE=zqdev', '--password *** MODE=zqdev'],
+      ['--password *** pie MODE=zqdev', '--password *** *** MODE=zqdev'], ['--password *** ef gh" MODE=zqdev', '--password *** ***" MODE=zqdev'],
+      ['{"cmd":"--password ***\\"plum pie\\\\\\""}', '{"cmd":"--password ***'], ['password: ***\n  plum\nMODE=zqdev', 'password: ***\n  ***\nMODE=zqdev'],
+      ['{"error":"password: ***  plum\\n  pie\\nMODE=zqdev"}', '{"error":"password: ***  ***\\n  ***\\nMODE=zqdev"}'], ['PASSWORD= plum MODE=zqdev', 'PASSWORD= *** MODE=zqdev'],
+    ]);
+  });
+
+  it('only writes ***: what it gives is what it was given with some stretches made ***', () => {
+    const pieces = ['password', 'PASSWORD', 'DB_PASS', 'pass', 'token', '--password', '--token', ':', '=', ' ', '  ', '\t', '\n', '\r\n', '\\n', '\\r', '"', "'", '\\',
+      '\\"', '***', '{name}', 'plum', 'pie', '|', '>-', '#', '-', ',', '}', '{', '$X', 'MODE=zqdev', '(', ')', ';', '- ', 'cmd',
+      // What the setting rules read (HB-2049, HB-2060, HB-2063, HB-2064, HB-2066).
+      '***"', "***'", '***\\', '"plum', "'plum", '{plum}', 'in', 'C:/x y/M),', '\\t', '`', 'key: ', '=\t'];
+    let seed = 2026;
+    const next = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed; };
+    const escape = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    for (let n = 0; n < 4000; n++) {
+      let s = '';
+      for (let k = 2 + (next() % 15); k > 0; k--) s += pieces[next() % pieces.length];
+      const out = maskCredentialLayouts(s);
+      // Each *** stands for a stretch of one line: a line break deleted beside a mask fails it.
+      expect(new RegExp(`^${out.split('***').map(escape).join('[^\\n\\r]*?')}$`).test(s), `${JSON.stringify(s)} -> ${JSON.stringify(out)}`).toBe(true);
+      for (const br of ['\n', '\r']) expect(out.split(br).length, `${br === '\n' ? 'LF' : 'CR'}: ${JSON.stringify(s)} -> ${JSON.stringify(out)}`).toBe(s.split(br).length);
+    }
+  });
+
+  it("is not in the kept draft: buildReport and redactForPublic give the rules' text, so a clip's window and a later read are theirs", () => {
+    // A value the last pass masks early in a failure's detail pulls no later word into its 200-character window.
+    const detail = JSON.stringify({ error: `config read:\npassword: |\n${'  plum pie tart garden\n'.repeat(8)}MODE=dev`, cmd: 'unlock --passphrase\tzqtart' });
+    const built = buildReport({ title: 'PASSWORD= plum', whatHappened: 'It failed.', by: 'person' },
+      { ...facts, failures: [{ at: '2026-10-06T10:00:00Z', event: 'runtime.failed', detail }] }, ctx);
+    expect(built.title).toBe('PASSWORD= plum');
+    expect(redactForPublic('PASSWORD= plum MODE=zqdev', ctx)).toBe('PASSWORD= plum MODE=zqdev');
+    for (const text of [built.body, redactForView(built.body, ctx)]) expect(text).not.toContain('zqtart');
+    expect(redactForView(built.body, ctx)).not.toMatch(/plum|garden/);
+    expect(redactForView(built.title, ctx)).toBe('PASSWORD= ***');
+    // A credential learned after the draft was kept: the rules mask its whole value, and the last pass leaves their mask.
+    const kept = redactForPublic('I set WIFI_PASS= plum pie garden and it cannot join', ctx);
+    expect(redactForView(kept, ctx)).toBe('I set WIFI_PASS= *** *** garden and it cannot join');
+    expect(redactForView(kept, { ...ctx, secrets: ['plum pie garden'] })).toBe('I set WIFI_PASS= *** and it cannot join');
+  });
+
+  it('is the public masking\'s alone: redactSecrets, which other places use, reads these as before', () => {
+    for (const [a, b] of [['the token : expired', 'the token : expired'], ['PASSWORD= plum', 'PASSWORD= plum'], ['password: |\n  plum', 'password: ***\n  plum']] as const) {
+      expect(redactSecrets(a), a).toBe(b);
+    }
+  });
+
+  // The last pass alone, so the rules' own time cannot hide it; CPU time (cpuMs), as a ratio, never a wall-clock budget.
+  it('a short run of stars before a letter takes no longer for twice the stars, as a draft leaves and in the list (release review C of wave 11)', () => {
+    // A run of stars inside a repeated group could be split every way before the letter that ends the match: 28 stars
+    // took seconds. Each form reaches one of the two patterns: the spaced setting's (ONLY_MASKS, stream S104's) and
+    // the last pass's own readers' (ONLY_RULES_MASKS: an open quote, a quote's look below a name, an option, braces).
+    const stars = (k: number) => '*'.repeat(k);
+    for (const form of [(k: number) => `PASSWORD= ${stars(k)}x`, (k: number) => `PASSWORD="${stars(k)}x`, (k: number) => `token: '${stars(k)}x`,
+      (k: number) => `password: "a\n${stars(k)}x"`, (k: number) => `run;--password ${stars(k)}x`, (k: number) => `PASSWORD= {plum}${stars(k)}x`]) {
+      for (const [path, read] of [['redactForView', (t: string) => redactForView(t, ctx)], ["the list's titles", lastPass]] as const) {
+        const a = cpuMs(() => read(form(12))), b = cpuMs(() => read(form(24)));
+        expect(b, `${path}: ${form(3)}`).toBeLessThan(4 * Math.max(a, 1) + 20);
+      }
+    }
+  });
+
+  describe('takes time in step with the text', () => {
+    // 60,000 against 480,000 characters, where the pass takes milliseconds, so the floor hides no small quadratic (HB-2066):
+    // eight times the text, eight times the time when linear and 64 times when quadratic, against a bound of 24 times, so a
+    // loaded machine's noise (CI once read the 240,000 run at three times its time here, PR #518) has room and a quadratic
+    // still fails. The best of up to three rounds each: a collection of an earlier test's garbage during one read (cpuMs
+    // counts the collector's threads) passes on a later round; a step that grows faster than the text fails every round.
+    const scales = (f: (n: number) => string) => {
+      let a = Infinity, b = Infinity;
+      for (let round = 0; round < 3 && !(b < 24 * Math.max(a, 1) + 10); round++) {
+        a = Math.min(a, cpuMs(() => maskCredentialLayouts(f(60_000))));
+        b = Math.min(b, cpuMs(() => maskCredentialLayouts(f(480_000))));
+      }
+      expect(b).toBeLessThan(24 * Math.max(a, 1) + 10);
+    };
+    const rep = (u: string, n: number) => u.repeat(Math.ceil(n / u.length)).slice(0, n);
+    for (const [name, f] of [
+      ["an option's pieces", (n: number) => '--password ' + rep("'a'", n)], ['masked options, each with a word after it', (n: number) => rep('--password *** a ', n)],
+      ['a chain of escaped spaces', (n: number) => '--password plum ' + rep('a\\ ', n)], ["a name's *** and two spaces on one written line", (n: number) => rep('password: ***  a ', n)],
+      ['spaced colons', (n: number) => rep('password : ', n)], ['spaced settings with a value', (n: number) => rep('PASSWORD= a ', n)],
+      ['block names on their own lines', (n: number) => rep('password:\n', n)], ['one long block', (n: number) => 'password: |\n' + rep('  plum\n', n)],
+      ['one long written block', (n: number) => 'password: |' + rep('\\n  plum', n)], ['escaped quotes after an option, none closed', (n: number) => rep('--password \\"a ', n)],
+      ['three backslashes and a quote after an option', (n: number) => rep('--password \\\\\\"a ', n)], ['quotes after a mask', (n: number) => '--password *** ' + rep('a" ', n)],
+      ['unclosed quotes after a spaced setting', (n: number) => rep('PASSWORD= "a ', n)], ['names after written breaks on one line', (n: number) => rep('password: x ', n - 2) + '\\n'],
+      // Runs with no space: each name in one reads the rest of the run as its value (release review C).
+      ...['pw\\t:', 'KEY\\t:', 'pass\\t\uFF1A', 'pass\\t:/', 'sshKey\\t:', 'n_pass\\t:', 'test_pass\\t:', 'pass\\t:{path}', 'pw\\t:x\\ ', 'pw :pw :', 'Pwd= x;']
+        .map((u) => [`a run of ${JSON.stringify(u)}`, (n: number) => rep(u, n)] as const),
+      ['a run of written tabs', (n: number) => rep('\\t', n)], ['spaces and written tabs', (n: number) => rep(' \\t\\t\\t', n)],
+      ['options glued to written tabs', (n: number) => rep('(--token=\\t', n)], ['options glued to written tabs, then a space', (n: number) => rep('(--token=\\t ', n)],
+      // What the setting rules read, in runs with and without spaces (HB-2049, HB-2050, HB-2060, HB-2063, HB-2064, HB-2066).
+      ...['pw=*** a ', 'pw=***a', 'pw=*** ', 'pw=***"a', 'pw=***"', 'pw:***\\"a', 'pw=***\\', 'PASSWORD="a ', 'pw="a', "pw='a ", "pw='a", "pw='", 'pw="',
+        'password: *** a b\n', 'password: *** a', '\\npw: *** a', '\\npw: *** ', 'pw: *** : a ', 'pw=*** in ', 'pw=*** a: ', 'pw=*** a\\ ', 'pw=*** a\\',
+        'pw=***\\"', 'pw: *** #', ';--password a', '\\t--token\\ta', '\\n--token a ', 'pw= {a}', 'pw:"', 'x\\npw: "a', 'pw=***"a\\n', 'password: "a\n  b', "pw=***'a",
+        'pw=*** ***', 'pw\\t:', 'a: *** b c d e f ', 'password: "a\n', 'password: "a\nb\n', "pw: 'a\n\n", 'pw:\n  *** a\n', 'pw:\\n  *** a ', 'pw:\n"a\n',
+        'pw: "a\n' + 'b\n'.repeat(50), "pw: 'a''\n", 'pw: "a\\"\n', 'pw:\r\n  *** a\r\n', 'pw:"a\n', "pw:'a\n\n", 'pw:\n***a\n',
+        'pw="***" a ', 'pw=\\"***\\" a ', "pw='***'a", 'pw=\\"a', 'pw=\\"', 'pw = \\\\\\"a ', 'pw\\\\\\"', '{"e":"pw=\\"a"}', 'pw = "a', '--password {a} ', ';--token a b ', "--password '{name}'\\\\ a ", 'x\\n--token=a ', '{a}', 'pw={a} ', '--pass\\t{a}', 'pw= {a} b ', 'pw=***} a ', 'pw= {a}{b} ', '--token\\\\\\t', ';--token\\\\t\\\\ta ',
+        // The close of the JSON string a reader stops at, a quote's look below a name, a spaced setting on a written line.
+        '{"e":"pw: a b","c":1}', '"pw=*** a",', '\\"pw=*** a\\",', '"--password a b",', 'pw: "a\n### h\n', "pw: 'it's\n", 'pw: "a\n```\n', '\\n  pw : a ', '\\n  pw : a', '\\n\\t pw : ',
+        // A glued quote a level down, a quote that closes the string after a setting, a spaced setting after a mask (re-check D).
+        '{"e":"{\\"c\\":\\"pw=***"a b\\",\\"k\\":1}"}', '{"m":"pw="} x ', '{"m":"pw="     ', 'pw=*** a = b ', 'pw=*** a          '].map((u) => [`a run of ${JSON.stringify(u)}`, (n: number) => rep(u, n)] as const),
+    ] as const) it(name, () => scales(f));
+  });
+});
+
+describe('the paths the rules passed over, masked by a last pass that only writes {path} (HB-2036, HB-2037, HB-2059)', () => {
+  // Only as text leaves (redactForView, and the list's titles): the kept draft is redactForPublic's, as before.
+  const pub = (s: string) => redactForView(s, ctx);
+  // Each row is masked as shown, and a second read (an edit kept and shown again) changes nothing.
+  const table = (rows: ReadonlyArray<readonly [string, string]>) => {
+    for (const [a, b] of rows) { expect(pub(a), a).toBe(b); expect(pub(b), `read again: ${a}`).toBe(b); }
+  };
+  const stays = (rows: readonly string[]) => { for (const a of rows) expect(pub(a), a).toBe(a); };
+  const FOLDERS = /Rivergate|rivergate|Family|tax returns/;
+  const escape = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  /** Whether `out` is `inp` with stretches of a line made `mask`, and no mask of `inp` cut (a cut one leaves a stray brace or star). */
+  const onlyMasks = (inp: string, out: string, mask = /\{path\}/) => {
+    // Each mask stands for a stretch of one line that is not empty: a mask put in with nothing under it is no stretch made one.
+    if (!new RegExp(`^${out.split(mask).map(escape).join('[^\\n\\r]+?')}$`).test(inp)) return false;
+    const strays = (t: string) => { const r = t.replace(/\{[a-z-]+\}|\*\*\*/g, ''); return [...'{}*'].map((c) => r.split(c).length); };
+    const before = strays(inp);
+    return strays(out).every((n, i) => n <= before[i]!) && ['\n', '\r'].every((br) => out.split(br).length === inp.split(br).length);
+  };
+
+  it('two paths joined by a bracket, a space and a bracket, a quote or a comma: the second masked whole, what closes it kept (HB-2036)', () => {
+    table([
+      ['/srv/x (C:/Rivergate Family)', '{path}:{path})'], ['/srv/x(C:\\Rivergate Family)', '{path}:{path})'], ['/srv/x(smb://nas/Rivergate)', '{path}:{path})'],
+      ['/srv/x[C:/Rivergate Family]', '{path}:{path}]'], ['/srv/x{C:/Rivergate Family}', '{path}:{path}}'], ['/srv/x,(C:/Rivergate Family)', '{path}:{path})'],
+      ['/srv/x’C:/Rivergate Family', '{path}:{path}'], ['/srv/x（C:/Rivergate Family）', '{path}:{path}）'], ['/srv/x(C:\\tax returns\\x.pdf)', '{path}:{path})'],
+      // Inside quotes, to the quote's close (D), at a JSON writer's levels too.
+      ['"/srv/x\'C:/Rivergate family"', '"{path}:{path}"'], ['`/srv/x\'C:/Rivergate family`', '`{path}:{path}`'],
+      ['{"m":"/srv/x\'C:/Rivergate family"}', '{"m":"{path}:{path}"}'], ['{"m":"see \\"/srv/x\'C:/Rivergate family\\" ok"}', '{"m":"see \\"{path}:{path}\\" ok"}'],
+      // After any mask: a credential's value, main's cut one, a machine's, an address.
+      ['DB_PASS = /srv/quillon (C:/Rivergate Family)', 'DB_PASS = ***:{path})'], ['token = /srv/x(C:/Rivergate Family)', 'token = ***}:{path})'],
+      ['token = /srv/x(smb://nas/Rivergate)', 'token = ***}:{path})'], ['scp x pat@kitchen-box:/Rivergate Family', 'scp x {user}@{host}:{path}'],
+      ['mount 10.0.0.5:/Rivergate /mnt', 'mount {private-ip}:{path} /mnt'], ['file://nas:8080/C:/Rivergate', 'file://{path}:{path}'],
+      ['~/notes(C:/Rivergate Family) ok', '~/{path}:{path}) ok'], ['see {path}:/Rivergate Family\\/x and {host}:\\\\nas\\Rivergate', 'see {path}:{path} and {host}:{path}'],
+    ]);
+  });
+
+  it('a drive, a scheme, a share or a home inside a path the rules kept is masked, the kept path left as it was (HB-2036)', () => {
+    table([
+      ['/tmp/x(smb://nas/Rivergate)', '/tmp/x(smb://{path})'], ['~/.npm/x(c:/rivergate)', '~/.npm/x({path})'], ['$HOME/.npm/x(c:/rivergate)', '$HOME/.npm/x({path})'],
+      ['${HOME}/.npm/x(smb://nas/rivergate)', '${HOME}/.npm/x(smb://{path})'], ['~/.config/app(smb://nas/Rivergate)', '~/.config/app(smb://{path})'],
+      ['file:///tmp/x(c:/rivergate)', 'file:///tmp/x({path})'],
+      ['/tmp/a(~/.b(~/.b(c:/rivergate', '/tmp/a(~/.b(~/.b({path}'],
+    ]);
+    // After a kept route or command, the rules read the mask as more of it on a second read, which only masks more.
+    for (const [a, b] of [['/v1/x(C:/Rivergate Family)', '/v1/x({path})'], ['/usr/bin/docker(c:/rivergate)', '/usr/bin/docker({path})'],
+      ['/v1/x(~/Rivergate Family)', '/v1/x(~/{path})'], ['/v1/x($HOME/Rivergate Family)', '/v1/x($HOME/{path})'], ['/v1/x(\\\\nas\\Rivergate Family)', '/v1/x({path})'],
+      ['/v1/x(~jane/Rivergate Family)', '/v1/x({path})'], ['file:///usr/lib/x.so(c:/rivergate)', 'file:///usr/lib/x.so({path})']] as const) {
+      expect(pub(a), a).toBe(b);
+      expect(onlyMasks(b, pub(b)) && !FOLDERS.test(pub(b)), `read again: ${a}`).toBe(true);
+    }
+  });
+
+  it('every first path, joiner and second path, in chains of 1 to 12: no folder of the second shows', () => {
+    const firsts = ['/srv/quillon', 'C:\\work', '~/notes', 'file:///srv/x', '/v1/x', '/usr/bin/docker', '/tmp/x', '~/.npm/x', '$HOME/.npm/x', '${HOME}/.npm/x', '~/.config/app', 'file:///usr/lib/x.so', 'file:///tmp/x'];
+    const joins = [['(', ')'], ['[', ']'], ['{', '}'], ["'", "'"], ['’', '’'], ['（', '）'], [' (', ')'], [' [', ']'], [',(', ')']] as const;
+    const seconds = ['C:/Rivergate Family', 'c:/rivergate', 'C:\\Rivergate Family', 'smb://nas/Rivergate', 'file:///C:/Rivergate Family'];
+    // After a kept slash path, leads with no colon: the rules' scan went on past them.
+    const afterSlash = ['~/Rivergate Family', '$HOME/Rivergate Family', '\\\\nas\\Rivergate Family', '~jane/Rivergate Family'];
+    for (const f of firsts) for (const [open, close] of joins) for (const second of /^\/(?:v1|usr|tmp)\//.test(f) ? [...seconds, ...afterSlash] : seconds) {
+      for (const k of [1, 2, 5, 12]) {
+        const a = `${(f + open).repeat(k)}${second}${close} ok`;
+        const v = pub(a);
+        expect(v, a).not.toMatch(FOLDERS);
+        expect(v.endsWith(' ok'), a).toBe(true);
+      }
+    }
+  });
+
+  it('an escaped address outside a JSON string, with a port, a bracketed host, a user or a drive, a level down too, bare or quoted (HB-2037, HB-2059)', () => {
+    table([
+      ['see file:\\/\\/\\/C:\\/Rivergate Family\\/x.pdf ok', 'see file:\\/\\/{path} ok'], ["path='file:\\/\\/\\/C:\\/Users\\/jane\\/tax returns'", "path='file:\\/\\/{path}'"],
+      ["path='file:\\/\\/\\/C:\\/Rivergate family' ok", "path='file:\\/\\/{path}' ok"], ['see `file:\\/\\/\\/C:\\/Rivergate family` ok', 'see `file:\\/\\/{path}` ok'],
+      ['smb:\\/\\/nas\\/Rivergate\\/x', 'smb:\\/\\/{path}'], ['unix:\\/\\/\\/run\\/rivergate\\/x.sock', 'unix:\\/\\/{path}'], ['see unix:\\/\\/{path} ok', 'see unix:\\/\\/{path} ok'],
+      ['see sftp:\\/\\/[fe80::1]:22\\/Rivergate\\/x ok', 'see sftp:\\/\\/{path} ok'], ['see file:\\/\\/nas:8080\\/C:\\/Rivergate ok', 'see file:\\/\\/{path} ok'],
+      ['sftp:\\/\\/pat@nas\\/Rivergate\\/x', 'sftp:\\/\\/{path}'],
+      // A later word with a plain slash is no part of the address, and makes it no regex (review 1 of S113).
+      ['see sftp:\\/\\/[fe80::1]:22\\/Rivergate\\/x 1/2 ok', 'see sftp:\\/\\/{path} 1/2 ok'], ['see file:\\/\\/nas:8080\\/C:\\/Rivergate and w/o the rest', 'see file:\\/\\/{path} and w/o the rest'],
+      ['cp file:\\/\\/\\/C:\\/Users\\/Jane\\/Tax Returns\\/x.pdf to a/b', 'cp file:\\/\\/{path} to a/b'], ['see file:\\/\\/\\/C:\\/Rivergate\\/x.pdf, a/b ok', 'see file:\\/\\/{path}, a/b ok'], ["(ftp:\\/\\/nas\\/it's\\/Rivergate)", '(ftp:\\/\\/{path})'], ["see file:\\/\\/nas\\/Rivergate' ok", "see file:\\/\\/{path}' ok"], ['see file:\\\\\\/\\\\\\/nas:8080\\\\\\/C:\\\\\\/Rivergate ok', 'see file:\\\\\\/\\\\\\/{path} ok'],
+      ['url: "smb:\\\\\\/\\\\\\/nas\\\\\\/Rivergate family"', 'url: "smb:\\\\\\/\\\\\\/{path}"'], ['{"cmd":"cp a file:\\\\\\/\\\\\\/\\\\\\/C:\\\\\\/Rivergate"}', '{"cmd":"cp a file:\\\\\\/\\\\\\/{path}"}'],
+    ]);
+    const addresses = ['file:\\/\\/nas:8080\\/C:\\/Rivergate Family\\/x', 'sftp:\\/\\/[fe80::1]:22\\/Rivergate\\/x', 'sftp:\\/\\/pat@nas\\/Rivergate\\/x', 'file:\\/\\/\\/C:\\/Rivergate\\/tax returns', 'smb:\\/\\/nas\\/Rivergate\\/x'];
+    for (const address of addresses) for (const level of [address, address.replace(/\\\//g, '\\\\\\/')]) {
+      for (const a of [`see ${level} ok`, `path=${level}`, `path='${level}'`, `path: "${level}"`, `"${level}"`, `{"e":"open ${level} failed"}`]) expect(pub(a), a).not.toMatch(FOLDERS);
+    }
+  });
+
+  it('what it costs and what stays: a docker volume\'s container side, a kept path, a message, a regex, the forms main leaves', () => {
+    table([
+      // A lone folder after a mask and a colon goes: an scp target, a PATH list's one entry, a URL's rest after main's mask.
+      ['x /srv/media:/data', 'x {path}:{path}'], ['PATH=/srv/Rivergate:/opt/quillon:/bin', 'PATH={path}:{path}:/bin'],
+      // What is known still shows, as on main (docs/field-reports.md, "Not masked"): a drive's leftover read as a kept
+      // POSIX path, and lowercase words after an unquoted second path.
+      ['/srv/x(C:/tmp/rivergate)', '{path}:/tmp/rivergate)'], ['/srv/x(C:/Rivergate family)', '{path}:{path} family)'],
+    ]);
+    stays([
+      'docker run -v {path}:/media img', 'docker run --volume={path}:/media:ro img', 'docker run -v ~/{path}:/media:ro,z img', 'docker run -v $HOME/{path}:/media img', 'run it with `-v {path}:/media:ro`',
+      'volumes:\n  - {path}:/media\n  - ~/{path}:/data:ro\n  -   $HOME/{path}:/x:z', 'PATH=/usr/local/bin:{path}:/bin', '"{path}: permission denied"', 'file:\\/\\/\\/usr\\/lib\\/x.so',
+      '{path}:\\d+: runs at load', '{"e":"open {path}:\\n  at x"}', '/^unix:\\/\\/\\/(?!\\/)[^\\s?#]+$/', "x.replace(/\\/\\/172\\.17\\.0\\.1(?=[:/])/, y)", '{path}:/])/', '{path}: /x',
+    ]);
+    expect(pub('docker run -v /srv/media:/media img')).toBe('docker run -v {path}:/media img');
+    // Glued to -v, as main's tests write docker's lines; but after a machine's mask, whatever program's -v it follows, a
+    // folder is read as any other: a volume's host side is never a machine (review 1 of S113).
+    table([['docker run -v$PWD/media:/y img', 'docker run -v$PWD/{path}:/y img'], ['docker run -v/srv/media:/data img', 'docker run -v{path}:/data img'],
+      ['"-v$HOME/media:/y"', '"-v$HOME/{path}:/y"'], ['docker run -vD:\\Quincy Family:/data img', 'docker run -v{path}:/data img'],
+      ['scp -v pat@nas:/Rivergate .', 'scp -v {user}@{host}:{path} .'], ['rsync -v pat@kitchen-box:/Rivergate .', 'rsync -v {user}@{host}:{path} .'],
+      ['ssh -v pat@nas:/Rivergate x', 'ssh -v {user}@{host}:{path} x'], ['docker run -v {host}:/media img', 'docker run -v {host}:{path} img']]);
+    // A written line break or tab after a mask's colon is no share's separator: the message after it stays (HB-1998),
+    // unless a backslash before a name follows in its word.
+    stays(['{"m":"open {path}:\\nTraceback (most recent call last)"}', '{"e":"{path}:\\nKeyError: \'a\'"}', '{"e":"failed at {path}:\\nNext step was skipped"}',
+      '{path}:\\tpermission denied while saving backup.tar']);
+    expect(pub('{path}:\\temp\\Rivergate ok')).toBe('{path}:{path} ok');
+    table([['{"m":"open /srv/x.conf:\\nTraceback (most recent call last)"}', '{"m":"open {path}:\\nTraceback (most recent call last)"}'],
+      ['{"e":"/srv/app/x.py:\\nKeyError: \'a\'"}', '{"e":"{path}:\\nKeyError: \'a\'"}']]);
+    // Only a volumes: list's items: a list under another key, and a two-name container side, are read as any other.
+    expect(pub('volumes:\n  - {path}:/data\nports:\n  - {path}:/data\n  - {path}:/media/x')).toBe('volumes:\n  - {path}:/data\nports:\n  - {path}:{path}\n  - {path}:{path}');
+  });
+
+  it("a path key's value on the lines below it, folded, continued, below a bare key or quoted over lines, is read as on the key's line (HB-2037, HB-2050)", () => {
+    for (const br of ['\n', '\r\n']) {
+      const rows: Array<[string, string]> = [
+        ['path: >-\n  /srv/Rivergate\n  Family/x.pdf\nnext: 1', 'path: >-\n  {path}\n  {path}\nnext: 1'],
+        ['path: /srv/photos/summer\n  vacation/Rivergate.jpg\nnext: 1', 'path: {path}\n  {path}\nnext: 1'],
+        ['path: /srv/photos\n  summer vacation/x.jpg\nnext: 1', 'path: {path}\n  {path}\nnext: 1'],
+        ['path: # where\n  /srv/Rivergate\n  Family\nnext: 1', 'path: # where\n  {path}\n  {path}\nnext: 1'],
+        ['path:\n  {path}\n  Rivergate\nnext: 1', 'path:\n  {path}\n  {path}\nnext: 1'],
+        ['path: "/srv/Rivergate\n  Family/x"\nnext: 1', 'path: "{path}\n  {path}"\nnext: 1'], ["path: '/srv/it''s\n  Rivergate'\nnext: 1", "path: '{path}\n  {path}'\nnext: 1"],
+        ['path:\n  "/srv/Rivergate\n  Family/x"\nnext: 1', 'path:\n  "{path}\n  {path}"\nnext: 1'],
+        // Review 1 of S107, finding 4: a first part kept on its own is judged with the rest, as on one line.
+        ['path: >-\n  /tmp/rivergate\n  Family Photos/x.jpg\nnext: 1', 'path: >-\n  {path}\n  {path}\nnext: 1'],
+        ['path: /tmp/rivergate\n  Family Photos/x.jpg\nnext: 1', 'path: {path}\n  {path}\nnext: 1'],
+        ['path: "/tmp/rivergate\n  Family Photos/x.jpg"\nnext: 1', 'path: "{path}\n  {path}"\nnext: 1'],
+        ['- path: >\n    /srv/Rivergate\n    Family\n  next: 1', '- path: >\n    {path}\n    {path}\n  next: 1'], ['"path":\n  /srv/Rivergate Family\nnext: 1', '"path":\n  {path}\nnext: 1'],
+        ['path: >2\n  /srv/Rivergate\n\n  Family\n\nnext: 1', 'path: >2\n  {path}\n\n  {path}\n\nnext: 1'], ['path: >\n\t/srv/Rivergate\n\tFamily\nnext: 1', 'path: >\n\t{path}\n\t{path}\nnext: 1'],
+        ['dest: >\n  C:\\Users\\jane\\Rivergate\n  Family\nnext: 1', 'dest: >\n  {path}\n  {path}\nnext: 1'], ['mount: >\n  smb://nas/Rivergate\n  Family\nnext: 1', 'mount: >\n  smb://{path}\n  {path}\nnext: 1'],
+        ['path: >\n  file:///C:/Rivergate\n  Family/x.pdf\nnext: 1', 'path: >\n  file://{path}\n  {path}\nnext: 1'], ['path: ~/Rivergate\n  Family/x\nnext: 1', 'path: ~/{path}\n  {path}\nnext: 1'],
+        ['path: \\/srv\\/Rivergate\n  Family\\/x\nnext: 1', 'path: {path}\n  {path}\nnext: 1'], ['source:\n  path: >\n    /srv/Rivergate\n    Family\n  other: 1', 'source:\n  path: >\n    {path}\n    {path}\n  other: 1'],
+        // After the masks the passes before join to it, as on one line.
+        ['path: pat@kitchen-box:/srv\n  Rivergate Family\nnext: 1', 'path: {user}@{host}:{path}\n  {path}\nnext: 1'], ['path: /srv/x (C:/Rivergate)\n  Family Name\nnext: 1', 'path: {path}:{path})\n  {path}\nnext: 1'],
+      ];
+      table(rows.map(([a, b]) => [a.replace(/\n/g, br), b.replace(/\n/g, br)] as [string, string]));
+    }
+    // What stays: prose under a label, a relative list under `|`, each line under `|` as the rules read it, a key over
+    // a key, lowercase words after a masked path (as on one line), a kept value, a trace under a kept head.
+    stays(['Location:\n  Kitchen tablet, the web app\nnext: 1', 'path: |\n  dist/\n  coverage/\nnext: 1', 'PYTHONPATH: |\n  /usr/lib/python3\n  {path}\nnext: 1',
+      'source:\n  data: {path}\nnext: 1', 'path: {path}\n  family photos\nnext: 1', 'path: >-\n  /tmp/rivergate\n  Family\nnext: 1', 'path: >\n  /usr/lib/python3\n  /usr/lib/x\nnext: 1',
+      'file: /tmp/x.log\n  at run ({path}:1:2)\nnext: 1', 'file: {path}:1:2)\n  Next Line\nnext: 1', 'source: # where\n  my phone\nnext: 1', 'Source: {path}\n  more text here\nnext: 1',
+      'notes: >\n  /srv/Rivergate\n  Family\nnext: 1'.replace('/srv/Rivergate', '{path}'), 'path: "{path}"\n  Family\nnext: 1', 'path: >x\n  {path}\n  Family\nnext: 1']);
+    // A value with no line below it is the rules' (review 1 of S113): after a machine's, an address's, a name's or a credential's mask too.
+    for (const [a, b] of [['target: pat@kitchen-box Kitchen Tablet', 'target: {user}@{host} Kitchen Tablet'], ['Location: 10.0.0.5 Front Door', 'Location: {private-ip} Front Door'],
+      ['path: *** Jane Smith\nnext: 1', 'path: *** Jane Smith\nnext: 1'], ['location: {name} Office', 'location: {name} Office']] as const) expect(pub(a), a).toBe(b);
+    // A value read to the cap (4,096 characters) loses the rest too; the next key stays.
+    const long = 'path: >\n  {path}\n' + '  Rivergate/Family\n'.repeat(400) + 'next: 1';
+    expect(pub(long)).toBe('path: >\n  {path}\n' + '  {path}\n'.repeat(400) + 'next: 1');
+  });
+
+  it('a share or a home inside a path the rules kept is masked when its machine or user is masked too (release review C of wave 13, F1)', () => {
+    const named = { ...ctx, names: ['Finny'] };
+    for (const [a, b] of [['/v1/x(\\\\kitchen-box\\Rivergate Family) ok', '/v1/x({path}) ok'], ['/v1/x(~pat/Rivergate Family) ok', '/v1/x({path}) ok'], ['/v1/x(~pat/x.pdf)', '/v1/x({path})'],
+      ['/v1/x(\\\\kitchen-box\\c$\\Rivergate)', '/v1/x({path})'], ['/v1/x(\\\\Finny\\Rivergate)', '/v1/x({path})'], ['see \\\\{private-ip}\\Rivergate\\x and', 'see {path} and'],
+      ['see ~{user}/Rivergate and', 'see {path} and']] as const) {
+      const v = redactForView(a, named);
+      expect(v, a).toBe(b);
+      expect(onlyMasks(redactForPublic(a, named), v), a).toBe(true);
+    }
+    // A machine's mask with no folder after it stays.
+    stays(['\\\\{host}\\ x', 'see \\\\{host}\\']);
+  });
+
+  it("a log's line below a path key's value is no more of it: the value ends at a line that starts like a log's, or that names alone reach and do not take whole (release review C of wave 13, F2)", () => {
+    for (const br of ['\n', '\r\n']) {
+      stays(["path: {path}\n  KeyError: 'a'\nnext: 1", 'file: {path}\n    Traceback (most recent call last)\nnext: 1', 'file: {path}\n    Permission denied while saving\nnext: 1',
+        'mount: {path}\n  Options: rw,relatime\nnext: 1', 'resource: {path}\n  Kitchen Tablet notes\nnext: 1', 'file: {path}\n  failed to write y.log\nnext: 1',
+        'path: {path}\n  Error: cannot open y.pdf\nnext: 1', 'path: {path}\n  ERROR open x.pdf\nnext: 1', 'path: >\n  {path}\n  [warn] x.pdf\nnext: 1',
+        'file: {path}\n  No such file or directory x.pdf\nnext: 1'].map((s) => s.replace(/\n/g, br)));
+      table([["path: /srv/media\n  KeyError: 'a'\nnext: 1", "path: {path}\n  KeyError: 'a'\nnext: 1"],
+        // Names that take the line whole are more of it, as on the key's line; a line they reach and stop in is not.
+        ['path: {path}\n  Kitchen Tablet\nnext: 1', 'path: {path}\n  {path}\nnext: 1'], ['path: {path}\n  Rivergate\n  Kitchen notes\nnext: 1', 'path: {path}\n  {path}\n  Kitchen notes\nnext: 1'],
+        ['path: >-\n  /srv/Rivergate\n  Family\n  Error: x.pdf\nnext: 1', 'path: >-\n  {path}\n  {path}\n  Error: x.pdf\nnext: 1']]
+        .map(([a, b]) => [a!.replace(/\n/g, br), b!.replace(/\n/g, br)] as [string, string]));
+    }
+  });
+
+  it("a written line break or tab ends what is read after a mask's colon: the log's message after it stays (release review C of wave 13, F3)", () => {
+    table([
+      ['{"e":"/srv/media:/x\\nKeyError: \'a\'"}', '{"e":"{path}:{path}\\nKeyError: \'a\'"}'], ['open /srv/media:/x\\nKeyError: \'a\'', 'open {path}:{path}\\nKeyError: \'a\''],
+      ['{"msg":"copy /srv/media:/data\\nnext step skipped"}', '{"msg":"copy {path}:{path}\\nnext step skipped"}'], ['{"e":"{path}:/x\\tpermission denied"}', '{"e":"{path}:{path}\\tpermission denied"}'],
+    ]);
+    // Inside a kept route, and a level down: a second read is main's rules' alone, which read `/v1/x({path}…` as more of
+    // the route and `{path}\\nKeyError` as one path, as they do on main.
+    expect(pub('{"e":"/v1/x(C:/Rivergate\\nKeyError: \'a\'"}')).toBe('{"e":"/v1/x({path}\\nKeyError: \'a\'"}');
+    expect(pub('{"log":"{\\"e\\":\\"{path}:/x\\\\nKeyError\\"}"}')).toBe('{"log":"{\\"e\\":\\"{path}:{path}\\\\nKeyError\\"}"}');
+    // Written as a backslash folder's separator is, it is a folder's start: `\temp` beside `\Rivergate`.
+    expect(pub('{path}:\\temp\\Rivergate ok')).toBe('{path}:{path} ok');
+    expect(pub('/v1/x(C:\\temp\\Rivergate\\nKeyError ok')).toBe('/v1/x({path} ok');
+  });
+
+  it('never takes the backslash of an escaped quote, nor part of a run of backslashes, so a JSON line stays JSON (release review C of wave 13, F4)', () => {
+    const rows = [
+      ['{"m":"run \\"docker run -v /srv/media:/data\\" now"}', '{"m":"run \\"docker run -v {path}:/data\\" now"}'], ['{"m":"see /v1/x(C:\\\\a\\" ok"}', '{"m":"see /v1/x({path}\\" ok"}'],
+      ['{"cmd":"open pat@kitchen-box:/notes\\" x"}', '{"cmd":"open {user}@{host}:{path}\\" x"}'], ['{"m":"see /v1/x(C:\\\\a permission denied\\" ok"}', '{"m":"see /v1/x({path} permission denied\\" ok"}'],
+    ] as const;
+    // A second read of a kept route's mask is main's rules' (`/v1/x({path}\\"` reads as more of the route, as on main).
+    for (const [a, b] of rows) { expect(pub(a), a).toBe(b); expect(() => JSON.parse(b), b).not.toThrow(); }
+  });
+
+  it("reads a quoted value only to a close inside the string around it, never from a closing quote: no JSON field is joined to the next (release review C of wave 13, F5)", () => {
+    const rows = [
+      ['{"cfg0":"\\"{path}:/data","target1":"/usr/lib/x.so\\" run"}', '{"cfg0":"\\"{path}:{path}","target1":"/usr/lib/x.so\\" run"}'],
+      ['{"a":"\'{path}:/x","b":"y\'"}', '{"a":"\'{path}:{path}","b":"y\'"}'], ['{"a":"`{path}:/x","b":"y`"}', '{"a":"`{path}:{path}","b":"y`"}'],
+    ] as const;
+    table([...rows, ["say 'a'{path}:/x and 'b' ok", "say 'a'{path}:{path} and 'b' ok"]]);
+    for (const [a, b] of rows) expect(Object.keys(JSON.parse(b)), a).toEqual(Object.keys(JSON.parse(a)));
+  });
+
+  it("keeps a JSON line JSON, with every key, wherever main's view of it is (release review C of wave 13, F4 and F5)", () => {
+    const pieces = ['/srv/media', '/srv/Rivergate', '/home/pat/x.log', '/srv/media:/data', '{path}:/x', 'pat@kitchen-box:/notes', '/v1/x(C:\\a', 'C:\\Users\\Jane\\x', '/usr/lib/x.so',
+      '/data', ':/data', ':', '/', '"', "'", '`', '\\', '\n', '\t', ' ', ' ', 'failed', "KeyError: 'a'", 'Traceback (x)', 'docker run -v ', 'see ', 'ok', 'smb://nas/Rivergate', '(', ')', '[', ']', '{', '}'];
+    let seed = 1213;
+    const next = () => { seed = (seed + 0x6d2b79f5) >>> 0; let t = Math.imul(seed ^ (seed >>> 15), seed | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return (t ^ (t >>> 14)) >>> 0; };
+    for (let n = 0; n < 1500; n++) {
+      const obj: Record<string, string> = {};
+      for (let k = 1 + (next() % 4); k > 0; k--) { let v = ''; for (let p = 1 + (next() % 8); p > 0; p--) v += pieces[next() % pieces.length]; obj[`k${k}`] = v; }
+      let s = JSON.stringify(obj);
+      if (next() % 3 === 0) s = JSON.stringify({ log: s, n: 1 });
+      const kept = redactForPublic(s, ctx), main = maskCredentialLayouts(kept);
+      let parsed: object;
+      try { parsed = JSON.parse(main) as object; } catch { continue; }
+      const view = redactForView(s, ctx);
+      expect(() => JSON.parse(view), `${s} -> ${view}`).not.toThrow();
+      expect(Object.keys(JSON.parse(view) as object), `${s} -> ${view}`).toEqual(Object.keys(parsed));
+    }
+  });
+
+  it('runs after the credential pass, on what it gave, and adds only {path}', () => {
+    // Before it, the credential pass would read this pass's masks: `PASSWORD= {path}:{path}) plum`.
+    expect(pub('PASSWORD= /srv/x(C:/Rivergate) plum')).toBe('PASSWORD= ***) plum');
+    for (const a of ['PASSWORD= /srv/x(C:/Rivergate) plum', 'token = /srv/x(C:/Rivergate Family) and /v1/x(c:/rivergate)', '--password /srv/x(smb://nas/Rivergate) ok']) {
+      const kept = redactForPublic(a, ctx);
+      expect(onlyMasks(maskCredentialLayouts(kept), lastPass(kept)), a).toBe(true);
+    }
+  });
+
+  it('only writes {path}: what it gives is what it was given with stretches made {path}, every line break and mask kept', () => {
+    const pieces = ['{path}', '***', '***}', '{host}', '{private-ip}', '{user}@', ']', ':', '/', '//', '\\', '\\\\', '\\/', '\\\\\\/', 'C:', 'c:', 'smb:', 'file:',
+      'file:\\/\\/', 'sftp:\\/\\/', '~', '$HOME', '${HOME}', '%APPDATA%', '\\\\nas', '~jane', '/srv', '/tmp', '/v1', '/usr/lib', '.npm', 'x', 'Rivergate', 'Family',
+      'tax returns', ' ', '  ', '\t', '\n', '\r\n', '\\n', '"', "'", '`', '\\"', '(', ')', '[', '{', '}', ',', '-v ', '--volume=', 'volumes:\n  - ', '- ', ':ro',
+      'path: ', 'PATH=', 'x.pdf', '.', '*', '[fe80::1]', ':22', ':8080', '@', 'password=', 'PASSWORD= ', '>-', '|', '\n  ', '\r\n    ', '\n\t', 'path:', 'dest: >',
+      'source:', 'Location:', '"path":', '#'];
+    let seed = 2026;
+    const next = () => { seed = (seed + 0x6d2b79f5) >>> 0; let t = Math.imul(seed ^ (seed >>> 15), seed | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return (t ^ (t >>> 14)) >>> 0; };
+    for (let n = 0; n < 4000; n++) {
+      let s = '';
+      for (let k = 2 + (next() % 15); k > 0; k--) s += pieces[next() % pieces.length];
+      // What the pass is given as a draft leaves (the credential pass's text), from the text and from main's masking of it.
+      for (const given of [s, redactForPublic(s, ctx)]) {
+        const before = maskCredentialLayouts(given);
+        expect(onlyMasks(before, lastPass(given)), `${JSON.stringify(given)} -> ${JSON.stringify(lastPass(given))}`).toBe(true);
+      }
+    }
+  });
+
+  describe('takes time in step with the text', () => {
+    // The last passes alone, CPU time, 60,000 against 960,000 characters, the best of three: 16 times the text, a bound
+    // of 32 times, which time in step with the text (16) passes and n^1.5 (64) or n^2 (256) does not (review 1 of S113).
+    const scales = (f: (n: number) => string) => {
+      const small = f(60_000), large = f(960_000);
+      let a = Infinity, b = Infinity;
+      for (let round = 0; round < 3 && !(b < 32 * Math.max(a, 2) + 20); round++) {
+        a = Math.min(a, cpuMs(() => lastPass(small)));
+        b = Math.min(b, cpuMs(() => lastPass(large)));
+      }
+      expect(b).toBeLessThan(32 * Math.max(a, 2) + 20);
+    };
+    const rep = (u: string, n: number) => u.repeat(Math.ceil(n / u.length)).slice(0, n);
+    for (const [name, f] of [
+      // Each kept lead in a chain is read once: a scan that read again inside its own kept paths was quadratic (review 1 of S107).
+      ['kept home leads chained, a drive at the end', (n: number) => '/tmp/a' + rep('(~/.b', n) + '(c:/rivergate'], ['kept settings chained', (n: number) => '/tmp/a' + rep('($HOME/.b', n) + '(c:/rivergate'],
+      ['kept file URLs chained', (n: number) => '/tmp/a' + rep('(file:///tmp/b', n) + '(c:/rivergate'], ['drives in a kept route', (n: number) => '/v1/x' + rep('(C:/a', n)],
+      ['shares chained', (n: number) => '/tmp/a' + rep('(smb://a', n)], ['a lead with no space', (n: number) => rep('~/.b(c: x ', n)],
+      // A's leftovers, glued, spaced, quoted and never closed, after a cut mask, in a chain of colons.
+      ...['{path}:/a ', '{path}:/a(', 'x ***}:/a ', '"{path}:/a b', '{path}:/a:', '`{path}:/a', "'{path}:/a", '\\"{path}:/a', '{path}:\\\\\\a', '{path}C:/a', '-v {path}:/a ']
+        .map((u) => [`a run of ${JSON.stringify(u)}`, (n: number) => rep(u, n)] as const),
+      // C's addresses, bare and quoted, one long run of colons and brackets, backslashes after a scheme.
+      ...['file:\\/\\/a ', "'file:\\/\\/a b", '"file:\\/\\/a', 'C:'].map((u) => [`a run of ${JSON.stringify(u)}`, (n: number) => rep(u, n)] as const),
+      ['one address of colons and brackets', (n: number) => 'file:\\/\\/' + rep(':[', n)], ['backslashes after a scheme', (n: number) => 'file:' + rep('\\', n)],
+      ['escaped slashes a level down', (n: number) => 'file:' + rep('\\\\\\/', n)],
+      // Docker's list: many items, and one long line of masks after an item's dash.
+      ['volumes items', (n: number) => 'volumes:\n' + rep('  - {path}:/a\n', n)], ['one volumes item line', (n: number) => 'volumes:\n  - ' + rep('{path}:/a ', n)],
+      ['spaces after a leftover', (n: number) => '{path}:/a' + rep(' ', n)], ['masks alone', (n: number) => rep('{path}', n)], ['stars', (n: number) => rep('*', n) + ':/a'],
+      // A path key's value below it: many keys, one key over many lines, keys nested ever deeper, quotes never closed.
+      ['path keys folded', (n: number) => rep('path: >\n  /srv/a\n  B/c\n', n)], ['one path key over many lines', (n: number) => 'path: >\n  {path}\n' + rep('  a/b\n', n)],
+      ['one path key over many words', (n: number) => 'path: >\n  {path}\n' + rep('  Ab\n', n)], ['path keys nested', (n: number) => rep('path:\n x: {path}\n', n)],
+      ['path keys deeper and deeper', (n: number) => Array.from({ length: Math.ceil(n / 60) }, (_, k) => `${' '.repeat(k % 50)}path: >\n${' '.repeat(k % 50 + 1)}{path} A/b\n`).join('').slice(0, n)],
+      ['quoted path keys never closed', (n: number) => rep('path: "/srv/a\n  b\n', n)], ['one quoted path key never closed', (n: number) => 'path: "/srv/a\n' + rep('  b\n', n)],
+      ['bare path keys over blank lines', (n: number) => rep('path:\n\n\n', n)], ['one path key, its lines no spaces', (n: number) => 'path: >\n  {path}\n  ' + rep('a/', n)],
+      // Review 1 of S113: a key's name over a long line (PATH_FIELD backtracked over it), escaped addresses whose run
+      // is a regex's (each start read the run again), quoted keys nested or in a staircase (read to the next lines
+      // before the close on the key's line was seen), and the review's other rows.
+      ['a line of hyphens', (n: number) => rep('-', n)], ['a line of underscores', (n: number) => rep('_', n)], ['a-a-a', (n: number) => rep('a-', n)],
+      ['lines of underscores', (n: number) => rep(rep('_', 20000) + '\n', n)], ['addresses in one run to a slash', (n: number) => rep('file:\\/\\/a:', n) + '/'],
+      ['addresses spaced to a slash word', (n: number) => rep('file:\\/\\/a ', n) + 'x/'], ['addresses in brackets to a regex escape', (n: number) => rep('(file:\\/\\/a', n) + '\\d'],
+      ['quoted path keys nested', (n: number) => { let t = '', i = 0; while (t.length < n) { t += ' '.repeat(i) + 'path: "/a"\n'; i++; } return t; }],
+      ['quoted path keys in a staircase', (n: number) => { const k = Math.floor(Math.sqrt(n / 2)); let t = ''; for (let i = 0; i < k; i++) t += ' '.repeat(i) + 'path: "/a"\n'; while (t.length < n) t += ' '.repeat(k) + 'x\n'; return t; }],
+      ['unclosed quotes and leftovers', (n: number) => rep('"{path}:/a b ', n)], ['kept file URLs opened', (n: number) => rep('file:///usr/lib/x(', n)],
+      ['stars after a leftover', (n: number) => '{path}:/' + rep('*', n)], ['cut masks and stars', (n: number) => rep('***}:/a*', n)],
+      ['a long container side', (n: number) => '-v {path}:/' + rep('a', n) + ':x'], ['path keys on one line', (n: number) => rep('path: /srv/a\n', n)],
+      ['one key over many folded lines', (n: number) => 'path: >-\n' + rep('  /srv/a\n', n)], ['bare keys over many blank lines', (n: number) => rep('path:\n' + '\n'.repeat(50), n)],
+      ['an address of bracketed colons', (n: number) => 'see sftp:\\/\\/' + rep('[::', n) + ' ok'], ['escaped addresses', (n: number) => rep('x sftp:\\/\\/[fe80::1]:22\\/R\\/x ', n)],
+      ['drives with no name in a route', (n: number) => '/v1/' + rep('(C:', n)], ['drives with no slash in a route', (n: number) => '/v1/x' + rep('(c:a', n)],
+      ['soft homes and drives', (n: number) => rep('~/.b(c:', n)], ['quotes of every kind', (n: number) => rep(`"'{path}:/a \``, n)], ['shares in a route', (n: number) => '/v1/x' + rep('(\\\\nas', n)],
+      ['written escapes after a mask', (n: number) => rep('{path}:\\nab ', n)], ['a written escape before a long word', (n: number) => '{path}:\\t' + rep('a', n)],
+      ['glued volumes', (n: number) => rep('-v{path}:/a ', n)], ['machines after -v', (n: number) => rep('scp -v {user}@{host}:/a ', n)],
+      // Release review C of wave 13: masked shares and homes in a route, written breaks in one read, runs of backslashes
+      // before a quote, quotes a level down that never close inside their string, closing quotes before masks, and a
+      // path key's lines that start like a log's or that names reach and stop in.
+      ['masked shares in a route', (n: number) => '/v1/x(' + rep('\\\\{host}\\a ', n)], ['masked homes in a route', (n: number) => '/v1/x(' + rep('~{user}/a ', n)],
+      ['written breaks in one read', (n: number) => '{path}:/x' + rep('\\na', n)], ['written breaks beside backslash folders', (n: number) => '{path}:\\temp' + rep('\\ab\\nc', n)],
+      ['a run of backslashes before a quote', (n: number) => '{path}:/x' + rep('\\', n) + '"'], ['escaped quotes after leftovers', (n: number) => rep('{path}:/x\\\\\\" ', n)],
+      ['quotes a level down never closed', (n: number) => '"' + rep('\\"{path}:/a ', n)], ['single quotes before double ones', (n: number) => rep("'{path}:/x \"", n)],
+      ['closing quotes before masks', (n: number) => rep("'a'{path}:/x ", n)], ['log lines under path keys', (n: number) => rep('path: {path}\n  KeyError: a\n', n)],
+      ['one path key over lines names stop in', (n: number) => 'path: {path}\n  Rivergate\n  ' + rep('Kitchen ', n) + 'notes\n'],
+      ['escaped quotes after words in a route', (n: number) => '/v1/x(C:\\a ' + rep('x\\" ', n)],
+      // Re-check of release review C: a long first word of brackets or stops on a path key's line below (startsLikeLog
+      // trimmed it with a regex that read the run again from each of its characters).
+      ...[')', '.', ':', ']', '!', '('].map((u) => [`a path key's line of ${JSON.stringify(u)}`, (n: number) => 'path: /srv/x\n  ' + rep(u, n) + 'a'] as const),
+    ] as const) it(name, () => scales(f));
   });
 });

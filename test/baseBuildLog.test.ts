@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
 import { createRuntimeImages, type RuntimeImages } from '../src/orchestrator/machines/runtimeImages.js';
 import { beginOperation, newBootForTests } from '../src/orchestrator/coordination/operations.js';
-import { readerHome, shellWord } from './helpers/scriptEnv.js';
+import { pathEntry, readerHome, shellWord } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 import { quietOperations, withQuietOperations } from './helpers/quietOperations.js';
 import { envSettings } from '../src/config/envCatalog.js';
@@ -69,7 +69,8 @@ const pidIn = async (file: string) => Number(await until(`the shim to write its 
 beforeEach(() => {
   dir = readerHome('hb-base-log-');
   path = process.env.PATH;
-  process.env.PATH = join(dir, 'bin');
+  mkdirSync(join(dir, 'bin'));
+  process.env.PATH = pathEntry(join(dir, 'bin'));
   told = [];
   images = createRuntimeImages({
     ...withQuietOperations(new Store(new Database(':memory:'))),

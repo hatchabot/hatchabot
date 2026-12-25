@@ -7,7 +7,7 @@ import { expect, it, onTestFinished, vi } from 'vitest';
 import { observe, activeConfig, toolPaths } from '../src/openclaw/capabilityProbe.cjs';
 import { capabilityContainer } from './helpers/capabilityContainer.js';
 import { runInNewContext } from 'node:vm';
-import { putPath, scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv, putPath } from './helpers/scriptEnv.js';
 import { capabilityShell, type CapabilitySettings } from '../src/openclaw/capabilityRead.js';
 
 const settings: CapabilitySettings = {
@@ -61,7 +61,7 @@ function fixture(container?: ReturnType<typeof containerFiles>) {
     }
     const { home, shim, bin } = container;
     const outputs = { 'health --json --timeout 8000': h, 'gateway call config.get --params {} --json': snapshot, 'plugins list --json': inventory };
-    const out = execFileSync('/bin/bash', ['-p', '-s'], { input: imageFixture(capabilityShell(input), shim), timeout: 10000, cwd: home, env: scriptEnv(home, bin, {
+    const out = execFileSync('/bin/bash', ['-p', '-s'], { input: imageFixture(capabilityShell(input), shim), timeout: 10000, cwd: home, env: scriptEnv(home, pathEntry(bin), {
       FIXTURE: JSON.stringify(outputs), ...Object.fromEntries(keys.map(key => [key, 'fixture'])),
     }), encoding: 'utf8' });
     return JSON.parse(out);
@@ -165,7 +165,7 @@ it('runs the shipped shell once and checks actual executable files and broken li
 it('uses only executable files on PATH, and treats an unread PATH as unknown', () => {
   const { home, bin } = containerFiles();
   vi.stubEnv('HOME', home);
-  vi.stubEnv('PATH', bin);
+  vi.stubEnv('PATH', pathEntry(bin));
   try {
     expect(toolPaths(['call-agent', 'absent'], home, bin)).toEqual({
       addedTools: ['call-agent', 'garden-notes', 'node', 'openclaw'], 'tool.call-agent': true, 'tool.garden-notes': true, 'tool.node': true, 'tool.openclaw': true, 'tool.absent': false,
@@ -219,7 +219,7 @@ it('treats a truncated bin inventory as unknown while checking declared tools', 
   const { home, bin } = containerFiles();
   for (let i = 0; i < 100; i++) writeFileSync(join(bin, 'tool' + i), '');
   vi.stubEnv('HOME', home);
-  vi.stubEnv('PATH', bin);
+  vi.stubEnv('PATH', pathEntry(bin));
   try { expect(toolPaths(['call-agent'], home, bin)).toEqual({ 'tool.call-agent': true }); }
   finally { vi.unstubAllEnvs(); }
 });
@@ -232,7 +232,7 @@ process.on('SIGTERM', () => {});
 spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {});require('fs').writeFileSync('ready',String(process.pid));setTimeout(() => {}, 9000)"], {stdio: 'ignore'});
 setTimeout(() => {}, 9000);`);
   const script = imageFixture(capabilityShell(settings), shim).replace('setTimeout(stop, 36000)', 'setTimeout(stop, 3500)');
-  const r = spawnSync('/bin/bash', ['-p', '-s'], { input: script, cwd: home, env: scriptEnv(home, bin), timeout: 7000 });
+  const r = spawnSync('/bin/bash', ['-p', '-s'], { input: script, cwd: home, env: scriptEnv(home, pathEntry(bin)), timeout: 7000 });
   if (r.error) throw r.error;
   expect(r.status).toBe(1);
   const pid = Number(readFileSync(join(home, 'ready'), 'utf8'));

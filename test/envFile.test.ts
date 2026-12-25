@@ -1,12 +1,13 @@
-import { describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { ENV_INTERNAL, ENV_SETTINGS, envSettings } from '../src/config/envCatalog.js';
 import { activeValues, renderEnv, syncEnvFile, syncEnvText } from '../src/config/envFile.js';
 import { writeEnvVar } from '../src/ops/tailnet.js';
 import { sourceSettings } from './helpers/serviceSettings.js';
+import { pathEntry, readerHome } from './helpers/scriptEnv.js';
 
 // .env lists every setting, kept in order at each start (Chris, 2026-09-29).
 
@@ -141,9 +142,9 @@ describe('putting a .env in order', () => {
 
   // Audit, 2026-10-29 (HB-0292, HB-0293): what a shell sourcing the file ends with, before and after.
   const sourced = (text: string, name: string) => {
-    const home = mkdtempSync(join(tmpdir(), 'hb-env-sh-'));
+    const home = readerHome('hb-env-sh-');
     try {
-      return execFileSync('/bin/bash', ['--noprofile', '--norc', '-c', `${text}\nprintf %s "$${name}"`], { env: { HOME: home, PATH: home }, encoding: 'utf8' });
+      return execFileSync('/bin/bash', ['--noprofile', '--norc', '-c', `${text}\nprintf %s "$${name}"`], { env: { HOME: home, PATH: pathEntry(home) }, encoding: 'utf8' });
     } finally { rmSync(home, { recursive: true, force: true }); }
   };
 
@@ -153,11 +154,11 @@ describe('putting a .env in order', () => {
    * one that ends before it writes moves no other.
    */
   const sourcedEach = (texts: string[], name: string): Array<string | undefined> => {
-    const home = mkdtempSync(join(tmpdir(), 'hb-env-sh-'));
+    const home = readerHome('hb-env-sh-');
     try {
       texts.forEach((t, i) => writeFileSync(join(home, `${i}.env`), t));
       const script = 'cd "$HOME"; for f in ' + texts.map((_, i) => i).join(' ') + '; do ( unset ' + name + '; . "./$f.env" >/dev/null 2>&1 </dev/null && printf "%s" "${' + name + '-}" > "./$f.out" ); done';
-      execFileSync('/bin/bash', ['--noprofile', '--norc', '-c', script], { env: { HOME: home, PATH: home }, encoding: 'utf8' });
+      execFileSync('/bin/bash', ['--noprofile', '--norc', '-c', script], { env: { HOME: home, PATH: pathEntry(home) }, encoding: 'utf8' });
       return texts.map((_, i) => (existsSync(join(home, `${i}.out`)) ? readFileSync(join(home, `${i}.out`), 'utf8') : undefined));
     } finally { rmSync(home, { recursive: true, force: true }); }
   };
@@ -172,6 +173,19 @@ describe('putting a .env in order', () => {
       .toEqual(['first', undefined, 'third', undefined, undefined, undefined, 'seventh\n']);
     expect(sourced('HATCHABOT_PASSWORD=made-up\n', 'HATCHABOT_PASSWORD')).toBe('made-up');
     expect(folders()).toBe(had);
+  });
+
+  it('the helpers make their folder where a TMPDIR set relative names, as one absolute folder (HB-1915)', () => {
+    const parent = mkdtempSync(join(tmpdir(), 'hb-env-relative-'));
+    try {
+      vi.stubEnv('TMPDIR', relative(process.cwd(), parent));
+      try {
+        const home = sourced('HATCHABOT_PASSWORD=$HOME\n', 'HATCHABOT_PASSWORD');
+        expect(realpathSync(dirname(home))).toBe(realpathSync(parent));
+        expect(sourcedEach(['HATCHABOT_PASSWORD=$HOME\n'], 'HATCHABOT_PASSWORD').map((h) => h && realpathSync(dirname(h)))).toEqual([realpathSync(parent)]);
+      } finally { vi.unstubAllEnvs(); }
+      expect(readdirSync(parent)).toEqual([]); // each removed after
+    } finally { rmSync(parent, { recursive: true, force: true }); }
   });
 
   it('reads a setting named just before a single-quoted part as ending there (HB-1054)', () => {

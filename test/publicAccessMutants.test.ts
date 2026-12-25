@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 /**
  * scripts/public-access-mutants.mjs refuses a malformed entry before it runs
@@ -91,7 +92,7 @@ describe('the public-access mutant script\'s entries (HB-0867 review)', () => {
         `"        { challenge, origins: api.origins(), rpId, requireUserVerification: uvFor(ownerId) === 'required' },",`),
       // The end of two lines.
       once(`" && !hasOwnerRights(ownerId) && !!store?.ownsNothing(ownerId);",`, `" && !!store?.ownsNothing(ownerId);",`),
-      once(`"    else await api.stopListener();",`, `"    else await api.stopListenr();",`),
+      once(`"    await api.stopListener(publicSocket(answering));\\n    if (!issue.warning) {", "    if (!issue.warning) {", [REACH]],`, `"    await api.stopListenr(publicSocket(answering));\\n    if (!issue.warning) {", "    if (!issue.warning) {", [REACH]],`),
       once(`['switch: invited-only can be turned off while on',`, `['',`),
       // Test files vitest runs too.
       once(`"if (pin && /^v[0-9]/.test(pin)) return", "if (false) return", [GUARDS]],`, `"if (pin && /^v[0-9]/.test(pin)) return", "if (false) return", [GUARDS, 'test/madeUpGuards.test.mjs', 'test/madeUpGuards.test.tsx']],`),
@@ -179,7 +180,7 @@ if (!baseline && 'ABCDE'.indexOf(changed[0]) < startupWorkers) {
 `, { mode: 0o755 });
   const result = spawnSync(process.execPath, [join(root, 'scripts', 'public-access-mutants.mjs'), ...args], {
     cwd: root, encoding: 'utf8', timeout: 20_000,
-    env: { HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), PATH: join(root, 'bin'),
+    env: { HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), PATH: pathEntry(join(root, 'bin')),
       MUTANT_EVENTS: events, MUTANT_SURVIVOR: survivor, MUTANT_BASELINE_FAILS: baselineFails ? '1' : '0',
       MUTANT_BARRIER: join(root, 'barrier'), MUTANT_STARTUP_WORKERS: String(startupWorkers),
       MUTANT_EDIT_CHECKOUT: checkoutChanges ? join(root, 'src', 'guards.ts') : '', HATCHABOT_TAILSCALE_BIN: '/never-run-this' },

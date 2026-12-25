@@ -3,7 +3,7 @@
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
 /* offers: appConfig, bindAccountWrite, claudePlanOffered, loadAccounts, loadMyAccount, loadReach, loadSecondFactor,
-   myAccount, pagePerson, pagePersonAway, pageSecondFactorBusy, pageSignedOut, rememberAppUrl, sfFetch, startPageSession */
+   myAccount, pagePerson, pagePersonAway, pageSecondFactorBusy, pageSecretsServe, pageSignedOut, rememberAppUrl, sfFetch, startPageSession */
 
 // ---- second factor (docs/public-access.md) ----------------------------------
 // Passkeys speak ArrayBuffers; the server speaks base64url.
@@ -288,16 +288,19 @@ async function sfUsePasskey() {
 /**
  * Shows the codes once; resolves when the person has pressed Done. (Not the dialog's close event: it can arrive much later.)
  * `ownerId`: whose they are, as the server said; a session that ends meanwhile keeps them for that person (pageSecretShown).
+ * `issued`: which of that person's backup codes they are (pageCodesIssued): codes older than another set are not shown.
  */
 let backupResolve = null;
-function showBackupCodes(codes, ownerId) {
-  if (pageSignedOut) return pageSecretLater(ownerId, () => showBackupCodes(codes, ownerId));
-  if (pageSecretNotHere(ownerId)) return Promise.resolve();
+function showBackupCodes(codes, ownerId, issued = pageCodesIssued('backup', ownerId)) {
+  if (pageSignedOut) return pageSecretLater(ownerId, () => showBackupCodes(codes, ownerId, issued), 'backup', issued);
+  if (pageSecretNotHere(ownerId, 'backup')) return Promise.resolve();
+  if (!issued.ok()) return pageCodesDisplaced(issued);
+  const over = pageSecretOver($('backupDlg'));
   $('backupCodes').textContent = codes.join('\n');
   $('backupSaved').checked = false; $('backupDone').disabled = true;
-  $('backupDlg').showModal();
-  pageSecretShown($('backupDlg'), ownerId);
-  return new Promise((res) => { backupResolve = res; });
+  if (!$('backupDlg').open) $('backupDlg').showModal();
+  pageSecretShown($('backupDlg'), ownerId, issued);
+  return new Promise((res) => { backupResolve = over(res); });
 }
 function closeBackupCodes() {
   // Gone from the page at once: one-time codes must not sit in the DOM for the next person at the keyboard.
@@ -392,20 +395,41 @@ function sfCloseTotp() {
   $('sfTotpQr').innerHTML = ''; $('sfTotpSecret').textContent = ''; $('sfTotpCode').value = '';
   pageReloadWhenQuiet(); // one waiting for this setup (HB-0491)
 }
-// The server can commit enrolment before the browser learns that the session ended.
-function sfKeepIssuedCodes(result, request, signIn) {
-  if (signIn.ok() || !result?.backupCodes || !result.ownerId || result.ownerId !== request.ownerId) return;
-  if (pageSignedOut || result.ownerId === pagePerson) return showBackupCodes(result.backupCodes, result.ownerId);
+/**
+ * Codes a request brought after it was cut short (its Settings closed, its session ended, another account read here):
+ * the server made them, and what they replace no longer works, so they are not dropped unseen (HB-0523). They wait, as
+ * codes do when a session ends (pageSecretLater), for a read begun now: their owner still signed in here, shown to them;
+ * another account, said and not shown (pageSecretsBack, pageSecretLost); signed out, they wait for the next sign-in. This
+ * page's own idea of who is here may be old (a sign-out in another tab is seen only at the next read). Whose: the
+ * server's word, for the session it answered.
+ */
+function sfKeepIssuedCodes(result) {
+  if (!result?.backupCodes) return;
+  const issued = pageCodesIssued('backup', result.ownerId);
+  return pageSecretLater(result.ownerId || '', () => showBackupCodes(result.backupCodes, result.ownerId, issued), 'backup', issued);
+}
+/**
+ * One request that makes one-time codes of a kind at a time, across Settings openings (HB-0523 review): the next is sent
+ * once the one before has answered and its codes were shown, put away or let go. So the server makes them in the order
+ * they were asked, the last shown are the ones that work, and a press that fails leaves the codes before it as they are.
+ * Resolves, after the one before, to what ends this one's turn. Page-long: docs/architecture.md, "In-memory state".
+ */
+const pageCodesTurns = { backup: Promise.resolve(), recovery: Promise.resolve() };
+function pageCodesTurn(kind) {
+  const before = pageCodesTurns[kind];
+  let end;
+  pageCodesTurns[kind] = new Promise((resolve) => { end = resolve; });
+  return before.then(() => end);
 }
 async function sfConfirmTotp() {
   const box = $('sfTotpBox'), id = box.dataset.id;
   if (!id) return;
-  const signIn = latest.now('sessionEnd');
-  const request = openingRequest($('aiDlg'), box, latest.now('output', box));
+  const request = openingRequest($('aiDlg'), box, latest.now('output', box)), code = $('sfTotpCode').value.trim();
   await request.busy($('sfTotpConfirmBtn'), async () => {
+    const end = await pageCodesTurn('backup');
     try {
-      const r = await pageHold(() => api('/v1/second-factor/totp/confirm', { requestSession: request, method: 'POST', body: { id, code: $('sfTotpCode').value.trim() } }));
-      if (!request.ok()) return sfKeepIssuedCodes(r, request, signIn);
+      const r = await pageHold(() => api('/v1/second-factor/totp/confirm', { requestSession: request, method: 'POST', body: { id, code } }));
+      if (!request.ok()) return await sfKeepIssuedCodes(r);
       sfCloseTotp();
       toast('Authenticator app added');
       await sfAfterChange(r, request);
@@ -415,12 +439,12 @@ async function sfConfirmTotp() {
       // another app started, in another tab). No code can finish it now (HB-0375).
       if (e.status === 409) sfCloseTotp();
       sfFail(e);
-    }
+    } finally { end(); }
   });
 }
 async function sfAddPasskey(btn) {
-  const signIn = latest.now('sessionEnd');
   const request = openingRequest($('aiDlg'));
+  let end = null;
   btn.disabled = true; $('sfBoxErr').textContent = '';
   try {
     // Held while the passkey is being made, not while its codes are read: the open codes hold it then (HB-0491).
@@ -436,21 +460,24 @@ async function sfAddPasskey(btn) {
       } });
       if (!request.ok()) return;
       const label = (navigator.userAgentData?.platform || navigator.platform || 'Passkey').slice(0, 40);
-      return api('/v1/second-factor/passkey', { requestSession: request, method: 'POST', body: {
-        label, clientDataJSON: bufToB64u(cred.response.clientDataJSON), attestationObject: bufToB64u(cred.response.attestationObject),
-      } });
+      const made = { label, clientDataJSON: bufToB64u(cred.response.clientDataJSON), attestationObject: bufToB64u(cred.response.attestationObject) };
+      end = await pageCodesTurn('backup'); // its answer can bring codes (pageCodesTurn)
+      return api('/v1/second-factor/passkey', { requestSession: request, method: 'POST', body: made });
     });
-    if (!request.ok()) return sfKeepIssuedCodes(r, request, signIn);
+    if (!request.ok()) return await sfKeepIssuedCodes(r);
     toast('Passkey added');
     await sfAfterChange(r, request);
   } catch (e) { if (request.ok()) sfFail(e.name === 'NotAllowedError' ? new Error('The passkey was not made (cancelled, or it timed out).') : e.name === 'InvalidStateError' ? new Error('This device already has a passkey for this Hatchabot.') : e); }
-  finally { if (request.ok()) btn.disabled = !sfState?.passkeyHere; }
+  finally { end?.(); if (request.ok()) btn.disabled = !sfState?.passkeyHere; }
 }
 async function sfNewBackupCodes(btn) {
   if (!await askConfirm('Make new backup codes? The old ones stop working.', { yes: 'Make new codes', danger: true })) return;
+  const proof = sfProof(); // as typed at the press, sent after any codes asked for before (pageCodesTurn)
   await withBusy(btn, async () => {
-    try { await sfAfterChange(await pageHold(() => api('/v1/second-factor/backup-codes', { method: 'POST', body: sfProof() }))); }
+    const end = await pageCodesTurn('backup');
+    try { await sfAfterChange(await pageHold(() => api('/v1/second-factor/backup-codes', { method: 'POST', body: proof }))); }
     catch (e) { sfFail(e); }
+    finally { end(); }
   });
 }
 async function sfRemove(btn) {
@@ -489,7 +516,8 @@ function reachRender(r) {
   // A leftover Funnel entry found on looking, and not removable from here: with the command (HB-0449).
   const left = r.recovered?.funnelError;
   const warning = r.recovered?.warning || reachOffWarning;
-  $('reachErr').textContent = warning || (left ? `Tailscale's Funnel entry could not be removed (${left}). Hatchabot is not serving it.${r.recovered.command ? ` Run: ${r.recovered.command}` : ''}` : '');
+  // Another program's forward at the public port, left alone (HB-1862): said when nothing is pending.
+  $('reachErr').textContent = warning || (left ? `Tailscale's Funnel entry could not be removed (${left}). Hatchabot is not serving it.${r.recovered.command ? ` Run: ${r.recovered.command}` : ''}` : r.recovered?.notice || '');
   $('reachStatus').innerHTML = warning
     ? html`<b>Public cleanup is incomplete.</b> ${r.listening === false ? 'The public listener is closed.' : ''} ${r.heldOffReason || ''}`
     : r.on
@@ -546,6 +574,8 @@ async function reachTurnOn(btn) {
         for (const m of data.missing || []) parts.push(`${m.what} ${m.fix}`);
         // It took itself back, but Tailscale kept its entry: with the command to remove it (HB-0449).
         if (data.warning) parts.push(data.warning);
+        // Another program's forward at the public port, left alone (HB-1862).
+        if (data.notice) parts.push(data.notice);
         const why = html`${parts.map((part, i) => html`${i ? html`<br>` : ''}${part}`)}${/^https:\/\//.test(data.link || '') ? html`<br><a href="${data.link}" target="_blank" rel="noopener">Open Tailscale to allow Funnel</a>` : ''}`;
         $('reachErr').innerHTML = html`${why}`;
         // Check again (something may have changed), and keep the reason on screen: the re-render clears it.
@@ -582,6 +612,7 @@ const REACH_KINDS = {
   'public.signin_refused': 'Sign-in refused', 'public.on': 'Public access turned on', 'public.off': 'Public access turned off',
   'public.paused': 'Public access paused (a safeguard is off)', 'signed_out_everywhere': 'Signed out everywhere', 'second_factor.reset': 'Second factor reset',
   'second_factor.added': 'Second factor added', 'second_factor.removed': 'Second factor removed',
+  'public.funnel_removed': 'Funnel forward removed (it reached another program)',
 };
 async function reachToggleLog() {
   const el = $('reachLog');
@@ -1046,13 +1077,22 @@ async function turnOnFamilyAccounts(btn) {
   if (!await askConfirm(`Turn on family accounts, with you as "${username}"?\n\nYour account takes over the fleet. Shared-owner CLI tokens end, and you can make a new one in Settings → Security. Open pairing windows for the shared owner close. Your chats keep working. Confirm any carried-over Telegram or Discord in Settings before it can receive reset links. Hatchabot restarts once and you sign in with this username.\n\nThis can't be undone — a shared password again would put everyone's agents behind one person.`, { yes: 'Turn on', danger: true, signal: request.signal }) || !request.ok()) return;
   try {
     await withBusy(btn, async () => {
-      const r = await api('/v1/auth/family-accounts', { requestSession: request, method: 'POST', body: { username, password } });
-      if (!request.ok()) return;
-      // The recovery code first, shown once — the restart below reloads the page.
-      if (r.recoveryCode) {
-        await showRecoveryCode(r.recoveryCode, ['Your recovery code lets you get back in if you forget your password. Save it somewhere safe — it is shown only now.', r.adoptionNotice].filter(Boolean).join(' '), r.ownerId, { here: true, conversion: request });
-      }
-      if (!request.ok()) return;
+      // Held from its sending until its code is on the screen or kept for its person: the server restarts as it answers,
+      // and a reload for the account it makes waits for the answer, not to lose the code (pageHold, HB-1972).
+      let late = false, shown;
+      const r = await pageHold(async () => {
+        const answer = await api('/v1/auth/family-accounts', { requestSession: request, method: 'POST', body: { username, password } });
+        late = !request.ok();
+        if (late) shown = familyCodeLater(answer, username, request.ownerId);
+        // The recovery code first, shown once — the restart below reloads the page.
+        else if (answer.recoveryCode) {
+          shown = showRecoveryCode(answer.recoveryCode, ['Your recovery code lets you get back in if you forget your password. Save it somewhere safe — it is shown only now.', answer.adoptionNotice].filter(Boolean).join(' '),
+            answer.ownerId, { here: true, conversion: request, away: familyCodeAway(request.ownerId) });
+        }
+        return answer;
+      });
+      await shown;
+      if (late || !request.ok()) return;
       if (!r.restarting) {
         $('famErr').innerHTML = html`Done — now restart Hatchabot (<code>./scripts/restart.sh</code>) and sign in as <b>${username}</b>. ${r.adoptionNotice || ''}`;
         return;
@@ -1067,6 +1107,33 @@ async function turnOnFamilyAccounts(btn) {
       if (request.ok()) location.reload();
     }, { busy: 'Switching…', done: 'Turn on family accounts', on: 'failed' });
   } catch (e) { if (request.ok()) $('famErr').textContent = e.message; }
+}
+
+/**
+ * The switch to family accounts answered after Settings closed (HB-1972): it went through, and the recovery code it
+ * brought is the new account's only one. Kept, as other codes cut short are (pageSecretLater), for the new account's
+ * own id: shown once it signs in, after the restart. The shared password's owner who asked (`asker`) is the same id on
+ * every install with a shared password, so a read that names it says nothing of which install or session this is:
+ * the code goes on waiting (familyCodeAway). A read that names anyone else gets a notice, without the code, of where to
+ * make a new one. Its words say what Settings would have: the username to sign in with, and the restart.
+ */
+function familyCodeLater(r, username, asker) {
+  if (!r?.recoveryCode) return;
+  const issued = pageCodesIssued('recovery', r.ownerId), away = familyCodeAway(asker);
+  const lede = [`Family accounts are on: you sign in as "${username}" from now on${r.restarting ? '' : ', once Hatchabot has been restarted (./scripts/restart.sh)'}.`,
+    'Your recovery code lets you get back in if you forget your password. Save it somewhere safe — it is shown only now.', r.adoptionNotice].filter(Boolean).join(' ');
+  return pageSecretLater(r.ownerId || '', () => showRecoveryCode(r.recoveryCode, lede, r.ownerId, { issued, away }), 'recovery', issued, away);
+}
+/**
+ * What goes with the family switch's recovery code wherever it waits (HB-1972): a read naming the shared password's
+ * owner who asked (`passes`) lets it wait on for the new account, and a read naming anyone else says this (`lost`),
+ * not pageSecretLost, whose words do not fit a switch.
+ */
+function familyCodeAway(asker) {
+  return {
+    passes: asker || undefined,
+    lost: 'Family accounts are on. The new account\'s recovery code was not saved on this page, and it is not shown to the account signed in here now. If it was not saved, sign in with the username chosen when family accounts were turned on, and make a new one: Settings → You → Recovery code. The new one replaces it.',
+  };
 }
 
 async function addAccount(btn) {
@@ -1203,16 +1270,18 @@ function recoveryCodeClosed() {
 let recoveryResolve = null;
 /** The recovery dialog's own words (web/index.html, #recoveryLede): plain text, put back for a code shown with none of its own. */
 const RECOVERY_LEDE = $('recoveryLede').textContent;
-function showRecoveryCode(code, lede, ownerId, { here = false, conversion } = {}) {
-  if ($('loginDlg').open || (pageSignedOut && !here)) return pageSecretLater(ownerId, () => showRecoveryCode(code, lede, ownerId));
-  if (!conversion?.ok() && pageSecretNotHere(ownerId)) return Promise.resolve();
+function showRecoveryCode(code, lede, ownerId, { here = false, conversion, issued = pageCodesIssued('recovery', ownerId), away } = {}) {
+  if ($('loginDlg').open || (pageSignedOut && !here)) return pageSecretLater(ownerId, () => showRecoveryCode(code, lede, ownerId, { issued, away }), 'recovery', issued, away);
+  if (!conversion?.ok() && pageSecretNotHere(ownerId, 'recovery')) return Promise.resolve();
+  if (!issued.ok()) return pageCodesDisplaced(issued);
+  const over = pageSecretOver($('recoveryDlg'));
   $('recoveryCode').textContent = code;
   $('recoveryLede').innerHTML = html`${lede || RECOVERY_LEDE}`;
   $('recoverySaved').checked = false;
   $('recoveryDone').disabled = true;
-  $('recoveryDlg').showModal();
-  pageSecretShown($('recoveryDlg'), ownerId);
-  return new Promise((res) => { recoveryResolve = res; });
+  if (!$('recoveryDlg').open) $('recoveryDlg').showModal();
+  pageSecretShown($('recoveryDlg'), ownerId, issued, away);
+  return new Promise((res) => { recoveryResolve = over(res); });
 }
 function downloadRecoveryCode() {
   const who = ($('recUser').value || $('setupUser').value || '').trim();
@@ -1225,18 +1294,23 @@ function downloadRecoveryCode() {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 async function newRecoveryCode(btn) {
-  const request = openingRequest($('aiDlg'));
+  const request = openingRequest($('aiDlg')), current = $('recCurPw').value;
   await request.busy(btn, async () => {
+    const end = await pageCodesTurn('recovery'); // after any code asked for before, shown first (pageCodesTurn)
     try {
-      const r = await pageHold(() => api('/v1/local-accounts/me/recovery-code', { requestSession: request, method: 'POST', body: { current: $('recCurPw').value } }));
+      const r = await pageHold(() => api('/v1/local-accounts/me/recovery-code', { requestSession: request, method: 'POST', body: { current } }));
       if (!request.ok()) {
-        if (pageSignedOut && r.ownerId && r.ownerId === request.ownerId) await pageSecretLater(r.ownerId, () => showRecoveryCode(r.recoveryCode, '', r.ownerId));
+        // Cut short, but made: the old code no longer works, so this one goes to its person once a read says they are
+        // still the one here, or is said lost (HB-0523), as sfKeepIssuedCodes does for backup codes.
+        const issued = pageCodesIssued('recovery', r.ownerId);
+        await pageSecretLater(r.ownerId || '', () => showRecoveryCode(r.recoveryCode, '', r.ownerId, { issued }), 'recovery', issued);
         return;
       }
       $('recCurPw').value = '';
-      showRecoveryCode(r.recoveryCode, '', r.ownerId);
       renderRecoveryStatus(new Date().toISOString());
+      await showRecoveryCode(r.recoveryCode, '', r.ownerId);
     } catch (e) { if (request.ok()) toast(e.message); }
+    finally { end(); }
   });
 }
 function renderRecoveryStatus(createdAt) {
@@ -1265,10 +1339,13 @@ async function acctRecoverSubmit() {
     const password = $('recPw').value; // as sent, also saved (HB-1133)
     try {
       const r = await api('/v1/local-accounts/recover-with-code', { method: 'POST', body: { username: $('recUser').value.trim(), code: $('recCode').value, password } });
+      // The new code is the newest from its answer on: an older one kept for this person is not given back over it while
+      // the sign-in reads the fleet, but done with at once (pageCodesIssued, HB-1971).
+      const issued = pageCodesIssued('recovery', r.ownerId);
       await rememberPassword(r.username, password);
       $('loginDlg').close(); $('recPw').value = ''; $('recCode').value = ''; hideRecoverForm();
       await loadConfig();
-      await pageSignedIn(() => showRecoveryCode(r.recoveryCode, html`<b>You are back in.</b> Your old code is used up — this is your new one. Save it somewhere safe, away from this computer.`, r.ownerId, { here: signIn.ok() }));
+      await pageSignedIn(() => showRecoveryCode(r.recoveryCode, html`<b>You are back in.</b> Your old code is used up — this is your new one. Save it somewhere safe, away from this computer.`, r.ownerId, { here: signIn.ok(), issued }));
     } catch (e) { $('loginErr').textContent = e.message; }
   }));
 }
@@ -1372,7 +1449,8 @@ function pagePersonIs(ownerId, readingFleet = false) {
  * which covers the wait. Not while a second-factor step is under way, which a reload would lose: a sign-in still
  * finishing (and the recovery code it shows), the second-factor prompt (a passkey's included) and the request it was
  * asked for, an authenticator app being added, a passkey being made, a request for new codes, backup codes or a
- * recovery code on the screen or waiting for their person. Each of those asks again when it ends.
+ * recovery code on the screen or waiting for their person, a notice of codes not shown here (pageSecretLost). Each of those
+ * asks again when it ends.
  */
 let pageReloadWanted = false, pageReloadTimer = 0, pageSignIns = 0, pageHolds = 0;
 /** location.reload(), on its own: the click-through check cannot follow a reload, so it puts a counter here. */
@@ -1407,23 +1485,93 @@ document.addEventListener('DOMContentLoaded', () => {
  * it is gone, and what waited on it goes on. Whose: what the server said, and only that. One shown without an owner is
  * nobody's: it is not given back to anyone (a read never claims it for whoever happens to be signed in by then).
  */
-const pageSecretOwner = new Map();
+const pageSecretOwner = new Map(), pageSecretShownAs = new Map();
 let pageSecretsAway = [];
 /**
- * A secret that answered after this page was read to be someone else's (a request in flight while another tab signed in
- * as another account): not shown to them. The page is about to load again for them anyway (HB-0491).
+ * Which of a person's one-time codes of a kind (backup codes, a recovery code) these are (HB-1971): a turn of latest(),
+ * taken as the answer that brought them came, per person and kind. The server made them in that order (one request of
+ * a kind at a time, pageCodesTurn) and each replaced the one before, so only the newest is good: its turn is ok(). An
+ * older one is not shown, kept or given back, and what waits on it goes on with the newest (pageCodesDisplaced).
  */
-function pageSecretNotHere(ownerId) {
+function pageCodesIssued(kind, ownerId) {
+  const key = `codes ${kind} ${ownerId || ''}`;
+  return { key, ...latest(key) };
+}
+/**
+ * Codes that are not the newest of their person's kind: settled (the promise it gives resolves) when the newest still
+ * waiting to be read is done with, closed, put away for good or let go, or at once when none is (HB-1971). A caller
+ * that waits on them (a request's turn, a step that goes on once they are read) goes on then, never left waiting.
+ */
+function pageCodesDisplaced(issued) {
+  return new Promise((done) => {
+    for (const dlg of [$('backupDlg'), $('recoveryDlg')]) {
+      const shown = pageSecretShownAs.get(dlg)?.issued;
+      if (!dlg.open || shown?.key !== issued.key || !shown.ok()) continue;
+      const was = pageSecretWaiter(dlg);
+      pageSecretWaiter(dlg, () => { was?.(); done(); });
+      return;
+    }
+    const newest = pageSecretsAway.find((s) => s.issued?.key === issued.key && s.issued.ok());
+    if (!newest) { done(); return; }
+    const { back, drop } = newest;
+    newest.back = () => back().finally(done);
+    newest.drop = () => { drop(); done(); };
+  });
+}
+/** What waits on the codes a dialog shows (backupResolve, recoveryResolve); `set`: another in its place. */
+function pageSecretWaiter(dlg, set) {
+  const backup = dlg === $('backupDlg'), was = backup ? backupResolve : recoveryResolve;
+  if (set !== undefined) { if (backup) backupResolve = set; else recoveryResolve = set; }
+  return was;
+}
+/** Newer codes shown in a dialog that shows older ones: what waited on those goes on with these, when they are closed (HB-1971). */
+function pageSecretOver(dlg) {
+  const was = dlg.open ? pageSecretWaiter(dlg, null) : null;
+  return (res) => (was ? () => { res(); was(); } : res);
+}
+/**
+ * A secret that answered after this page was read to be someone else's (a request in flight while another tab signed in
+ * as another account): not shown to them, and said (pageSecretLost). `kind`: 'backup' or 'recovery'.
+ */
+function pageSecretNotHere(ownerId, kind) {
   if (!ownerId || !pagePerson || pagePersonAway || ownerId === pagePerson) return false;
-  toast('New codes were made for the account signed in before, and are not shown to this one. Sign in as it and make new ones in Settings → You.', 10000);
+  pageSecretLost(kind, true);
   return true;
 }
-/** Answered after the session ended, before a read names who is here now: not shown, but waiting for its person, as one open then does. */
-function pageSecretLater(whose, show) {
-  const waiting = new Promise((res) => { pageSecretsAway.push({ whose: whose || '', back: () => show().then(res), drop: () => res() }); });
+/**
+ * One-time codes not shown, because they are not for the account this page is for now (HB-0523). They are kept nowhere,
+ * and the account they were for has no other copy, so whoever is here is told which they were and how to make new ones.
+ * Said in a notice the reload for another account waits for (pageHold), so it is read before the page loads again.
+ * `known`: whose they were is known (another account than this one); not known, the page could not tell (pageSecretShown).
+ */
+function pageSecretLost(kind, known) {
+  const [what, [are, were], make] = kind === 'recovery'
+    ? ['A recovery code was', ['it is', 'it was'], 'a new one: Settings → You → Recovery code. The new one replaces it.']
+    : ['Backup codes were', ['they are', 'they were'], 'new ones: Settings → You → Second factor → New backup codes. The new ones replace them.'];
+  void pageHold(() => askNotice(known
+    ? `${what} made for the account signed in here before, not this one, so ${are} not shown here. If ${were} not saved, sign in as that account and make ${make}`
+    : `${what} made for an account this page could not tell, so ${are} not shown again. If ${were} not saved, whoever ${were} for can make ${make}`));
+}
+/**
+ * Answered after the session ended, before a read names who is here now: not shown, but waiting for its person, as one open then does.
+ * `issued`: which of their codes (pageCodesIssued). `passes`: an account a read may name without them being let go: they
+ * wait on for their own person (the shared password's owner who turned on family accounts, HB-1972); `lost`: what to say
+ * instead of pageSecretLost when a read names someone else.
+ */
+function pageSecretLater(whose, show, kind, issued, { passes, lost } = {}) {
+  if (!issued.ok()) return pageCodesDisplaced(issued);
+  const waiting = new Promise((res) => { pageSecretAway({ whose: whose || '', passes, kind, issued, lost, back: () => show().then(res), drop: () => res() }); });
   // Signed in, but not read yet (a first factor added at the public address): read now, so they come back at once.
   if (!$('loginDlg').open && !pageSignIns) loadMyAccount().catch(() => {});
   return waiting;
+}
+/** Kept for its person (pageSecretsBack), the only codes of their kind kept (HB-1971): older ones go on with them, newer ones keep it from being kept. */
+function pageSecretAway(s) {
+  if (!s.issued.ok()) { void pageCodesDisplaced(s.issued).then(s.drop); return; }
+  const older = pageSecretsAway.filter((x) => x.issued.key === s.issued.key);
+  pageSecretsAway = pageSecretsAway.filter((x) => !older.includes(x));
+  pageSecretsAway.push(s);
+  for (const x of older) void pageCodesDisplaced(x.issued).then(x.drop);
 }
 async function copyPageCode(dialogId, codeId, fallback) {
   const dialog = $(dialogId);
@@ -1432,29 +1580,48 @@ async function copyPageCode(dialogId, codeId, fallback) {
   const copied = await request.copy($(codeId).textContent);
   if (request.ok()) toast(copied ? 'Copied' : fallback);
 }
-function pageSecretShown(dlg, ownerId) {
+function pageSecretShown(dlg, ownerId, issued, away) {
   renewDialogOpening(dlg);
   pageSecretOwner.set(dlg, ownerId || '');
+  pageSecretShownAs.set(dlg, { issued, away });
 }
 function pageSecretsPutAway() {
   if ($('backupDlg').open) {
-    const codes = $('backupCodes').textContent.split('\n'), whose = pageSecretOwner.get($('backupDlg')), done = backupResolve;
+    const codes = $('backupCodes').textContent.split('\n'), whose = pageSecretOwner.get($('backupDlg')), issued = pageSecretShownAs.get($('backupDlg'))?.issued ?? pageCodesIssued('backup', whose), done = backupResolve;
     backupResolve = null;
     $('backupCodes').textContent = ''; $('backupDlg').close();
-    pageSecretsAway.push({ whose, back: () => showBackupCodes(codes, whose).then(done), drop: () => done?.() });
+    pageSecretAway({ whose, kind: 'backup', issued, back: () => showBackupCodes(codes, whose, issued).then(done), drop: () => done?.() });
   }
   if ($('recoveryDlg').open) {
     // raw: the dialog's own words, read back from the page as it drew them, to draw them again when it is back.
-    const code = $('recoveryCode').textContent, lede = raw($('recoveryLede').innerHTML), whose = pageSecretOwner.get($('recoveryDlg')), done = recoveryResolve;
+    const shownAs = pageSecretShownAs.get($('recoveryDlg')), away = shownAs?.away;
+    const code = $('recoveryCode').textContent, lede = raw($('recoveryLede').innerHTML), whose = pageSecretOwner.get($('recoveryDlg')), issued = shownAs?.issued ?? pageCodesIssued('recovery', whose), done = recoveryResolve;
     recoveryResolve = null;
     $('recoveryCode').textContent = ''; $('recoveryDlg').close();
-    pageSecretsAway.push({ whose, back: () => showRecoveryCode(code, lede, whose).then(done), drop: () => done?.() });
+    pageSecretAway({ whose, kind: 'recovery', issued, ...away, back: () => showRecoveryCode(code, lede, whose, { issued, away }).then(done), drop: () => done?.() });
   }
 }
+/** `ownerId`: who a read named, whose secrets come back; the rest are let go, and said (HB-0523). None: every one let go, unsaid. */
 function pageSecretsBack(ownerId) {
-  const away = pageSecretsAway;
+  const away = pageSecretsAway, lost = new Set(), said = new Set();
   pageSecretsAway = [];
-  for (const s of away) (s.whose && s.whose === ownerId ? s.back : s.drop)();
+  for (const s of away) {
+    if (s.whose && s.whose === ownerId) { s.back(); continue; }
+    if (ownerId && s.passes === ownerId) { pageSecretsAway.push(s); continue; } // not theirs, and not someone else: it waits on
+    s.drop();
+    if (ownerId && s.lost) said.add(s.lost);
+    else if (ownerId) lost.add(`${s.kind}:${!!s.whose}`);
+  }
+  for (const k of lost) { const [kind, known] = k.split(':'); pageSecretLost(kind, known === 'true'); }
+  for (const text of said) void pageHold(() => askNotice(text));
+}
+/**
+ * A read that names the person this page already shows (the fleet's cheap poll) serves what waits for them, as a read
+ * of a person does (pageSecretsBack): codes kept when the one read made for them failed are shown at the next that
+ * works, and what waits on them goes on (HB-1971).
+ */
+function pageSecretsServe(ownerId) {
+  if (pageSecretsAway.length) pageSecretsBack(ownerId);
 }
 /** `next`: who has just been read, whose own one-time secret on the screen stays. */
 function pageClearLast(next = '') {

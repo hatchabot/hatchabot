@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
 // self-hosted runner CI shares the machine with other work, and vitest's 5 s was not
@@ -33,7 +33,7 @@ function run(env: string, serving = '', os = 'Linux') {
   writeFileSync(join(bin, 'ipconfig'), '#!/usr/bin/env bash\necho 192.168.50.20\n', { mode: 0o755 });
   writeFileSync(join(bin, 'sleep'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
   symlinkSync(process.execPath, join(bin, 'node')); // .env read as the service reads it (env_named)
-  const r = spawnSync('bash', [join(work, 'scripts', 'first-run-link.sh')], { cwd: work, env: scriptEnv(home, `${bin}:/usr/bin:/bin`), encoding: 'utf8' });
+  const r = spawnSync('bash', [join(work, 'scripts', 'first-run-link.sh')], { cwd: work, env: scriptEnv(home, `${pathEntry(bin)}:/usr/bin:/bin`), encoding: 'utf8' });
   return { ...r, asked: readFileSync(join(root, 'curl.log'), 'utf8') };
 }
 

@@ -4,7 +4,7 @@ import childProcess, { execFileSync, spawn, spawnSync } from 'node:child_process
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { hangingStep, readerHome, scriptEnv, shellWord, systemPathWithout, systemTool } from './helpers/scriptEnv.js';
+import { fixtureBin, fixtureToolPath, pathEntry, hangingStep, readerHome, scriptEnv, shellWord, systemPathWithout, systemTool } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
@@ -28,7 +28,7 @@ function world() {
   const root = readerHome('hb-upgrade-'); dirs.push(root);
   const home = join(root, 'home'); mkdirSync(join(home, 'tmp'), { recursive: true });
   const bin = join(root, 'bin'); mkdirSync(bin);
-  const env = scriptEnv(home, `${bin}:/usr/bin:/bin`);
+  const env = scriptEnv(home, `${pathEntry(bin)}:/usr/bin:/bin`);
   const git = (cwd: string, ...args: string[]) => execFileSync(REAL_GIT, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env }).trim();
   const src = join(root, 'src'); mkdirSync(src);
   git(src, 'init', '-q', '-b', 'main');
@@ -212,7 +212,7 @@ mkdir -p "$L"; printf '%s\\n' '${process.pid} ${start}' > "$L/owner"
 mkdir -p node_modules; echo x > node_modules/half
 exit 1
 `, { mode: 0o755 });
-    const r = run(w, { HATCHABOT_DEPS_WAIT_SECS: '3', HATCHABOT_INSTALL_CMD: 'install-held', PATH: `${fast}:${w.bin}:/usr/bin:/bin` }, ['stable']);
+    const r = run(w, { HATCHABOT_DEPS_WAIT_SECS: '3', HATCHABOT_INSTALL_CMD: 'install-held', PATH: `${pathEntry(fast)}:${pathEntry(w.bin)}:/usr/bin:/bin` }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(3);
     expect(r.stdout).toContain('has held');
     expect(r.stdout).toContain("for half an hour, so v1.0.0's were left in node_modules.prev, not put back.");
@@ -243,7 +243,7 @@ L=${shellWord(state)}"/deps-$(printf %s "$PWD" | cksum | cut -d' ' -f1).lock.d"
 mkdir -p "$L"; printf '%s\\n' '${process.pid} ${start}' > "$L/owner"
 exit 1
 `, { mode: 0o755 });
-    const r = run(w, { HATCHABOT_DEPS_WAIT_SECS: '3', HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: 'restart-held', PATH: `${fast}:${w.bin}:/usr/bin:/bin` }, ['stable']);
+    const r = run(w, { HATCHABOT_DEPS_WAIT_SECS: '3', HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: 'restart-held', PATH: `${pathEntry(fast)}:${pathEntry(w.bin)}:/usr/bin:/bin` }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(1);
     expect(r.stdout).toContain("for half an hour, so v1.0.0's were left in node_modules.prev, not put back.");
     expect(r.stdout).toContain('So the rollback did not finish either: v1.0.0 is not back as it was.\nThen run hatchabot upgrade: it puts v1.0.0 back first, from its record.'); // HB-1383
@@ -267,7 +267,7 @@ describe('the dependencies\' lock is the folder\'s, however it is reached, and o
     mkdirSync(lock, { recursive: true }); writeFileSync(join(lock, 'owner'), `${process.pid} ${start}\n`);
     const link = join(w.root, 'linked'); symlinkSync(w.install, link);
     const r = spawnSync('bash', [join(link, 'scripts', 'upgrade.sh'), 'stable'], {
-      encoding: 'utf8', env: { ...w.env, PATH: `${fast}:${w.bin}:/usr/bin:/bin`, HATCHABOT_RESTART_CMD: 'fake-restart', HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_DEPS_WAIT_SECS: '3' },
+      encoding: 'utf8', env: { ...w.env, PATH: `${pathEntry(fast)}:${pathEntry(w.bin)}:/usr/bin:/bin`, HATCHABOT_RESTART_CMD: 'fake-restart', HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_DEPS_WAIT_SECS: '3' },
     });
     expect(r.stdout).toContain('Waiting for an install of the dependencies');
     expect(r.stdout).toContain('so nothing was moved');
@@ -286,7 +286,7 @@ describe('the dependencies\' lock is the folder\'s, however it is reached, and o
     expect(start).not.toBe('');
     mkdirSync(given, { recursive: true }); writeFileSync(join(given, 'owner'), `${process.pid} ${start}\n`);
     const r = spawnSync('bash', [join(link, 'scripts', 'upgrade.sh'), 'stable'], {
-      encoding: 'utf8', env: { ...w.env, PATH: `${fast}:${w.bin}:/usr/bin:/bin`, HATCHABOT_RESTART_CMD: 'fake-restart', HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_DEPS_WAIT_SECS: '3' },
+      encoding: 'utf8', env: { ...w.env, PATH: `${pathEntry(fast)}:${pathEntry(w.bin)}:/usr/bin:/bin`, HATCHABOT_RESTART_CMD: 'fake-restart', HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_DEPS_WAIT_SECS: '3' },
     });
     expect(r.stdout).toContain('Waiting for an install of the dependencies');
     expect(r.stdout).toContain(`The install that holds it is by a release before 2.193.0, under the lock it keys on ${link} as given: ${given}.`);
@@ -301,7 +301,7 @@ describe('the dependencies\' lock is the folder\'s, however it is reached, and o
     const lock = lockFor(w, w.install);
     mkdirSync(lock, { recursive: true });
     const old = new Date(Date.now() - 120_000); utimesSync(lock, old, old);
-    const r = run(w, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_DEPS_WAIT_SECS: '3', PATH: `${fast}:${w.bin}:/usr/bin:/bin` }, ['stable']);
+    const r = run(w, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_DEPS_WAIT_SECS: '3', PATH: `${pathEntry(fast)}:${pathEntry(w.bin)}:/usr/bin:/bin` }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).not.toContain('Waiting for an install of the dependencies');
     expect(w.git(w.install, 'describe', '--tags', '--exact-match')).toBe('v1.1.0');
@@ -437,7 +437,7 @@ describe('scripts/upgrade.sh with its checkout cut off part-way (HB-0266)', () =
     w.git(w.install, 'fetch', '-q', '--tags', 'origin');
     // The checkout writes the new files, then stops before it records the new HEAD and index.
     writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash
-if [ "$1 $2 $3" = "checkout --quiet v1.2.0" ]; then
+if [ "$1 $2 $3" = "checkout --quiet refs/tags/v1.2.0" ]; then
   ${shellWord(REAL_GIT)} "$@" || exit 1
   ${shellWord(REAL_GIT)} update-ref --no-deref HEAD "$(${shellWord(REAL_GIT)} rev-parse 'v1.0.0^{commit}')"
   ${shellWord(REAL_GIT)} read-tree v1.0.0
@@ -465,7 +465,7 @@ describe('scripts/upgrade.sh killed in the checkout, leaving .git/index.lock (HB
     w.git(w.src, 'push', '-q', w.origin, 'main', 'v1.2.0');
     w.git(w.install, 'fetch', '-q', '--tags', 'origin');
     writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash
-if [ "$1 $2 $3" = "checkout --quiet v1.2.0" ]; then
+if [ "$1 $2 $3" = "checkout --quiet refs/tags/v1.2.0" ]; then
   ${shellWord(REAL_GIT)} "$@" || exit 1
   ${shellWord(REAL_GIT)} update-ref --no-deref HEAD "$(${shellWord(REAL_GIT)} rev-parse 'v1.0.0^{commit}')"
   ${shellWord(REAL_GIT)} read-tree v1.0.0
@@ -515,7 +515,7 @@ exec ${shellWord(REAL_GIT)} "$@"
     w.git(w.src, 'push', '-q', w.origin, 'main', 'v1.2.0');
     w.git(w.install, 'fetch', '-q', '--tags', 'origin');
     writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash
-if [ "$1 $2 $3" = "checkout --quiet v1.2.0" ]; then
+if [ "$1 $2 $3" = "checkout --quiet refs/tags/v1.2.0" ]; then
   ${shellWord(REAL_GIT)} "$@" || exit 1
   ${shellWord(REAL_GIT)} update-ref --no-deref HEAD "$(${shellWord(REAL_GIT)} rev-parse 'v1.0.0^{commit}')"
   ${shellWord(REAL_GIT)} read-tree v1.0.0
@@ -750,7 +750,7 @@ describe('scripts/upgrade.sh says 1 only for a release that did not come up (rev
 
   it('a step that fails part-way (the checkout, after node_modules was moved aside) puts everything back and says 3', () => {
     const w = world();
-    writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\n[ "$1 $2 $3" = "checkout --quiet v1.1.0" ] && { echo "error: simulated" >&2; exit 1; }\nexec ${shellWord(REAL_GIT)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\n[ "$1 $2 $3" = "checkout --quiet refs/tags/v1.1.0" ] && { echo "error: simulated" >&2; exit 1; }\nexec ${shellWord(REAL_GIT)} "$@"\n`, { mode: 0o755 });
     const r = run(w, { HATCHABOT_INSTALL_CMD: 'true' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(3);
     expect(r.stdout).toMatch(/stopped part-way/);
@@ -792,7 +792,7 @@ describe('a git install\'s disk, said as the disk: exit 5, which the timer never
   });
   it('the checkout stopped by a full disk', () => {
     const w = world();
-    writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\n[ "$1 $2 $3" = "checkout --quiet v1.1.0" ] && { echo "error: unable to write file package.json: No space left on device" >&2; exit 128; }\nexec ${shellWord(REAL_GIT)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\n[ "$1 $2 $3" = "checkout --quiet refs/tags/v1.1.0" ] && { echo "error: unable to write file package.json: No space left on device" >&2; exit 128; }\nexec ${shellWord(REAL_GIT)} "$@"\n`, { mode: 0o755 });
     const r = run(w, { HATCHABOT_INSTALL_CMD: 'true' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(5);
     expect(r.stdout).toContain('so v1.1.0 could not be checked out');
@@ -800,7 +800,7 @@ describe('a git install\'s disk, said as the disk: exit 5, which the timer never
   });
   it('a write that came up short, its words naming no errno, is the disk: git\'s "unable to write new index file"; one that names a permission is the machine\'s too, the file named (eighth and tenth reviews)', () => {
     const w = world();
-    const gitSays = (said: string) => writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\n[ "$1 $2 $3" = "checkout --quiet v1.1.0" ] && { echo ${shellWord(said)} >&2; exit 128; }\nexec ${shellWord(REAL_GIT)} "$@"\n`, { mode: 0o755 });
+    const gitSays = (said: string) => writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\n[ "$1 $2 $3" = "checkout --quiet refs/tags/v1.1.0" ] && { echo ${shellWord(said)} >&2; exit 128; }\nexec ${shellWord(REAL_GIT)} "$@"\n`, { mode: 0o755 });
     gitSays('fatal: unable to write new index file');
     writeFileSync(join(w.bin, 'df'), '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/made-up 1000000 1000000 0 100% /"\n', { mode: 0o755 });
     const full = run(w, { HATCHABOT_INSTALL_CMD: 'true' }, ['stable']);
@@ -864,7 +864,7 @@ exit 1
     expect(r.stdout).toContain('so v1.1.0 could not be installed');
     back(w);
     const v = world();
-    writeFileSync(join(v.bin, 'git'), `#!/usr/bin/env bash\nif [ "$1 $2 $3" = "checkout --quiet v1.1.0" ]; then ${say('error: unable to write file package.json: No space left on device', "erreur : impossible d'écrire package.json : Aucun espace disponible sur le périphérique")}; exit 128; fi\nexec ${shellWord(REAL_GIT)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(v.bin, 'git'), `#!/usr/bin/env bash\nif [ "$1 $2 $3" = "checkout --quiet refs/tags/v1.1.0" ]; then ${say('error: unable to write file package.json: No space left on device', "erreur : impossible d'écrire package.json : Aucun espace disponible sur le périphérique")}; exit 128; fi\nexec ${shellWord(REAL_GIT)} "$@"\n`, { mode: 0o755 });
     const c = run(v, { ...fr, HATCHABOT_INSTALL_CMD: 'true' }, ['stable']);
     expect(c.status, c.stdout + c.stderr).toBe(5);
     expect(c.stdout).toContain('so v1.1.0 could not be checked out');
@@ -1179,13 +1179,23 @@ describe('the channel chosen last is the install\'s own (HB-0235)', () => {
 });
 
 describe('scripts/release-target.sh on a bundle install (no clone: it asks GitHub)', () => {
-  /** release-target.sh in a tree with no .git, and a curl that answers `body` (or fails). */
+  /**
+   * release-target.sh and its reader of GitHub's latest release in a tree
+   * with no .git, a Node, and a curl that answers `body` (or fails), on a
+   * PATH of the tools they use with no real curl: only the shim answers.
+   * test/releaseLatest.test.ts holds the latest lookup itself (HB-1958).
+   */
+  const TARGET_TOOLS = ['awk', 'bash', 'cat', 'cut', 'date', 'dirname', 'env', 'grep', 'head', 'mkdir', 'mktemp', 'mv', 'rm', 'sed', 'sort', 'tail', 'tr', 'wc'];
   function bundleTree(curl: string) {
     const root = readerHome('hb-target-'); dirs.push(root);
-    mkdirSync(join(root, 'app', 'scripts'), { recursive: true }); mkdirSync(join(root, 'bin')); mkdirSync(join(root, 'home'));
+    mkdirSync(join(root, 'app', 'scripts'), { recursive: true }); mkdirSync(join(root, 'home'));
+    const bin = fixtureBin(root, dirs);
     writeFileSync(join(root, 'app', 'scripts', 'release-target.sh'), readFileSync('scripts/release-target.sh'), { mode: 0o755 });
-    writeFileSync(join(root, 'bin', 'curl'), `#!/usr/bin/env bash\n${curl}\n`, { mode: 0o755 });
-    return (channel: string) => spawnSync('bash', [join(root, 'app', 'scripts', 'release-target.sh'), channel], { encoding: 'utf8', env: scriptEnv(join(root, 'home'), `${join(root, 'bin')}:/usr/bin:/bin`) });
+    writeFileSync(join(root, 'app', 'scripts', 'release-latest.sh'), readFileSync('scripts/release-latest.sh'), { mode: 0o644 });
+    writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\n${curl}\n`, { mode: 0o755 });
+    symlinkSync(process.execPath, join(bin, 'node'));
+    const path = fixtureToolPath(bin, TARGET_TOOLS);
+    return (channel: string) => spawnSync('bash', [join(root, 'app', 'scripts', 'release-target.sh'), channel], { encoding: 'utf8', env: scriptEnv(join(root, 'home'), path) });
   }
 
   it('no network: 3 and a message (it used to end silently with curl\'s own code)', () => {
@@ -1194,11 +1204,12 @@ describe('scripts/release-target.sh on a bundle install (no clone: it asks GitHu
     expect(r.stderr).toMatch(/Could not fetch channels\.json/);
   });
 
-  it.each(['stable', 'latest'])('a stalled %s lookup has both deadlines and names the timed-out request (HB-0623)', (channel) => {
-    const r = bundleTree('case " $* " in *" --connect-timeout 10 --max-time 60 "*) exit 28 ;; esac; exit 99')(channel);
+  // latest's lookup has its own deadline, 30 seconds, since HB-1958 (scripts/release-latest.sh).
+  it.each([['stable', 60], ['latest', 30]] as const)('a stalled %s lookup has both deadlines and names the timed-out request (HB-0623)', (channel, seconds) => {
+    const r = bundleTree(`case " $* " in *" --connect-timeout 10 --max-time ${seconds} "*) exit 28 ;; esac; exit 99`)(channel);
     expect(r.status).toBe(3);
-    expect(r.stderr).toMatch(/Timed out.*60 seconds/);
-    expect(r.stderr).toMatch(channel === 'stable' ? /channels.json/ : /newest release/);
+    expect(r.stderr).toMatch(new RegExp(`Timed out.*${seconds} seconds`));
+    expect(r.stderr).toMatch(channel === 'stable' ? /channels.json/ : /published latest/);
     expect(r.stdout).toBe('');
   });
 
@@ -1209,8 +1220,10 @@ describe('scripts/release-target.sh on a bundle install (no clone: it asks GitHu
     expect(r.stderr).toMatch(/not a channels file/);
   });
 
+  // The newest: the release GitHub says is published latest, its answer written where -o names (HB-1958).
+  const LATEST_ANSWER = (json: string) => `o=""; while [ $# -gt 0 ]; do [ "$1" != -o ] || o="$2"; shift; done; printf '%s' ${shellWord(json)} > "$o"; printf 200`;
   it('a channels file names the release; beta not named falls back to the newest, stable never does', () => {
-    const named = bundleTree(`case "$*" in *channels.json*) printf '{\\n  "stable": "v2.0.0"\\n}\\n' ;; *) echo '{"tag_name": "v2.1.0"}' ;; esac`);
+    const named = bundleTree(`case "$*" in *channels.json*) printf '{\\n  "stable": "v2.0.0"\\n}\\n' ;; *) ${LATEST_ANSWER('{"tag_name": "v2.1.0", "draft": false, "prerelease": false}')} ;; esac`);
     expect(named('stable').stdout.trim()).toBe('v2.0.0');
     expect(named('beta').stdout.trim()).toBe('v2.1.0');
     const noStable = bundleTree(`case "$*" in *channels.json*) echo '{"beta": "v2.0.0"}' ;; *) echo '{"tag_name": "v2.1.0"}' ;; esac`)('stable');
@@ -1412,20 +1425,104 @@ describe('the runtime image step uses the daemon .env names (HB-0431)', () => {
       expect(log(w), dotenv).toEqual([`image ${want}`, `fetch ${want}`]);
     }
   });
-  it('a .env that cannot be read as the service reads it (no node, on Linux, and a line bash cannot read as systemd does): said, not passed over, and this shell\'s daemon used (HB-1381)', () => {
+  /**
+   * docker as the service's daemon answers it, with no runtime image there:
+   * `down` says it cannot connect and fails; `empty` says so too, yet exits 0
+   * with an empty server version, as a docker CLI can (review of HB-0472,
+   * point 6); `answers` names its version. Each call is written down with the
+   * daemon settings it had.
+   */
+  function daemonShim(w: World, daemon: 'down' | 'empty' | 'answers') {
+    writeFileSync(join(w.bin, 'docker'), `#!/usr/bin/env bash
+echo "$1 \${DOCKER_HOST:-default} context=\${DOCKER_CONTEXT:-} tls=\${DOCKER_TLS:-} verify=\${DOCKER_TLS_VERIFY:-}" >> ${shellWord(join(w.root, 'docker.log'))}
+version=""; [ ${daemon} = answers ] && version=27.5.1
+if [ ${daemon} != answers ]; then echo "Cannot connect to the Docker daemon at \${DOCKER_HOST}. Is the docker daemon running?" >&2; fi
+if [ "$1" = info ]; then
+  [ ${daemon} = down ] && exit 1
+  printf '%s\\n' "$3" | sed "s/{{.ServerVersion}}/$version/"; exit 0
+fi
+[ ${daemon} = answers ] && echo "Error response from daemon: No such image: hatchabot-runtime:latest" >&2
+exit 1
+`, { mode: 0o755 });
+  }
+  const at = (host: string, more = '') => `${host} context= tls=${more} verify=`;
+  it('a daemon .env names that does not answer: said, naming it, before any fetch; the upgrade itself still ends well; one that answers without the image fetches it, as before (HB-0472)', () => {
+    for (const daemon of ['down', 'empty', 'answers'] as const) {
+      const w = imageWorld();
+      writeFileSync(join(w.install, '.git', 'info', 'exclude'), '.env\n');
+      writeFileSync(join(w.install, '.env'), 'DOCKER_HOST=unix:///tmp/synthetic-tenant.sock\n');
+      daemonShim(w, daemon);
+      const r = up(w);
+      expect(r.status, r.stdout + r.stderr).toBe(0);
+      expect(r.stdout).toContain('Now on v1.2.0.');
+      const sock = at('unix:///tmp/synthetic-tenant.sock');
+      if (daemon === 'answers') {
+        expect(log(w)).toEqual([`image ${sock}`, `info ${sock}`, 'fetch unix:///tmp/synthetic-tenant.sock']);
+        expect(r.stdout).not.toContain('did not answer');
+        continue;
+      }
+      expect(log(w), daemon).toEqual([`image ${sock}`, `info ${sock}`]);
+      expect(r.stdout, daemon).toContain('⚠ The Docker daemon the service runs its agents on (DOCKER_HOST=unix:///tmp/synthetic-tenant.sock) did not answer: Cannot connect to the Docker daemon at unix:///tmp/synthetic-tenant.sock. Is the docker daemon running?');
+      expect(r.stdout, daemon).toContain('The runtime image was neither checked nor fetched (this release\'s default is OpenClaw 2026.9.9).');
+      expect(r.stdout, daemon).not.toMatch(/fetching it|Could not fetch the/);
+    }
+  });
+  it('the look and the probe ask the daemon the service has, with its TLS: DOCKER_TLS set in .env alone, or in this shell alone, and this shell\'s other host and context (review of HB-0472, point 12)', () => {
+    for (const [where, env, shell, tls] of [
+      ['.env', 'DOCKER_HOST=unix:///tmp/synthetic-tenant.sock\nDOCKER_TLS=1\n', { DOCKER_HOST: 'unix:///tmp/shell.sock', DOCKER_CONTEXT: 'shell-context' }, '1'],
+      ['the shell', 'DOCKER_HOST=unix:///tmp/synthetic-tenant.sock\n', { DOCKER_HOST: 'unix:///tmp/shell.sock', DOCKER_CONTEXT: 'shell-context', DOCKER_TLS: '1' }, ''],
+    ] as const) {
+      const w = imageWorld();
+      writeFileSync(join(w.install, '.git', 'info', 'exclude'), '.env\n');
+      writeFileSync(join(w.install, '.env'), env);
+      daemonShim(w, 'down');
+      const r = up(w, shell);
+      expect(r.status, where + r.stdout + r.stderr).toBe(0);
+      const sock = at('unix:///tmp/synthetic-tenant.sock', tls);
+      expect(log(w), where).toEqual([`image ${sock}`, `info ${sock}`]);
+    }
+  });
+  it('a daemon that takes the connection and never answers, with no timeout or gtimeout (a stock Mac): the look ends at its deadline, said, and the upgrade goes on (review of HB-0472, point 13)', () => {
+    const w = imageWorld();
+    writeFileSync(join(w.install, '.git', 'info', 'exclude'), '.env\n');
+    writeFileSync(join(w.install, '.env'), 'DOCKER_HOST=unix:///tmp/synthetic-tenant.sock\n');
+    // One process that never ends: its TERM ends the call, as a docker's does.
+    // Each writes down its pid, for the test to end what is left of it.
+    const pids = join(w.root, 'docker.pids');
+    writeFileSync(join(w.bin, 'docker'), `#!/usr/bin/env bash\necho "$1" >> ${shellWord(join(w.root, 'docker.log'))}\necho $$ >> ${shellWord(pids)}\nexec sleep 600\n`, { mode: 0o755 });
+    const path = `${pathEntry(w.bin)}:${systemPathWithout(join(w.root, 'system'), ['timeout', 'gtimeout'])}`;
+    let r: ReturnType<typeof spawnSync>;
+    try {
+      // The upgrade as up() runs it, given 20 seconds: one that hangs fails here, and does not hold the run.
+      r = spawnSync('bash', [join(w.install, 'scripts', 'upgrade.sh'), 'v1.2.0'], {
+        cwd: w.home, encoding: 'utf8', timeout: 20_000, killSignal: 'SIGKILL',
+        env: { ...w.env, TMPDIR: join(w.home, 'tmp'), HATCHABOT_RESTART_CMD: 'fake-restart', HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_UPGRADE_IMAGE: '1', PATH: path, HATCHABOT_UPGRADE_DOCKER_WAIT_SECS: '2' },
+      });
+    } finally {
+      for (const pid of existsSync(pids) ? readFileSync(pids, 'utf8').split('\n').filter(Boolean) : []) {
+        try { process.kill(Number(pid), 'SIGKILL'); } catch { /* ended at its deadline */ }
+      }
+    }
+    expect(r.error, String(r.stdout) + String(r.stderr)).toBeUndefined();
+    expect(r.status, String(r.stdout) + String(r.stderr)).toBe(0);
+    expect(r.stdout).toContain('⚠ The Docker daemon the service runs its agents on (DOCKER_HOST=unix:///tmp/synthetic-tenant.sock) did not answer: no answer in 2 seconds.');
+    expect(r.stdout).toContain('Now on v1.2.0.');
+    expect(log(w)).toEqual(['image']);
+  });
+  it('a .env that cannot be read as the service reads it (no node, on Linux, and a line bash cannot read as systemd does): said, not passed over, and no daemon asked in the service\'s place (HB-1381; review of HB-0472)', () => {
     const w = imageWorld(false);
     writeFileSync(join(w.install, '.git', 'info', 'exclude'), '.env\n');
     writeFileSync(join(w.install, '.env'), 'DOCKER_HOST=unix:///tmp/synthetic-tenant.sock\r\n');
-    const r = up(w, { PATH: `${w.bin}:${systemPathWithout(join(w.root, 'system'), ['node', 'nodejs'])}` });
+    const r = up(w, { PATH: `${pathEntry(w.bin)}:${systemPathWithout(join(w.root, 'system'), ['node', 'nodejs'])}` });
     expect(r.status, r.stdout + r.stderr).toBe(0);
-    expect(r.stdout).toContain(`⚠ Could not read ${w.install}/.env as the service reads it (on Linux, with no node on this PATH, only plain NAME=value lines can be), so the runtime image is checked with this shell's DOCKER_HOST, DOCKER_CONTEXT, DOCKER_TLS_VERIFY, DOCKER_CERT_PATH, DOCKER_CONFIG, HATCHABOT_IMAGE and HATCHABOT_IMAGE_REGISTRY, which may not be the service's.`);
-    expect(r.stdout).toContain('Could not compare OpenClaw releases without Node');
-    expect(log(w)).toEqual(['image default']);
+    expect(r.stdout).toContain(`⚠ Could not read ${w.install}/.env as the service reads it (on Linux, with no node on this PATH, only plain NAME=value lines can be), so the Docker the service runs its agents on is not known: the runtime image was neither checked nor fetched (this release's default is OpenClaw 2026.9.9).`);
+    // Not this shell's daemon in its place (review of HB-0472, point 12).
+    expect(existsSync(join(w.root, 'docker.log'))).toBe(false);
     // With no node, a plain line is read all the same, and nothing said (review of HB-1529).
     const plain = imageWorld(false);
     writeFileSync(join(plain.install, '.git', 'info', 'exclude'), '.env\n');
     writeFileSync(join(plain.install, '.env'), 'DOCKER_HOST=unix:///tmp/synthetic-tenant.sock\n');
-    const p = up(plain, { PATH: `${plain.bin}:${systemPathWithout(join(plain.root, 'system'), ['node', 'nodejs'])}` });
+    const p = up(plain, { PATH: `${pathEntry(plain.bin)}:${systemPathWithout(join(plain.root, 'system'), ['node', 'nodejs'])}` });
     expect(p.status, p.stdout + p.stderr).toBe(0);
     expect(p.stdout).not.toContain('Could not read');
     // Read through: nothing said.
@@ -1849,7 +1946,7 @@ exec ${shellWord(REAL_MKDIR)} "$@"
     using start = vi.spyOn(childProcess, 'spawnSync');
     const r = run(w, { HATCHABOT_INSTALL_CMD: 'failed-install' }, ['stable']);
     expect(start.mock.lastCall?.[2]?.cwd).toBe(w.home);
-    expect(start.mock.lastCall?.[2]?.env).toStrictEqual(scriptEnv(w.home, `${w.bin}:/usr/bin:/bin`, {
+    expect(start.mock.lastCall?.[2]?.env).toStrictEqual(scriptEnv(w.home, `${pathEntry(w.bin)}:/usr/bin:/bin`, {
       TMPDIR: join(w.home, 'tmp'), HATCHABOT_RESTART_CMD: 'fake-restart', HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'failed-install',
     }));
     expect(r.status, r.stdout + r.stderr).toBe(status);

@@ -39,7 +39,7 @@ const read = (p: string) => readFileSync(p, 'utf8');
 const NOT_STATE: Record<string, string[]> = {
   // Scripts that run inside an agent's container, kept here as text.
   'src/orchestrator/conversation/webChat.ts': ['pending', 'seen'],
-  'src/orchestrator/usage/usage.ts': ['seen'],
+  'src/orchestrator/usage/usage.ts': ['seen', 'setupDone'],
   'src/orchestrator/memory/transcript.ts': ['seen', 'fromDb'],
   // The mock machine of the tests, and the two command-line programs (each a process of its own, that ends).
   'src/providers/mockProvider.ts': ['*'],

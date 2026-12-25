@@ -1,28 +1,49 @@
 import { factoryPhases, type FactoryStartup } from '../../util/startPhases.js';
-import { buildRelease, isPublishedRelease } from '../../openclaw/compatibility.js';
+import { buildRelease, isPublishedRelease, pastMemoryPort } from '../../openclaw/compatibility.js';
 import { envSettings } from '../../config/envCatalog.js';
 import { serviceEnvironment } from '../../config/liveSettings.js';
 import { randomUUID } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type { Agent, Host } from '../../domain/types.js';
+import { DERIVED_HERE, INTERRUPTED_REBUILD, type Agent, type DerivedImage, type Host } from '../../domain/types.js';
 import { needsPortHeal } from '../../openclaw/configWriter.js';
 import { fetchOpenclawDistTags, type OpenclawDistTags } from '../../openclaw/npmVersion.js';
 import { quoteOutput } from '../../ops/notify.js';
 import { beginOperation, currentBootId, handleFor, type OperationRecorder, type Operation, type OpHandle } from '../coordination/operations.js';
+import { heldFor } from '../coordination/busy.js';
 import type { EmbedEngine, ImagesInUse, ImageTagInfo, RuntimeInfo, RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { type BuildLog, appendBuildLogLine, baseProblem, buildDerivedImage, buildLogPath, checkTag, openBuildLog, readLogTail, removeBuildLogs } from './derivedImage.js';
+import { type BuildLog, appendBuildLogLine, baseProblem, buildDerivedImage, buildLogPath, checkTag, INSTALL_STAGE, openBuildLog, readLogTail, removeBuildLogs } from './derivedImage.js';
 import { descendants } from '../../util/processTree.js';
 import { isDerived } from './buildInputs.js';
 import { buildFailureReason, needsSharedEmbedder } from './buildFailure.js';
 import { APT_PACKAGE_NAME, imageTagTurn } from './imageRecipe.js';
+import { judgeFollower, UnknownFollowerVersion } from './tagPublish.js';
+export { UnknownFollowerVersion } from './tagPublish.js';
 import { imageRepository } from '../../domain/imageRepository.js';
-import { coalescer, underWay } from '../../util/queues.js';
+import { cachedReads, coalescer, underWay } from '../../util/queues.js';
 
 /** One thing that stops a runtime image tag being deleted (imageBlockers). */
 export type ImageBlocker = { kind: 'pin' | 'class' | 'derived' | 'container'; name: string; label: string; fix: string; mine: boolean; agentId?: string };
+
+/**
+ * The machine of a derived image's own build, as the page says it (GET
+ * /v1/images, HB-1572): this machine; a runner, by its name; a runner since
+ * removed; or not known (a record from before v2.211.0, or one an older
+ * release wrote since), with whether its tag is on this machine when Docker
+ * answered.
+ */
+export type DerivedMachine = { here: true } | { name: string } | { removed: true } | { unknown: true; onThisMachine?: boolean };
+
+/** A derived image as GET /v1/images lists it (listDerived). */
+export type ListedDerived = Omit<DerivedImage, 'buildId' | 'machine'> & {
+  machine: DerivedMachine;
+  /** How many agents pin it, anywhere: the page gates Delete on it. */
+  pinnedBy: number;
+  /** A Rebuild here of a record built elsewhere is running: it becomes this machine's only if that build succeeds. */
+  rebuildingHere?: true;
+};
 
 /** The base image build: one at a time, on this machine. */
 export type BaseBuild = { running: boolean; version?: string; candidate: boolean; startedAt?: string; ok?: boolean; error?: string };
@@ -39,6 +60,16 @@ export type BaseBuildOpts = {
 
 /** How long a base build that has ended waits for its log to be written before the log is let go, as a derived build waits (HB-1290). */
 export const BASE_LOG_GRACE_MS = 10_000;
+
+/**
+ * This machine's tags, as GET /v1/images reads them to say whether a record
+ * whose machine is not known is on this machine (listDerived, HB-1572 review
+ * 1): kept this long, or until a derived build here ends or a record is
+ * forgotten, and waited for at most LOCAL_TAGS_WAIT_MS, so the list never
+ * waits on a Docker that hangs. Main read the list from the store alone.
+ */
+export const LOCAL_TAGS_KEEP_MS = 5 * 60_000;
+export const LOCAL_TAGS_WAIT_MS = 3_000;
 
 /**
  * Runtime images on this machine (HB-0808): the base image built for an
@@ -77,10 +108,23 @@ export interface RuntimeImages {
   /**
    * A derived image's record written as the route checked it, marked
    * building (its base packages kept unless given), and its build started
-   * (kickImageBuild) (HB-1621: the routes' write).
+   * (kickImageBuild) (HB-1621: the routes' write). A record that is not this
+   * machine's own build (a runner's, or one whose machine is not known) is
+   * built here and written only as that build succeeds: a failure or a
+   * restart leaves it as it was (HB-1572, the owner's decision of
+   * 2026-12-23). Its build id, either way.
    */
-  buildDerived(rec: { name: string; tag: string; base: string; dockerfile: string; createdBy: string; basePackages?: string[] }): string;
+  buildDerived(rec: { name: string; tag: string; base: string; dockerfile: string; createdBy: string; basePackages?: string[] }, o?: { onWritten?: () => void }): string;
   readBuildPage(name: string, id: string, after: number): ReturnType<BuildLog['readPage']> | 'unopened' | undefined;
+  /** A build of a record that writes it only as it succeeds (buildDerived): running, or how it failed; nothing once it built, or for any other. */
+  pendingBuild(name: string): { id: string; status: 'BUILDING' | 'FAILED'; error: string | null } | undefined;
+  /**
+   * A record as its readers show it (the image lists, the Runtime images
+   * annotation): while a build that writes it only as it succeeds runs, as
+   * building what that build builds, as the start of a build here showed it
+   * before (HB-1572 review). The record otherwise.
+   */
+  shownRecord(rec: DerivedImage): DerivedImage;
   /** A derived image Docker has removed: drop the record after removing its build logs, which were kept for ever (HB-1190; HB-1621: the route's). */
   forgetDerived(name: string): Promise<void>;
   /** Whether the temporary name a build of `tag` uses (checkTag) is one Hatchabot made: a derived record, or its build label. */
@@ -95,8 +139,38 @@ export interface RuntimeImages {
    * naming it. A problem when there is none (HB-1353).
    */
   derivedBase(localHost: Host | undefined): Promise<{ base: string; said?: string } | { problem: string }>;
-  /** Everything that stops a tag being deleted, each with how to clear it. */
-  imageBlockers(tag: string, me: string, localHost: Host | undefined, inUse: ImagesInUse | null, removeCheck?: boolean): ImageBlocker[];
+  /**
+   * Everything that stops a tag being deleted, each with how to clear it.
+   * `copy`: the tag is this machine's copy of a runner's derived image
+   * (copyOf), which only this machine's agents run: only their pins hold it
+   * back, not those of agents on the runner, which run the runner's own (HB-1572).
+   */
+  imageBlockers(tag: string, me: string, localHost: Host | undefined, inUse: ImagesInUse | null, removeCheck?: boolean, o?: { copy?: boolean }): ImageBlocker[];
+  /**
+   * The derived images as GET /v1/images lists them: each as its readers show
+   * it (shownRecord), how many agents pin it, and the machine of its own
+   * build shaped for the page (DerivedMachine). This machine's tags are read
+   * only for a record whose machine is not known, once and kept
+   * (LOCAL_TAGS_KEEP_MS), and waited for at most LOCAL_TAGS_WAIT_MS (HB-1572).
+   */
+  listDerived(): Promise<ListedDerived[]>;
+  /**
+   * The runner, by its name, whose own build a record is, when that is not
+   * this machine: this machine's image of its tag is then a copy, which the
+   * Runtime images list says so of and deletes as one. Nothing for this
+   * machine's, a record whose machine is not known (or whose runner has gone),
+   * or while a Rebuild here of it runs, which builds this machine's own (HB-1572).
+   */
+  copyOf(rec: DerivedImage): string | undefined;
+  /** The derived record of a tag of this fleet's repository, by its name, and copyOf it (the tag Delete, HB-1572). */
+  derivedOfTag(tag: string): { name: string; copyOf?: string } | undefined;
+  /**
+   * What Delete of a record says it leaves behind: a runner's image stays on
+   * that runner, and so may one of a record whose machine is not known whose
+   * tag this machine does not have (`inUse`, as the Delete read it); with how
+   * to free its space (HB-1572). Nothing otherwise.
+   */
+  leftBehind(rec: DerivedImage, inUse: ImagesInUse | null): string | undefined;
   /** The base build: running, or how the last one ended. */
   baseBuildNow(): BaseBuild;
   /**
@@ -104,8 +178,11 @@ export interface RuntimeImages {
    * `makeDefault`, for a build that is not a candidate: the tag it writes, the `latest` it moves (the
    * script's), and the OpenClaw it runs, on this machine (`hostId`). It is moved as the build ends only
    * if no agent that runs `latest` would be stranded then, and Promote's other check holds (HB-1187).
+   * `tag`: the tag it writes, built and published in that tag's turn here (localImageTurn), taken in
+   * this call's tick: the caller checks the turn is free and nothing pins the tag in the same tick, so
+   * an import of the tag waits for the build or the build is refused (HB-1966).
    */
-  startBaseBuild(o: { version?: string; candidate: boolean; packages?: string; engine?: EmbedEngine; forOwner: string; makeDefault?: MakeDefault }): void;
+  startBaseBuild(o: { version?: string; candidate: boolean; packages?: string; engine?: EmbedEngine; forOwner: string; makeDefault?: MakeDefault; tag?: string }): void;
   /** OpenClaw's npm dist-tags, read at most once an hour. */
   distTags(): Promise<OpenclawDistTags>;
   /** At shutdown: end the base build and the derived builds under way, the base build's ceiling timer and everything they started. */
@@ -196,7 +273,8 @@ export function baseBuildTag(env: NodeJS.ProcessEnv, defaultVersion: string | un
   if (!version) return undefined;
   const given = env.IMAGE_TAG || '';
   let tag = given || version;
-  const extras = env.EXTRA_PACKAGES || '';
+  // As the script reads them: spaces, tabs and newlines part names, and the list is one line (HB-2020).
+  const extras = (env.EXTRA_PACKAGES || '').split(/[ \t\n]+/).filter(Boolean).join(' ');
   let plus = '';
   if (extras && tag === version) {
     // A + is no character of a tag (g++): written p, as the script does.
@@ -227,27 +305,52 @@ export function baseBuildTag(env: NodeJS.ProcessEnv, defaultVersion: string | un
  * on the default (2026-10-10). Promote's check (night review, 2026-09-28),
  * made wherever a machine's default changes: Promote, a base build made the
  * default (HB-1063), Install image on a runner (HB-1061). An unknown version
- * strands no one: there is nothing to judge it by.
+ * strands no one: there is nothing to judge it by. A follower's version is
+ * judged as far as it compares (`2026.9` and `2026.9.8+abc` are past 2026.8).
+ *
+ * `requireKnown`: under an image whose version compares as below 2026.8, a
+ * follower whose own version does not compare is not taken as safe (HB-2031):
+ * Docker resolves an inspect that failed as no answer at all, a busy
+ * daemon's timeout and a removed container alike. What publishes such an
+ * image asks it: Promote, Install image on a runner and a default build made
+ * the default as it ends. Such a follower is asked once more
+ * (`unreadFollower`): one with nothing of it to strand is passed; any other
+ * throws UnknownFollowerVersion, naming it. The rule for one follower is
+ * tagPublish.ts's (`judgeFollower`), which a publication asks too
+ * (`followersOf`, design S91).
  *
  * `onto`: the tag that moves, when it is not the default the unpinned agents
  * run. Those who run it are asked: pinned to it, or unpinned while the
  * default (`defaultBase`, HATCHABOT_IMAGE) is it. A pin of HATCHABOT_IMAGE to
  * a version tag left the agents pinned to that tag unasked (HB-1187).
  */
-export async function strandedFollowers(store: Pick<Store, 'listAllActiveAgents'>, hostId: string, provider: RuntimeProvider, version: string | undefined, onto?: { tag: string; defaultBase: string; requireKnown?: boolean }): Promise<string[]> {
+export async function strandedFollowers(store: Pick<Store, 'listAllActiveAgents' | 'agentHold'>, hostId: string, provider: RuntimeProvider, version: string | undefined, onto?: { tag: string; defaultBase: string; requireKnown?: boolean }): Promise<string[]> {
   if (!version || needsPortHeal(version)) return [];
+  const mustKnow = !!onto?.requireKnown && pastMemoryPort(version) === false;
   const runsIt = (a: Agent) => (onto ? withTag(a.image || onto.defaultBase) === withTag(onto.tag) : !a.image);
   const stuck: string[] = [];
   for (const a of store.listAllActiveAgents()) {
     if (!runsIt(a) || a.hostId !== hostId || !a.runtimeRef) continue;
-    const running = await provider.info(a.runtimeRef).catch(() => ({} as { openclawVersion?: string }));
-    if (onto?.requireKnown && !buildRelease(running.openclawVersion)) throw new Error(`Cannot verify the OpenClaw version of ${a.name}.`);
-    if (running.openclawVersion && needsPortHeal(running.openclawVersion)) stuck.push(a.name);
+    if (await judgeFollower(store, provider, a, a.runtimeRef, mustKnow)) stuck.push(a.name);
   }
   return stuck;
 }
 
-type PromotionStore = Pick<Store, 'listRunnerHostIds' | 'getHost' | 'listHosts' | 'listAllActiveAgents'>;
+/**
+ * A Rebuild here of a derived image record that is not this machine's own
+ * build (HB-1572): what it builds, kept in its build's entry and not in the
+ * record, which it writes only as it succeeds; and how it ended.
+ */
+interface PendingBuild {
+  name: string; tag: string; base: string; dockerfile: string; basePackages: string[]; createdBy: string;
+  outcome?: { ok: boolean; error?: string };
+  /** The record's build time as it began: a record built since (an import's build) is past its failure. */
+  since: string | null;
+  /** What the caller does once the record is written with this build (its timeline line). */
+  onWritten?: () => void;
+}
+
+type PromotionStore = Pick<Store, 'listRunnerHostIds' | 'getHost' | 'listHosts' | 'listAllActiveAgents' | 'agentHold'>;
 const listedId = (row?: ImageTagInfo) => row?.fullImageId ?? row?.imageId;
 
 export function confirmedFollowers(agents: Agent[], localId: string | undefined, runners: { id: string; status: string }[]): Agent[] {
@@ -418,10 +521,21 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
   // In-process guard against two concurrent builds of the same name (the store's
   // BUILDING status is the cross-request signal; this stops a double-submit).
   const buildingImages = underWay();
-  const buildLogs = new Map<string, { id: string; log?: BuildLog }>();
+  // `pending`: a build of a record not this machine's, kept here until it succeeds (buildDerived, HB-1572).
+  const buildLogs = new Map<string, { id: string; log?: BuildLog; pending?: PendingBuild }>();
+  // This machine's tags, for the words of a record whose machine is not known: one read shared and kept (LOCAL_TAGS_KEEP_MS).
+  const localTagsRead = cachedReads<Set<string>>({ keepMs: LOCAL_TAGS_KEEP_MS, from: 'answer' });
+  const localTagsNow = async (localId: string): Promise<Set<string> | undefined> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const given = new Promise<undefined>((resolve) => { timer = setTimeout(resolve, LOCAL_TAGS_WAIT_MS, undefined); });
+    try {
+      const read = localTagsRead.get(localId, async () => new Set((await providerFor(localId).listImageTags()).map((t) => t.tag)));
+      return await Promise.race([read.catch(() => undefined), given]);
+    } finally { clearTimeout(timer); }
+  };
   const localImageTurn = (tag: string) => {
     const hostId = store.localHostId();
-    return imageTagTurn(hostId ? providerFor(hostId) : undefined, tag);
+    return imageTagTurn(hostId ? providerFor(hostId) : undefined, tag, { here: true });
   };
   const settlingBuilds = underWay();
   let startedHere = false;
@@ -620,16 +734,37 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
     const rec = store.getDerivedImage(name);
     if (!rec) return;
     const entry = buildLogs.get(name);
+    // A record not this machine's own build: built from what its entry keeps,
+    // and written only as that build succeeds, in one write that makes it
+    // this machine's (HB-1572). A failure, or a stop, leaves it as it was.
+    const pending = entry?.pending && !entry.pending.outcome ? entry.pending : undefined;
+    const job = pending ?? rec;
+    const ready = (): boolean => {
+      if (!pending) return store.setDerivedImageStatus(name, 'READY', null, rec.buildId);
+      if (pending.outcome?.ok) return true;
+      pending.outcome = { ok: true };
+      const written = store.finishDerivedBuild(name, { base: pending.base, basePackages: pending.basePackages, dockerfile: pending.dockerfile, machine: DERIVED_HERE, buildId: entry!.id });
+      if (written) pending.onWritten?.();
+      return written;
+    };
+    const failed = (error: string): boolean => {
+      if (!pending) return store.setDerivedImageStatus(name, 'FAILED', error, rec.buildId);
+      pending.outcome = { ok: false, error };
+      // In the record's error alone, for the lists after a restart too: status, lines and machine stay (HB-1572).
+      try { store.noteDerivedRebuild(name, error, pending.since); } catch { /* closing: its start's note stays */ }
+      return true;
+    };
+    const unchanged = pending ? ' Nothing changed: the image is as it was.' : '';
     const built = buildingImages.enter(name);
     const { signal } = derivedHalt;
     const build = deps.buildImage ?? buildDerivedImage;
-    void localImageTurn(rec.tag).run(() => build({
-      name, base: rec.base, basePackages: rec.basePackages, dockerfile: rec.dockerfile, tag: rec.tag, dataDir: buildDataDir, signal,
+    void localImageTurn(job.tag).run(() => build({
+      name, base: job.base, basePackages: job.basePackages, dockerfile: job.dockerfile, tag: job.tag, dataDir: buildDataDir, signal,
       onLogOpen: (log) => { if (entry) entry.log = log; },
       // READY as soon as its image has taken its tag, not once its log has
       // closed: a service stop in the log's grace (up to 10 seconds) left the
       // record BUILDING, and the start after marked a good image failed (HB-1292).
-      onOutcome: (res) => { if (res.ok) { try { store.setDerivedImageStatus(name, 'READY', null, rec.buildId); } catch { /* closing: the start after marks it failed */ } } },
+      onOutcome: (res) => { if (res.ok) { try { ready(); } catch { /* closing: the start after marks it failed */ } } },
     }))
       .then((res) => {
         // Stopped with the service: the database may be closing. The start
@@ -637,26 +772,26 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
         // image took its tag before the stop: then it is READY, if the
         // database still takes it.
         if (signal.aborted) {
-          if (res.ok) { try { store.setDerivedImageStatus(name, 'READY', null, rec.buildId); } catch { /* closing: the start after marks it failed */ } }
+          if (res.ok) { try { ready(); } catch { /* closing: the start after marks it failed */ } }
           log.info({ name, ok: res.ok }, 'derived image build stopped with the service');
           return;
         }
-        if (!store.setDerivedImageStatus(name, res.ok ? 'READY' : 'FAILED', res.ok ? null : res.error, rec.buildId)) return;
+        if (!(res.ok ? ready() : failed(res.error ?? 'unknown error'))) return;
         log.info({ name, ok: res.ok }, 'derived image build finished');
         // Docker's output is quoted as such; Hatchabot's own reason (the
         // image would run as root, a time limit) is said as the reason.
-        notify(rec.createdBy, res.ok
-          ? `The derived image "${name}" (${rec.tag}) finished building. It can now be pinned to an agent.`
+        notify(job.createdBy, res.ok
+          ? `The derived image "${name}" (${job.tag}) finished building. It can now be pinned to an agent.`
           : res.fromDocker
-            ? `The derived image "${name}" FAILED to build. Its last output: "${quoteOutput(res.error)}"`
-            : `The derived image "${name}" FAILED to build: ${quoteOutput(res.error, 400)}`);
+            ? `The derived image "${name}" FAILED to build. Its last output: "${quoteOutput(res.error)}"${unchanged}`
+            : `The derived image "${name}" FAILED to build: ${quoteOutput(res.error, 400)}${unchanged}`);
       })
       .catch((err) => {
-        if (!store.setDerivedImageStatus(name, 'FAILED', String(err?.message ?? err), rec.buildId)) return;
+        if (!failed(String(err?.message ?? err))) return;
         log.error({ err, name }, 'derived image build threw');
-        notify(rec.createdBy, `The derived image "${name}" FAILED to build: ${quoteOutput(err, 400)}`);
+        notify(job.createdBy, `The derived image "${name}" FAILED to build: ${quoteOutput(err, 400)}${unchanged}`);
       })
-      .finally(built);
+      .finally(() => { localTagsRead.clear(); built(); });
   };
 
   /** Docker's view of which images are held, or null when it cannot be asked. */
@@ -694,13 +829,30 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
    * A container counts only on the image's last tag: with another tag on the
    * same image Docker removes the name and the container keeps running.
    */
-  const imageBlockers = (tag: string, me: string, localHost: Host | undefined, inUse: ImagesInUse | null, removeCheck = true): ImageBlocker[] => {
+  const imageBlockers = (tag: string, me: string, localHost: Host | undefined, inUse: ImagesInUse | null, removeCheck = true, o: { copy?: boolean } = {}): ImageBlocker[] => {
     const agents = store.listAllActiveAgents();
     const others = (mine: boolean) => (mine ? '' : ', another account');
-    const pins: ImageBlocker[] = agents.filter((a) => a.image === tag).map((a) => {
+    // A copy of a runner's derived image is run only by this machine's agents,
+    // and by one coming here (HB-1572 review 1): a move to this machine keeps
+    // its runner's host row until its container here is made (moveHost.ts),
+    // so it counts from its image step (the move-image mark, then the move's
+    // own before its operation is written, whatever its target) through its
+    // operation to this machine, as followersOf (tagPublish.ts) counts it.
+    const comingHere = (a: Agent): boolean => {
+      if (!o.copy || !localHost || a.hostId === localHost.id) return false;
+      const op = store.activeOperationFor(a.id);
+      if (op) return op.kind === 'move-host' && op.params.to === localHost.id;
+      const held = heldFor(a.id);
+      return held === 'move-image' || held === 'move-host';
+    };
+    const pinsIt = (a: Agent) => a.image === tag && (!o.copy || !localHost || a.hostId === localHost.id || comingHere(a));
+    const pins: ImageBlocker[] = agents.filter(pinsIt).map((a) => {
       const mine = a.ownerId === me;
       const archived = a.state === 'ARCHIVED';
       const runner = localHost && a.hostId !== localHost.id ? store.getHost(a.hostId)?.name ?? 'a runner' : null;
+      if (comingHere(a)) {
+        return { kind: 'pin', name: a.name, label: `pinned, moving here from ${runner}${others(mine)}`, fix: 'Wait for its move to end.', mine, agentId: a.id };
+      }
       const fix = archived
         ? (mine ? 'Restore it and discard its trial, or delete it.' : 'Its owner can restore it and discard the trial, or delete it.')
         : (mine ? 'Discard its trial (✕).' : 'Its owner can move it to another image.');
@@ -710,7 +862,16 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
       const mine = c.ownerId === me;
       return { kind: 'class', name: c.name, label: `class${others(mine)}`, fix: mine ? "Change the class's image." : "Its owner can change the class's image.", mine };
     });
-    const built: ImageBlocker[] = store.listDerivedImages().filter((d) => d.base === tag).map((d) =>
+    // A record built on this machine's image of that name: its own build is
+    // this machine's. A runner's names a tag on the runner, and held back a
+    // tag of its name here (HB-1572); one whose machine is not known, when
+    // its own tag is here, or when Docker could not say.
+    const builtHere = (d: { machine?: string | null; tag: string }) => d.machine === DERIVED_HERE
+      || (!d.machine && (!inUse || inUse.tags.some((t) => t.tag === d.tag)));
+    // A build here that writes its record only as it ends builds on its own
+    // base: that holds back the tag too, while it runs (HB-1572 review).
+    const building = new Set([...buildLogs.values()].filter((e) => e.pending && !e.pending.outcome && e.pending.base === tag).map((e) => e.pending!.name));
+    const built: ImageBlocker[] = store.listDerivedImages().filter((d) => building.has(d.name) || (d.base === tag && builtHere(d))).map((d) =>
       ({ kind: 'derived', name: d.name, label: 'derived image built on it', fix: 'Rebuild it on another base, or delete it.', mine: true }));
     const check = removeCheck ? checkTag(tag) : undefined;
     // An interrupted replacement can leave the final and temporary names on different images.
@@ -757,7 +918,16 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
     if ((d.engine === 'none' || built.embedEngine === 'none') && deps.sharedMemorySearchOn && !deps.sharedMemorySearchOn()) {
       return `it has no memory search engine of its own and the shared service is off, so no agent could be built on it. ${kept}: turn the service on (Settings → Hosts), ${then}.`;
     }
-    const stuck = await strandedFollowers(store, d.hostId, provider, d.version, { tag: d.latest, defaultBase: DEFAULT_BASE });
+    let stuck: string[];
+    try { stuck = await strandedFollowers(store, d.hostId, provider, d.version, { tag: d.latest, defaultBase: DEFAULT_BASE, requireKnown: true }); }
+    catch (err) {
+      // Unread is not "on 2026.7": the default stays where it is (HB-2031).
+      if (!(err instanceof UnknownFollowerVersion)) throw err;
+      const older = `OpenClaw ${d.version} cannot read the data of agents already on 2026.8 or newer`;
+      return err.why === 'unread'
+        ? `the OpenClaw version of ${err.agent} could not be read, and ${older}. ${kept}: check that ${err.agent}'s container answers, or pin it to ${moves ? 'its current image' : 'a version tag'}, ${then}.`
+        : `${err.agent} has no container while its data is still there, so the OpenClaw it last ran is not known, and ${older}. ${kept}: Retry ${err.agent} so that its container is made again (restore it first if it is archived), or delete it, ${then}.`;
+    }
     if (stuck.length) {
       return moves
         ? `OpenClaw ${d.version} cannot read the data of agents that reached 2026.8 or newer while it built (${someNames(stuck)}). ${kept}: pin those agents to their current image, ${then}.`
@@ -824,7 +994,7 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
   }
 
   /** The base build, started by POST /v1/runtime/build once its checks pass. */
-  const startBaseBuild: RuntimeImages['startBaseBuild'] = ({ version, candidate, packages, engine, forOwner, makeDefault }) => {
+  const startBaseBuild: RuntimeImages['startBaseBuild'] = ({ version, candidate, packages, engine, forOwner, makeDefault, tag }) => {
     const logPath = buildLogPath('_base', buildDataDir);
     mkdirSync(dirname(logPath), { recursive: true });
     startedHere = true;
@@ -860,7 +1030,7 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
     // stop leaves the group running under launchd, and the next start stops
     // it (HB-1507).
     const started = (pid: number) => record((h) => { store.updateOperation(h.id, { params: { ...h.get().params, pid, pidAt: new Date().toISOString() } }); });
-    void run({ version, candidate: candidate || !!promote, logPath, packages, engine, started })
+    const building = () => run({ version, candidate: candidate || !!promote, logPath, packages, engine, started })
       .then(async (r) => {
         const notMade = r.ok && promote ? await madeDefault(promote) : undefined;
         if (notMade) {
@@ -887,7 +1057,11 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
               ? `The ${what} finished building. Nothing changes for any agent until it is tried on one. Promote is off while HATCHABOT_IMAGE pins the fleet default to ${DEFAULT_BASE}: to make it the default, set HATCHABOT_IMAGE in .env to its tag and restart Hatchabot.`
               : `The ${what} finished building. Nothing changes for any agent until it is tried on one and promoted.`)
           : `The ${what} FAILED to build. Its last output: "${quoteOutput(r.error)}"`);
-      })
+      });
+    // In its tag's turn, from the build to the default moved: an import that
+    // pins the tag meanwhile waits for it, as it waits for a derived image's
+    // build, and never pins the image this replaces (HB-1966).
+    void (tag ? localImageTurn(tag).run(building) : building())
       .catch((err) => {
         record((h) => h.fail(String(err?.message ?? err)));
         baseBuild = { ...baseBuild, running: false, ok: false, error: String(err?.message ?? err) };
@@ -925,10 +1099,22 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
     isBuilding: (name) => buildingImages.has(name),
     localImageTurn,
     kickImageBuild,
-    buildDerived: (rec) => {
+    buildDerived: (rec, o = {}) => {
       const id = randomUUID();
-      store.upsertDerivedImage({ ...rec, buildId: id });
-      buildLogs.set(rec.name, { id });
+      const had = store.getDerivedImage(rec.name);
+      if (had && had.machine !== DERIVED_HERE) {
+        // The record's creator is told how it ended, as when the record is written at the start.
+        buildLogs.set(rec.name, { id, pending: { ...rec, createdBy: had.createdBy, basePackages: rec.basePackages ?? had.basePackages ?? [], since: had.builtAt ?? null, onWritten: o.onWritten } });
+        // What a restart in the middle leaves, in the record's error alone: the
+        // lists say its last Rebuild here did not finish (READY with an error),
+        // as a build of this machine's is marked failed (HB-1572 review A). Its
+        // failure replaces it, its success clears it; shown as building until then.
+        store.noteDerivedRebuild(rec.name, INTERRUPTED_REBUILD, had.builtAt ?? null);
+      } else {
+        store.upsertDerivedImage({ ...rec, buildId: id, machine: DERIVED_HERE });
+        buildLogs.set(rec.name, { id });
+        o.onWritten?.();
+      }
       kickImageBuild(rec.name);
       return id;
     },
@@ -936,12 +1122,69 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
       const entry = buildLogs.get(name);
       return entry?.id === id ? (entry.log?.readPage(after) ?? 'unopened') : undefined;
     },
+    shownRecord: (rec) => {
+      const p = buildLogs.get(rec.name)?.pending;
+      return p && !p.outcome ? { ...rec, status: 'BUILDING', error: null, base: p.base, dockerfile: p.dockerfile, basePackages: p.basePackages } : rec;
+    },
+    pendingBuild: (name) => {
+      const entry = buildLogs.get(name);
+      const p = entry?.pending;
+      if (!entry || !p || p.outcome?.ok) return undefined;
+      if (p.outcome && (store.getDerivedImage(name)?.builtAt ?? null) !== p.since) return undefined;
+      return p.outcome ? { id: entry.id, status: 'FAILED', error: p.outcome.error ?? null } : { id: entry.id, status: 'BUILDING', error: null };
+    },
     forgetDerived: async (name) => {
       await removeBuildLogs(name, buildDataDir);
       store.deleteDerivedImage(name);
       buildLogs.delete(name);
+      localTagsRead.clear();
+    },
+    listDerived: async () => {
+      const recs = store.listDerivedImages();
+      // This machine's tags, for a record whose machine is not known: one whose
+      // tag is not here was most likely built on a runner by an older release.
+      // Read once and kept (localTagsRead), not on every request (HB-1572 review 1).
+      const localId = store.localHostId();
+      const tags = localId && recs.some((d) => !d.machine) ? await localTagsNow(localId) : undefined;
+      const machineOf = (d: DerivedImage): DerivedMachine => {
+        if (d.machine === DERIVED_HERE) return { here: true };
+        if (!d.machine) return { unknown: true, ...(tags ? { onThisMachine: tags.has(d.tag) } : {}) };
+        const host = store.getHost(d.machine);
+        return !host ? { removed: true } : host.kind === 'local' ? { here: true } : { name: host.name };
+      };
+      return recs.map((d) => {
+        const { buildId: _buildId, machine: _machine, ...img } = api.shownRecord(d);
+        return {
+          ...img,
+          machine: machineOf(d),
+          ...(api.pendingBuild(d.name)?.status === 'BUILDING' ? { rebuildingHere: true as const } : {}),
+          pinnedBy: store.agentsPinnedToImage(d.tag).length,
+        };
+      });
+    },
+    copyOf: (rec) => {
+      if (!rec.machine || rec.machine === DERIVED_HERE || api.pendingBuild(rec.name)?.status === 'BUILDING') return undefined;
+      const host = store.getHost(rec.machine);
+      return host && host.kind !== 'local' ? host.name : undefined;
+    },
+    derivedOfTag: (tag) => {
+      const name = tag.split(':derived-')[1];
+      const rec = name ? store.getDerivedImage(name) : undefined;
+      if (!rec) return undefined;
+      const copy = api.copyOf(rec);
+      return { name: rec.name, ...(copy ? { copyOf: copy } : {}) };
+    },
+    leftBehind: (rec, inUse) => {
+      const runner = api.copyOf(rec);
+      if (runner) return `Its image stays on ${runner}: docker rmi ${rec.tag} there frees the space, once no container there uses it.`;
+      if (!rec.machine && inUse && !inUse.tags.some((t) => t.tag === rec.tag)) {
+        return `It was not on this machine: if a runner built it, its image stays there, and docker rmi ${rec.tag} there frees the space.`;
+      }
+      return undefined;
     },
     ownsCheckTag: async (tag, localHostId) => {
+      // An Install's stage is the copy under way (or one a restart left), never a build's check to list or delete (HB-2032).
+      if (INSTALL_STAGE.test(checkTag(tag))) return false;
       const name = tag.slice(RUNTIME_REPO.length + 1);
       const derived = name.startsWith('derived-') ? name.slice('derived-'.length) : undefined;
       if (derived && store.getDerivedImage(derived)?.tag === tag) return true;

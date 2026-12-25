@@ -538,7 +538,7 @@ describe('GET /v1/model-prices', () => {
     const d = r.json();
     expect(d.checked).toMatch(/^\d{4}-\d{2}-\d{2}$/);
     expect(d.source).toBe('https://platform.claude.com/docs/en/about-claude/pricing');
-    expect(d).toMatchObject({ cacheWrite: 1.25, cacheReadDefault: 0.1, unpriced: ['gemini-9-pro'], local: ['qwen3:8b'] });
+    expect(d).toMatchObject({ cacheWrite: 1.25, cacheWrite1h: 2, cacheReadDefault: 0.1, unpriced: ['gemini-9-pro'], local: ['qwen3:8b'] });
     expect(d.models.find((m: { id: string }) => m.id === 'claude-opus-4-8')).toMatchObject({ label: 'Opus 4.8', input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 });
     expect(d.models.find((m: { id: string }) => m.id === 'claude-opus-5-5')).toMatchObject({ cacheRead: 0.2, cacheReadShare: 0.05 });
     // A stranger has no sources: the list, and nothing of the owner's.

@@ -3,7 +3,7 @@ import { FUNNEL_PORTS, switchErrorCode } from './publicIntent.js';
 import { z } from 'zod';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { isIP } from 'node:net';
+import { connect, isIP } from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
 import { networkInterfaces } from 'node:os';
 import { launchdValues, multilineSetting, replaceEnvFile, withEnvFileLock } from '../config/envFile.js';
@@ -51,6 +51,8 @@ export interface TailnetInfo {
   unreachableWhy?: string;
   /** The address to open on a phone, when there is one. */
   url?: string;
+  /** Serve's entries at the app's own port that reach no address its listener holds: another program's (HB-2057). */
+  others?: ServeOther[];
 }
 
 /**
@@ -68,6 +70,12 @@ const BINS = [
   '/Applications/Tailscale.app/Contents/MacOS/tailscale',
   `${process.env.HOME ?? ''}/Applications/Tailscale.app/Contents/MacOS/Tailscale`,
   '/usr/bin/tailscale',
+  // Off the service's PATH: the snap, packages that use sbin, MacPorts, Linuxbrew (HB-2047 review 1).
+  '/snap/bin/tailscale',
+  '/usr/sbin/tailscale',
+  '/usr/local/sbin/tailscale',
+  '/opt/local/bin/tailscale',
+  '/home/linuxbrew/.linuxbrew/bin/tailscale',
 ];
 
 /** The Mac app, whether or not its CLI can be found. */
@@ -76,6 +84,25 @@ const APP_BUNDLES = [
   `${process.env.HOME ?? ''}/Applications/Tailscale.app`,
 ];
 
+/**
+ * Where Hatchabot looks for Tailscale before it says there is none: the CLI
+ * (`bins`), and the traces tailscaled leaves while it runs or after its
+ * package was removed but not purged (its LocalAPI `sockets`, its `state`
+ * folders, which keep the Funnel configuration), and the Mac app (`bundles`).
+ */
+export interface TailscaleLookup { bins: string[]; sockets: string[]; state: string[]; bundles: string[] }
+export const KNOWN_TAILSCALE: TailscaleLookup = {
+  bins: BINS,
+  sockets: ['/run/tailscale/tailscaled.sock', '/var/run/tailscale/tailscaled.sock', '/var/snap/tailscale/common/socket/tailscaled.sock', '/var/run/tailscaled.socket'],
+  state: ['/var/lib/tailscale', '/var/snap/tailscale', '/Library/Tailscale'],
+  bundles: APP_BUNDLES,
+};
+/** Tests: where to look instead (paths in their own temp folder); under a test runner nothing is looked up otherwise. */
+let lookupForTests: TailscaleLookup | undefined;
+export function lookForTailscaleAt(where: TailscaleLookup | undefined): void { lookupForTests = where; }
+/** The places searched, for the words that say where to put the command. */
+export const TAILSCALE_PLACES = 'the service\'s PATH, /usr/local/bin, /usr/bin, /opt/homebrew/bin, /snap/bin, /usr/sbin, /usr/local/sbin, /opt/local/bin, Linuxbrew and the Tailscale app';
+
 function run(bin: string, args: string[], timeoutMs = 4000): Promise<string | undefined> {
   return new Promise((resolve) => {
     execFile(bin, args, { env: serviceEnvironment(), timeout: timeoutMs, encoding: 'utf8' }, (err, stdout) =>
@@ -83,18 +110,48 @@ function run(bin: string, args: string[], timeoutMs = 4000): Promise<string | un
   });
 }
 
-async function firstBin(): Promise<string | undefined> {
+/** Whether `bin --version` answers, and, when it does not, whether no such command exists at all (ENOENT). */
+function answersVersion(bin: string): Promise<{ ok: boolean; missing?: true }> {
+  return new Promise((resolve) => {
+    execFile(bin, ['--version'], { env: serviceEnvironment(), timeout: 2500, encoding: 'utf8' }, (err, stdout) =>
+      resolve(!err && String(stdout).trim() ? { ok: true }
+        : (err as NodeJS.ErrnoException | null)?.code === 'ENOENT' ? { ok: false, missing: true } : { ok: false }));
+  });
+}
+
+/** Under a test runner: no tailscale is looked up unless a test names its shim or its places, and no listener is probed unless a test hands in its probe. */
+const underTestRunner = (): boolean => !!process.env.VITEST;
+
+/**
+ * The CLI, or why there is none. `absent`: no Tailscale on this machine at
+ * all, so nothing can be published by Funnel (HB-2047): no command at any
+ * known place, none there that fails (only "no such file" counts), no
+ * tailscaled socket, no tailscaled state folder, no Mac app, and no
+ * HATCHABOT_TAILSCALE_BIN. Anything else with no command that answers is
+ * "cannot tell" (`{}`), which keeps a cleanup pending as before.
+ */
+async function findBin(): Promise<{ bin?: string; absent?: true }> {
   // A named binary is the only one used: tests point this at a shim, so no
   // test can ever reach the machine's real Tailscale (HATCHABOT_TAILSCALE_BIN).
+  // One that is named and does not answer is never "no Tailscale here".
   const named = process.env.HATCHABOT_TAILSCALE_BIN?.trim();
-  if (named) return (await run(named, ['--version'], 2500)) ? named : undefined;
+  if (named) return (await answersVersion(named)).ok ? { bin: named } : {};
   // Nor even looked up: under a test runner, a test that named none has none.
-  if (process.env.VITEST) return undefined;
-  for (const b of BINS) {
+  const where = lookupForTests ?? (underTestRunner() ? undefined : KNOWN_TAILSCALE);
+  if (!where) return {};
+  let missing = true;
+  for (const b of where.bins) {
     if (b.startsWith('/') && !existsSync(b)) continue;
-    if (await run(b, ['--version'], 2500)) return b;
+    const r = await answersVersion(b);
+    if (r.ok) return { bin: b };
+    if (!r.missing) missing = false;
   }
-  return undefined;
+  const traces = [...where.sockets, ...where.state, ...where.bundles].some((a) => a && existsSync(a));
+  return missing && !traces ? { absent: true } : {};
+}
+
+async function firstBin(): Promise<string | undefined> {
+  return (await findBin()).bin;
 }
 
 /**
@@ -129,9 +186,15 @@ export async function enableServe(port: number): Promise<{ ok: boolean; error?: 
 /**
  * `port`: where `tailscale serve` should land (the proxy's listener).
  * `mainPort`: the app's own port, where it landed before (HB-1239); found
- * there, it is `serving` with `oldPort`.
+ * there, it is `serving` with `oldPort`. `held`: the addresses the app's
+ * listener holds (`app.addresses()`, or the doctor's HATCHABOT_BIND): with
+ * them, an entry at `mainPort` is Hatchabot's only when it reaches one, as
+ * `repointServe` judges it (HB-2057); one that does not is another
+ * program's, in `others`, and never `serving`, `oldPort` or the address. The
+ * address is where Hatchabot's entry listens (443 is the bare name). Without
+ * them (none known yet), any loopback target at the port counts, as before.
  */
-export async function tailnetInfo(port: number, mainPort?: number): Promise<TailnetInfo> {
+export async function tailnetInfo(port: number, mainPort?: number, held?: readonly HeldAddress[]): Promise<TailnetInfo> {
   const bin = await firstBin();
   if (!bin) {
     const app = APP_BUNDLES.find((a) => a && existsSync(a));
@@ -149,27 +212,56 @@ export async function tailnetInfo(port: number, mainPort?: number): Promise<Tail
     userspace = st.TUN === false;
   } catch { /* not connected, or an older CLI */ }
   if (!dns) return { installed: true, up, cliPath: bin };
-  // `serve status` prints the proxy table; we only need to know whether 443
-  // lands on our port. The JSON shape has changed across releases, so match
-  // the port in either form rather than parsing a schema.
-  const serveRaw = (await run(bin, ['serve', 'status'])) ?? (await run(bin, ['serve', 'status', '--json'])) ?? '';
-  const lands = (p: number) => new RegExp(`(127\\.0\\.0\\.1|localhost):${p}\\b`).test(serveRaw);
+  // Which of serve's entries are Hatchabot's (HB-2057): with the addresses its listener holds, only one that reaches
+  // one of them at the app's own port, read from serve's configuration, the rule repointServe moves by.
+  const judged = mainPort !== undefined && !!held?.length;
+  const parsed = judged ? parseServeStatus(await run(bin, ['serve', 'status', '--json'])) : undefined;
+  // The listener for serve holds 127.0.0.1 alone; the app's own port, what `held` says (unknown: any loopback target).
+  const ours = (target: string | undefined, p: number) =>
+    p !== mainPort ? reachesHeld(target, p, [{ address: '127.0.0.1', port: p }]) : !judged || reachesHeld(target, p, held!);
+  let lands: (p: number) => boolean;
+  let others: ServeOther[] = [];
+  let base: string | undefined = `https://${dns}`;
+  let noBase = 'Tailscale serves Hatchabot only under a path, not at an address of its own';
+  if (parsed?.readable) {
+    const hatchabot = (h: ServeHandler, p: number) => loopbackTarget(h.proxy, p) && ours(h.proxy, p);
+    lands = (p) => parsed.handlers.some((h) => hatchabot(h, p));
+    others = parsed.handlers.filter((h) => loopbackTarget(h.proxy, mainPort!) && !ours(h.proxy, mainPort!)).map(otherOf);
+    // The address is where Hatchabot's entry listens: 443 is the bare name; none at "/", none to give.
+    const root = parsed.handlers.filter((h) => h.https && h.mount === '/' && (hatchabot(h, port) || hatchabot(h, mainPort!)))
+      .sort((a, b) => Number(b.port === 443) - Number(a.port === 443))[0];
+    base = root ? `https://${dns}${root.port === 443 ? '' : `:${root.port}`}` : undefined;
+  } else {
+    // `serve status` prints the proxy table; we only need to know whether 443
+    // lands on our port. The JSON shape has changed across releases, so match
+    // the port in either form rather than parsing a schema.
+    const serveRaw = (await run(bin, ['serve', 'status'])) ?? (await run(bin, ['serve', 'status', '--json'])) ?? '';
+    const named = (p: number) => [...serveRaw.matchAll(new RegExp(`(?:127\\.0\\.0\\.1|localhost):${p}\\b`, 'g'))].map((m) => m[0]);
+    lands = (p) => named(p).some((t) => ours(`http://${t}`, p));
+    if (judged) others = [...new Set(named(mainPort!).filter((t) => !ours(`http://${t}`, mainPort!)))].map((target) => ({ target }));
+    // Where each entry listens is not known here: beside another program's, no address rather than perhaps its (S109 release review B).
+    if (others.length) {
+      base = undefined;
+      noBase = 'Tailscale\'s serve configuration could not be read, and another program has an entry at Hatchabot\'s port, so Hatchabot cannot tell which address is its own';
+    }
+  }
   const oldPort = mainPort !== undefined && mainPort !== port && lands(mainPort);
   const serving = lands(port) || oldPort;
-  if (!serving) return { installed: true, up, dns, serving: false, cliPath: bin };
+  const theirs = others.length ? { others } : {};
+  if (!serving) return { installed: true, up, dns, serving: false, cliPath: bin, ...theirs };
+  const facts = { installed: true, up, dns, serving, cliPath: bin, ...(oldPort ? { oldPort: true } : {}), ...(userspace ? { userspace: true as const } : {}), ...theirs };
+  if (!base) return { ...facts, reachable: false, unreachableWhy: noBase };
   // Ask the address itself. A proxy with no certificate is configured and
   // useless, and saying "reachable at …" about it sends people to a browser
   // error (a Mac, 2026-09-21).
-  const probe = await fetch(`https://${dns}/healthz`, { signal: AbortSignal.timeout(6000) })
+  const probe = await fetch(`${base}/healthz`, { signal: AbortSignal.timeout(6000) })
     .then((r) => ({ ok: r.ok, why: r.ok ? undefined : `answered ${r.status}` }))
     .catch((err: unknown) => ({ ok: false, why: String((err as Error)?.message ?? err).slice(0, 160) }));
   return {
-    installed: true, up, dns, serving, cliPath: bin,
-    ...(oldPort ? { oldPort: true } : {}),
-    ...(userspace ? { userspace: true as const } : {}),
+    ...facts,
     reachable: probe.ok,
     unreachableWhy: probe.ok ? undefined : probe.why,
-    url: probe.ok ? `https://${dns}` : undefined,
+    url: probe.ok ? base : undefined,
   };
 }
 
@@ -413,12 +505,25 @@ function targetMatchesPort(target: string, localPort: number): boolean {
   } catch { return false; }
 }
 
+/** The local port a Funnel target lands on, as targetMatchesPort reads it. */
+function targetPortOf(target: string): number | undefined {
+  if (/^\d+$/.test(target)) return Number(target);
+  try {
+    const url = new URL(target.includes('://') ? target : 'tcp://' + target);
+    const port = Number(url.port || (['https:', 'https+insecure:'].includes(url.protocol) ? '443' : url.protocol === 'http:' ? '80' : ''));
+    return Number.isInteger(port) && port > 0 ? port : undefined;
+  } catch { return undefined; }
+}
+
 export function targetsPort(entry: FunnelEntry, localPort: number): boolean {
   return entry.targets.some(target => targetMatchesPort(target, localPort));
 }
 
 export async function funnelStatus(privateBindings?: ListenerBinding[]): Promise<FunnelStatus> {
-  const bin = await firstBin();
+  const found = await findBin();
+  // No tailscale command on this machine at all (a Caddy-only deploy): Funnel publishes nothing here (HB-2047).
+  if (found.absent) return { readable: true, entries: [] };
+  const bin = found.bin;
   if (!bin) return { readable: false, entries: [] };
   const status = parseFunnelStatus(await run(bin, ['funnel', 'status', '--json']));
   if (!privateBindings) return status;
@@ -436,7 +541,25 @@ export async function funnelStatus(privateBindings?: ListenerBinding[]): Promise
   return status;
 }
 
-export interface FunnelResult { ok: boolean; error?: string; link?: string; url?: string; command?: string; mountLeft?: true; siblingLost?: true; privateLeft?: boolean }
+export interface FunnelResult {
+  ok: boolean; error?: string; link?: string; url?: string; command?: string; mountLeft?: true; siblingLost?: true; privateLeft?: boolean;
+  /** funnelOff: the handlers it took off. "Removed" is said, logged and recorded from this alone. */
+  removed?: FunnelHandlerRef[];
+  /** funnelOff: handlers another program answers behind (a connect to their address was accepted): left alone, not pending. */
+  foreign?: FunnelHandlerRef[];
+  /** funnelOff: Hatchabot's own exact handler of a target it handed to Funnel, removed though another program answered there (R10). */
+  reachedOther?: FunnelHandlerRef[];
+  /** funnelOff: the tailnet address (tailscale serve on 443) made public: left pending, with this command to restore serve after it. */
+  serveRestore?: string;
+  /** funnelOff: Tailscale is on this machine (or cannot be ruled out) but no tailscale command answered: nothing could be checked. */
+  noCommand?: true;
+  /**
+   * funnelOff: the handler left pending, when the rule decided it: another
+   * program answers behind it (`other`: at a private listener's port, or
+   * behind a handler Hatchabot made), or nobody could tell (`unknown`).
+   */
+  pendingHandler?: FunnelHandlerRef & { whose: 'other' | 'unknown' };
+}
 
 /**
  * Point Funnel at the PUBLIC listener: `tailscale funnel --bg --https=<funnelPort>
@@ -479,9 +602,94 @@ export async function funnelOn(localPort: number, funnelPort: number, privatePor
   return { ok: true, command, url: `https://${host}${funnelPort === 443 ? '' : `:${funnelPort}`}` };
 }
 
-/** An unconfirmed bind (for example an automatically chosen bridge) is never grounds for removal. */
-export interface ListenerBinding { port: number; address?: string; unconfirmed?: boolean }
-export interface FunnelOffOptions { onlyTargeting?: boolean; privatePorts?: number[]; bindings?: ListenerBinding[] }
+/**
+ * A listener this process holds now (`unconfirmed` unset), or one it does not
+ * (an automatically chosen bridge, a port it has not opened yet or could not
+ * open): for that one, whoever answers at the address decides (`ListenerProbe`).
+ * `container`: a door Docker publishes for a container Hatchabot runs (the
+ * memory search door), where `::` is IPv6 alone; Node opens `::` for both
+ * families (libuv clears IPV6_V6ONLY).
+ */
+export interface ListenerBinding { port: number; address?: string; unconfirmed?: boolean; container?: boolean }
+
+/** Who answers a connect to an address: nobody (refused), another program (accepted), or not known (anything else). */
+export type ListenerAnswer = 'refused' | 'answered' | 'unknown';
+export type ListenerProbe = (ip: string, port: number) => Promise<ListenerAnswer>;
+
+/** One TCP connect to an IP literal, given `timeoutMs`: ECONNREFUSED is nobody, a connection another program, anything else not known. */
+export function connectListener(ip: string, port: number, timeoutMs = 1000): Promise<ListenerAnswer> {
+  return new Promise((resolve) => {
+    if (!isIP(ip)) { resolve('unknown'); return; }
+    let timer: NodeJS.Timeout | undefined;
+    const socket = connect({ host: ip, port, autoSelectFamily: false });
+    const done = (answer: ListenerAnswer) => { clearTimeout(timer); socket.destroy(); resolve(answer); };
+    timer = setTimeout(() => done('unknown'), timeoutMs);
+    socket.once('connect', () => done('answered'));
+    socket.once('error', (err: NodeJS.ErrnoException) => done(err.code === 'ECONNREFUSED' ? 'refused' : 'unknown'));
+  });
+}
+
+/**
+ * The probe a switch and the doctor use unless handed one. Under a test
+ * runner it never connects (a test hands in its own, limited to the ports it
+ * opened), as no changing command runs there (changesRefusedInTests).
+ */
+export const probeListener: ListenerProbe = (ip, port) =>
+  underTestRunner() ? Promise.resolve('unknown') : connectListener(ip, port);
+
+export interface FunnelOffOptions {
+  onlyTargeting?: boolean; privatePorts?: number[]; bindings?: ListenerBinding[];
+  /** Who answers at an address no confirmed binding holds (probeListener unless handed one). */
+  probe?: ListenerProbe;
+  /**
+   * `localPort` is a private listener's, not the public one's (the held-Off
+   * start's check): a handler there that another program answers is left
+   * pending, never left alone as that program's.
+   */
+  privateTarget?: boolean;
+  /**
+   * The target was handed to Funnel by Hatchabot (journaled without
+   * beforeFunnel, not verified gone): its own exact handler (`/` at
+   * funnelPort to http://127.0.0.1:localPort) is removed even when another
+   * program answers there now, since Hatchabot made the forward that now
+   * publishes it (design S99 R10, as main did); it is returned in
+   * `reachedOther` too. Any other handler another program answers stays.
+   */
+  handedToFunnel?: boolean;
+  /** The listener for tailscale serve: a Funnel handler on 443 to it is the tailnet address made public, never removed here. */
+  servePort?: number;
+}
+
+/** One web handler (its mount) or raw TCP forward (no mount) Funnel publishes, and where it goes. */
+export interface FunnelHandlerRef { hostPort: string; port: number; mount?: string; target: string }
+/** The handlers of a listed entry that land on `port`, each as its own command can name it (the doctor's exact command). */
+export function handlersTo(e: FunnelEntry, port: number): FunnelHandlerRef[] {
+  const p = e as Partial<PublishedFunnelEntry> & FunnelEntry;
+  return [
+    ...Object.entries(p.handlers ?? {}).flatMap(([mount, h]) => h.Proxy && targetMatchesPort(h.Proxy, port) ? [{ hostPort: e.hostPort, port: e.port, mount, target: h.Proxy }] : []),
+    ...(p.tcpForward && targetMatchesPort(`tcp://${p.tcpForward}`, port) ? [{ hostPort: e.hostPort, port: e.port, target: p.tcpForward }] : []),
+  ];
+}
+/** `box.example.com:8443/app → http://127.0.0.1:8092`, for the log. */
+export const handlerLine = (h: FunnelHandlerRef): string => `${h.hostPort}${h.mount ?? ''} → ${h.target}`;
+/** The command that takes off that one handler. */
+export const handlerOffCommand = (h: FunnelHandlerRef): string =>
+  h.mount === undefined ? `tailscale funnel --tcp=${h.port} off` : `tailscale funnel --https=${h.port} --set-path=${h.mount} off`;
+
+/** An IPv4-mapped IPv6 address (`::ffff:127.0.0.1`, or as URL writes it `::ffff:7f00:1`) as the IPv4 address it is. */
+function plainIp(host: string): string {
+  const m = /^::ffff:(?:(\d+\.\d+\.\d+\.\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/i.exec(host);
+  if (!m) return host;
+  if (m[1]) return m[1];
+  const hi = parseInt(m[2]!, 16), lo = parseInt(m[3]!, 16);
+  return [hi >> 8, hi & 255, lo >> 8, lo & 255].join('.');
+}
+
+/** An address of this machine: loopback, or one of its interfaces'. */
+function onThisMachine(ip: string): boolean {
+  if (ip.startsWith('127.') || ip === '::1') return true;
+  return Object.values(networkInterfaces()).some(list => list?.some(nic => nic.address === ip));
+}
 
 function upstreamHost(target: string): string | undefined {
   if (/^\d+$/.test(target)) return '127.0.0.1';
@@ -493,13 +701,17 @@ function upstreamHost(target: string): string | undefined {
 }
 
 function listenerOwns(target: string, bindings: ListenerBinding[]): boolean {
-  const host = upstreamHost(target);
-  if (!host) return false;
-  return bindings.some(({ port, address: bind, unconfirmed }) => {
-    if (unconfirmed || !bind || !targetMatchesPort(target, port)) return false;
+  const named = upstreamHost(target);
+  if (!named) return false;
+  // `[::ffff:127.0.0.1]` is 127.0.0.1 (S99 review 1, #11c).
+  const host = plainIp(named);
+  return bindings.some(({ port, address, unconfirmed, container }) => {
+    if (unconfirmed || !address || !targetMatchesPort(target, port)) return false;
+    // The bound address read as reachesHeld reads it: `::ffff:127.0.0.1` is 127.0.0.1, and Node's `::` takes both families.
+    const bind = plainIp(address.toLowerCase().replace(/^\[|\]$/g, ''));
     if (isIP(host) && host === bind) return true;
     if (bind !== '0.0.0.0' && bind !== '::') return false;
-    if (isIP(host) !== (bind === '0.0.0.0' ? 4 : 6)) return false;
+    if (bind === '0.0.0.0' ? isIP(host) !== 4 : container && isIP(host) !== 6) return false;
     if (host.startsWith('127.') || host === '::1') return true;
     return Object.values(networkInterfaces()).some(list => list?.some(nic => nic.address === host));
   });
@@ -541,24 +753,71 @@ function addressable(e: PublishedFunnelEntry, node?: { dns: string }): boolean {
  * Even the root needs --set-path=/ because omitting it selects every mount.
  * At an unverified switch's HTTPS port, also take back forwards to private Hatchabot
  * listeners and keep the switch pending if the published entry has no identifiable handler.
+ *
+ * Whose a handler is (HB-1862, design S99), judged just before its removal
+ * command: Hatchabot's only when its upstream is a listener this process holds
+ * now (a confirmed binding), or an address of this machine at one of these
+ * listeners' ports where a connect is refused (nobody is there; it would serve
+ * whoever opens that port next). One whose address another program answers is
+ * that program's: left alone and returned in `foreign`, not pending (but for
+ * a private listener, or Hatchabot's own handler of a target it handed to
+ * Funnel: those stay pending). Anything else (a host name, a probe with no
+ * answer) stays pending, as before.
  */
-export async function funnelOff(localPort: number, funnelPort: number, { onlyTargeting = false, privatePorts = [], bindings }: FunnelOffOptions = {}): Promise<FunnelResult> {
+export async function funnelOff(localPort: number, funnelPort: number, {
+  onlyTargeting = false, privatePorts = [], bindings, probe = probeListener, privateTarget = false, handedToFunnel = false, servePort,
+}: FunnelOffOptions = {}): Promise<FunnelResult> {
   const retry = 'hatchabot reach off';
   const command = `tailscale funnel --https=${funnelPort} --set-path=/ off`;
-  if (changesRefusedInTests()) return { ok: false, error: 'Tests never change this machine\'s Tailscale (set HATCHABOT_TAILSCALE_BIN to a shim).', command: retry };
-  const bin = await firstBin();
-  if (!bin) return { ok: false, error: 'The tailscale command is not on this machine.', command: retry };
+  const found = await findBin();
+  // No Tailscale on this machine at all (a Caddy-only deploy): Funnel publishes nothing, so nothing is left (HB-2047).
+  if (found.absent) return { ok: true, removed: [], foreign: [] };
+  // (A test that hands in its own places and has no command there is told so, as a machine would be.)
+  if (changesRefusedInTests() && (found.bin || !lookupForTests)) return { ok: false, error: 'Tests never change this machine\'s Tailscale (set HATCHABOT_TAILSCALE_BIN to a shim).', command: retry };
+  const bin = found.bin;
+  if (!bin) return { ok: false, error: 'The tailscale command was not found or did not answer.', command: retry, noCommand: true };
   const readStatus = async () => parseFunnelStatus(await run(bin, ['funnel', 'status', '--json']));
   const before = await readStatus();
   if (!before.readable) return { ok: false, command: retry, error: 'Cannot read Funnel configuration.' };
   const matches = (e: FunnelEntry, target: string) => targetMatchesPort(target, localPort)
     || (!onlyTargeting && e.port === funnelPort && privatePorts.some(p => p > 0 && targetMatchesPort(target, p)));
-  const publicListener = { port: localPort, address: '127.0.0.1' };
+  // The public listener is Hatchabot's only when the caller says this process holds it: never by its address alone (HB-1862).
+  const publicListener = { port: localPort, address: '127.0.0.1', unconfirmed: true };
   const listeners = bindings ?? [publicListener, ...privatePorts.map(port => ({ port }))];
   const privateListeners = listeners.filter(b => privatePorts.includes(b.port));
   const local = (target: string) => listenerOwns(target, listeners);
-  const forwardsHere = (e: FunnelEntry) => e.targets.some(target =>
-    matches(e, target) && listeners.some(b => mayReachBinding(target, b)));
+  // Where a connect decides: an IP of this machine, at the port of a listener here that it may reach.
+  const probeAt = (target: string): { ip: string; port: number } | undefined => {
+    const host = upstreamHost(target);
+    const ip = host && isIP(host) ? plainIp(host) : undefined;
+    const port = targetPortOf(target);
+    if (!ip || port === undefined || !onThisMachine(ip)) return undefined;
+    return listeners.some(b => b.port === port && mayReachBinding(target, b)) ? { ip, port } : undefined;
+  };
+  type Verdict = 'mine' | 'nobody' | 'foreign' | 'unknown';
+  const judge = async (e: FunnelEntry, target: string): Promise<Verdict> => {
+    if (!matches(e, target)) return 'unknown';
+    if (local(target)) return 'mine';
+    const at = probeAt(target);
+    if (!at) return 'unknown';
+    const answer = await probe(at.ip, at.port).catch((): ListenerAnswer => 'unknown');
+    return answer === 'refused' ? 'nobody' : answer === 'answered' ? 'foreign' : 'unknown';
+  };
+  // Could be Hatchabot's, before any probe: for a sibling that changed between two removals.
+  const mayBeOurs = (e: FunnelEntry, target: string) => matches(e, target) && (local(target) || !!probeAt(target));
+  // The tailnet address (tailscale serve on 443, to the listener for it) made public: removing it may take serve with it.
+  const servesTailnet = (port: number, target: string) => servePort !== undefined && port === 443 && targetMatchesPort(target, servePort);
+  const key = (e: PublishedFunnelEntry, mount?: string) => `${e.hostPort}\n${e.foreground}\n${mount ?? ''}`;
+  const verdicts = new Map<string, Verdict>();
+  /** Handlers left alone as another program's: no longer counted as forwarding here. */
+  const alone = new Set<string>();
+  const reaches = (e: FunnelEntry, target: string) => matches(e, target) && listeners.some(b => mayReachBinding(target, b));
+  const reaching = (e: PublishedFunnelEntry): FunnelHandlerRef[] => [
+    ...Object.entries(e.handlers).flatMap(([mount, h]) => h.Proxy && reaches(e, h.Proxy) && !alone.has(key(e, mount))
+      ? [{ hostPort: e.hostPort, port: e.port, mount, target: h.Proxy }] : []),
+    ...(e.tcpForward && reaches(e, `tcp://${e.tcpForward}`) && !alone.has(key(e)) ? [{ hostPort: e.hostPort, port: e.port, target: e.tcpForward }] : []),
+  ];
+  const forwardsHere = (e: PublishedFunnelEntry) => reaching(e).length > 0;
   const matching = before.entries.filter(forwardsHere);
   const identity = async () => {
     const self = await funnelNode(bin).catch(() => undefined);
@@ -569,8 +828,8 @@ export async function funnelOff(localPort: number, funnelPort: number, { onlyTar
   // Unknown clients keep a shared port intact until the owner verifies the operation.
   const version = matching.length ? /^(\d+)\.(\d+)\.\d+\b/.exec(await run(bin, ['--version']) ?? '') : null;
   const mountScoped = version?.[1] === '1' && Number(version[2]) >= 52;
-  const owned = (e: FunnelEntry, target: string) => matches(e, target) && node?.local(target);
   const attempts: Array<{ hostPort: string; mount?: string; target: string; detail: string }> = [];
+  const removed: FunnelHandlerRef[] = [], foreign: FunnelHandlerRef[] = [], reachedOther: FunnelHandlerRef[] = [];
   let current = before;
   for (const original of matching) {
     const mounts = original.tcpForward ? [undefined] : Object.keys(original.handlers);
@@ -580,39 +839,57 @@ export async function funnelOff(localPort: number, funnelPort: number, { onlyTar
       if (!e) continue;
       node = await identity();
       if (!addressable(e, node) || e.lastOnSharedListener) continue;
-      let args: string[], target: string;
+      let args: string[], target: string, upstream: string;
       if (mount === undefined) {
-        if (!e.tcpForward || Object.keys(e.handlers).length || !owned(e, `tcp://${e.tcpForward}`)) continue;
+        if (!e.tcpForward || Object.keys(e.handlers).length || !reaches(e, `tcp://${e.tcpForward}`)) continue;
         args = ['funnel', `--tcp=${e.port}`, 'off'];
         target = e.tcpForward;
+        upstream = `tcp://${e.tcpForward}`;
       } else {
         const handler = e.handlers[mount];
-        if (e.tcpForward || !mount.startsWith('/') || !handler?.Proxy || !owned(e, handler.Proxy)) continue;
+        if (e.tcpForward || !mount.startsWith('/') || !handler?.Proxy || !reaches(e, handler.Proxy)) continue;
         if (e.webMode !== 'https' || (!mountScoped && Object.keys(e.handlers).length > 1)) continue;
         args = ['funnel', `--https=${e.port}`, `--set-path=${mount}`, 'off'];
-        target = handler.Proxy;
+        target = upstream = handler.Proxy;
       }
+      if (servesTailnet(e.port, upstream)) continue;
+      const ref: FunnelHandlerRef = { hostPort: e.hostPort, port: e.port, ...(mount !== undefined ? { mount } : {}), target };
+      const verdict = await judge(e, upstream);
+      verdicts.set(key(e, mount), verdict);
+      // Hatchabot's own exact handler of a target it handed to Funnel: removed even when another program answers there
+      // now, since that forward, Hatchabot's making, is what publishes the program (design S99 R10, main's protection).
+      const madeHere = verdict === 'foreign' && handedToFunnel && e.port === funnelPort && mount === '/' && upstream === `http://127.0.0.1:${localPort}`;
+      if (verdict === 'foreign' && !madeHere) {
+        // Another program answers there, behind a forward that is not Hatchabot's own: left alone.
+        if (!privateTarget && targetMatchesPort(upstream, localPort)) { alone.add(key(e, mount)); foreign.push(ref); }
+        continue;
+      }
+      if (verdict !== 'mine' && verdict !== 'nobody' && !madeHere) continue;
       const result = await runFull(bin, args);
       attempts.push({ hostPort: e.hostPort, mount, target,
         detail: result.ok ? 'is still published after removal' : 'was refused: ' + (result.out.slice(0, 500) || 'no CLI output') });
       current = await readStatus();
       if (!current.readable) break;
       const remaining = current.entries.find(next => next.hostPort === e.hostPort && !next.foreground);
+      if ((mount === undefined ? remaining?.tcpForward : remaining?.handlers[mount]?.Proxy) !== target) {
+        removed.push(ref);
+        if (madeHere) reachedOther.push(ref);
+      }
       const missing = Object.keys(e.handlers).find(path => {
         if (path === mount) return false;
         if (!remaining?.handlers[path] || remaining.webMode !== e.webMode || (e.hasTcpListener && !remaining.hasTcpListener)) return true;
         // Another intended removal may have been repointed in the meantime. Judge it on its next turn.
         const previous = e.handlers[path]!;
-        return !(previous.Proxy && owned(e, previous.Proxy)) && !isDeepStrictEqual(previous, remaining.handlers[path]);
+        return !(previous.Proxy && mayBeOurs(e, previous.Proxy)) && !isDeepStrictEqual(previous, remaining.handlers[path]);
       });
       if (missing !== undefined) return {
         ok: false, command: retry, siblingLost: true, privateLeft: current.entries.some(next => mayReachPrivateListener(next, privateListeners)),
-        error: `Mount ${missing} on ${e.hostPort} is no longer published after removing ${mount}.`,
+        error: `Mount ${missing} on ${e.hostPort} is no longer published after removing ${mount}.`, removed, foreign, reachedOther,
       };
     }
   }
   const after = current === before ? await readStatus() : current;
-  if (!after.readable) return { ok: false, command: retry, error: 'Funnel\'s configuration could not be read back.' };
+  if (!after.readable) return { ok: false, command: retry, error: 'Funnel\'s configuration could not be read back.', removed, foreign, reachedOther };
   const left = after.entries.filter(e => forwardsHere(e) || (!onlyTargeting && e.port === funnelPort && !e.targets.length)
     || (!onlyTargeting && e.port === funnelPort && e.targets.includes('unknown')));
   if (left.length) {
@@ -621,24 +898,39 @@ export async function funnelOff(localPort: number, funnelPort: number, { onlyTar
     const known = left.every(e => e.port === funnelPort);
     const entry = left[0]!;
     const proxy = entry.handlers['/']?.Proxy;
-    const root = left.length === 1 && addressable(entry, node) && !entry.lastOnSharedListener && entry.targets.length === 1 && entry.webMode === 'https' && proxy && owned(entry, proxy);
-    const [mount, handler] = Object.entries(entry.handlers).find(([, h]) => h.Proxy && matches(entry, h.Proxy))
-      ?? Object.entries(entry.handlers).find(([, h]) => !h.Proxy && !h.Path && h.Text === undefined) ?? [];
+    const judged = (e: PublishedFunnelEntry, mount?: string) => verdicts.get(key(e, mount));
+    const ours = (v?: Verdict) => v === 'mine' || v === 'nobody';
+    const root = left.length === 1 && addressable(entry, node) && !entry.lastOnSharedListener && entry.targets.length === 1 && entry.webMode === 'https' && proxy && ours(judged(entry, '/'));
+    // Name the handler that is pending, not another one on the same port (S40 review 2, #12).
+    const pending = reaching(entry)[0];
+    const [mount, handler] = pending?.mount !== undefined ? [pending.mount, entry.handlers[pending.mount]]
+      : Object.entries(entry.handlers).find(([, h]) => !h.Proxy && !h.Path && h.Text === undefined) ?? [];
+    const verdict = judged(entry, mount);
+    const tailnet = left.flatMap(reaching).find(h => servesTailnet(h.port, h.target));
     const attempted = attempts.find(a => left.some(e => e.hostPort === a.hostPort && !e.foreground
       && (a.mount === undefined ? e.tcpForward : e.handlers[a.mount]?.Proxy) === a.target));
     const reason = entry.foreground ? 'belongs to a foreground session'
       : !addressable(entry, node) ? 'cannot be addressed under the current node name'
       : entry.lastOnSharedListener ? 'shares its TCP listener with another node name'
       : (!handler?.Proxy && !entry.tcpForward) ? 'has an unidentified destination'
-      : handler?.Proxy && !owned(entry, handler.Proxy) ? 'has an unconfirmed listener address'
+      : pending && servesTailnet(pending.port, pending.target) ? 'publishes the tailnet address (tailscale serve on 443) to the internet'
+      : verdict === 'foreign' ? 'reaches another program that listens there now'
+      : verdict === 'unknown' || (verdict === undefined && handler?.Proxy && !mayBeOurs(entry, handler.Proxy)) ? 'has an unconfirmed listener address'
       : !entry.tcpForward && entry.webMode !== 'https' ? 'uses a web mode the Funnel CLI cannot remove separately'
       : !mountScoped && Object.keys(entry.handlers).length > 1 ? 'needs a CLI with mount-scoped removal'
       : 'was refused or is still published after removal';
-    return { ok: false, command: known && root ? command : retry, mountLeft: true, privateLeft,
+    // Only a hand removes the tailnet address made public; then serve is pointed back at its listener.
+    const serveRestore = tailnet && servePort !== undefined ? serveCommand(servePort) : undefined;
+    // A forward another program answers, or one nobody could be asked about, stays: the warning names it with its own command.
+    const named = pending && (verdict === 'foreign' || verdict === 'unknown') ? pending : undefined;
+    return { ok: false,
+      command: tailnet && serveRestore ? `${handlerOffCommand(tailnet)}, then ${serveRestore}` : named ? handlerOffCommand(named) : known && root ? command : retry,
+      mountLeft: true, privateLeft, removed, foreign, reachedOther, ...(serveRestore ? { serveRestore } : {}),
+      ...(named ? { pendingHandler: { ...named, whose: verdict === 'foreign' ? 'other' as const : 'unknown' as const } } : {}),
       error: attempted ? `Funnel forward ${attempted.hostPort}${attempted.mount ?? ''} ${attempted.detail}.`
         : `Funnel forward ${entry.hostPort}${mount ?? ''} ${reason}.` };
   }
-  return { ok: true };
+  return { ok: true, removed, foreign, reachedOther };
 }
 
 // ---- `tailscale serve` moved to the proxy's listener (HB-1239) ---------------
@@ -673,8 +965,9 @@ export const listenerNotOpen = (port: number, why?: string): string =>
  * it there; one shared sign-in limit when serve is still on the app's own
  * port; nothing more when serve is not set up (HB-1239).
  */
-export function listenerDownWords(handlers: ServeHandler[], mainPort: number, port: number, why?: string): string {
-  const to = (p: number) => handlers.some((h) => !h.funnel && loopbackTarget(h.proxy, p));
+export function listenerDownWords(handlers: ServeHandler[], mainPort: number, port: number, why?: string, held?: readonly HeldAddress[]): string {
+  // At the app's own port, only an entry that reaches an address its listener holds (HB-2057; none known: any).
+  const to = (p: number) => handlers.some((h) => !h.funnel && loopbackTarget(h.proxy, p) && (p !== mainPort || !held?.length || reachesHeld(h.proxy, p, held)));
   const what = to(port) ? ' Tailscale serve sends your tailnet there, so your tailnet address does not answer until it opens.'
     : to(mainPort) ? ` Tailscale serve still sends your tailnet to port ${mainPort}, where every device on it shares one sign-in limit.`
     : '';
@@ -728,6 +1021,65 @@ export function parseServeStatus(raw: string | undefined): { readable: boolean; 
 const loopbackTarget = (proxy: string | undefined, port: number): boolean =>
   !!proxy && new RegExp(`^(?:https?|https\\+insecure)://(?:127\\.\\d+\\.\\d+\\.\\d+|localhost|\\[::1\\]):${port}(?:/|$)`, 'i').test(proxy);
 
+/** An address the app's own listener holds now, as Fastify's `app.addresses()` gives it. */
+export interface HeldAddress { address: string; port: number }
+
+/** A serve entry at the app's own port that reaches no address its listener holds: another program's (HB-2057). `where` when serve's configuration was read. */
+export interface ServeOther { where?: string; target: string }
+const otherOf = (h: ServeHandler): ServeOther => ({ where: `${h.hostPort}${h.mount === '/' ? '' : h.mount}`, target: (h.proxy ?? '').replace(/^[a-z+]+:\/\//i, '') });
+
+/** `192.0.2.20:8080`, `[2001:db8::20]:8080`: the addresses the app's listener holds, as said to people. */
+export const heldWords = (held: readonly HeldAddress[]): string =>
+  held.map(({ address, port }) => `${isIP(address) === 6 ? `[${address}]` : address}:${port}`).join(' and ');
+
+/**
+ * The HTTPS port the command beside another program serves Hatchabot on:
+ * one Funnel cannot publish (FUNNEL_PORTS), so Hatchabot's own public-access
+ * switch never takes it, and the tailnet address is never made public there
+ * (S109 release review B).
+ */
+export const SERVE_BESIDE_PORT = 8444;
+
+/** The command that serves Hatchabot on the tailnet at that port, leaving 443 to the program that has it (HB-2057). */
+export const serveElsewhereCommand = (proxyPort: number): string => `tailscale serve --bg --https=${SERVE_BESIDE_PORT} http://127.0.0.1:${proxyPort}`;
+
+/** Another program's entry at the tailnet address itself (443, `/`), where Turn on would land; one whose place is not known counts as there. */
+export const takesTailnetRoot = (o: ServeOther): boolean => !o.where || /:443$/.test(o.where);
+
+/**
+ * Why serve's entries at the app's own port are left as they are, and the way
+ * on (HB-2057): they reach no address Hatchabot's listener holds, so another
+ * program has them, and serve is never pointed away from it.
+ */
+export function otherProgramWords(others: readonly ServeOther[], held: readonly HeldAddress[]): string {
+  const many = others.length > 1;
+  const sends = others.map((o) => `${o.where ?? 'something'} to ${o.target}`).join(', ');
+  const way = others.some(takesTailnetRoot) ? 'To reach Hatchabot on your tailnet too, serve it on another HTTPS port.'
+    : 'Your tailnet address itself (443) is free for Hatchabot: the setup guide\'s Turn on HTTPS serves it there.';
+  return `Tailscale serve sends ${sends}, but Hatchabot listens on ${heldWords(held) || 'no address it can name'} only, so ${many ? 'those are' : 'that is'} another program's, and Hatchabot leaves ${many ? 'them' : 'it'} as ${many ? 'they are' : 'it is'}. ${way}`;
+}
+
+/**
+ * Does a serve target at the app's port reach an address its listener holds
+ * now (HB-2057)? An IP reaches that same address, or the wildcard of its
+ * family (`::` takes both: Node opens it dual-stack); `localhost` reaches a
+ * loopback or wildcard address. On a listener bound to a LAN address alone,
+ * nothing on loopback is Hatchabot's.
+ */
+function reachesHeld(proxy: string | undefined, mainPort: number, held: readonly HeldAddress[]): boolean {
+  const named = proxy ? upstreamHost(proxy) : undefined;
+  if (!named) return false;
+  const host = plainIp(named);
+  return held.some(({ address, port }) => {
+    if (port !== mainPort) return false;
+    const bound = plainIp(address.toLowerCase());
+    if (bound === '::') return true;
+    if (host === 'localhost') return bound === '0.0.0.0' || bound === '127.0.0.1' || bound === '::1';
+    if (bound === '0.0.0.0') return isIP(host) === 4;
+    return bound === host;
+  });
+}
+
 /** The command that points one handler at the proxy's listener, keeping where it listens, its path, and its target's path. */
 export function repointArgs(h: ServeHandler, proxyPort: number): string[] {
   const targetPath = /^[a-z+]+:\/\/[^/]+(\/.+)$/i.exec(h.proxy ?? '')?.[1] ?? '';
@@ -750,11 +1102,17 @@ export interface RepointResult {
   error?: string;
   /** Nothing was changed because the listener for serve is not open (`listenerNotOpen`). */
   noListener?: true;
+  /** Entries at the app's own port that reach no address its listener holds: another program's, left as they are (HB-2057). */
+  others?: ServeOther[];
 }
 
-/** What still lands on the app's own port, and the command for each (read only: hatchabot doctor). */
-export function serveLeftOnMainPort(handlers: ServeHandler[], mainPort: number, proxyPort: number): ServeLeft[] {
-  return handlers.filter((h) => !h.funnel && loopbackTarget(h.proxy, mainPort)).map((h) => ({
+/**
+ * What still lands on the app's own port, and the command for each (read
+ * only: hatchabot doctor). With `held`, only an entry that reaches an
+ * address the app's listener holds (HB-2057).
+ */
+export function serveLeftOnMainPort(handlers: ServeHandler[], mainPort: number, proxyPort: number, held?: readonly HeldAddress[]): ServeLeft[] {
+  return handlers.filter((h) => !h.funnel && loopbackTarget(h.proxy, mainPort) && (!held || reachesHeld(h.proxy, mainPort, held))).map((h) => ({
     where: `${h.hostPort}${h.mount === '/' ? '' : h.mount}`,
     ...(h.foreground
       ? { why: `a \`tailscale serve\` running in a terminal made it: stop that one (Ctrl+C), then run tailscale ${repointArgs({ ...h, foreground: false }, proxyPort).join(' ')}` }
@@ -779,29 +1137,38 @@ export async function serveStatus(): Promise<{ readable: boolean; handlers: Serv
  * serve` holds, nor a target elsewhere: those are said, with the command.
  * Run at every start; nothing to do is the usual answer. Never onto a
  * listener that did not open (`listener`, this process's): then nothing is
- * changed, and the answer says why.
+ * changed, and the answer says why. Only an entry that reaches an address the
+ * app's listener holds now (`held`, its `app.addresses()`) is Hatchabot's:
+ * with HATCHABOT_BIND a LAN address, 127.0.0.1:<PORT> is another program's,
+ * never moved, and returned in `others` (HB-2057). No address known (asked
+ * before the listener opened): nothing is changed, and the answer says so.
  */
-export async function repointServe(mainPort: number, listener: ProxyListenerState): Promise<RepointResult> {
+export async function repointServe(mainPort: number, listener: ProxyListenerState, held: readonly HeldAddress[]): Promise<RepointResult> {
   const proxyPort = listener.port;
   if (mainPort === proxyPort) return { moved: [], left: [] };
   const bin = await firstBin();
   if (!bin) return { moved: [], left: [] };
+  if (!held.length) return { moved: [], left: [], error: 'Hatchabot could not tell which addresses its listener holds, so Tailscale serve was left as it is.' };
   const before = parseServeStatus(await run(bin, ['serve', 'status', '--json']));
   if (!before.readable) return { moved: [], left: [], error: 'Tailscale\'s serve configuration could not be read.' };
-  const stale = before.handlers.filter((h) => !h.funnel && !h.foreground && loopbackTarget(h.proxy, mainPort));
-  if (!stale.length) return { moved: [], left: serveLeftOnMainPort(before.handlers, mainPort, proxyPort) };
-  if (!listener.listening) return { moved: [], left: serveLeftOnMainPort(before.handlers, mainPort, proxyPort), error: listenerNotOpen(proxyPort, listener.error), noListener: true };
-  if (changesRefusedInTests()) return { moved: [], left: serveLeftOnMainPort(before.handlers, mainPort, proxyPort), error: 'Tests never change this machine\'s Tailscale (set HATCHABOT_TAILSCALE_BIN to a shim).' };
+  const ours = (handlers: ServeHandler[]) => handlers.filter((h) => reachesHeld(h.proxy, mainPort, held));
+  const mine = ours(before.handlers);
+  const others = before.handlers.filter((h) => loopbackTarget(h.proxy, mainPort) && !mine.includes(h)).map(otherOf);
+  const said = (r: RepointResult): RepointResult => others.length ? { ...r, others } : r;
+  const stale = mine.filter((h) => !h.funnel && !h.foreground && loopbackTarget(h.proxy, mainPort));
+  if (!stale.length) return said({ moved: [], left: serveLeftOnMainPort(mine, mainPort, proxyPort) });
+  if (!listener.listening) return said({ moved: [], left: serveLeftOnMainPort(mine, mainPort, proxyPort), error: listenerNotOpen(proxyPort, listener.error), noListener: true });
+  if (changesRefusedInTests()) return said({ moved: [], left: serveLeftOnMainPort(mine, mainPort, proxyPort), error: 'Tests never change this machine\'s Tailscale (set HATCHABOT_TAILSCALE_BIN to a shim).' });
   let error: string | undefined;
   for (const h of stale) {
     const r = await runFull(bin, repointArgs(h, proxyPort));
     if (!r.ok) error = r.out.split('\n').slice(0, 4).join(' ').slice(0, 400) || 'tailscale serve failed.';
   }
   const after = parseServeStatus(await run(bin, ['serve', 'status', '--json']));
-  if (!after.readable) return { moved: [], left: stale.map((h) => ({ where: `${h.hostPort}${h.mount === '/' ? '' : h.mount}`, command: `tailscale ${repointArgs(h, proxyPort).join(' ')}` })), error: error ?? 'Tailscale\'s serve configuration could not be read back.' };
+  if (!after.readable) return said({ moved: [], left: stale.map((h) => ({ where: `${h.hostPort}${h.mount === '/' ? '' : h.mount}`, command: `tailscale ${repointArgs(h, proxyPort).join(' ')}` })), error: error ?? 'Tailscale\'s serve configuration could not be read back.' });
   const moved = stale.filter((h) => after.handlers.some((a) => a.hostPort === h.hostPort && a.mount === h.mount && loopbackTarget(a.proxy, proxyPort)))
     .map((h) => `${h.hostPort}${h.mount === '/' ? '' : h.mount}`);
-  return { moved, left: serveLeftOnMainPort(after.handlers, mainPort, proxyPort), ...(error ? { error } : {}) };
+  return said({ moved, left: serveLeftOnMainPort(ours(after.handlers), mainPort, proxyPort), ...(error ? { error } : {}) });
 }
 
 /** An export is one shell command. Deleting its line is safe only when the

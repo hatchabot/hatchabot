@@ -137,9 +137,10 @@ messages you set keep coming.
   it; an 80% budget only while **under half** the month has gone; no budget
   suggested under **$20 a month** at this week's pace.
 - **Expected effect:** a loop's per-day burn is its cost since it began (at
-  most the last 24 hours) scaled to a day; a big conversation's saving is the
-  tokens per call above the cap's compaction point × calls a month, priced at
-  the model's **cache-read** rate (a lower bound); a cheaper model's is the
+  most the last 24 hours) scaled to a day; a big conversation's saving is a
+  call's price before less its price at the cap's compaction point, each at
+  the model's **cache-read** rate for its size (Haiku 5.5's long-prompt rate
+  over 100,000 tokens), × calls a month (a lower bound); a cheaper model's is the
   scorecard's own `savingUSD`. On a Claude plan, tokens or "at API prices —
   room in the plan, not money".
 - **One cause, one item:** a loop absorbs its agents' spike, budget-limit and

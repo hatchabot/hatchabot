@@ -1,9 +1,10 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { box } from './helpers/routesBox.js';
 import { describe, expect, it } from 'vitest';
-import { runFolders, fmtHealth, fmtUsage, fmtFleetUsage, type FoldersIo } from '../src/cli.js';
+import { runFolders, fmtHealth, fmtUsage, fmtFleetUsage, foldersAskedLines, type FoldersIo } from '../src/cli.js';
 
 /**
  * The `folders` command's real logic — especially the rm branch that must route
@@ -205,6 +206,9 @@ describe('fmtHealth / fmtUsage (CLI parity output)', () => {
     expect(out).toMatch(/claude-opus-4-8 \+1/); // "+N other models" hint
     expect(out).toMatch(/2 running, 1 not counted — live-only/);
     expect(out).toMatch(/est\. API cost across 1 API-keyed agent: \$0.04–\$0.23/);
+    // Its low end is every token as fresh input, an estimate, not a bound: cache reads cost less (review of HB-1922).
+    expect(out).toContain('a range runs from every token as fresh input (an estimate: cached input costs less) to every token as output;');
+    expect(out).not.toContain('brackets');
     expect(fmtFleetUsage({ agents: [], skipped: 2 })).toMatch(/2 stopped — usage is live-only/);
   });
 
@@ -226,5 +230,39 @@ describe('fmtHealth / fmtUsage (CLI parity output)', () => {
     const plan = fmtFleetUsage({ agents: [{ name: 'Kitchen', totalTokens: 1750, sessions: 3, billing: 'included', cost: null, byModel: [] }], totalTokens: 1750, totalSessions: 3, counted: 1, skipped: 0, cost: null });
     expect(plan).toMatch(/billed by the source each agent runs now/);
     expect(plan).not.toMatch(/earlier AI source/);
+  });
+});
+
+describe('restore and import name the folders a full copy asked for (HB-1999)', () => {
+  it('each folder with the access asked and the command that adds it read-only, by the agent\'s id; one at its own path is sent to the Data tab', () => {
+    expect(foldersAskedLines({ id: 'ag-kitchen-1', name: 'Kitchen' })).toEqual([]);
+    expect(foldersAskedLines({ id: 'ag-kitchen-1', name: 'Kitchen', foldersAsked: [
+      { path: '/srv/household/recipes', access: 'rw' },
+      { path: '/srv/household/menus', access: 'ro', atHostPath: true },
+    ] })).toEqual([
+      'its copy asked for 2 folders of this machine, given to it only once you add them:',
+      '  /srv/household/recipes (it asked for read and write; add --rw to the command to let it write):',
+      "    hatchabot folders 'ag-kitchen-1' add '/srv/household/recipes'",
+      '  /srv/household/menus (it asked for read-only): at its own path, so add it on its Data tab in the web app',
+    ]);
+  });
+
+  it('the command is safe to paste whatever the copy named the agent and its folder (review of HB-1999)', () => {
+    const hostile = 'Kitchen $(touch pwned) `id` "x\'';
+    const path = "/srv/made-up/it's \"odd\" $(touch pwned) `id`\nsecond line";
+    const lines = foldersAskedLines({ id: 'ag-kitchen-1', name: hostile, foldersAsked: [{ path, access: 'ro' }] });
+    expect(lines.join('\n')).not.toContain('Kitchen');
+    // The line saying which folder shows the path with its newline written out, so it is one line.
+    expect(lines[1]).toBe('  "/srv/made-up/it\'s \\"odd\\" $(touch pwned) `id`\\nsecond line" (it asked for read-only):');
+    const command = lines[2]!.trim();
+    expect(command.startsWith('hatchabot ')).toBe(true);
+    // Pasted into a shell, it runs hatchabot with exactly these words and nothing else.
+    const home = mkdtempSync(join(tmpdir(), 'hb-paste-'));
+    try {
+      const run = spawnSync('/bin/sh', ['-c', `printf '%s\\0' ${command.slice('hatchabot '.length)}`], { cwd: home, env: { PATH: '/nonexistent', HOME: home }, encoding: 'utf8' });
+      expect(run.status).toBe(0);
+      expect(run.stdout.split('\0').slice(0, -1)).toEqual(['folders', 'ag-kitchen-1', 'add', path]);
+      expect(readdirSync(home)).toEqual([]);
+    } finally { rmSync(home, { recursive: true, force: true }); }
   });
 });

@@ -169,7 +169,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** a snapshot leaves out a core file that was not there when it was taken, and a restore wrote only the files the snapshot holds, so a file made later stayed although the restore said it was done.
 - **Fix:** upgrade, then restore the snapshot again: a core file the snapshot lacks is now removed. The copy taken just before the restore ("before restoring …") still holds it, so restoring that one brings it back. A snapshot from before v2.160.0 also lacks a file that was empty then; that file is removed too.
 - **Fixed in:** `v2.162.0`
-- **Code:** `src/orchestrator/files/snapshots.ts` — `restoreSnapshot`, `removeCoreFile`, `writeSnapshotFiles`
+- **Code:** `src/orchestrator/files/snapshots.ts` — `restoreSnapshot`, `putSnapshotFile`, `writeSnapshotFiles`
 
 ### After restoring a snapshot, changing a setup value brings back the text that was undone
 - **Check:** the agent is a configured template copy (it has Setup values); after a restore, Apply values rewrites SOUL.md or AGENTS.md with the version from before the restore.

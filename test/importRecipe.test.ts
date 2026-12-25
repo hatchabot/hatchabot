@@ -1,5 +1,5 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -17,6 +17,7 @@ import { until } from './helpers/until.js';
 import { recipeStamp, removeBuildLogs } from '../src/orchestrator/machines/derivedImage.js';
 import { quietOperations } from './helpers/quietOperations.js';
 import { MemSecrets } from './helpers/memSecrets.js';
+import { moveCopyFolder } from '../src/store/folderMark.js';
 
 /**
  * A downloaded copy carries its pinned image as a RECIPE. The file is
@@ -75,6 +76,16 @@ const derivedFile = () =>
     src.store.upsertDerivedImage({ name: 'media', tag: 'hatchabot-runtime:derived-media', base: BASE, dockerfile: MEDIA_LINES, createdBy: 'o' });
     src.store.setDerivedImageStatus('media', 'READY');
   });
+
+/**
+ * The runner's record of the file's image: its own build is the runner's,
+ * so the runner's image of the name is the record's (HB-1572). With none, a
+ * runner's image of a derived name is a leftover, never pinned by its name.
+ */
+function runnerRecord(store: Store) {
+  store.upsertDerivedImage({ name: 'media', tag: 'hatchabot-runtime:derived-media', base: BASE, dockerfile: MEDIA_LINES, createdBy: 'o', machine: 'runner' });
+  store.setDerivedImageStatus('media', 'READY');
+}
 
 /** Rewrite the file's image section, as a hostile sender could. */
 function tamper(data: Buffer, fn: (image: any) => void): Buffer {
@@ -230,7 +241,10 @@ describe('a pinned image in a downloaded copy', () => {
     } finally { fail?.(); await deleting; await f.close(); }
   });
 
-  it.each([false, true])('refuses a runner import while local Delete owns the shared recipe (tag present: %s, HB-1942)', async present => {
+  // Present on the runner, the import pins it: it waits for the Delete here
+  // and is pinned after it, as one sent after the Delete is (HB-1962). Absent,
+  // it builds it there: refused before its row, as an import that builds is.
+  it.each([false, true])('a runner import while local Delete owns the shared recipe: one that builds is refused, one that pins waits for it (tag present: %s, HB-1942, HB-1962)', async present => {
     const logDir = isolatedBuildLogs();
     const owner = 'user-owner';
     const dst = await installation(owner);
@@ -249,13 +263,30 @@ describe('a pinned image in a downloaded copy', () => {
     const deleting = f.inject({ method: 'DELETE', url: '/v1/images/media', headers: { 'x-hatchabot-owner': owner } }).then(response => response);
     await until('Delete to reach Docker', () => removing.mock.calls.length);
     try {
-      const remote = await f.inject({ method: 'POST', url: '/v1/agents/import?hostId=runner&image=build',
-        headers: { 'x-hatchabot-owner': owner, 'content-type': 'application/octet-stream' }, payload: file });
-      expect(remote.statusCode, remote.body).toBe(409);
-      expect(remote.json().error).toContain('busy on this machine');
+      const watch = turnWatch();
+      const importing = f.inject({ method: 'POST', url: '/v1/agents/import?wait=1&hostId=runner&image=build',
+        headers: { 'x-hatchabot-owner': owner, 'content-type': 'application/octet-stream' }, payload: file }).then(response => response);
+      if (present) await watch.waitsOrEnds('the pin to wait for the Delete', importing);
+      else {
+        const remote = await importing;
+        expect(remote.statusCode, remote.body).toBe(409);
+        expect(remote.json().error).toContain('busy on this machine');
+      }
       expect(runner.built).toEqual([]);
       expect(dst.store.listAllActiveAgents()).toEqual([]);
       expect(dst.store.getDerivedImage('media')?.status).toBe('READY');
+      finishDelete();
+      expect((await deleting).statusCode).toBe(200);
+      if (present) {
+        // Its turn come, the runner's image of the name has no record left:
+        // a leftover, never pinned by its name (HB-1572). Asked, not deadlocked.
+        const remote = await importing;
+        expect(remote.statusCode, remote.body).toBe(409);
+        expect(remote.json()).toMatchObject({ code: 'image_decision', problem: 'an image on Runner already has the name hatchabot-runtime:derived-media, and nothing here says it is this one' });
+        expect(dst.store.listAllActiveAgents()).toEqual([]);
+        expect(runner.built).toEqual([]);
+        expect(dst.store.getDerivedImage('media')).toBeUndefined();
+      }
     } finally {
       finishDelete();
       await deleting;
@@ -270,6 +301,8 @@ describe('a pinned image in a downloaded copy', () => {
     const tag = 'hatchabot-runtime:derived-media';
     dst.store.insertHost({ id: 'runner', ownerId: 'o', kind: 'cloud', provider: 'mock-runner', name: 'Runner', settings: {}, createdAt: 'now' });
     runner.tags.push({ tag, imageId: 'on-runner' });
+    // The runner's image is its record's own build: pinned as that (HB-1572).
+    runnerRecord(dst.store);
     const reserved = () => imageTagTurn(dst.provider, tag).busy() && imageTagTurn(runner, tag).busy();
     const list = runner.listImageTags.bind(runner);
     const checks: boolean[] = [];
@@ -1194,5 +1227,500 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     const dst = await plainMachine();
     await expect(importAgent(dst.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' })).rejects.toThrow(/saved by OpenClaw 2026\.9\.8; this machine would run it on 2026\.7\.1-2/);
     expect(dst.provider.built).toEqual([]);
+  });
+});
+
+describe('an import pinned to an image tag whose turn is taken (HB-1962)', () => {
+  const TAG = 'hatchabot-runtime:derived-media';
+  const BUSY = `The image ${TAG} is busy on this machine. Wait for it to finish, then import again.`;
+  // Refused waiting for a runner's turn of the tag, the words name the runner, where they said this machine (HB-1572, stream R2).
+  const BUSY_ON_RUNNER = `The image ${TAG} is busy on Runner. Wait for it to finish, then import again.`;
+  /** The tag's turn on `target`, held until `release` (a Delete, a build, another import: anything that takes it). */
+  const holdTurn = (target: MockProvider) => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    return { release: () => release(), done: imageTagTurn(target, TAG).run(() => held) };
+  };
+  /** This machine, with the image of the file's tag already here: the import pins it, as the owner's. */
+  const withImage = async () => {
+    const dst = await installation();
+    dst.provider.tags.push({ tag: TAG, imageId: 'local' });
+    return dst;
+  };
+  /** The same file under another agent's name: two copies of agents pinned to one tag. */
+  const renamed = (data: Buffer, slug: string): Buffer => {
+    const m = JSON.parse(gunzipSync(data).toString('utf8'));
+    m.agent.slug = slug;
+    m.agent.name = slug;
+    return gzipSync(Buffer.from(JSON.stringify(m)));
+  };
+  const refusal = (p: Promise<unknown>) => p.then(() => undefined, (err: unknown) => err as TransferError);
+  /** The same file, saved by `version`. */
+  const savedBy = (version: string, data: Buffer): Buffer =>
+    gzipSync(Buffer.from(JSON.stringify({ ...JSON.parse(gunzipSync(data).toString('utf8')), openclawVersion: version })));
+  /** The deadline's clock and the timers it sets, both under the test (HB-1962 review). */
+  const clockAndTimers = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance', 'Date'] });
+  /** A runner with the file's tag, as a cloud host of this machine. */
+  const withRunner = async () => {
+    const dst = await installation();
+    const runner = new MockProvider();
+    dst.store.insertHost({ id: 'runner', ownerId: 'o', kind: 'cloud', provider: 'mock-runner', name: 'Runner', settings: {}, createdAt: 'now' });
+    runnerRecord(dst.store);
+    const opts = { ownerId: 'o', hostId: 'runner', localImageProvider: () => dst.provider, mayBuild: true, afterStart() {} };
+    return { dst, runner, onRunner: { ...dst.deps, provider: runner } as never, opts };
+  };
+
+  it('waits for the turn and is pinned once it comes, its upload not lost', async () => {
+    const dst = await withImage();
+    const holder = holdTurn(dst.provider);
+    const onOperation = vi.fn();
+    const watch = turnWatch();
+    const importing = importAgent(dst.deps as never, await derivedFile(), { afterStart() {}, ownerId: 'o', mayBuild: true, onOperation });
+    try {
+      await watch.waitsOrEnds('the import to wait for the tag’s turn', importing);
+      // Waiting: nothing made yet, so a refusal at the bound leaves nothing behind.
+      expect(onOperation).not.toHaveBeenCalled();
+      expect(dst.store.listAllActiveAgents()).toEqual([]);
+    } finally { holder.release(); }
+    await holder.done;
+    const agent = await importing;
+    expect(dst.store.getAgent(agent.id)?.image).toBe(TAG);
+    expect(onOperation).toHaveBeenCalledOnce();
+  });
+
+  it('two copies pinned to the same tag, imported at once, are both pinned (the repro)', async () => {
+    const dst = await withImage();
+    const file = await derivedFile();
+    const opts = { afterStart() {}, ownerId: 'o', mayBuild: true };
+    // The first one's look at the image in the tag's turn is held until the second has come to the pin.
+    let looking = 0;
+    let open!: () => void;
+    const opened = new Promise<void>((resolve) => { open = resolve; });
+    const list = dst.provider.listImageTags.bind(dst.provider);
+    vi.spyOn(dst.provider, 'listImageTags').mockImplementation(async () => {
+      if (imageTagTurn(dst.provider, TAG).busy() && ++looking === 1) await opened;
+      return list();
+    });
+    const first = importAgent(dst.deps as never, renamed(file, 'kitchen'), opts);
+    let second: ReturnType<typeof importAgent> | undefined;
+    try {
+      await until('the first import to look at the image in the tag’s turn', () => looking);
+      const watch = turnWatch();
+      second = importAgent(dst.deps as never, renamed(file, 'pantry'), opts);
+      await watch.waitsOrEnds('the second import to wait for the tag’s turn', second);
+    } finally { open(); }
+    const both = await Promise.allSettled([first, second!]);
+    expect(both.map((r) => (r.status === 'rejected' ? String(r.reason) : 'imported'))).toEqual(['imported', 'imported']);
+    expect(dst.store.listAllActiveAgents().map((a) => [a.slug, a.image]).sort()).toEqual([['kitchen', TAG], ['pantry', TAG]]);
+  });
+
+  it('past its bound it is refused with the same words, before its row, and the turn goes on to the next', async () => {
+    const dst = await withImage();
+    const file = await derivedFile();
+    const holder = holdTurn(dst.provider);
+    const onOperation = vi.fn();
+    // From the call on, the archive already made: what is timed is the import, nearly all of it the wait.
+    const began = performance.now();
+    try {
+      const e = await refusal(importAgent(dst.deps as never, file, { afterStart() {}, ownerId: 'o', mayBuild: true, onOperation, imageTurnWaitMs: 60 }));
+      expect(e).toBeInstanceOf(TransferError);
+      expect(e).toMatchObject({ statusCode: 409, message: BUSY });
+      // It waited its bound first: refused at once was the bug. (Node may run a timer up to a millisecond early.)
+      expect(performance.now() - began).toBeGreaterThanOrEqual(59);
+      expect(onOperation).not.toHaveBeenCalled();
+      expect(dst.store.listAllActiveAgents()).toEqual([]);
+      expect(dst.store.rawDb().prepare('SELECT COUNT(*) AS n FROM operations').get()).toEqual({ n: 0 });
+    } finally { holder.release(); }
+    await holder.done;
+    // The refused one left no turn behind it: the next import is pinned.
+    await until('the tag’s turn to be free', () => !imageTagTurn(dst.provider, TAG).busy());
+    const agent = await importAgent(dst.deps as never, await derivedFile(), { afterStart() {}, ownerId: 'o', mayBuild: true });
+    expect(dst.store.getAgent(agent.id)?.image).toBe(TAG);
+  });
+
+  it('waits a minute by default: still waiting at 59,999 ms, refused at 60,000 (HB-1962 review: the clock and timers together)', async () => {
+    const dst = await withImage();
+    const file = await derivedFile();
+    const holder = holdTurn(dst.provider);
+    clockAndTimers();
+    try {
+      const watch = turnWatch();
+      let settled = false;
+      const importing = refusal(importAgent(dst.deps as never, file, { afterStart() {}, ownerId: 'o', mayBuild: true })).finally(() => { settled = true; });
+      await watch.waitsOrEnds('the import to wait for the tag’s turn', importing);
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(settled).toBe(false);
+      expect(imageTagTurn(dst.provider, TAG).waiting()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await until('the import to be refused at 60,000 ms', () => settled, { ms: 2_000 });
+      expect(await importing).toMatchObject({ statusCode: 409, message: BUSY });
+      // Gone from the line, the turn's holder still at work.
+      expect(imageTagTurn(dst.provider, TAG).waiting()).toBe(0);
+      expect(imageTagTurn(dst.provider, TAG).busy()).toBe(true);
+      expect(dst.store.listAllActiveAgents()).toEqual([]);
+    } finally { vi.useRealTimers(); holder.release(); await holder.done; }
+  });
+
+  it('onto a runner, one minute in all: twenty seconds for this machine’s turn, then the rest for the runner’s, refused at 60,000 ms (HB-1962 review)', async () => {
+    const { dst, runner, onRunner, opts } = await withRunner();
+    runner.tags.push({ tag: TAG, imageId: 'on-runner' });
+    const file = await derivedFile();
+    const here = holdTurn(dst.provider), there = holdTurn(runner);
+    clockAndTimers();
+    try {
+      const watch = turnWatch();
+      let settled = false;
+      const importing = refusal(importAgent(onRunner, file, opts)).finally(() => { settled = true; });
+      await watch.waitsOrEnds('the import to wait for this machine’s turn', importing);
+      expect(imageTagTurn(dst.provider, TAG).waiting()).toBe(1);
+      await vi.advanceTimersByTimeAsync(20_000);
+      // The machine's clock set back half a minute meanwhile gives it no more time: the deadline is on the monotonic clock.
+      vi.setSystemTime(Date.now() - 30_000);
+      here.release();
+      await here.done;
+      await until('the import to wait for the runner’s turn, holding this machine’s', () => imageTagTurn(runner, TAG).waiting() === 1);
+      expect(imageTagTurn(dst.provider, TAG).busy()).toBe(true);
+      // What is left of the one deadline, not a minute of its own.
+      await vi.advanceTimersByTimeAsync(39_999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await until('the import to be refused at 60,000 ms in all', () => settled, { ms: 2_000 });
+      expect(await importing).toMatchObject({ statusCode: 409, message: BUSY_ON_RUNNER });
+      expect(imageTagTurn(runner, TAG).waiting()).toBe(0);
+      await until('this machine’s turn to be let go', () => !imageTagTurn(dst.provider, TAG).busy());
+      expect(dst.store.listAllActiveAgents()).toEqual([]);
+    } finally { vi.useRealTimers(); here.release(); there.release(); await here.done; await there.done; }
+  });
+
+  // An image put under the tag while the import waits (a rebuild of it) is
+  // not the one its OpenClaw check read: judged again in the turn, before the
+  // row. A copy saved on 2026.9 is refused on a 2026.7 image, and pinned to
+  // one it can run on.
+  it.each([
+    ['2026.7.1-2', "This copy was saved by OpenClaw 2026.9.8; this machine would run it on 2026.7.1-2, which cannot read it. Update this machine's image first."],
+    ['2026.9.8', undefined],
+  ])('an image put under the tag while it waits is judged again before the row (replaced by one on %s, HB-1962 review)', async (version, refused) => {
+    const dst = await installation();
+    dst.provider.tags.push({ tag: TAG, imageId: 'judged', openclawVersion: '2026.9.8' });
+    // Pinned by its name alone: no recipe to check the image against, only the OpenClaw check.
+    const file = savedBy('2026.9.8', tamper(await derivedFile(), (i) => { delete i.recipe; }));
+    const holder = holdTurn(dst.provider);
+    const onOperation = vi.fn();
+    const watch = turnWatch();
+    const importing = importAgent(dst.deps as never, file, { afterStart() {}, ownerId: 'o', mayBuild: true, onOperation });
+    try {
+      await watch.waitsOrEnds('the import to wait for the tag’s turn', importing);
+      dst.provider.tags = dst.provider.tags.filter((t) => t.tag !== TAG);
+      dst.provider.tags.push({ tag: TAG, imageId: 'rebuilt', openclawVersion: version });
+    } finally { holder.release(); }
+    await holder.done;
+    if (refused) {
+      const e = await refusal(importing);
+      expect(e).toBeInstanceOf(TransferError);
+      expect(e?.message).toBe(refused);
+      expect(onOperation).not.toHaveBeenCalled();
+      expect(dst.store.listAllActiveAgents()).toEqual([]);
+    } else {
+      const agent = await importing;
+      expect(dst.store.getAgent(agent.id)?.image).toBe(TAG);
+    }
+  });
+
+  it('a pin waiting onto a runner never makes the build ahead of it fail: both take this machine’s turn first (HB-1962 review)', async () => {
+    const { dst, runner, onRunner, opts } = await withRunner();
+    runner.publishedBases.add(BASE);
+    // The runner has the tag from before; this machine's record of it failed its last build, so an import rebuilds it there.
+    runner.tags.push({ tag: TAG, imageId: 'from-before' });
+    dst.store.upsertDerivedImage({ name: 'media', tag: TAG, base: BASE, dockerfile: MEDIA_LINES, createdBy: 'o' });
+    dst.store.setDerivedImageStatus('media', 'FAILED');
+    const file = await derivedFile();
+    // The build's first look in its turn, at the runner's images, is held there: before it checks anything else.
+    let looked = 0;
+    let go!: () => void;
+    const gate = new Promise<void>((resolve) => { go = resolve; });
+    const list = runner.listImageTags.bind(runner);
+    vi.spyOn(runner, 'listImageTags').mockImplementation(async () => {
+      if (imageTagTurn(runner, TAG).busy() && ++looked === 1) await gate;
+      return list();
+    });
+    const building = importAgent(onRunner, file, { ...opts, image: 'build' });
+    let pinning: ReturnType<typeof importAgent> | undefined;
+    try {
+      await until('the build to look at the runner’s images in its turn', () => looked);
+      const watch = turnWatch();
+      // Another copy of it, pinned to the tag by name: it waits behind the build.
+      pinning = importAgent(onRunner, renamed(tamper(file, (i) => { delete i.recipe; }), 'pantry'), opts);
+      await watch.waitsOrEnds('the pin to wait behind the build', pinning);
+      expect(imageTagTurn(dst.provider, TAG).waiting()).toBe(1);
+    } finally { go(); }
+    const built = await building;
+    expect(dst.store.getAgent(built.id)).toMatchObject({ hostId: 'runner', image: TAG, state: 'RUNNING' });
+    expect(runner.built).toHaveLength(1);
+    expect(runner.tags.find((t) => t.tag === TAG)?.imageId).not.toBe('from-before');
+    expect(dst.store.getDerivedImage('media')?.status).toBe('READY');
+    const pinned = await pinning!;
+    expect(dst.store.getAgent(pinned.id)).toMatchObject({ hostId: 'runner', image: TAG });
+  });
+
+  it('a framed copy sent to the import route waits with its upload kept, then is restored from it, and its stage is removed (HB-1962 review)', async () => {
+    const dir = isolatedBuildLogs(); // HATCHABOT_DB in a folder of the test's: the upload's stage is beside it
+    const owner = 'user-owner';
+    const dst = await installation(owner);
+    dst.provider.tags.push({ tag: TAG, imageId: 'local' });
+    const { f, register } = testWorld({ store: dst.store, provider: dst.provider, secrets: dst.secrets });
+    await register();
+    // A large copy's form: a header line, then the volume as it is, staged to disk as it arrives.
+    const { state: _state, ...manifest } = JSON.parse(gunzipSync(await derivedFile()).toString('utf8'));
+    const volume = gzipSync(Buffer.from('made-up kitchen notes: the herb garden is watered on Tuesdays'));
+    const framed = Buffer.concat([Buffer.from('HATCHABOT/2\n'), Buffer.from(JSON.stringify({ bytes: volume.length, manifest: { ...manifest, state: '' } }) + '\n'), volume]);
+    const stages = moveCopyFolder(join(dir, 'store.sqlite'));
+    const staged = () => (existsSync(stages) ? readdirSync(stages) : []);
+    const holder = holdTurn(dst.provider);
+    const watch = turnWatch();
+    const importing = f.inject({ method: 'POST', url: '/v1/agents/import?wait=1',
+      headers: { 'x-hatchabot-owner': owner, 'content-type': 'application/octet-stream' }, payload: framed }).then((r) => r);
+    try {
+      await watch.waitsOrEnds('the framed import to wait for the tag’s turn', importing);
+      expect(dst.store.listAllActiveAgents()).toEqual([]);
+      // Its upload is still on disk while it waits.
+      const [stage] = staged();
+      expect(readFileSync(join(stages, stage!, 'state.tgz'))).toEqual(volume);
+    } finally { holder.release(); }
+    try {
+      await holder.done;
+      const res = await importing;
+      expect(res.statusCode, res.body).toBe(201);
+      const [agent] = dst.store.listAllActiveAgents();
+      expect(agent).toMatchObject({ image: TAG, state: 'RUNNING' });
+      expect(dst.provider.stateStore.get(agent!.runtimeRef!)).toEqual(volume);
+      await until('the upload’s stage to be removed', () => staged().length === 0);
+    } finally { await f.close(); }
+  });
+
+  /** The tag's Delete, by either route: a derived image's row, or the runtime images list's for a plain tag (a candidate). */
+  const CANDIDATE = 'hatchabot-runtime:2026.9.0';
+  const DELETES = [
+    { route: '/v1/images/:name', tag: TAG, url: '/v1/images/media' },
+    { route: '/v1/runtime/images/:tag', tag: CANDIDATE, url: `/v1/runtime/images/${encodeURIComponent(CANDIDATE)}` },
+  ] as const;
+  /** This machine with the tag, its route's Delete held at Docker until `finish()` while `hold` says so, and a copy pinned to it. */
+  async function deleteWorld(d: (typeof DELETES)[number], hold: boolean) {
+    const owner = 'user-owner';
+    const dst = await installation(owner);
+    dst.provider.tags.push({ tag: d.tag, imageId: 'local' });
+    if (d.tag === TAG) {
+      dst.store.upsertDerivedImage({ name: 'media', tag: TAG, base: BASE, dockerfile: MEDIA_LINES, createdBy: owner });
+      dst.store.setDerivedImageStatus('media', 'READY');
+    }
+    const { f, register } = testWorld({ store: dst.store, provider: dst.provider });
+    let finish = () => {};
+    const atDocker = vi.fn(() => new Promise<void>((resolve) => {
+      finish = () => { dst.provider.tags = dst.provider.tags.filter((t) => t.tag !== d.tag); resolve(); };
+      if (!hold) finish();
+    }));
+    await register({ removeImage: async () => { await atDocker(); return { ok: true }; } });
+    vi.spyOn(dst.provider, 'removeImageTag').mockImplementation(async () => { await atDocker(); });
+    const file = d.tag === TAG ? await derivedFile() : tamper(await derivedFile(), (i) => { i.tag = CANDIDATE; delete i.recipe; });
+    const del = () => f.inject({ method: 'DELETE', url: d.url, headers: { 'x-hatchabot-owner': owner } }).then((r) => r);
+    return { dst, f, atDocker, finish: () => finish(), file, del, owner };
+  }
+
+  it.each(DELETES)('behind a Delete of the tag ($route): waits for it, then the turn’s look at the image refuses, as the image is gone (no deadlock)', async (d) => {
+    const { dst, f, atDocker, finish, file, del, owner } = await deleteWorld(d, true);
+    const deleting = del();
+    let importing: Promise<TransferError | undefined> | undefined;
+    try {
+      await until('Delete to reach Docker in the tag’s turn', () => atDocker.mock.calls.length);
+      const watch = turnWatch();
+      importing = refusal(importAgent(dst.deps as never, file, { afterStart() {}, ownerId: owner, mayBuild: true }));
+      await watch.waitsOrEnds('the import to wait behind the Delete', importing);
+      expect(imageTagTurn(dst.provider, d.tag).waiting()).toBe(1);
+      expect(dst.store.listAllActiveAgents()).toEqual([]);
+      finish();
+      expect((await deleting).statusCode).toBe(200);
+      // The image it was to be pinned to is gone: asked again, never pinned to nothing, never "busy".
+      const e = await importing;
+      expect(e).toBeInstanceOf(ImageDecisionNeeded);
+      expect(dst.store.listAllActiveAgents()).toEqual([]);
+    } finally { finish(); await deleting; await importing; await f.close(); }
+  });
+
+  it.each(DELETES)('a Delete of the tag ($route) while the import holds its turn is refused at once, never waiting in line, and the import goes on (no deadlock)', async (d) => {
+    const { dst, f, atDocker, file, del, owner } = await deleteWorld(d, false);
+    // The import's look at the image in its turn is held there.
+    let lookDone!: () => void;
+    const look = new Promise<void>((resolve) => { lookDone = resolve; });
+    let inTurn = false;
+    const list = dst.provider.listImageTags.bind(dst.provider);
+    vi.spyOn(dst.provider, 'listImageTags').mockImplementation(async () => {
+      if (imageTagTurn(dst.provider, d.tag).busy()) { inTurn = true; await look; }
+      return list();
+    });
+    const importing = importAgent(dst.deps as never, file, { afterStart() {}, ownerId: owner, mayBuild: true });
+    try {
+      await until('the import to look at the image in the tag’s turn', () => inTurn);
+      let answer: Awaited<ReturnType<typeof del>> | undefined;
+      void del().then((r) => { answer = r; });
+      // Answered while the turn is still the import's, and never in its line meanwhile: a Delete that queued, for ever or for a while, fails here.
+      await until('the Delete to answer', () => {
+        expect(imageTagTurn(dst.provider, d.tag).waiting()).toBe(0);
+        return answer;
+      }, { every: 1 });
+      expect(answer!.statusCode, answer!.body).toBe(409);
+      expect(answer!.json().error).toBe('An image build or deletion is in progress. Try again when it finishes.');
+      expect(imageTagTurn(dst.provider, d.tag).busy()).toBe(true);
+      expect(atDocker).not.toHaveBeenCalled();
+    } finally { lookDone(); }
+    try {
+      const agent = await importing;
+      expect(dst.store.getAgent(agent.id)?.image).toBe(d.tag);
+    } finally { await f.close(); }
+  });
+
+  it('behind a build of the tag: waits for it and is pinned after; a build asked for meanwhile waits its own turn (no deadlock)', async () => {
+    const dst = await withImage();
+    dst.provider.publishedBases.add(BASE);
+    let finishBuild!: () => void;
+    const held = new Promise<void>((resolve) => { finishBuild = resolve; });
+    const build = dst.provider.buildImage.bind(dst.provider);
+    const builds = vi.spyOn(dst.provider, 'buildImage').mockImplementationOnce(async (...args) => { await held; return build(...args); });
+    const recipe = { tag: TAG, base: BASE, packages: [], channels: [], lines: MEDIA_LINES };
+    const building = imageTagTurn(dst.provider, TAG).run(() => buildRecipeInTurn(dst.provider, recipe, {}));
+    let importing: ReturnType<typeof importAgent> | undefined;
+    let again: Promise<unknown> | undefined;
+    try {
+      await until('the build to reach Docker', () => builds.mock.calls.length);
+      const watch = turnWatch();
+      importing = importAgent(dst.deps as never, await derivedFile(), { afterStart() {}, ownerId: 'o', mayBuild: true });
+      await watch.waitsOrEnds('the import to wait behind the build', importing);
+      // Another build of it queues behind the import, as it would behind any turn.
+      const second = turnWatch();
+      again = imageTagTurn(dst.provider, TAG).run(() => buildRecipeInTurn(dst.provider, recipe, {}));
+      await second.waitsOrEnds('the second build to wait its turn', again);
+    } finally { finishBuild(); }
+    expect(await building).toMatchObject({ ok: true });
+    const agent = await importing!;
+    expect(dst.store.getAgent(agent.id)?.image).toBe(TAG);
+    expect(await again).toMatchObject({ ok: true });
+  });
+
+  it('onto a runner: holds this machine’s turn while it waits for the runner’s, both under one bound, then lets both go', async () => {
+    const dst = await installation();
+    const runner = new MockProvider();
+    dst.store.insertHost({ id: 'runner', ownerId: 'o', kind: 'cloud', provider: 'mock-runner', name: 'Runner', settings: {}, createdAt: 'now' });
+    runner.tags.push({ tag: TAG, imageId: 'on-runner' });
+    runnerRecord(dst.store);
+    const file = await derivedFile();
+    const onRunner = holdTurn(runner);
+    const opts = { ownerId: 'o', hostId: 'runner', localImageProvider: () => dst.provider, mayBuild: true, afterStart() {} };
+    const began = Date.now();
+    try {
+      const importing = refusal(importAgent({ ...dst.deps, provider: runner } as never, file, { ...opts, imageTurnWaitMs: 150 }));
+      // While it waits, this machine's turn of the tag is its: a Delete or a build here is refused or queued, never waited on by it.
+      await until('the import to hold this machine’s turn', () => imageTagTurn(dst.provider, TAG).busy());
+      const e = await importing;
+      expect(e).toMatchObject({ statusCode: 409, message: BUSY_ON_RUNNER });
+      expect(Date.now() - began).toBeGreaterThanOrEqual(140);
+      expect(imageTagTurn(dst.provider, TAG).busy()).toBe(false);
+      expect(dst.store.listAllActiveAgents()).toEqual([]);
+    } finally { onRunner.release(); }
+    await onRunner.done;
+    const agent = await importAgent({ ...dst.deps, provider: runner } as never, file, opts as never);
+    expect(dst.store.getAgent(agent.id)).toMatchObject({ hostId: 'runner', image: TAG });
+  });
+
+  it("onto a runner, refused waiting for this machine's turn: the words name this machine, as the runner's name the runner (HB-1572)", async () => {
+    const { dst, runner, onRunner, opts } = await withRunner();
+    runner.tags.push({ tag: TAG, imageId: 'on-runner' });
+    const here = holdTurn(dst.provider);
+    try {
+      const e = await refusal(importAgent(onRunner, await derivedFile(), { ...opts, imageTurnWaitMs: 50 }));
+      expect(e).toMatchObject({ statusCode: 409, message: BUSY });
+      expect(imageTagTurn(runner, TAG).busy()).toBe(false);
+    } finally { here.release(); }
+    await here.done;
+  });
+});
+
+/**
+ * A base candidate build (Runtime images, POST /v1/runtime/build) writes its
+ * tag over an image an import may pin (HB-1966). It checked the tag's pins,
+ * then built and tagged it with no turn: an import pinned the image the build
+ * then replaced under it. The build now checks the pins and builds in the
+ * tag's turn here, so an import of the tag waits for it, or the build is
+ * refused while an import has the turn.
+ */
+describe('a base candidate build and an import of its tag (HB-1966)', () => {
+  const OWNER = 'user-owner';
+  const CANDIDATE = 'hatchabot-runtime:2026.7.9';
+  const as = { 'x-hatchabot-owner': OWNER };
+  /** This machine with an earlier build of the candidate, a copy pinned to it, and its routes, the base build held until `finish()` puts a new image under the tag. */
+  async function machine() {
+    isolatedBuildLogs();
+    const dst = await installation(OWNER);
+    dst.provider.tags.push({ tag: CANDIDATE, imageId: 'earlier-candidate', openclawVersion: '2026.7.9' });
+    const file = await exported(CANDIDATE, (src) => { src.provider.tags.push({ tag: CANDIDATE, imageId: 'theirs', openclawVersion: '2026.7.9' }); });
+    const { f, register } = testWorld({ store: dst.store, provider: dst.provider, secrets: dst.secrets });
+    let finish = () => {};
+    const buildBase = vi.fn(() => new Promise<{ ok: boolean }>((resolve) => {
+      finish = () => {
+        // As the script does: the new image takes the candidate's tag.
+        dst.provider.tags = [...dst.provider.tags.filter((t) => t.tag !== CANDIDATE), { tag: CANDIDATE, imageId: 'new-candidate', openclawVersion: '2026.7.9' }];
+        resolve({ ok: true });
+      };
+    }));
+    await register({ buildBase });
+    const build = () => f.inject({ method: 'POST', url: '/v1/runtime/build', headers: as, payload: { version: '2026.7.9', candidate: true } });
+    return { dst, file, f, buildBase, build, finish: () => finish() };
+  }
+  const underTag = (p: MockProvider) => p.tags.find((t) => t.tag === CANDIDATE)?.imageId;
+
+  it('an import of the tag while the build runs waits for it, and is pinned to the image it made, not the one it replaced (the repro)', async () => {
+    const { dst, file, f, buildBase, build, finish } = await machine();
+    try {
+      expect((await build()).statusCode).toBe(202);
+      await until('the build to start', () => buildBase.mock.calls.length);
+      const atRow = vi.fn();
+      const watch = turnWatch();
+      const importing = importAgent(dst.deps as never, file, { afterStart() {}, ownerId: OWNER, mayBuild: true, onOperation: () => atRow(underTag(dst.provider)) });
+      try {
+        await watch.waitsOrEnds('the import to wait for the build', importing);
+        expect(atRow).not.toHaveBeenCalled();
+        expect(dst.store.listAllActiveAgents()).toEqual([]);
+      } finally { finish(); }
+      const agent = await importing;
+      expect(dst.store.getAgent(agent.id)).toMatchObject({ image: CANDIDATE, state: 'RUNNING' });
+      expect(atRow).toHaveBeenCalledWith('new-candidate');
+      await until('the build to end', async () => !(await f.inject({ method: 'GET', url: '/v1/runtime/build', headers: as })).json().running);
+    } finally { finish(); await f.close(); }
+  });
+
+  it('a build asked for while an import of the tag has its turn is refused, and nothing builds; once pinned, it is refused for the pin', async () => {
+    const { dst, file, f, buildBase, build, finish } = await machine();
+    // The import's second look at the image, in the tag's turn, is held.
+    let letGo!: () => void;
+    const held = new Promise<void>((resolve) => { letGo = resolve; });
+    const inTurn = vi.fn();
+    const list = dst.provider.listImageTags.bind(dst.provider);
+    vi.spyOn(dst.provider, 'listImageTags').mockImplementation(async () => {
+      if (imageTagTurn(dst.provider, CANDIDATE).busy() && !inTurn.mock.calls.length) { inTurn(); await held; }
+      return list();
+    });
+    const importing = importAgent(dst.deps as never, file, { afterStart() {}, ownerId: OWNER, mayBuild: true });
+    try {
+      await until('the import to look at the image in the tag’s turn', () => inTurn.mock.calls.length);
+      const refused = await build();
+      expect(refused.statusCode, refused.body).toBe(409);
+      expect(refused.json().error).toContain('in use here just now');
+    } finally { letGo(); }
+    try {
+      const agent = await importing;
+      expect(dst.store.getAgent(agent.id)?.image).toBe(CANDIDATE);
+      const pinned = await build();
+      expect(pinned.statusCode).toBe(409);
+      expect(pinned.json().error).toContain(`${CANDIDATE} is pinned by Kitchen`);
+      expect(buildBase).not.toHaveBeenCalled();
+      expect(underTag(dst.provider)).toBe('earlier-candidate');
+    } finally { finish(); await f.close(); }
   });
 });

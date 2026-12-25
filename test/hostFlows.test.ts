@@ -1,8 +1,9 @@
 /**
  * End-to-end coverage of runner-host registration (Cluster mode): adding a
  * remote Docker endpoint as a host, and removing it. The endpoint used here
- * (tcp://127.0.0.1:1) refuses fast, so a runner's knock (a connect on this
- * machine's loopback) finds it down at once.
+ * (tcp://127.0.0.1:1) is refused in this process (node:net's connect, below),
+ * so a runner's knock finds it down at once, and nothing is sent to a port
+ * the test does not own (HB-1915 review, 17).
  *
  * Nothing here runs the real docker, ssh or ssh-keygen (HB-1257): docker and
  * ssh are shims on PATH for the whole file, answering as a runner that is not
@@ -18,14 +19,33 @@ import { makeWorld, seedRunningAgent, as } from './support/world.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import * as runtimeCaps from '../src/orchestrator/machines/runtimeCaps.js';
 import { formatBuildInputs } from '../src/orchestrator/machines/buildInputs.js';
+import { pathEntry } from './helpers/scriptEnv.js';
 
 const RUNNER = 'tcp://127.0.0.1:1';
 
-// POST /v1/hosts prepares the runner's SSH key and config block first: fakes, so no ssh-keygen runs and no config is written.
+/** Each knock at the runner's address: refused here, as a port with nothing on it refuses, and noted. */
+const knocks = vi.hoisted(() => [] as Array<{ host: unknown; port: unknown }>);
+vi.mock('node:net', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:net')>();
+  const connect = ((...args: unknown[]) => {
+    const o = args[0] as { host?: unknown; port?: unknown } | undefined;
+    if (o && typeof o === 'object' && o.host === '127.0.0.1' && Number(o.port) === 1) {
+      knocks.push({ host: o.host, port: o.port });
+      const socket = new real.Socket();
+      process.nextTick(() => socket.destroy(Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:1'), { code: 'ECONNREFUSED', errno: -111, syscall: 'connect', address: '127.0.0.1', port: 1 })));
+      return socket;
+    }
+    return (real.connect as (...a: unknown[]) => unknown)(...args);
+  }) as typeof real.connect;
+  return { ...real, connect, createConnection: connect, default: { ...real, connect, createConnection: connect } };
+});
+
+// POST /v1/hosts prepares the runner's SSH key and config block first, and Check reads the block: fakes, so no ssh-keygen runs and no config is read or written.
 vi.mock('../src/orchestrator/machines/runnerSetup.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/orchestrator/machines/runnerSetup.js')>()),
   ensureRunnerKey: async () => 'ssh-ed25519 made-up-key-for-the-test',
-  ensureSshConfigBlock: async () => {},
+  ensureSshConfigBlock: async () => undefined,
+  checkSshConfigBlock: async () => undefined,
 }));
 
 /** docker and ssh for the whole file: every call is noted, and none reaches a daemon or a machine. */
@@ -45,7 +65,7 @@ const shimCalls = () => (existsSync(SHIM_CALLS) ? readFileSync(SHIM_CALLS, 'utf8
 let pathBefore: string | undefined;
 beforeAll(() => {
   pathBefore = process.env.PATH;
-  process.env.PATH = `${shims}:${pathBefore}`;
+  process.env.PATH = `${pathEntry(shims)}:${pathBefore}`;
   process.env.HATCHABOT_SSH_DIR = mkdtempSync(join(tmpdir(), 'acl-hostflows-ssh-'));
   // A tcp:// runner is TLS only (HB-0029): made-up client certificate files for it.
   const certs = mkdtempSync(join(tmpdir(), 'acl-hostflows-certs-'));
@@ -150,7 +170,7 @@ printf 'hostname %s\\nport %s\\n' "\${1#*@}" "$port"
     let path: string | undefined;
     const door = createServer((c) => c.destroy());
     const at = (who: string, host = '127.0.0.1') => `ssh://${who}@${host}:${(door.address() as AddressInfo).port}`;
-    beforeAll(async () => { path = process.env.PATH; process.env.PATH = `${bin}:${path}`; await new Promise<void>((r) => door.listen(0, '127.0.0.1', r)); });
+    beforeAll(async () => { path = process.env.PATH; process.env.PATH = `${pathEntry(bin)}:${path}`; await new Promise<void>((r) => door.listen(0, '127.0.0.1', r)); });
     afterAll(async () => { process.env.PATH = path; await new Promise((r) => door.close(r)); });
     const add = (w: Awaited<ReturnType<typeof makeWorld>>, name: string, dockerHost: string) => w.f.inject({ method: 'POST', url: '/v1/hosts', headers: as(), payload: { name, dockerHost } });
 
@@ -182,6 +202,7 @@ printf 'hostname %s\\nport %s\\n' "\${1#*@}" "$port"
 describe('Runner hosts — DELETE /v1/hosts/:id', () => {
   it('removes an empty runner but protects the local host and non-empty runners', async () => {
     const w = await makeWorld();
+    const knocked = knocks.length;
     const runner = (await w.f.inject({ method: 'POST', url: '/v1/hosts', headers: as(), payload: { name: 'R', dockerHost: RUNNER } })).json();
 
     // the local host can't be deleted
@@ -200,6 +221,8 @@ describe('Runner hosts — DELETE /v1/hosts/:id', () => {
     const gone = await w.f.inject({ method: 'DELETE', url: `/v1/hosts/${runner.id}`, headers: as() });
     expect(gone.statusCode).toBe(200);
     expect(w.store.getHost(runner.id)).toBeUndefined();
+    // The runner was knocked at in this test: refused in this process, nothing sent to port 1.
+    expect(knocks.slice(knocked)).toContainEqual({ host: '127.0.0.1', port: 1 });
   });
 
   it('is refused to a non-host-owner (403)', async () => {

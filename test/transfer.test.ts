@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { exportAgent, importAgent, MAX_RAW_STATE_BYTES, MAX_STATE_BYTES, packExport, peekFormat, stateAllowance, tooLarge, TransferError, unpackExport, type ExportManifest } from '../src/orchestrator/transfer/transfer.js';
 import { exportTemplate, importTemplate, readTemplate } from '../src/orchestrator/transfer/template.js';
+import { templateFileHashes } from '../src/domain/templateParams.js';
 import { createAgentView } from '../src/orchestrator/lifecycle/agentView.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
@@ -411,7 +412,10 @@ describe('image-build failures during import', () => {
     expect(dst.store.listAllActiveAgents().map(agent => agent.slug)).toEqual(['first-copy']);
   });
 
-  it.each([false, true])('settles a thrown build failure with an existing image record = %s', async existing => {
+  // A record READY and of no known machine is built as a copy, which never
+  // writes it (HB-1572): it stays READY. One whose last build failed is the
+  // import's own build: FAILED again, with why.
+  it.each([undefined, 'READY', 'FAILED'] as const)('settles a thrown build failure with an existing image record = %s', async existing => {
     const src = await installation();
     await seedSourceAgent(src);
     const manifest = JSON.parse(gunzipSync((await exportAgent(src.deps, 'a1')).data).toString('utf8'));
@@ -420,14 +424,15 @@ describe('image-build failures during import', () => {
     const dst = await installation('importer');
     if (existing) {
       dst.store.upsertDerivedImage({ name, tag, base, dockerfile: 'RUN true', createdBy: 'importer' });
-      dst.store.setDerivedImageStatus(name, 'READY', null);
+      dst.store.setDerivedImageStatus(name, existing, existing === 'FAILED' ? 'an earlier failure' : null);
     }
     // buildImage can throw before Docker starts, e.g. mkdtemp on a full disk.
     dst.provider.buildImage = async () => { throw new Error('ENOSPC: no space left for the build context'); };
     await expect(importAgent(dst.deps, gzipSync(JSON.stringify(manifest)), { afterStart: () => {}, ownerId: 'importer', mayBuild: true, image: 'build' }))
       .rejects.toThrow(/no space left for the build context/);
     expect(dst.store.listAllActiveAgents()).toEqual([]);
-    if (existing) expect(dst.store.getDerivedImage(name)).toMatchObject({ status: 'FAILED', error: expect.stringMatching(/no space left/) });
+    if (existing === 'FAILED') expect(dst.store.getDerivedImage(name)).toMatchObject({ status: 'FAILED', error: expect.stringMatching(/no space left/) });
+    else if (existing === 'READY') expect(dst.store.getDerivedImage(name)).toMatchObject({ status: 'READY', error: null });
     else expect(dst.store.getDerivedImage(name)).toBeUndefined();
   });
 
@@ -991,6 +996,32 @@ describe('agent export/import', () => {
   });
 });
 
+describe("a saved original's checked mark in a full copy (HB-1948)", () => {
+  const layer = { soul: 'Tend the {{bed}}', agents: 'Water the {{bed}} at dawn' };
+  const hashes = templateFileHashes(layer);
+  /** A full copy of a1, set up with these originals' fingerprints. */
+  async function copyWith(originalHashes: object) {
+    const src = await installation();
+    await seedSourceAgent(src);
+    src.store.setAgentParameters('a1', [{ key: 'bed', label: 'Bed', required: false, type: 'text', target: 'soul' }]);
+    src.store.setAgentParamState('a1', { bed: 'herbs' }, { ...layer, originalHashes });
+    return (await exportAgent(src.deps, 'a1', { purpose: 'run-elsewhere' })).data;
+  }
+  async function restored(data: Buffer) {
+    const dst = await installation('owner-b');
+    const a = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'owner-b' });
+    return dst.store.getAgent(a.id)!.templateFileHashes;
+  }
+
+  it('a round trip keeps the mark; a copy made before there was one restores not checked; a malformed mark is dropped alone', async () => {
+    expect(await restored(await copyWith({ ...hashes, checked: hashes }))).toEqual({ ...hashes, checked: hashes });
+    expect(await restored(await copyWith(hashes))).toEqual(hashes);
+    const m = JSON.parse(gunzipSync(await copyWith({ ...hashes, checked: hashes })).toString());
+    m.agent.setup.files.originalHashes.checked = { soul: 'not a hash' };
+    expect(await restored(gzipSync(JSON.stringify(m)))).toEqual(hashes);
+  });
+});
+
 describe('peekFormat — the one-Import router', () => {
   it('reads the format tag off a full export so it routes to a restore', async () => {
     const src = await installation();
@@ -1186,8 +1217,8 @@ describe('issue #20: an archive import checks the version the right way round', 
   });
 });
 
-describe("a bundle's folders come back only for the machine's owner (2026-10-24)", () => {
-  it('a member importing a file that names a folder on this machine gets the agent without it; the owner gets the folder', async () => {
+describe("a bundle's folders are listed only to the machine's owner (2026-10-24), and mounted for nobody (HB-1999)", () => {
+  it('a member importing a file that names a folder on this machine gets the agent without it, and nothing listed; the owner gets it listed, with the access asked, not mounted', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'hb-transfer-folder-'));
     try {
       const src = await installation();
@@ -1203,9 +1234,13 @@ describe("a bundle's folders come back only for the machine's owner (2026-10-24)
       const m = await importAgent({ ...member.deps, log: (e: string) => { events.push(e); } }, data, { afterStart: () => {}, ownerId: 'member-c' });
       expect(member.store.listDataSources(m.id).filter((d) => d.kind === 'folder')).toEqual([]);
       expect(events).toContain('import.folders_not_here');
+      expect(events).not.toContain('import.folder_to_confirm');
       const own = await installation('owner-b');
-      const o = await importAgent(own.deps, data, { afterStart: () => {}, ownerId: 'owner-b' });
-      expect(own.store.listDataSources(o.id).filter((d) => d.kind === 'folder').map((d) => [d.hostPath, d.access])).toEqual([[dir, 'rw']]);
+      const asked: Array<Record<string, unknown>> = [];
+      const o = await importAgent({ ...own.deps, log: (e: string, d: Record<string, unknown>) => { if (e === 'import.folder_to_confirm') asked.push(d); } }, data, { afterStart: () => {}, ownerId: 'owner-b' });
+      // Was: mounted read-write, as the file asked, for the machine's owner (HB-1999).
+      expect(own.store.listDataSources(o.id).filter((d) => d.kind === 'folder')).toEqual([]);
+      expect(asked).toEqual([{ agentId: o.id, path: dir, access: 'rw' }]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
@@ -1230,7 +1265,9 @@ describe('HB-0237: an imported repo source keeps a name the sync script can hold
 });
 
 describe('imported data-source destinations stay out of runtime paths (HB-0707)', () => {
-  it('skips a file declared as a folder and a host-path mount that would cover container scratch space', async () => {
+  /** The folders an import lists to the owner (HB-1999), from its timeline lines. */
+  const askedLog = (into: Array<Record<string, unknown>>) => (e: string, d: Record<string, unknown>) => { if (e === 'import.folder_to_confirm') into.push(d); };
+  it('leaves out a file declared as a folder and a host-path mount that would cover container scratch space; the good folder is only listed', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'hb-transfer-folder-kind-'));
     try {
       const file = join(dir, 'notes.md');
@@ -1245,25 +1282,32 @@ describe('imported data-source destinations stay out of runtime paths (HB-0707)'
         { kind: 'folder', access: 'ro', mountName: 'good', hostPath: dir },
       ];
       const dst = await installation('importer');
-      const a = await importAgent(dst.deps, gzipSync(Buffer.from(JSON.stringify(manifest))), { afterStart: () => {}, ownerId: 'importer' });
-      expect(dst.store.listDataSources(a.id).map((d) => d.mountName)).toEqual(['good']);
-      expect(dst.provider.lastSpec!.hostMounts).toEqual([{ source: dir, target: '/data/good', readonly: true }]);
+      const asked: Array<Record<string, unknown>> = [];
+      const a = await importAgent({ ...dst.deps, log: askedLog(asked) }, gzipSync(Buffer.from(JSON.stringify(manifest))), { afterStart: () => {}, ownerId: 'importer' });
+      expect(asked).toEqual([{ agentId: a.id, path: dir, access: 'ro' }]);
+      expect(dst.store.listDataSources(a.id)).toEqual([]);
+      expect(dst.provider.lastSpec!.hostMounts ?? []).toEqual([]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('skips traversing or Docker-separated folder names while retaining a normal folder', async () => {
+  it('mounts nothing whatever folder name the copy wrote, traversing or Docker-separated; the folder is listed once, by the name the add route would give it (HB-1999 review)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'hb-transfer-mount-'));
     try {
       const src = await installation();
       await seedSourceAgent(src);
       const { data } = await exportAgent(src.deps, 'a1');
       const manifest = JSON.parse(gunzipSync(data).toString('utf8'));
-      manifest.agent.dataSources = ['../etc', '../../home/node', 'notes:rw', '.', '..', '/etc', 'notes\0bad', 'Team notes']
-        .map((mountName) => ({ kind: 'folder', access: 'rw', mountName, hostPath: dir }));
-      const dst = await installation('importer');
-      const a = await importAgent(dst.deps, gzipSync(Buffer.from(JSON.stringify(manifest))), { afterStart: () => {}, ownerId: 'importer' });
-      expect(dst.store.listDataSources(a.id).map((d) => d.mountName)).toEqual(['Team notes']);
-      expect(dst.provider.lastSpec!.hostMounts).toEqual([{ source: dir, target: '/data/Team notes', readonly: false }]);
+      const bad = ['../etc', '../../home/node', 'notes:rw', '.', '..', '/etc', 'notes\0bad'];
+      for (const names of [bad, [...bad, 'Team notes']]) {
+        manifest.agent.dataSources = names.map((mountName) => ({ kind: 'folder', access: 'rw', mountName, hostPath: dir }));
+        const dst = await installation('importer');
+        const asked: Array<Record<string, unknown>> = [];
+        const a = await importAgent({ ...dst.deps, log: askedLog(asked) }, gzipSync(Buffer.from(JSON.stringify(manifest))), { afterStart: () => {}, ownerId: 'importer' });
+        // Listed once whatever names ask for it: the copy's name is not used, the add route makes its own.
+        expect(asked).toEqual([{ agentId: a.id, path: dir, access: 'rw' }]);
+        expect(dst.store.listDataSources(a.id)).toEqual([]);
+        expect(dst.provider.lastSpec!.hostMounts ?? []).toEqual([]);
+      }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

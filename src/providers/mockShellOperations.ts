@@ -286,7 +286,7 @@ function appPaths(script: string): string {
 // own call logs and take their data from the individual mock instance.
 const operations = {
   probe: operation('either', "true"),
-  readUsage: operation('container', record("node -e \"$(echo ", "55cd5b0e10d230a642b89a2b"), usage, true),
+  readUsage: operation('container', record("node -e \"$(echo ", "da02e35031c9a3b5f317fb2b"), usage, true),
   webChatHistory: operation('either', record("set -e; T=/tmp/hatchabot-webchat-", "92fb936a55aeae4bf237b958", /(?<=SLUG=')[a-z0-9_-]+|(?<=SKEY=')agent:[a-z0-9_-]+:web:[a-f0-9]{16}|(?<=CAP=')\d+|(?<=PENDING=')[a-f0-9,-]*(?=')/g), history, true),
   webChatTurn: operation('container', record("T=/tmp/hatchabot-webturn-", "cf4235926031eeace90eac94", /(?<=REQ=')[A-Za-z0-9+\/=]+/g), turn, true),
   inspectTranscript: operation('volume', record("set ", "22fec4ddd0a318f6d3183ffc", /(?<=SLUG=')[a-z0-9_-]+|(?<=MAX_TURNS=)\d+/g), () => success('{}\n')),
@@ -305,13 +305,14 @@ const operations = {
     return success(JSON.stringify({ salt, keys }));
   }),
   rebuildHook: operation('container', "rc=0; if [ -x \"/home/node/.openclaw/on-rebuild.sh\" ]; then timeout --kill-after=10 300 bash -c 'trap : TERM; set -o pipefail; bash \"$1\" 2>&1 | (trap \"\" TERM; exec tail -c 8193)' _ \"/home/node/.openclaw/on-rebuild.sh\" || rc=$?; fi; echo HB_HOOK_STATUS=$rc >&2", () => ({ code: 0, stdout: '', stderr: 'HB_HOOK_STATUS=0' })),
-  readWorkspaceText: operation('container', /^cat "\/home\/node\/\.openclaw\/agents\/[a-z0-9_-]+\/agent\/[\w.\/-]+" 2>\/dev\/null \|\| true$/),
-  readWorkspaceBytes: operation('container', /^cat "\/home\/node\/\.openclaw\/agents\/[a-z0-9_-]+\/agent\/[\w.\/-]+" 2>\/dev\/null \| base64$/),
   removeWorkspaceFile: operation('either', /^rm -f "\/home\/node\/\.openclaw\/agents\/[a-z0-9_-]+\/agent\/[\w.\/-]+"$/),
   writePeerHelper: operation('container', record("set ", "88d083a8b792ffa763338f29", /(?<=echo ")[A-Za-z0-9+\/=]*(?=" \| base64 -d > ~\/.openclaw\/peers.json)/g)),
   removePeerHelper: operation('container', "rm -f ~/.local/bin/call-agent ~/.openclaw/peers.json"),
-  readSnapshot: operation('either', record("head ", "132e7745f532b3a2626e0876", /(?<=\/agents\/)[a-z0-9_-]+\/agent\/[\w.\/-]+/g)),
-  readSharedFile: operation('container', record('node - ', '99eea75e55c84d2c2208cd73', /(?<=\/agents\/)[a-z0-9_-]+\/agent\/(?:SOUL|AGENTS|MEMORY)\.md/g)),
+  readSharedFile: operation('container', record('node - ', '1b5de0395efd0b6fab9a1a8b', /(?<=\/agents\/)[a-z0-9_-]+\/agent\/(?:SOUL|AGENTS|MEMORY)\.md/g)),
+  readOwnCoreFile: operation('either', record('node - ', '0ed189b3d5aca5f8659d49eb', /(?<=\/agents\/)[a-z0-9_-]+\/agent\/(?:SOUL|AGENTS|MEMORY)\.md/g)),
+  // The AGENTS.md docs syncs' reads (readWholeCoreFile, HB-2061): the text (TOOLS.md's too), and the memory budget's bytes.
+  readCoreFileText: operation('container', record('node - ', '862256bec8eccb39d481753f', /(?<=\/agents\/)[a-z0-9_-]+\/agent\/(?:SOUL|AGENTS|MEMORY|TOOLS)\.md/g)),
+  readCoreFileBase64: operation('container', record('node - ', '64afd427721fc59b1eb28f52', /(?<=\/agents\/)[a-z0-9_-]+\/agent\/(?:SOUL|AGENTS|MEMORY)\.md/g)),
   writeSnapshot: operation('either', snapshotWrite),
   removeQueuedGoogleAccounts: operation('volume', googleRemovalBatch),
   readGoogleAccounts: operation('container', "~/.local/bin/gog auth list --json 2>/dev/null || gog auth list --json 2>/dev/null"),

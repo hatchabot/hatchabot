@@ -1,8 +1,8 @@
-import { omitsToolsFromPrompt } from '../../openclaw/compatibility.js';
+import { capsUserMd, omitsToolsFromPrompt } from '../../openclaw/compatibility.js';
 import type { Agent, AIProfile } from '../../domain/types.js';
 import type { Store, TokenActionRow, TokenIncidentRow } from '../../store/store.js';
 import type { CacheTally, Mix4, TokenHealthRaw } from './usage.js';
-import { priceMix } from '../../domain/modelOptions.js';
+import { countOf, priceMix, type TokenMix } from '../../domain/modelOptions.js';
 import { effectiveModel } from '../../domain/modelRefs.js';
 import { channelHandlerTimeoutMs, OPENCLAW_HANDLER_TIMEOUT_MS } from '../channels/channelTimeout.js';
 import { compactingNow } from '../coordination/compactionState.js';
@@ -47,8 +47,21 @@ export const THRESHOLDS = {
   minCacheCalls: 10,
   /** Instruction files injected into every turn above this many characters (OpenClaw's own caps: 20K a file, 60K in all). */
   instructionChars: 40_000,
+  /**
+   * OpenClaw's own figures, from its 2026.9.8 package (bootstrap.ts, bootstrap-budget.ts):
+   * what of one file goes in every turn, of USER.md (from 2026.9.7, capsUserMd), and of
+   * them all; and its doctor's "near the limit", a file or the whole at this share of it (HB-0518).
+   */
   bootstrapMaxChars: 20_000,
   bootstrapTotalMaxChars: 60_000,
+  userMdMaxChars: 4_000,
+  bootstrapNearShare: 0.85,
+  /**
+   * Once said near, a file or the whole stays said until under this share of
+   * its limit: one an agent keeps trimmed around 85% is one finding, not one
+   * raised and cleared at every pass (HB-1977).
+   */
+  bootstrapClearShare: 0.8,
   /** Thinking in more than this share of a conversation's calls: worth a look on a simple agent. */
   thinkingShare: 0.5,
   /** (a) The same channel message stalled and retried at least this many times. */
@@ -403,7 +416,20 @@ export interface TokenHealthReport {
 
 const r2 = (x: number) => Math.round(x * 100) / 100;
 const kOf = (n: number) => Math.round(n / 1000);
-const mix = (m: Mix4) => ({ input: m[0], output: m[1], cacheRead: m[2], cacheWrite: m[3] });
+// Its long calls' part priced apart (HB-1922), and its one-hour cache writes
+// (zero-based 8, and 9 of the long calls', HB-1978): a mix read before then
+// has none. Each a count (countOf), the long part no more than the whole and
+// the one-hour writes no more than the writes, as an hour bucket's are.
+const mix = (m: Mix4): TokenMix => {
+  const a: readonly unknown[] = Array.isArray(m) ? m : [];
+  const x = (i: number) => countOf(a[i]);
+  const total = { input: x(0), output: x(1), cacheRead: x(2), cacheWrite: x(3) };
+  const hour = Math.min(x(8), total.cacheWrite);
+  const long = { input: Math.min(x(4), total.input), output: Math.min(x(5), total.output), cacheRead: Math.min(x(6), total.cacheRead), cacheWrite: Math.min(x(7), total.cacheWrite) };
+  const longHour = Math.min(x(9), long.cacheWrite, hour);
+  return { ...total, ...(hour > 0 ? { cacheWrite1h: hour } : {}),
+    ...(long.input + long.output + long.cacheRead + long.cacheWrite > 0 ? { long: { ...long, ...(longHour > 0 ? { cacheWrite1h: longHour } : {}) } } : {}) };
+};
 function priced(byModel: Record<string, Mix4> | undefined): { usd: number; partial: boolean } {
   let usd = 0, partial = false;
   for (const [model, m] of Object.entries(byModel ?? {})) {
@@ -418,26 +444,184 @@ export { TOOLS_MD_LEFT_OUT_FROM } from '../../openclaw/compatibility.js';
 
 /**
  * The instruction files OpenClaw puts in every turn, of those the reader saw:
- * without TOOLS.md on an OpenClaw that does not load it (HB-0516). A version
- * the reader did not find keeps it: counted, as before.
+ * without TOOLS.md and HEARTBEAT.md on an OpenClaw that does not load them
+ * (HB-0516: its WORKSPACE_BOOTSTRAP_FILENAMES has neither in 2026.9.7 and
+ * 2026.9.8, and the 2026.6.11 loader reads both; HEARTBEAT.md is taken to go
+ * with TOOLS.md, at 2026.9.6), and without BOOTSTRAP.md unless the reader saw
+ * the workspace's setup still pending (`pending`), when OpenClaw loads it
+ * (HB-0518). A version the reader did not find keeps TOOLS.md and HEARTBEAT.md:
+ * counted, as before. The same object when nothing is left out.
  */
-export function promptFiles(files: Record<string, number>, openclawVersion?: string): Record<string, number> {
-  if (!omitsToolsFromPrompt(openclawVersion) || !('TOOLS.md' in files)) return files;
-  const { 'TOOLS.md': _left, ...rest } = files;
-  return rest;
+export function promptFiles(files: Record<string, number>, openclawVersion?: string, opts: { pending?: boolean } = {}): Record<string, number> {
+  const out = (name: string) => (name === 'BOOTSTRAP.md' ? !opts.pending : (name === 'TOOLS.md' || name === 'HEARTBEAT.md') && omitsToolsFromPrompt(openclawVersion));
+  if (!Object.keys(files).some(out)) return files;
+  return Object.fromEntries(Object.entries(files).filter(([name]) => !out(name)));
 }
 
-/** The files' injected size, as OpenClaw caps it (system-prompt.md: 20,000 characters a file, 60,000 in all). */
-export function injectedSize(files: Record<string, number>): { chars: number; truncated: string[] } {
+/** The instruction files the usage reader reads (USAGE_READER_SCRIPT), in its order: the only names an alert says. */
+export const INSTRUCTION_FILES = ['AGENTS.md', 'SOUL.md', 'IDENTITY.md', 'USER.md', 'BOOTSTRAP.md', 'MEMORY.md', 'TOOLS.md', 'HEARTBEAT.md'] as const;
+const isInstructionFile = (name: unknown): name is string => typeof name === 'string' && (INSTRUCTION_FILES as readonly string[]).includes(name);
+
+/** The limits an agent's OpenClaw puts on its instruction files, in characters. */
+export interface PromptLimits { max: number; userMd: number; total: number }
+/** What the agent's openclaw.json sets (`bootstrapMaxChars`, `bootstrapTotalMaxChars`: its entry, else the defaults), as the reader found it. */
+export interface ConfiguredLimits { max?: unknown; total?: unknown }
+
+/**
+ * OpenClaw's limits for one agent (2026.9.8, resolveBootstrapCharLimit): a
+ * positive number configured, rounded down, else its defaults; USER.md the
+ * smaller of that and its own 4,000 on an OpenClaw that has that cap.
+ */
+export function promptLimits(openclawVersion?: string, configured: ConfiguredLimits = {}): PromptLimits {
   const T = THRESHOLDS;
+  const set = (v: unknown, fallback: number) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : fallback);
+  const max = set(configured.max, T.bootstrapMaxChars);
+  return { max, userMd: capsUserMd(openclawVersion) ? Math.min(max, T.userMdMaxChars) : max, total: set(configured.total, T.bootstrapTotalMaxChars) };
+}
+
+/** What OpenClaw puts of one file in every turn. */
+export function fileLimit(name: string, limits: PromptLimits = promptLimits()): number {
+  return name === 'USER.md' ? limits.userMd : limits.max;
+}
+
+/** How the files are read: the version, whether setup is pending (BOOTSTRAP.md counts), and the limits set. */
+export interface PromptOptions { pending?: boolean; limits?: ConfiguredLimits }
+
+/** The files' injected size, as OpenClaw caps it: each file at its limit, then all of them at the total. */
+export function injectedSize(files: Record<string, number>, openclawVersion?: string, opts: PromptOptions = {}): { chars: number; truncated: string[] } {
+  const limits = promptLimits(openclawVersion, opts.limits);
   let chars = 0; const truncated: string[] = [];
   for (const [name, size] of Object.entries(files)) {
-    if (name === 'BOOTSTRAP.md') continue; // only on a brand-new workspace
-    if (size > T.bootstrapMaxChars) truncated.push(name);
-    chars += Math.min(size, T.bootstrapMaxChars);
+    if (name === 'BOOTSTRAP.md' && !opts.pending) continue; // only while a new workspace's setup is pending
+    const limit = fileLimit(name, limits);
+    if (size > limit) truncated.push(name);
+    chars += Math.min(size, limit);
   }
-  if (chars > T.bootstrapTotalMaxChars) { chars = T.bootstrapTotalMaxChars; truncated.push('(total)'); }
+  if (chars > limits.total) { chars = limits.total; truncated.push('(total)'); }
   return { chars, truncated };
+}
+
+/** An instruction file, or all of them (`total`), near or past what OpenClaw puts of it in every turn. */
+export interface InstructionNearLimit { name: string; chars: number; limit: number; over: boolean; overMb?: boolean }
+export interface InstructionPressure {
+  /** Each file at OpenClaw's "near the limit" or past it, the fullest first. */
+  files: InstructionNearLimit[];
+  /** All of them together, each counted at most at its own limit (as OpenClaw counts them), when near or past the total. */
+  total?: Omit<InstructionNearLimit, 'name'>;
+  /** Which files, and near or past, by name: the Alerts key and the trail's, the same while neither changes. */
+  key: string;
+  /** In the owner's words, for the agent's Alerts and its trail. */
+  line: string;
+}
+
+const count = (n: number) => n.toLocaleString('en-US');
+
+/**
+ * The names a finding's key says (`AGENTS.md`, and `total` for all of them
+ * together), near or past alike: which files it is about (HB-1977).
+ */
+export function instructionKeyNames(key: string | undefined): Set<string> {
+  return new Set((key ?? '').split(',').map((part) => part.slice(0, part.lastIndexOf(':'))).filter(Boolean));
+}
+
+/**
+ * Whether the owner's Clear from Alerts of an instruction-size finding
+ * (`cleared`: the finding's key when it was cleared, as the app stores it,
+ * `instructions:` left off) still holds for the finding now (`now`, its key):
+ * the same files (and the total), each no worse than when it was cleared.
+ * Cleared while past the limit and trimmed to near, it holds; cleared while
+ * near and now past it, where OpenClaw cuts the file and the agent loses
+ * part of it, it does not, nor with another file in its place. A part of a
+ * Clear that says neither near nor over (a Clear stored without how far)
+ * holds as near. The page's `instructionClearHolds` in web/app/operations.js
+ * is the same rule (HB-1977 review).
+ */
+export function instructionClearHolds(cleared: string, now: string): boolean {
+  const how = (key: string) => new Map(key.split(',').filter(Boolean).map((part): [string, number] => {
+    const i = part.lastIndexOf(':');
+    return i < 0 ? [part, 1] : [part.slice(0, i), part.slice(i + 1) === 'over' ? 2 : 1];
+  }));
+  const was = how(cleared), is = how(now);
+  return was.size === is.size && [...is].every(([name, worse]) => was.has(name) && worse <= was.get(name)!);
+}
+/** The instruction-size key a stored Clear from Alerts holds (its `instructions:` line), if it holds one. */
+export function instructionClearOf(ack: string | undefined): string | undefined {
+  return ack?.split('\n').find((k) => k.startsWith('instructions:'))?.slice('instructions:'.length);
+}
+
+/**
+ * The instruction files near or past what OpenClaw puts in every turn
+ * (HB-0518), from the usage pass's reading of their sizes (it never writes
+ * them): a file at 85% of what OpenClaw takes of it, or all of them, each
+ * counted at most at its own limit, at 85% of the total, as OpenClaw's own
+ * doctor says "near configured limits"; past it, OpenClaw cuts the file to fit
+ * and the agent sees only part of it. Undefined when every file fits with
+ * room. Counted as OpenClaw counts them (UTF-16 units, trailing blanks left
+ * out) by a reader from this release on; `overMb` names a file the reader did
+ * not count, over 1 MB, whose number is its bytes. `said`: the key last said
+ * (the 'instruction-alert' hold); a file or the whole it names stays near
+ * down to 80% of its limit, so one trimmed back and forth around 85% is one
+ * finding (HB-1977).
+ */
+export function instructionPressure(files: Record<string, number>, openclawVersion?: string, opts: PromptOptions & { overMb?: readonly string[]; said?: string } = {}): InstructionPressure | undefined {
+  const T = THRESHOLDS;
+  const limits = promptLimits(openclawVersion, opts.limits);
+  const held = instructionKeyNames(opts.said);
+  const near = (name: string, chars: number, limit: number) => chars >= Math.ceil(limit * (held.has(name) ? T.bootstrapClearShare : T.bootstrapNearShare));
+  const shown: InstructionNearLimit[] = [];
+  let sum = 0;
+  for (const [name, measured] of Object.entries(promptFiles(files, openclawVersion, opts))) {
+    if (typeof measured !== 'number' || !Number.isFinite(measured) || measured < 0) continue;
+    const limit = fileLimit(name, limits);
+    const overMb = opts.overMb?.includes(name) ?? false;
+    // Over 1 MB, its number is bytes: at least a third of that in characters (three bytes at most to one).
+    const chars = overMb ? Math.ceil(measured / 3) : measured;
+    sum += Math.min(chars, limit);
+    if (near(name, chars, limit)) shown.push({ name, chars, limit, over: chars > limit, ...(overMb ? { overMb } : {}) });
+  }
+  shown.sort((x, y) => y.chars / y.limit - x.chars / x.limit || x.name.localeCompare(y.name));
+  const total = near('total', Math.min(sum, limits.total), limits.total) ? { chars: sum, limit: limits.total, over: sum > limits.total } : undefined;
+  if (!shown.length && !total) return undefined;
+  const how = (over: boolean) => (over ? 'over' : 'near');
+  // By name, not by how full: two files near their limits that swap places are the same finding.
+  const key = [...[...shown].sort((x, y) => x.name.localeCompare(y.name)).map((f) => `${f.name}:${how(f.over)}`), ...(total ? [`total:${how(total.over)}`] : [])].join(',');
+  const said = [
+    ...shown.map((f) => (f.overMb
+      ? `its ${f.name} is over 1 MB, ${f.over ? 'past' : 'near'} the ${count(f.limit)} characters of it OpenClaw puts in every turn${f.over ? ', so the agent sees only part of it' : ''}`
+      : `its ${f.name} has ${count(f.chars)} characters, ${f.over ? 'past' : 'near'} the ${count(f.limit)} of it OpenClaw puts in every turn${f.over ? ', so the agent sees only part of it' : ''}`)),
+    ...(total ? [`its instruction files come to ${count(total.chars)} characters with each cut to its own limit, ${total.over ? 'past' : 'near'} the ${count(total.limit)} OpenClaw puts in every turn in all${total.over ? ', so the agent sees only part of them' : ''}`] : []),
+  ];
+  const many = shown.length > 1 || !!total;
+  const line = `${said.join('; ')} — shorten ${many ? 'them' : 'it'} under Files, or ask the agent to move what it rarely needs into another file`;
+  return { files: shown, ...(total ? { total } : {}), key, line };
+}
+
+/** A stored reading of an agent's instruction files (UsageStore.instructionSizes): TokenHealthRaw's parts that say them. */
+export type InstructionReading = Pick<TokenHealthRaw, 'files' | 'ocv' | 'fv' | 'fover' | 'pending' | 'lim'>;
+
+/**
+ * An agent's instruction alert from a stored reading: its own directory's
+ * files only, and only from a reader that counts them as OpenClaw does
+ * (`fv` 2, this release on). An older reading's numbers can be bytes, or
+ * count trailing blanks: it says nothing until the next pass reads again.
+ * `said`: what the agent's trail last said (its 'instruction-alert' hold),
+ * held down to 80% (instructionPressure, HB-1977): the usage pass and the
+ * agent list read the same hold, so its Alerts and its trail agree.
+ */
+export function instructionAlertOf(reading: Partial<InstructionReading> | undefined, slug: string, said?: string): { key: string; line: string } | undefined {
+  const raw = reading?.files?.[slug];
+  if (reading?.fv !== 2 || !raw || typeof raw !== 'object') return undefined;
+  // The reader runs in the agent's container: only the names it reads, with
+  // numbers, are said in the owner's Alerts (release review of wave 4).
+  const files = Object.fromEntries(Object.entries(raw).filter(([name, n]) => isInstructionFile(name) && typeof n === 'number' && Number.isFinite(n)));
+  const overMb = Array.isArray(reading.fover?.[slug]) ? reading.fover[slug].filter(isInstructionFile) : [];
+  const p = instructionPressure(files, reading.ocv, {
+    pending: Array.isArray(reading.pending) && reading.pending.includes(slug),
+    limits: reading.lim?.[slug] ?? {},
+    overMb,
+    ...(said ? { said } : {}),
+  });
+  return p ? { key: p.key, line: p.line } : undefined;
 }
 
 /** The provider and id OpenClaw files a model under (`anthropic/claude-sonnet-5`). */
@@ -560,9 +744,10 @@ export function tokenHealthRow(a: Agent, running: { profile: RunningSource; prov
       reruns30d: perTask.reduce((s, j) => s + j.reruns, 0),
       perTask: perTask.slice(0, 6),
     };
-    const files = promptFiles(h.files?.[a.slug] ?? {}, h.ocv);
+    const setup = { pending: Array.isArray(h.pending) && h.pending.includes(a.slug), limits: h.lim?.[a.slug] ?? {} };
+    const files = promptFiles(h.files?.[a.slug] ?? {}, h.ocv, setup);
     if (Object.keys(files).length) {
-      const inj = injectedSize(files);
+      const inj = injectedSize(files, h.ocv, setup);
       row.instructions = { files, injectedChars: inj.chars, tokensPerTurn: Math.round(inj.chars / 4), truncated: inj.truncated };
       if (inj.chars >= T.instructionChars || inj.truncated.length) flags.push('big-instructions');
     }
@@ -616,7 +801,7 @@ export function buildTokenHealth(store: TokenHealthStore, ownerId: string, opts:
     actions: store.listTokenActions({ ownerId, limit: 10 }),
     notes: [
       'Last 30 days from each agent\'s own transcripts, as the usage pass last read them (readHoursAgo); asleep agents are not woken. Costs are API list prices; on a Claude plan that is an equivalent, not a bill.',
-      'Context per call = what each model call carried in (prompt + cache). The cache: a turn\'s first call within 5 minutes of the previous one should read most of it back; 0% after a longer pause is normal (the cache lasts 5 minutes).',
+      'Context per call = what each model call carried in (prompt + cache). The cache: a turn\'s first call within 5 minutes of the previous one should read most of it back; 0% after a longer pause is normal on the 5-minute cache, Anthropic\'s default; an agent set to the one-hour cache reads it back for about an hour, and pays 2× input, not 1.25×, each time it is written.',
       'loops are counts and times (no message text): channel-retry = a chat-app message retried after OpenClaw\'s handler limit; compaction-failing; task-failing; consult-ping-pong; tool-loop; model-failing (rate-limited is the source\'s limit). active = still going.',
     ],
   };

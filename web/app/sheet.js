@@ -73,24 +73,53 @@ function openV2Agent(id, tab) {
   v2AgentId = id;
   if (tab) v2Tab = tab;
   if (!open) $('v2AgentDlg').showModal();
+  v2SheetSay('');
   v2RenderSheet();
 }
+/** The agents the settings header offers to switch to (and the one shown, whatever it is): one rule for its menu and for a switch. */
+const v2Switchable = (x) => x.state !== 'DELETED' && x.state !== 'ARCHIVED' && !x.movedAway && !x.migratedTo;
+/** Why the header cannot switch to this agent now, or '' when it can. Named as the list has it now, else as it was
+ *  when chosen (`chosen`), else "That agent". */
+function v2SwitchRefusal(a, chosen) {
+  if (a && v2Switchable(a)) return '';
+  const label = a?.name || chosen || 'That agent';
+  if (!a || a.state === 'DELETED') return `${label} is no longer in your list.`;
+  if (a.state === 'ARCHIVED') return `${label} was archived.`;
+  if (a.movedAway || a.migratedTo) return `${label} was moved to ${a.migratedTo || 'another machine'}.`;
+  return `${label} is not offered here.`;
+}
+/** A line in the open sheet, under its header (a status region): seen where a toast is covered by the sheet, as on a phone. '' clears it. */
+function v2SheetSay(text) { const note = $('v2SheetNote'); note.textContent = text; note.hidden = !text; }
 /** Switch settings without losing the tab or silently discarding edits. */
 async function v2SwitchAgent(id) {
   if (id === v2AgentId) return;
-  const next = v2Find(id);
-  if (!next || next.state === 'DELETED' || next.movedAway || next.migratedTo) { $('v2AgentSwitch').value = v2AgentId; return; }
-  const session = sheetSession, tab = session.tab;
-  if (scheduleDraft || Object.keys(session.drafts).length || v2SheetUnsaved()) {
+  const session = sheetSession; if (!session) return;
+  const tab = session.tab, here = session.id, chosen = v2Find(id)?.name;
+  const unsaved = () => !!scheduleDraft || Object.keys(session.drafts).length > 0 || v2SheetUnsaved();
+  // One it no longer offers: the selection goes back to the agent shown, and the sheet says why.
+  const refused = (a) => {
+    const why = v2SwitchRefusal(a, chosen);
+    if (!why) return false;
+    $('v2AgentSwitch').value = here;
+    v2SheetSay(`Not switched: ${why} ${unsaved() ? 'Your unsaved changes are still here.' : `The sheet stays on ${v2Find(here)?.name || 'this agent'}.`}`);
+    return true;
+  };
+  v2SheetSay('');
+  if (refused(v2Find(id))) return;
+  if (unsaved()) {
     const discard = await session.confirm('Discard unsaved changes and switch agents?', { yes: 'Discard changes', danger: true });
-    if (session.lifetime.signal.aborted) return;
+    // A native close shuts the sheet a task before its close event disposes the session: a shut sheet ends the switch too.
+    if (!session.active) return;
     if (!discard) { $('v2AgentSwitch').value = session.id; return; }
+    // Read again: a refresh while the question was open can have found it moved, archived or gone (HB-2017).
+    if (refused(v2Find(id))) return;
   }
   openV2Agent(id, tab);
   $('v2AgentSwitch')?.focus();
 }
 function leaveSheet() {
   leaveSchedule(null);
+  v2SheetSay('');
   if (sheetSession) {
     const root = sheetSession.root;
     root.replaceWith(root.cloneNode(false));
@@ -108,7 +137,7 @@ function v2RenderSheetBar() {
   if (skillsOpening) v2SkillsSyncAvailability(skillsOpening);
   const skillsCard = $('v2Skills');
   if (skillsCard && !v2SkillsOwner(skillsCard.dataset.agent)) skillsCard.textContent = '';
-  const choices = agents.filter(x => x.id === a.id || (x.state !== 'DELETED' && x.state !== 'ARCHIVED' && !x.movedAway && !x.migratedTo))
+  const choices = agents.filter(x => x.id === a.id || v2Switchable(x))
     .sort((x, y) => x.name.localeCompare(y.name, undefined, { sensitivity: 'base', numeric: true }) || x.id.localeCompare(y.id));
   $('v2AgentDlg').setAttribute('aria-label', `${a.name} — settings`);
   const st = v2Status(a);
@@ -785,15 +814,17 @@ async function appGo() {
         const { name } = form;
         const local = hosts.find(h => h.kind === 'local') || hosts[0];
         // Its chat with {app_dir}, {agent}… filled in for this agent, as its tasks are: they reached SOUL.md as written (HB-0259).
+        // Read at the commit the dialog read, and that commit installed, whatever the branch points to by then: SOUL.md and
+        // the code are one release (HB-1939). The ref (HEAD) is kept for Update.
         let chat = (m.chat || m.description)?.trim();
-        if (m.chat && /\{(app_dir|data_dir|agent|name|env)\}/.test(m.chat)) chat = (await api('/v1/apps/inspect', { method: 'POST', body: { source: insp.source, name } })).chat ?? chat;
+        if (m.chat && /\{(app_dir|data_dir|agent|name|env)\}/.test(m.chat)) chat = (await api('/v1/apps/inspect', { method: 'POST', body: { source: insp.source, ref: insp.sha, name } })).chat ?? chat;
         const a = created = await api('/v1/agents', { method: 'POST', body: { name, persona: chat || undefined,
           aiProfileId: form.profile, hostId: local?.id,
           telegram: form.telegram } });
         if (m.model) { try { await api(`/v1/agents/${a.id}/model`, { method: 'POST', body: { model: m.model } }); } catch { /* the source's default stays */ } }
         // Its account goes on before it first runs (it is materialized as the agent comes up).
         if (connId) { const problem = appAttachProblem(await api(`/v1/agents/${a.id}/connections/attach`, { method: 'POST', body: { connectionId: connId } }), false, connEmail); if (problem) throw new Error(problem); }
-        await api(`/v1/agents/${a.id}/app/pending`, { method: 'POST', body: { fromCreation: true, source: insp.source, values, ...(shared.allowShared ? { allowShared: true } : {}) } });
+        await api(`/v1/agents/${a.id}/app/pending`, { method: 'POST', body: { fromCreation: true, source: insp.source, commit: insp.sha, values, ...(shared.allowShared ? { allowShared: true } : {}) } });
         created = null; // made whole: nothing below undoes it
         if (here()) $('appDlg').close();
         toast(`Creating "${name}" — ${m.name} installs as soon as it is running (its tests run first).`, 12000);

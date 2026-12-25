@@ -192,9 +192,10 @@ export interface RouteContext {
    * Watch a console request or handshake across its waits: `valid()` is
    * false once its browser signed out, its cookie signs in someone else, or
    * at the public address the gate's rules no longer let it in. `done()`
-   * when it has answered (consoleSessionWatch).
+   * when it has answered (consoleSessionWatch). A handshake gives `end`
+   * (closing its socket), which the gate's stop calls (HB-1698).
    */
-  watchConsoleSession: (req: FastifyRequest | IncomingMessage, me: string) => { valid: () => boolean; done: () => void };
+  watchConsoleSession: (req: FastifyRequest | IncomingMessage, me: string, end?: () => void) => { valid: () => boolean; done: () => void };
   /** watchConsoleSession for an HTTP request: done when its reply ends, and not valid once the reply is gone. */
   watchConsoleHttp: (req: FastifyRequest, reply: FastifyReply, me: string) => { valid: () => boolean; done: () => void };
 

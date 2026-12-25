@@ -1450,7 +1450,7 @@ it('keeps Close mounted while a poll updates the operation time and gives each o
     $: (id: keyof typeof nodes) => nodes[id], v2AgentId: 'a1', skillsOpening: null,
     v2Status: () => ({ cls: 'working', label, why: [] }), v2CanChat: () => false, V2_BACK_SVG: '',
     v2IconHTML: () => '', v2PillCls: () => '', v2ChannelKinds: () => [],
-  });
+  }, ['v2Switchable']);
   c.sheetSession = null;
   c.v2RenderSheetBar();
   expect(header).toContain('aria-label="Close"');

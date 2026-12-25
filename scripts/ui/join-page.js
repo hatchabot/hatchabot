@@ -80,6 +80,116 @@
         window.__answer = {};
       }
     },
+    joinPageFactorOffersAnotherAccount: async () => {
+      // HB-0457: this browser is signed in here, short of a second factor, so the invite does not say as whom. Someone else
+      // at it can still sign in with their own account from the page. The session here is signed out first, as the app's
+      // Sign out does (one that could not be ended is said, and nothing changes); the form is empty each time; the join
+      // says which account it is for; and the switch waits for a join under way. Their own factor is still the server's.
+      const FACTOR = { error: 'This address also asks for your second factor, and you have not given it in this browser yet.', secondFactor: 'required' };
+      const NOT_SAVED = 'Hatchabot could not save the sign-out, so a copy of this sign-in could still be used. Try again in a moment.';
+      const open = async (answers, invite = {}) => {
+        window.__answer = { 'GET /v1/invites/srcdoc': [{ body: { valid: true, webChat: true, agentName: 'Homework Helper', authMode: 'accounts', localAccounts: true, factor: FACTOR, ...invite } }], ...answers };
+        const frame = document.createElement('iframe');
+        frame.style.cssText = 'position:fixed;left:0;top:0;width:500px;height:800px;background:#fff;z-index:99999';
+        frame.srcdoc = window.__joinPage.replace('<head>', () => '<head><script>window.fetch = (...a) => parent.fetch(...a);<\/script>');
+        document.body.appendChild(frame);
+        await until(() => frame.contentDocument && frame.contentDocument.querySelector('#card .agent'));
+        return frame;
+      };
+      const logins = () => calls('POST', /^\/v1\/login$/), logouts = () => calls('POST', /^\/v1\/logout$/).length;
+      const joins = () => calls('POST', /^\/v1\/join$/);
+      // Joins answered in turn; one held until the scenario lets it go.
+      const joinReplies = [];
+      let letGo = null;
+      window.__intercept('POST /v1/join', () => {
+        const next = joinReplies.shift() ?? { status: 500, body: { error: 'no answer scripted' } };
+        const respond = (r) => new Response(JSON.stringify(r.body), { status: r.status ?? 200, headers: { 'content-type': 'application/json' } });
+        return next === 'held' ? window.__heldReply((resolve) => { letGo = (r) => resolve(respond(r)); }) : Promise.resolve(respond(next));
+      });
+      let frame;
+      try {
+        frame = await open({
+          'POST /v1/logout': [{ status: 503, body: { error: NOT_SAVED } }, { body: { ok: true } }, { body: { ok: true } }],
+          'POST /v1/login': [{ body: { ok: true, id: 'acct-sam', username: 'sam' } }, { body: { ok: true, id: 'acct-robin', username: 'robin' } }],
+        });
+        const d = frame.contentDocument;
+        const form = () => d.getElementById('acct'), note = () => d.getElementById('factorNote'), btn = () => d.getElementById('joinBtn');
+        const other = () => d.getElementById('otherAcct'), wrap = () => d.getElementById('otherWrap'), err = () => d.getElementById('err').textContent;
+        const typed = () => [d.getElementById('user').value, d.getElementById('pass').value];
+        const settled = () => !btn().disabled;
+        ok('the missing factor is said', !note().hidden && note().textContent.includes('second factor'));
+        ok('signed in: no form yet', form().hidden && btn().textContent === 'Join');
+        ok('another account is offered: ' + (wrap()?.textContent || 'nothing'), !!other() && !wrap().hidden);
+        // A sign-out the server could not save: said, and the page stays on the session it has.
+        other().click();
+        await until(() => err());
+        ok('a sign-out not saved is said: ' + err(), err().includes('Not signed out') && err().includes('could not save the sign-out'));
+        ok('and nothing changes: no form, the session\'s note stays', form().hidden && !note().hidden && !wrap().hidden);
+        eq('it went to the sign-out', logouts(), 1);
+        // Signed out: the form, empty, and the other account's factor note goes.
+        other().click();
+        await until(() => !form().hidden);
+        eq('signed out first, by the sign-out', logouts(), 2);
+        ok('the form, and the note goes', btn().textContent === 'Sign in and join' && wrap().hidden && note().hidden && !err());
+        // Sam signs in; this address wants Sam's own factor too.
+        joinReplies.push({ status: 401, body: FACTOR });
+        d.getElementById('name').value = 'Sam';
+        d.getElementById('user').value = 'sam'; d.getElementById('pass').value = 'made-up-passphrase';
+        btn().click();
+        await until(() => !note().hidden && settled());
+        eq('signed in as the one who typed', logins().map((c) => c.body.username), ['sam']);
+        eq('the join is for the account that signed in', joins().at(-1).body.account, 'acct-sam');
+        eq('what was typed is not left in the form', typed(), ['', '']);
+        ok('Sam is told about the factor, with the switch offered again', form().hidden && !wrap().hidden && other().textContent === 'Sign in with another account');
+        // A join under way: the switch waits for its answer, and the answer then leaves the switch there.
+        joinReplies.push('held');
+        btn().click();
+        await until(() => letGo);
+        other().click();
+        await sleep(200);
+        ok('no sign-out while a join waits', logouts() === 2 && form().hidden);
+        letGo({ status: 401, body: FACTOR });
+        await until(() => !note().hidden && settled());
+        ok('its refusal leaves the page on the session, the switch there', form().hidden && !wrap().hidden);
+        // The second switch, after a refusal: signed out again, an empty form, and Robin's join is Robin's.
+        other().click();
+        await until(() => !form().hidden);
+        eq('signed out again', logouts(), 3);
+        eq('the form is empty', typed(), ['', '']);
+        joinReplies.push({ status: 201, body: { agentName: 'Homework Helper', agentId: 'a1', webChat: true } });
+        d.getElementById('user').value = 'robin'; d.getElementById('pass').value = 'made-up-passphrase-two';
+        btn().click();
+        await until(() => d.getElementById('card').textContent.includes('You\'re in'));
+        eq('Robin signed in and joined as Robin', [logins().map((c) => c.body.username), joins().at(-1).body.account], [['sam', 'robin'], 'acct-robin']);
+        frame.remove();
+        // A named session: its join is for that account, as the invite named it.
+        joinReplies.push({ status: 201, body: { agentName: 'Homework Helper', agentId: 'a1', webChat: true } });
+        frame = await open({}, { factor: undefined, signedInAs: 'Sam', signedInId: 'acct-sam' });
+        frame.contentDocument.getElementById('joinBtn').click();
+        await until(() => frame.contentDocument.getElementById('card').textContent.includes('You\'re in'));
+        eq('"Join as Sam" says it is for Sam', joins().at(-1).body.account, 'acct-sam');
+        frame.remove();
+        // A chat-app invite's "Join as Sam": the same.
+        joinReplies.push({ status: 201, body: { agentName: 'Homework Helper', botUsername: 'homework_helper_bot' } });
+        frame = await open({}, { webChat: undefined, factor: undefined, channels: [{ kind: 'telegram' }], signedInAs: 'Sam', signedInId: 'acct-sam' });
+        frame.contentDocument.getElementById('joinAsBtn').click();
+        await until(() => frame.contentDocument.getElementById('card').textContent.includes('You\'re in'));
+        eq('a chat-app "Join as Sam" is for Sam', [joins().at(-1).body.asAccount, joins().at(-1).body.account], [true, 'acct-sam']);
+        frame.remove();
+        // A Google sign-in this address wants Gina's own factor for: said, and nothing was joined or signed in.
+        joinReplies.push({ status: 401, body: FACTOR });
+        frame = await open({}, { factor: undefined, authMode: 'identity', localAccounts: false });
+        const sessions = calls('POST', /^\/v1\/session$/).length;
+        await frame.contentWindow.joinWeb('made-up-sign-in');
+        const g = frame.contentDocument;
+        ok('Google: the factor is said', !g.getElementById('factorNote').hidden && g.getElementById('factorNote').textContent.includes('second factor'));
+        ok('and it is not "You\'re in", nor a session started', !g.getElementById('card').textContent.includes('You\'re in') && calls('POST', /^\/v1\/session$/).length === sessions);
+        ok('Google only: no form offered, Google is', !g.getElementById('otherAcct') && !!g.getElementById('gsi'));
+      } finally {
+        if (frame) frame.remove();
+        window.__answer = {};
+      }
+    },
     // 2026-11-10: on a Google install the page offered only Google, so someone with a password account
     // could not join, and someone signed in already had to sign in again. It also follows the app's theme.
     joinPageWaysIn: async () => {
@@ -117,11 +227,15 @@
         frame.remove();
 
         // Password accounts, signed in as someone else: they can switch to their own.
-        frame = await open({ authMode: 'accounts', signedInAs: 'Robin' });
+        // The switch signs the session out first (HB-0457 review), then shows the form.
+        frame = await open({ authMode: 'accounts', signedInAs: 'Robin' }, { 'POST /v1/logout': [{ body: { ok: true } }] });
         d = frame.contentDocument;
         ok('joins as the signed-in person, form hidden', d.getElementById('joinBtn').textContent === 'Join as Robin' && d.getElementById('acct').hidden);
+        const outBefore = calls('POST', /^\/v1\/logout$/).length;
         d.getElementById('otherAcct').click();
+        await until(() => !d.getElementById('acct').hidden);
         ok('not them: the form', !d.getElementById('acct').hidden && d.getElementById('joinBtn').textContent === 'Sign in and join' && d.getElementById('otherWrap').hidden);
+        eq('not them: signed out once first', calls('POST', /^\/v1\/logout$/).length - outBefore, 1);
         frame.remove();
 
         // Their own agent: said, no form.

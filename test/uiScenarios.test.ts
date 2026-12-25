@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, scriptEnv } from './helpers/scriptEnv.js';
 import { runInNewContext } from 'node:vm';
 import { joinScenarios, onlyPatterns, pickScenarios, readUiFiles, scenarioIndex, strayUiFiles, uiFileProblems, uiFilesIn } from '../scripts/ui-scenarios.mjs';
 
@@ -34,14 +34,17 @@ async function harness(args: string[], answers: Record<string, unknown[]> = {}):
 if [ "$1" = context ]; then echo unix:///fixture/engine; exit; fi
 [ "$1" = --host ] && [ "$2" = unix:///fixture/engine ] || exit 98
 shift 2
-logging=
-for a in "$@"; do case "$a" in --enable-logging=stderr) logging=yes ;; *:/w) work="\${a%:/w}" ;; --window-size=*) size="\${a#--window-size=}" ;; esac; done
+logging= profile=
+for a in "$@"; do case "$a" in --enable-logging=stderr) logging=yes ;; --user-data-dir=*) profile=yes ;; *:/w) work="\${a%:/w}" ;; --window-size=*) size="\${a#--window-size=}" ;; esac; done
 [ "$logging" = yes ] || { echo "Chrome stderr logging missing" >&2; exit 96; }
+# Off the record (no profile folder), Chrome logs no console message, so no marker would come (HB-2088).
+[ "$profile" = yes ] || { echo "Chrome profile folder missing" >&2; exit 95; }
+printf '%s\n' '[1224/000000.000000:INFO:CONSOLE(1)] "data-ui-running=fixture", source: file:///w/page.html (1)' >&2
 cp "$work/page.html" ${JSON.stringify(out)}"/page.$size.html"
 answer='[]'; [ -f ${JSON.stringify(out)}"/answer.$size" ] && answer="$(cat ${JSON.stringify(out)}"/answer.$size")"
 printf '<html data-ui-results="%s" data-ui-done="1"><body></body></html>' "$answer"
 `, { mode: 0o755 });
-  const child = spawn(process.execPath, [SCRIPT, ...args], { cwd: resolve('.'), env: scriptEnv(home, `${bin}:/usr/bin:/bin`, { TMPDIR: tmp, CONTAINER_CLI: cli, NODE_V8_COVERAGE: '' }), stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, [SCRIPT, ...args], { cwd: resolve('.'), env: scriptEnv(home, `${pathEntry(bin)}:/usr/bin:/bin`, { TMPDIR: tmp, CONTAINER_CLI: cli, NODE_V8_COVERAGE: '' }), stdio: ['ignore', 'pipe', 'pipe'] });
   let text = '';
   child.stdout.on('data', (b) => { text += b; });
   child.stderr.on('data', (b) => { text += b; });
