@@ -110,6 +110,16 @@ key that expired), not a bug. Say which it is.
   is still there, once), then the whole run, `node
   scripts/public-access-mutants.mjs` (every mutant killed; about a minute
   per ten mutants). A new guard gets a mutant there.
+- **What counts as a bug:** something a household can hit, shown by a failing test
+  or a recorded run, before the fix. A finding from reading alone is a lead:
+  reproduce it or drop it, and do not add it to the backlog. A security exposure
+  is shown by the request or message that gets through.
+- **The nightly mutation check** (`.github/workflows/nightly-mutation.yml`, the
+  dev repo's own runner) changes operators in ordinary rules
+  (`scripts/nightly-mutants.mjs`) and, on Sundays, runs every public-access
+  mutant. Red: a rule written in the last two weeks that no test checks, or a
+  guard nothing watches. It never changes a file that reaches the machine or the
+  network; keep it that way.
 - **Live tests, before promoting:** the gates and CI fake Docker, OpenClaw
   and the machines. After a release deploys to the main machine, run
   `node scripts/live.mjs due` and then `node scripts/live.mjs run <name>` for

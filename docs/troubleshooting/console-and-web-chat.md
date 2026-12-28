@@ -631,3 +631,12 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade. The stop now ends the consoles still being let in with those open, the browser's side and the request to the gateway both; getting the gateway ready stops at its next step, writing nothing; a console request still being prepared is answered 503 "Hatchabot is stopping. Try again in a moment." without asking the gateway, and one the gateway is already answering finishes. The browser opens the console again once Hatchabot is back. The same clean-up now closes the request to the gateway when the browser leaves while the gateway has not answered (HB-1995). On an older release, nothing is lost: open the console again after the restart.
 - **Fixed in:** `v2.211.0` (HB-1698).
 - **Code:** `src/orchestrator/console/consoleGate.ts` — `pendingSession`, `createConsoleGate`; `src/orchestrator/console/consoleAccess.ts` — `ensureReady`; `src/api/console/consoleRoutes.ts` — `consoleSessionWatch`, `registerConsoleRoutes`.
+
+### Hatchabot stops answering everyone while one agent's console is open
+
+- **Symptom:** the whole app stops answering, for every person and agent, for seconds or for good, from the moment a page of one agent's console is opened; Hatchabot's own process uses a full CPU core.
+- **Check:** the version is v2.211.0 or older; stopping that agent does not end it, restarting Hatchabot does, until its console is opened again.
+- **Cause:** the console relay checked the gateway's `Content-Type` with a pattern whose time doubled with each empty parameter (`; ; ;`). No OpenClaw gateway sends such a header by itself: something in the agent's container wrote it.
+- **Fix:** upgrade. Until then leave that agent stopped, and look at what it installed or was told to run.
+- **Fixed in:** `v2.211.1` (HB-2090).
+- **Code:** `src/api/console/consoleRelay.ts` — `parseType`, `consoleRelayType`.

@@ -843,16 +843,18 @@ async function main() {
     if (t.endsOnRelease && own.some(a => ['--image', '--channel', '--target', '--upgrade-to', '--no-upgrade', '--upgrade-account-only', '--installer-url', '--bundle-base', '--keep-running'].includes(a))) {
       throw new Error('The live registry selects the image and install paths. Use --tag before -- to select the release.');
     }
-    const argv = [...t.cmd, ...(t.args ?? []), ...own, ...target];
+    // The program is the table's; what this command was given is only ever its arguments (no shell reads them).
+    const [program, ...fixed] = t.cmd;
+    const args = [...fixed, ...(t.args ?? []), ...own, ...target];
     // The install's own copy, from its folder, as its service runs there (HB-1759).
     const cwd = t.fromInstall ? installFolder() : ROOT;
     const wrong = t.fromInstall ? installFolderProblem(t, cwd, release.version) : undefined;
     if (wrong) { console.error(`✗ ${t.name} was not run: ${wrong}`); process.exit(2); }
-    console.log(`▶ ${t.name} on ${release.version}${release.openclaw ? ` (OpenClaw ${release.openclaw})` : ''}: ${argv.join(' ')}${t.fromInstall ? ` (in ${cwd})` : ''}`);
+    console.log(`▶ ${t.name} on ${release.version}${release.openclaw ? ` (OpenClaw ${release.openclaw})` : ''}: ${[program, ...args].join(' ')}${t.fromInstall ? ` (in ${cwd})` : ''}`);
     const t0 = Date.now();
     let tail = '';
     const run = (cwd) => new Promise((resolve) => {
-      const child = spawn(argv[0], argv.slice(1), { cwd, env: { ...process.env, HB_LIVE_TEST_RELEASE: release.version }, stdio: ['inherit', 'pipe', 'pipe'] });
+      const child = spawn(program, args, { cwd, env: { ...process.env, HB_LIVE_TEST_RELEASE: release.version }, stdio: ['inherit', 'pipe', 'pipe'] });
       const keep = (c) => { tail = (tail + c).slice(-20_000); };
       child.stdout.on('data', (c) => { process.stdout.write(c); keep(String(c)); });
       child.stderr.on('data', (c) => { process.stderr.write(c); keep(String(c)); });

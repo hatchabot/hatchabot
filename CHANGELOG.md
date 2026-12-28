@@ -2,6 +2,21 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.211.1] — 2026-12-27
+
+### Upgrading
+
+- The agents' browser image is built again on each machine, on Debian's current base and with the Chromium Debian has today (a minute or two, the next time a browser starts), and running browsers are replaced with it. No new settings or database steps, and agents need no rebuild.
+
+### Fixed
+
+- **An agent could stop Hatchabot answering everyone while its console was open.** A malformed `Content-Type` header of about 60 characters from the agent's gateway kept the server busy for seconds or longer, and every person, agent and console waited. No OpenClaw gateway sends such a header by itself; something in the agent's container would have to write it. Any header is now read at once.
+
+### For developers
+
+- A nightly job in the dev repo changes operators in the rules and reports the changes no test notices (`scripts/nightly-mutants.mjs`); on Sundays it runs every public-access mutant. It gates nothing.
+- The workflows use `actions/setup-node` 7.2.0 and `docker/login-action` 4.8.0.
+
 ## [2.211.0] — 2026-12-24
 
 ### Upgrading

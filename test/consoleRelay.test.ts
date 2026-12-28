@@ -4,6 +4,7 @@ import { request, type ClientRequest, type IncomingMessage } from 'node:http';
 import Fastify, { type FastifyReply } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { consoleRedirect, consoleRelayType, consoleRelayBody, decodeConsoleSettings, readConsoleGateway, readConsoleSettings, setConsoleRelayHeaders } from '../src/api/console/consoleRelay.js';
+import { cpuMs } from './helpers/cpuTime.js';
 
 vi.mock('node:http', async importOriginal => {
   const http = await importOriginal<typeof import('node:http')>();
@@ -18,8 +19,18 @@ describe('the HTTP relay supplies one browser MIME type', () => {
     [['text/html', 'text/plain'], 'application/octet-stream'],
     ['text/javascript', 'application/octet-stream'],
     [undefined, 'application/octet-stream'],
+    ['text/html; ; ;charset=utf-8 ; ', 'text/html'],
+    ['text/html; charset', 'application/octet-stream'],
   ] as const)('canonicalizes %j to %s', (header, expected) => {
     expect(consoleRelayType(header)).toBe(expected);
+  });
+
+  // HB-2090: each `; ` could be read two ways, so 30 of them before text that is
+  // no parameter held the server for 20 seconds, and each one more doubled it.
+  it.each(['; ', ' ;', ';\t ', '; a=b', '; a="b;"'])('refuses a header of many %j at once', piece => {
+    const header = 'text/html' + piece.repeat(4000) + ';!!';
+    expect(consoleRelayType(header)).toBe('application/octet-stream');
+    expect(cpuMs(() => consoleRelayType(header), 50)).toBeLessThan(50);
   });
 });
 

@@ -1,0 +1,55 @@
+# The nightly mutation check: does a test notice when a rule is wrong?
+# Six nights sample the ordinary rules (scripts/nightly-mutants.mjs), a different
+# part each night; Sundays run the whole hand-written set for the public-access
+# guards (scripts/public-access-mutants.mjs). On the private dev repo only, on its
+# own runner: a user with no docker and no access to the live install, which a
+# planted bug must never reach. Red is something to look at, never a gate
+# (scripts/promote.sh reads ci.yml's push runs only).
+name: nightly mutation
+
+on:
+  schedule:
+    - cron: '17 7 * * *'   # daily, UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-mutation
+  cancel-in-progress: false
+
+jobs:
+  mutation:
+    if: github.repository == 'cksci/hatchabot-dev'
+    runs-on: hatchabot-dev
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Whole: the script asks git when a line was written.
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      # What earlier nights found stays on the runner, outside the checkout.
+      - name: Tonight's check
+        run: |
+          if [ "$(date -u +%u)" = 7 ]; then
+            node scripts/public-access-mutants.mjs --jobs 4 | tee mutants.log
+            exit "${PIPESTATUS[0]}"
+          fi
+          node scripts/nightly-mutants.mjs \
+            --state "$HOME/.local/state/hatchabot-nightly-mutation/known.json" \
+            --report "$GITHUB_STEP_SUMMARY" | tee mutants.log
+          exit "${PIPESTATUS[0]}"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-log
+          path: mutants.log
+          if-no-files-found: ignore
+          retention-days: 30

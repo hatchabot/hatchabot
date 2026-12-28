@@ -9,7 +9,9 @@ import type { FastifyReply } from 'fastify';
 
 // MIMEType accepts trailing junk in parameters. Require one complete media
 // type so a joined duplicate header cannot masquerade as a binary range.
-const mediaTypeSyntax = /^[\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+(?:\s*;\s*(?:[\w!#$%&'*+.^`|~-]+\s*=\s*(?:[\w!#$%&'*+.^`|~-]+|"(?:[^"\\\r\n]|\\[^\r\n])*"))?)*$/;
+// The space after a `;` is read with the parameter it leads to, else before
+// the next `;`: one way only, as an agent's gateway writes this header (HB-2090).
+const mediaTypeSyntax = /^[\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+(?:\s*;(?:\s*[\w!#$%&'*+.^`|~-]+\s*=\s*(?:[\w!#$%&'*+.^`|~-]+|"(?:[^"\\\r\n]|\\[^\r\n])*"))?)*$/;
 
 function parseType(header: string | readonly string[] | undefined): MIMEType | undefined {
   const value = (typeof header === 'string' ? header : header?.length === 1 ? header[0] : undefined)?.trim();
