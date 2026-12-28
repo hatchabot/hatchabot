@@ -2,8 +2,7 @@
 
 An agent should have one clear answer to "what data can it see?" — not three
 scattered mechanisms. A **data source** is one thing an agent can access, unified
-across kinds, shown as a single list per agent (⚙ Settings → Data) with a card summary
-(`reads 2 folders · 1 writable folder`).
+across kinds, listed in one place per agent: its **Data** tab.
 
 Each source declares four things: **kind** (folder / git / …), **access** (`ro` /
 `rw`), **where the agent sees it** (`/data/<name>`, or for a folder brought in

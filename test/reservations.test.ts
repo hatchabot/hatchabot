@@ -371,13 +371,13 @@ describe('a reservation held when the process ends', () => {
     expect(w.store.latestSnapshot(id)).toMatchObject({ reason: 'pre-edit', files: { 'SOUL.md': 'You help cook.' } });
     const before = await send(w, 'GET', `/v1/agents/${id}/files/SOUL.md`);
     expect(before.statusCode).toBe(200);
-    expect(before.json()).toEqual({ name: 'SOUL.md', content: 'You help cook.' });
+    expect(before.json()).toMatchObject({ name: 'SOUL.md', content: 'You help cook.' });
     const saved = await send(w, 'PUT', `/v1/agents/${id}/files/SOUL.md`, { content: 'You help cook, and bake.' });
     expect(saved.statusCode).toBe(200);
     expect(saved.json()).toMatchObject({ saved: true });
     expect(disk.get(soul)).toBe('You help cook, and bake.');
     const after = await send(w, 'GET', `/v1/agents/${id}/files/SOUL.md`);
-    expect(after.json()).toEqual({ name: 'SOUL.md', content: 'You help cook, and bake.' });
+    expect(after.json()).toMatchObject({ name: 'SOUL.md', content: 'You help cook, and bake.' });
     expect(isBusy(id)).toBe(false);
   });
 });

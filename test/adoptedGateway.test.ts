@@ -865,7 +865,8 @@ it('checks the source before a Move switches console mode ahead of the first ros
   } finally { await w.f.close(); }
 });
 
-it.each(['lost reply', 'retryable refusal'])('retries a %s against the same replacement', async reason => {
+// 60: a gateway that is away for a minute as the rebuild ends (HB-2098).
+it.each([['lost reply', 1], ['retryable refusal', 1], ['lost reply', 60]] as const)('retries a %s against the same replacement (%i)', async (reason, times) => {
   const w = await makeWorld(LOCAL_OWNER);
   try {
     await gateway(w, 'garden');
@@ -875,8 +876,8 @@ it.each(['lost reply', 'retryable refusal'])('retries a %s against the same repl
     vi.spyOn(w.provider, 'status').mockImplementation(async (ref, identify, credential) => {
       if (credential) {
         instances.push(credential.instanceRef);
-        if (reason === 'lost reply' && instances.length === 1) return { phase: 'unknown' };
-        const reply = instances.length === 1
+        if (reason === 'lost reply' && instances.length <= times) return { phase: 'unknown' };
+        const reply = instances.length <= times
           ? { ok: false, error: { code: 'RATE_LIMITED', retryable: true, message: 'unauthorized: temporarily limited' } }
           : { ok: true, payload: { type: 'hello-ok' } };
         const exit = gatewayHealthReply(credential, reply);
@@ -886,10 +887,15 @@ it.each(['lost reply', 'retryable refusal'])('retries a %s against the same repl
       return status(ref, identify, credential);
     });
     const queue = w.routes!.services.lifecycle.queue;
-    expect(queue.kickRebuild('garden')).toBe(true);
-    await queue.inFlight('garden');
-    expect(instances).toHaveLength(2);
-    expect(instances[0]).toBe(instances[1]);
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      expect(queue.kickRebuild('garden')).toBe(true);
+      let over = false;
+      void queue.inFlight('garden')!.then(() => { over = true; });
+      while (!over) await vi.advanceTimersByTimeAsync(1000);
+    } finally { vi.useRealTimers(); }
+    expect(instances).toHaveLength(times + 1);
+    expect(new Set(instances).size).toBe(1);
     expect(w.store.getAgent('garden')?.state).toBe('RUNNING');
     expect(w.store.getAgent('garden')?.gatewayHandover).toBeUndefined();
   } finally { await w.f.close(); }

@@ -265,6 +265,10 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
   } catch (err) {
     rethrowIfCrash(err);
     const r = await putBack(deps, source, target, agentId, { ...p, newRef: progress.newRef }, { targetMayRun: progress.targetMayRun });
+    if ('notPutBack' in r) {
+      log('move.not_undone', { agentId, from: p.from, to: p.to, why: r.notPutBack, error: redactConsoleIdentities(String(err)) });
+      throw new TransferError(await endNotPutBack(store, op, target, agentId, p, r, `The move to ${targetHost.name} failed (${moveErrorExcerpt(err, 200)})`));
+    }
     if (r.orphaned) {
       // Do NOT restart the source — leave it stopped and shout, so an operator
       // resolves the orphan instead of a silent flip-flop. Held, not failed: a
@@ -431,6 +435,37 @@ async function retireSource(
   op.done(`Moved to ${p.toName}.${left ? ` Its old copy on ${p.fromName} could not be removed yet.` : ''}`);
 }
 
+/** Whether a machine has the agent's volume; undefined: it is not known here, or it does not say. */
+async function hasVolume(on: RuntimeProvider | undefined, ref: string): Promise<boolean | undefined> {
+  if (!on) return undefined;
+  try { return (await on.volumesThere([ref])).has(ref); }
+  catch (err) { rethrowIfCrash(err); return undefined; }
+}
+
+/** Nothing was undone and nothing deleted: the machine it would go back to has no copy of the agent (`gone`), or does not say (`unasked`). */
+interface NotPutBack { notPutBack: 'gone' | 'unasked' }
+const cannotGoBack = (p: MoveParams, r: NotPutBack) =>
+  (r.notPutBack === 'gone' ? `${p.fromName} has no copy of it any more` : `${p.fromName} isn't answering`);
+
+/**
+ * A move that failed and cannot be undone is over, not held, for the reason
+ * NOT_STARTED gives: recorded on the target already, the agent stays there,
+ * where its data is; not yet, its record stays and the words say where a copy is.
+ */
+async function endNotPutBack(
+  store: Pick<Store, 'getAgent' | 'markNotStarted'>, op: OpHandle, target: RuntimeProvider | undefined, agentId: string, p: MoveParams, r: NotPutBack, start: string,
+): Promise<string> {
+  const flipped = store.getAgent(agentId)?.hostId === p.to;
+  // One that did not come up there may be trying still: stopped, as the words say.
+  if (flipped) await target?.stop(store.getAgent(agentId)!.runtimeRef ?? p.oldRef).catch(rethrowIfCrash);
+  const words = flipped
+    ? `${start}, and it cannot go back: ${cannotGoBack(p, r)}. Nothing was deleted. It stays on ${p.toName}. ${NOT_STARTED}`
+    : `${start}, and it cannot be undone: ${cannotGoBack(p, r)}. Nothing was deleted: the copy the move made is still on ${p.toName}, and it may be unfinished. To go on from a backup, choose "Rebuild here, empty" (or Rebuild), then restore its newest backup.`;
+  if (p.wasRunning || !flipped) store.markNotStarted(agentId, words);
+  op.fail(words);
+  return words;
+}
+
 /**
  * Undo a move onto its source host: remove the copy on the target, point the
  * record back, put the memory-search key back, and start the source if it was
@@ -438,6 +473,7 @@ async function retireSource(
  * running, so the source was NOT started (two pollers on one bot is worse
  * than downtime). `leftover`: a copy that never started may remain on the
  * target. `sourceStartFailed`: it was running and did not come back.
+ * `targetCopyGone`: the owner says so, while the target does not answer.
  */
 async function putBack(
   deps: { store: Store; embedder?: ProvisionDeps['embedder']; log?: (event: string, detail: Record<string, unknown>) => void } & Pick<MoveDeps, 'afterStart'>,
@@ -445,10 +481,20 @@ async function putBack(
   target: RuntimeProvider | undefined,
   agentId: string,
   p: MoveParams,
-  opts: { targetMayRun: boolean },
-): Promise<{ orphaned: boolean; leftover: boolean; sourceStartFailed: boolean }> {
+  opts: { targetMayRun: boolean; targetCopyGone?: boolean },
+): Promise<{ orphaned: boolean; leftover: boolean; sourceStartFailed: boolean } | NotPutBack> {
   const { store } = deps;
   const log = deps.log ?? (() => {});
+  const ref = p.newRef ?? p.oldRef;
+  // An undo deletes no copy it cannot replace (HB-2189). The machine it goes
+  // back to may not have the agent's volume any more (this record is older than
+  // the end of the move: a power cut took the last of it back), or not say.
+  const onSource = await hasVolume(source, p.oldRef);
+  let mayBeOnly = false;
+  if (!onSource && !opts.targetCopyGone && await hasVolume(target, ref) !== false) {
+    if (onSource === false || opts.targetMayRun || store.getAgent(agentId)?.hostId === p.to) return { notPutBack: onSource === false ? 'gone' : 'unasked' };
+    mayBeOnly = true;
+  }
   // The target's memory-search decision was never applied: a later model
   // change must not record it as the agent's (night review, 2026-09-27).
   forgetEmbedDecision(agentId);
@@ -456,9 +502,9 @@ async function putBack(
   // target runtime never touches the source's storage.
   let orphaned = false;
   let leftover = false;
-  const ref = p.newRef ?? p.oldRef;
   try {
     if (!target) throw new Error('the other machine is not answering');
+    if (mayBeOnly) throw new Error('the machine it goes back to does not say whether it still has the agent');
     await target.destroy(ref, { purge: true });
   } catch {
     // The destroy failed — and the failure that landed us here (a hung remote
@@ -524,6 +570,11 @@ export interface MoveResumeDeps extends Omit<ProvisionDeps, 'provider'> {
 /** A restart undid a move and the agent did not come back: it has stopped answering, and nobody is on the page. */
 async function tellNotStarted(deps: MoveResumeDeps, agent: Agent, p: MoveParams): Promise<void> {
   await deps.tell?.(agent.ownerId, agent.id, `⚠ Hatchabot: a restart interrupted moving "${agent.name}" to ${p.toName}. The move was undone, and it did not start again on ${p.fromName}, so it is not answering. Press Start on its page, or Rebuild if it will not start.`).catch(() => false);
+}
+
+/** The same for a move a restart left where it is (endNotPutBack), in its own words. */
+async function tellNotPutBack(deps: MoveResumeDeps, agent: Agent, p: MoveParams, words: string): Promise<void> {
+  if (p.wasRunning) await deps.tell?.(agent.ownerId, agent.id, `⚠ Hatchabot: "${agent.name}" is not answering. ${words}`).catch(() => false);
 }
 
 export const machineAnswers = async (p: RuntimeProvider): Promise<boolean> => {
@@ -600,18 +651,30 @@ export async function resumeMoveHost(deps: MoveResumeDeps, opId: string): Promis
     // Before the flip: nothing on the target is in use yet. Undo.
     const targetUp = !!target && await answers(target);
     const r = await putBack(deps, source, targetUp ? target : undefined, agentId, p, { targetMayRun: false });
-    if (r.leftover) log('move.leftover', { agentId, host: p.to });
-    const left = r.leftover ? leftoverNote(p.toName) : '';
-    if (r.sourceStartFailed) {
-      op.fail(`The move to ${p.toName} was interrupted by a restart and undone, and it did not start again on ${p.fromName}. ${NOT_STARTED}${left}`);
-      await tellNotStarted(deps, agent, p);
+    if ('notPutBack' in r) {
+      log('move.not_undone', { agentId, from: p.from, to: p.to, why: r.notPutBack });
+      if (!stepReached(row.kind, row.step, 'state-copied')) {
+        await tellNotPutBack(deps, agent, p, await endNotPutBack(store, op, target, agentId, p, r, `The move to ${p.toName} was interrupted by a restart`));
+        return;
+      }
+      // Its memory was copied in whole, and is there only: the move is
+      // finished, or held below until that machine answers.
+      store.setAgentHost(agentId, p.to);
+      op.step('host-flipped');
+    } else {
+      if (r.leftover) log('move.leftover', { agentId, host: p.to });
+      const left = r.leftover ? leftoverNote(p.toName) : '';
+      if (r.sourceStartFailed) {
+        op.fail(`The move to ${p.toName} was interrupted by a restart and undone, and it did not start again on ${p.fromName}. ${NOT_STARTED}${left}`);
+        await tellNotStarted(deps, agent, p);
+        return;
+      }
+      op.rolledBack(
+        `The move to ${p.toName} was interrupted by a restart and undone — it stays on ${p.fromName}` +
+          `${p.wasRunning ? ' and is running again' : ''}.${left}`,
+      );
       return;
     }
-    op.rolledBack(
-      `The move to ${p.toName} was interrupted by a restart and undone — it stays on ${p.fromName}` +
-        `${p.wasRunning ? ' and is running again' : ''}.${left}`,
-    );
-    return;
   }
 
   // After the flip: the record already says target, and the source's volume
@@ -630,6 +693,11 @@ export async function resumeMoveHost(deps: MoveResumeDeps, opId: string): Promis
       rethrowIfCrash(err);
       // As a move in one go: a target that will not come up is rolled back.
       const r = await putBack(deps, source, target, agentId, p, progress);
+      if ('notPutBack' in r) {
+        log('move.not_undone', { agentId, from: p.from, to: p.to, why: r.notPutBack, error: redactConsoleIdentities(String(err)) });
+        await tellNotPutBack(deps, agent, p, await endNotPutBack(store, op, target, agentId, p, r, `The move to ${p.toName} could not be finished after a restart (${moveErrorExcerpt(err, 200)})`));
+        return;
+      }
       if (r.orphaned) {
         op.hold(orphanOutcome(p, `The move to ${p.toName} could not be finished after a restart`), orphanChoices(p));
         return;
@@ -668,12 +736,18 @@ export async function recoverMoveHost(deps: MoveResumeDeps, opId: string, action
     );
   }
   const r = await putBack(deps, deps.providerForHost(p.from), targetUp ? target : undefined, agentId, p, { targetMayRun });
+  if ('notPutBack' in r) throw notPutBackError(p, r);
   if (r.orphaned) {
     op.hold(orphanOutcome(p, `Putting it back on ${p.fromName} was asked for`), orphanChoices(p));
     return;
   }
   endPutBack(deps, op, agentId, p, r);
 }
+
+const notPutBackError = (p: MoveParams, r: NotPutBack) => new TransferError(
+  `It can't go back to ${p.fromName}: ${cannotGoBack(p, r)}. Nothing was deleted, and its copy on ${p.toName} may be the only one. ` +
+    (r.notPutBack === 'gone' ? `Choose "Try again" when ${p.toName} answers, and the move is finished there. If ${p.toName} is gone for good, choose "I removed the copy on ${p.toName}", then go on from a backup.` : `Try again when ${p.fromName} answers.`),
+);
 
 function endPutBack(
   deps: MoveResumeDeps, op: OpHandle, agentId: string, p: MoveParams,
@@ -718,7 +792,15 @@ async function settleOrphan(deps: MoveResumeDeps, op: OpHandle, p: MoveParams, a
   // The owner's word (copy-removed, machine away) stands in for the check: nothing there may run.
   const r = await putBack(deps, deps.providerForHost(p.from), targetUp ? target : undefined, agentId, p, {
     targetMayRun: action === 'remove-copy' || targetUp,
+    targetCopyGone: action === 'copy-removed' && !targetUp,
   });
+  if ('notPutBack' in r) {
+    if (r.notPutBack === 'unasked') throw notPutBackError(p, r);
+    // The copy there is the only one, so the record follows it: "Try again" finishes the move.
+    deps.store.setAgentHost(agentId, p.to);
+    op.hold(notPutBackError(p, r).userMessage, moveHoldChoices(p));
+    return;
+  }
   if (r.orphaned) {
     throw new TransferError(
       `Its copy on ${p.toName} could not be removed or confirmed stopped, so it stays stopped on ${p.fromName}. ` +

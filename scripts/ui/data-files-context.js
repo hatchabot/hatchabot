@@ -185,6 +185,34 @@
         if (aiDlg.open) aiDlg.close();
       }
     },
+    poolBotLeftByADeletedAgent: async () => {
+      // HB-1546, HB-1767: a bot whose agent is deleted was "in use" for good, with nothing to press.
+      const was = window.__override['/v1/pool'];
+      const bots = [
+        { username: 'kitchen_helper_bot', mine: true, leasedTo: 'a1', leasedToName: 'Kitchen Helper' },
+        { username: 'old_garden_bot', mine: true, leasedTo: 'gone', leasedToName: 'Garden Notes', agentDeleted: true },
+      ];
+      window.__override['/v1/pool'] = { availableBots: 0, bots };
+      try {
+        await openAiDlg(); showTab('pool');
+        await until(() => document.getElementById('poolList').textContent.includes('old_garden_bot'));
+        const row = (u) => [...document.querySelectorAll('#poolList .pair')].find((r) => r.textContent.includes('@' + u));
+        const buttons = (u) => [...row(u).querySelectorAll('button')].map((b) => b.textContent.trim());
+        eq('a bot in use has nothing to press', buttons('kitchen_helper_bot'), []);
+        ok('the other says whose it was: ' + row('old_garden_bot').textContent.trim(), row('old_garden_bot').textContent.includes('Garden Notes, deleted') && !row('old_garden_bot').textContent.includes('in use'));
+        eq('and can be deleted, no more', buttons('old_garden_bot'), ['🗑 Delete']);
+        ok('in a group of its own', document.getElementById('poolList').textContent.includes('Left by a deleted agent'));
+        ok('and not counted in use: ' + document.getElementById('poolStatus').textContent, document.getElementById('poolStatus').textContent.includes('1 in use by agents'));
+        window.__answer = { ...window.__answer, 'DELETE /v1/pool/old_garden_bot': [{ body: { removed: true, availableBots: 0 } }] };
+        window.__override['/v1/pool'] = { availableBots: 0, bots: bots.slice(0, 1) };
+        row('old_garden_bot').querySelector('button').click();
+        await until(() => !document.getElementById('poolList').textContent.includes('old_garden_bot'));
+        eq('asked of the server by name', calls('DELETE', /\/v1\/pool\//).at(-1).url, '/v1/pool/old_garden_bot');
+      } finally {
+        if (was === undefined) delete window.__override['/v1/pool']; else window.__override['/v1/pool'] = was;
+        if (aiDlg.open) aiDlg.close();
+      }
+    },
     settingsMessagingTab: async () => {
       // The owner (2026-11-07): Settings → Telegram, Slack and Discord on one tab, Messaging; every control kept.
       // The owner (2026-11-09): all three at once was "too much on one screen" — one at a time, picked from a list.
@@ -256,7 +284,7 @@
         ok('Telegram starts unticked', !el('agentTelegram').checked);
         ok('the pool choice waits for it', !shown('agentPoolRow') && el('agentPoolEmptyNote').hidden);
         const said = createDlg.textContent.replace(/\s+/g, ' ');
-        ok('it says where task results go without a chat app: ' + said.slice(said.indexOf('Use Telegram'), said.indexOf('Use Telegram') + 260), said.includes("its scheduled tasks' results arrive in its console conversation (the red dot on its icon), not on your phone"));
+        ok('it says where task results go without a chat app: ' + said.slice(said.indexOf('Use Telegram'), said.indexOf('Use Telegram') + 260), said.includes("its scheduled tasks' results arrive in its console conversation (the blue dot on its icon), not on your phone"));
         el('agentTelegram').click();
         ok('ticked: the pool choice, on', shown('agentPoolRow') && el('agentUsePool').checked && el('agentPoolEmptyNote').hidden);
         el('agentTelegram').click();

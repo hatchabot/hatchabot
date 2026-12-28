@@ -8,7 +8,8 @@ import type { CronMarkStore } from '../../store/cronMarkStore.js';
 import type { Store } from '../../store/store.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import type { Trace } from '../coordination/trace.js';
-import { CRON_QUICK_CHECK_MS, legacyTaskFingerprint, cronTargetFor, readCronStore, retargetDue, retargetImplicitCrons, type Cron, type CronTargetStore } from './crons.js';
+import { CRON_QUICK_CHECK_MS, legacyTaskFingerprint, cronTargetFor, readCronStore, retargetDue, retargetImplicitCrons, type AttachedBots, type Cron, type CronTargetStore } from './crons.js';
+import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
 import { commandOwnersFor } from '../members/commandOwners.js';
 import { agentTimeZone } from './timezone.js';
 import { dueTaskNotes, taskNoteText } from './taskNotes.js';
@@ -62,11 +63,13 @@ export function createTaskSweeps(deps: TaskSweepsDeps): TaskSweeps {
   const { store, providerFor, trace, taskNotePush, applyFilesCap, finishDeferredAdopts, warn } = deps;
 
   /**
-   * The chat apps an agent is in now: a task naming another is re-pointed
-   * (HB-0401). Not while tasks are still being adopted: the next try compares
+   * The chat apps an agent is in now, and its bot on each: a task naming
+   * another app is re-pointed (HB-0401), and one naming another bot drops it
+   * (HB-2141). Not while tasks are still being adopted: the next try compares
    * recipients to tell what was already brought over, and would add it twice.
    */
-  const attachedApps = (agentId: string) => (store.listAdoptPending().some((r) => r.agentId === agentId) ? undefined : store.listChannelsForAgent(agentId).map((c) => c.kind));
+  const attachedApps = (agentId: string): AttachedBots | undefined => (store.listAdoptPending().some((r) => r.agentId === agentId) ? undefined
+    : Object.fromEntries(store.listChannelsForAgent(agentId).map((c) => [c.kind, c.kind === 'telegram' ? c.accountId : CHANNEL_ACCOUNT])));
   /** A slow schedule read may outlive an ownership, runtime or runner change. */
   const cronReadContext = (a: Agent) => {
     const provider = providerFor(a.hostId);

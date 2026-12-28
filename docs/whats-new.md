@@ -57,7 +57,7 @@ For people who use Hatchabot, not the change log (that is CHANGELOG.md).
   end of Advanced.
 - **Files** (v2.165.0): sort by name, size or date; text, images, sound,
   video and PDF open in the tab itself with ← Back (v2.166.0).
-- **Settings → Data has a Test button** (v2.165.0) on every folder and repo,
+- **An agent's Data tab has a Test button** (v2.165.0) on every folder and repo,
   so "the key is not on the repo yet" shows up before a rebuild fails to
   clone.
 - **Settings → Messaging → Telegram → Use only my own bots** (v2.165.0): a tick per
@@ -196,8 +196,8 @@ For people who use Hatchabot, not the change log (that is CHANGELOG.md).
   downloaded stays down.
 - **Usage counts real tokens**, call by call from each agent's transcripts;
   it used to show the size of each conversation, not what was spent, so a
-  busy agent looked cheap. The last 8 days fill in at once. Status → Usage
-  also shows the last 3, 6, 9 or 12 hours.
+  busy agent looked cheap. The last 8 days fill in at once. Usage also shows
+  the last 3, 6, 9 or 12 hours.
 - **Web chat guests use OpenClaw's real chat** (v2.111.0): someone you give
   web chat to sees only their own conversation, with a member's rights. The
   agent's memory is still shared, and a guest's turn can run commands in the

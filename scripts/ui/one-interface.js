@@ -56,6 +56,77 @@
         v2SetView('group'); await loadTodos(); await refresh(false);
       }
     },
+    plansOutliveAFailedRead: async () => {
+      // HB-2156: one failed read of the planned agents was taken for "none": they were gone from the home screen until one was
+      // added or removed by hand, or the page was loaded again.
+      const plan = (id, name) => ({ id, name, createdAt: '2026-12-01T00:00:00.000Z' });
+      const shown = () => [...document.querySelectorAll('.v2planned .v2name')].map((x) => x.textContent);
+      const fails = () => { window.__answer['GET /v1/agent-todos'] = [{ status: 502, body: { error: 'Bad gateway' } }]; };
+      const reads = () => calls('GET', /^\/v1\/agent-todos$/).length;
+      window.__override['/v1/agent-todos'] = { todos: [plan('t1', 'Recipe Box'), plan('t2', 'Book Club')] };
+      try {
+        v2SetView('group');
+        agentTodos = null; fails(); window.__calls.length = 0;
+        renderV2(); // as a page just opened: the first draw reads them
+        await until(() => reads() === 1 && !todosBusy);
+        await refresh(false);
+        await until(() => !todosBusy);
+        eq('the next read of the agents brings them', shown(), ['Recipe Box', 'Book Club']);
+        await refresh(false);
+        eq('and they are not read at every one', reads(), 2);
+        // A plan added, and the read after it fails: those shown stay, and the new one comes with the next.
+        window.__answer['POST /v1/agent-todos'] = [{ body: { todo: plan('t3', 'Chore Chart') } }];
+        window.__override['/v1/agent-todos'].todos.push(plan('t3', 'Chore Chart')); fails();
+        $('v2TodoNew').value = 'Chore Chart';
+        await addTodo();
+        eq('a read that fails takes none away', shown(), ['Recipe Box', 'Book Club']);
+        await refresh(false);
+        await until(() => !todosBusy);
+        eq('and the one added comes', shown(), ['Recipe Box', 'Book Club', 'Chore Chart']);
+      } finally {
+        delete window.__override['/v1/agent-todos']; for (const k of ['GET', 'POST']) delete window.__answer[k + ' /v1/agent-todos'];
+        await loadTodos(); await refresh(false);
+      }
+    },
+    aGroupNameBeingTypedIsNotDrawnOver: async () => {
+      // HB-2155: a poll that changed anything on the home screen replaced the heading being typed in. The half of the name
+      // typed so far was sent as the group's new one, and the rest of it went nowhere.
+      const list = await (await fetch('/v1/agents')).json();
+      const fleet = (state) => { window.__override['/v1/agents'] = list.map((a) => a.id === 'a1' ? { ...a, group: 'Kitchen', state } : a); };
+      const heading = () => [...document.querySelectorAll('#v2groups h3.group-name')].find((h) => h.isContentEditable || h.textContent === 'Kitchen');
+      const tile = () => document.querySelector('.v2agent[data-v2id="a1"]').getAttribute('aria-label');
+      const edit = async () => {
+        fleet('RUNNING'); await refresh(false);
+        const was = tile();
+        heading().closest('.v2ghead').querySelector('[aria-label="Rename group"]').click();
+        ok('its name can be typed in', heading().isContentEditable && document.activeElement === heading());
+        heading().textContent = 'Gar';
+        fleet('STOPPED'); await refresh(false);
+        return was;
+      };
+      window.__answer['POST /v1/groups/rename'] = [{ body: { renamed: 1 } }];
+      scenarioReply('POST /v1/groups/rename', { renamed: 1 });
+      try {
+        v2SetView('group'); window.__calls.length = 0;
+        const was = await edit();
+        eq('a poll with news: still being typed in, nothing sent', [heading()?.textContent, document.activeElement === heading(), calls('POST', /groups\/rename$/).length], ['Gar', true, 0]);
+        heading().textContent = 'Garden';
+        heading().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        await until(() => document.getElementById('toastBox').textContent.includes('Group renamed to Garden'));
+        eq('sent whole, once', calls('POST', /groups\/rename$/).map((c) => c.body), [{ from: 'Kitchen', to: 'Garden' }]);
+        ok('the Enter that ended it began no other', !document.querySelector('#v2groups h3.editing'));
+        await until(() => tile() !== was);
+        // Esc, and a change of person: not sent, and the news is drawn.
+        for (const [how, end] of [['Esc', () => heading().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))],
+          ['another person', () => runPageHooks('accountLeaving')]]) {
+          const before = await edit(), h = heading();
+          end();
+          eq(how + ': no longer typed in, its name as it was', [h.isContentEditable, h.textContent], [false, 'Kitchen']);
+          await refresh(false);
+          eq(how + ': nothing more sent, and the news drawn', [calls('POST', /groups\/rename$/).length, tile() !== before], [1, true]);
+        }
+      } finally { v2GroupEditEnd?.(); delete window.__override['/v1/agents']; await refresh(false); }
+    },
     agentMoveKeepsTheNewSheet: async () => {
       moveReply('a2');
       const h = auditHold(), beforeSort = v2Sort;

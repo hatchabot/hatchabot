@@ -22,7 +22,7 @@ const response = (value: unknown, extra: Partial<ExecResult> = {}): ExecResult =
 /** runSkillTrial on a host that answers its script with `value` as its output. */
 const trial = (value: unknown, extra: Partial<ExecResult> = {}) => runSkillTrial({ execShell: async () => response(value, extra) }, target, skill);
 
-function sandbox({ mode = 'ok', native = false, providerNative = false, runtimeModelId = 'anthropic/fixture', codeMode = true, version = '2026.9.8', expiresAt, own }: { mode?: string; native?: boolean; providerNative?: boolean; runtimeModelId?: string; codeMode?: boolean; version?: string; expiresAt?: number; own?: 'db' | 'jsonl' } = {}) {
+function sandbox({ mode = 'ok', native = false, providerNative = false, runtimeModelId = 'anthropic/fixture', codeMode = true, version = '2026.9.8', versionMs = 0, timersFaster = 1, expiresAt, own }: { mode?: string; native?: boolean; providerNative?: boolean; runtimeModelId?: string; codeMode?: boolean; version?: string; versionMs?: number; timersFaster?: number; expiresAt?: number; own?: 'db' | 'jsonl' } = {}) {
   const home = readerHome('hb-skill-trial-test-'); dirs.push(home);
   const bin = join(home, 'bin'), state = join(home, '.openclaw'), temporary = join(home, 'tmp');
   mkdirSync(bin); mkdirSync(state); mkdirSync(temporary);
@@ -50,7 +50,7 @@ function sandbox({ mode = 'ok', native = false, providerNative = false, runtimeM
   writeFileSync(join(bin, 'openclaw'), `#!/usr/bin/env node
 const fs=require('node:fs'),path=require('node:path');
 const argv=process.argv.slice(2);
-if(argv[0]==='--version'){process.stdout.write(${JSON.stringify(version)});process.exit(0);}
+if(argv[0]==='--version'){if(${mode === 'no-start'})process.exit(1);setTimeout(()=>process.stdout.write(${JSON.stringify(version)}),${versionMs});return;}
 const workspace=argv[argv.indexOf('--cwd')+1],configPath=argv[argv.indexOf('--config')+1];
 const config=JSON.parse(fs.readFileSync(configPath,'utf8'));
 const content=fs.readFileSync(path.join(workspace,'skills','hatchabot-writing','SKILL.md'),'utf8');
@@ -131,7 +131,8 @@ if(mode==='spend-refused'){
   put.run('s1',2,2,refused('x2','claude-opus-4-8','error','API rate limit reached',{input:0,output:0}),null);
   put.run('s1',3,3,refused('x3','claude-opus-4-8','error','overloaded_error: Overloaded',{input:0,output:0}),null);
   put.run('s1',4,4,refused('x4','claude-haiku-4-5','timeout','Rate limit: try again later'),null);
-  put.run('s1',5,5,call('e1','claude-opus-4-8',{input:100,output:40,cacheRead:2000,cacheWrite:300}),null);
+  // One call, and OpenClaw's copy of it under a new id (HB-2170).
+  for(const [n,id] of [[5,'e1'],[6,'e2']])put.run('s1',n,n,call(id,'claude-opus-4-8',{input:100,output:40,cacheRead:2000,cacheWrite:300}).replace('"role"','"timestamp":1760000000000,"role"'),null);
   db.close();
   const sessions=path.join(stateDir,'agents',${JSON.stringify(target.slug)},'sessions');fs.mkdirSync(sessions,{recursive:true});
   fs.writeFileSync(path.join(sessions,'s2.jsonl'),refused('x1','claude-opus-4-8','error','429 rate_limit_error: This request would exceed the rate limit'));
@@ -179,8 +180,11 @@ if(mode==='unicode-chunks'){
   const generated = skillTrialScript(target, skill, expiresAt);
   expect(generated.split(literal)).toHaveLength(2);
   const script = putPath(generated, literal, inShell(JSON.stringify(state)));
+  // Every timer, the script's limits and the CLI's own, passes `timersFaster` times as fast, so a test need not wait them out.
+  const faster = join(home, 'faster.cjs');
+  writeFileSync(faster, `const real=setTimeout;globalThis.setTimeout=(f,ms,...a)=>real(f,ms/${timersFaster},...a);`);
   const run = () => {
-    const result = spawnSync('/bin/sh', ['-c', script], { cwd: home, env: scriptEnv(home, pathEntry(bin), { TMPDIR: temporary }),
+    const result = spawnSync('/bin/sh', ['-c', script], { cwd: home, env: scriptEnv(home, pathEntry(bin), { TMPDIR: temporary, ...(timersFaster > 1 ? { NODE_OPTIONS: `--require=${faster}` } : {}) }),
       encoding: 'utf8', timeout: 12000, maxBuffer: 1024 * 1024 });
     expect(result.status, result.stderr).toBe(0);
     expect(readFileSync(join(state, 'openclaw.json'), 'utf8')).toBe(original);
@@ -292,6 +296,15 @@ describe('the generated runner against an isolated CLI shim', () => {
   });
   it('lets in only the release it was checked on, as before', () => {
     for (const version of ['2026.9.8', 'OpenClaw 2026.9.8 (made-up)']) expect(sandbox({ version }).run().status, version).toBe('completed');
+  });
+  // HB-1250: a start of the CLI takes seconds on a busy machine. Past five it was cut off, and Practice said that release has no practice.
+  it('waits for a release named only after six seconds, as on a busy machine', () => {
+    expect(sandbox({ versionMs: 6000, timersFaster: 2 }).run().status).toBe('completed');
+  });
+  it.each([['is not named in twenty seconds', { versionMs: 60_000, timersFaster: 10 }], ['is not named by a CLI that dies as it starts', { mode: 'no-start' }]])('a release that %s is said so, not taken for one without practice or for a run that reached its limit, and no model is started', (_how, options) => {
+    const s = sandbox(options);
+    expect(s.run()).toEqual({ status: 'unavailable', reason: 'release_unread' });
+    expect(existsSync(s.capture)).toBe(false);
   });
   it('rejects symlinked config before starting a model', () => {
     const s = sandbox(), source = join(s.state, 'openclaw.json'), other = join(s.state, 'other.json');
@@ -692,6 +705,7 @@ describe('provider boundary and safe result projection', () => {
     const unknown = await said({ status: 'unavailable', reason: 'model_unknown' });
     expect(unknown.reason).toBe('model_unknown');
     expect(unknown.message).toContain("does not know this agent's model");
+    expect((await said({ status: 'unavailable', reason: 'release_unread' })).message).toMatch(/^Practice did not start: .* within 20 seconds.* Nothing was run or spent\./);
     expect((await said({ status: 'unavailable', reason: 'private words' })).reason).toBeUndefined();
     expect((await said({ status: 'timeout', reason: 'run_failed' })).reason).toBeUndefined();
   });

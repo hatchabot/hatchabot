@@ -4,9 +4,10 @@ import QRCode from 'qrcode';
 import { z } from 'zod';
 import { slackManifest } from '../../channels/slack.js';
 import { mayNameWearer, wearerViewer } from '../../domain/botWearer.js';
+import { telegramRefusedToken } from '../../channels/telegramManual.js';
 import { setTelegramDisplayName } from '../../channels/telegramName.js';
 import { auditBots, type HostBots } from '../../orchestrator/channels/bots.js';
-import { telegramRefusedToken, type ChangeCaller } from '../../orchestrator/channels/botChanges.js';
+import type { ChangeCaller } from '../../orchestrator/channels/botChanges.js';
 import { pairingKind, type Knock } from '../../orchestrator/channels/knocks.js';
 import type { SpareKind } from '../../orchestrator/channels/spareBots.js';
 import { AdmitError, announceToMembers, denyPairing, waitingInvitees } from '../../orchestrator/members/members.js';
@@ -101,7 +102,7 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext, g
               .list()
               .filter((b) => ownsLocalHost(req) || !b.ownerId || b.ownerId === ownerIdOf(req))
               .map((b) => ({ ...b, wornBy: b.leasedTo ?? store.findAgentUsingAccount(b.username)?.id }))
-              .map((b) => ({ ...b, named: mayNameWearer(b.wornBy, viewer) }))
+              .map((b) => ({ ...b, wearer: b.wornBy ? store.getAgent(b.wornBy) : undefined, named: mayNameWearer(b.wornBy, viewer) }))
               .map((b) => ({
                 username: b.username,
                 // Leased, or free in the pool while a live agent's channel row
@@ -113,7 +114,9 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext, g
                 leasedTo: b.wornBy && b.named ? b.wornBy : b.wornBy ? true : undefined,
                 // Which agent wears this bot right now — names beat ids in
                 // a roster meant for humans.
-                leasedToName: b.wornBy && b.named ? store.getAgent(b.wornBy)?.name : undefined,
+                leasedToName: b.named ? b.wearer?.name : undefined,
+                // Held by no agent any more: its lease outlived its agent, and Delete takes it out (HB-1767).
+                agentDeleted: (!!b.leasedTo && b.wearer?.state === 'DELETED') || undefined,
                 ownerId: ownsLocalHost(req) ? b.ownerId : undefined, // undefined = shared house bot
                 shared: !b.ownerId,
                 mine: b.ownerId === ownerIdOf(req),

@@ -19,7 +19,7 @@ it('a failed fleet preflight leaves an existing core-live household agent alone'
     // @ts-expect-error plain JS scenario
     const google = await import('../scripts/google-scenarios.mjs');
     await expect(core.run()).rejects.toThrow(/403/);
-    await expect(google.run(async () => [{}])).rejects.toThrow(/403/);
+    await expect(google.run(async () => [{}, {}])).rejects.toThrow(/403/);
     expect(household.get('other')).toBe('zz google test notes');
     expect(household.get('existing')).toBe('core-live notes');
   } finally { vi.unstubAllGlobals(); vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); }

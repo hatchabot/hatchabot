@@ -180,7 +180,7 @@ function fleetResDraw(r) {
           <td style="text-align:right;font-variant-numeric:tabular-nums" class="sub"${c.clearedAt ? html` title="Since you cleared it ${ago(c.clearedAt)} ago"` : ''}>${c.memPeakBytes ? mb(c.memPeakBytes) : '—'}${c.agentId && c.mine !== false ? html` <button class="hbtn" style="padding:0 4px;font-size:11px" ${onAction('click', 'fleetResClear', [`${c.agentId ?? ''}`])} title="Forget this agent's peak and cap hits; they count from now">×</button>` : ''}</td>
           <td style="text-align:right;font-variant-numeric:tabular-nums" class="sub">${c.swapBytes ? mb(c.swapBytes) : c.swapBytes === 0 ? '0' : '—'}</td>
           <td style="text-align:right;font-variant-numeric:tabular-nums${c.memCapHits || c.memOomKills ? ';color:var(--warn);font-weight:600' : ''}"${c.memCapHits || c.memOomKills ? '' : html` class="sub"`}>${c.memCapHits === undefined ? '—' : `${c.memCapHits}${c.memOomKills ? ` · killed ${c.memOomKills}×` : ''}`}</td></tr>`)}
-      </tbody></table>${h.totals?.machineMemBytes && h.totals.memPeakBytes > 0.8 * h.totals.machineMemBytes ? html`<div class="sub" style="margin-top:6px;color:var(--warn)">⚠ If every container hit its peak at once they would want ${mb(h.totals.memPeakBytes)} of this machine's ${mb(h.totals.machineMemBytes)}. Caps are ceilings, not reservations — but this is close: lower some caps or move agents.</div>` : ''}${rows.some(c => c.memCapHits) ? html`<div class="sub" style="margin-top:6px">⚠ ${rows.filter(c => c.memCapHits).length === 1 ? 'One container has' : `${rows.filter(c => c.memCapHits).length} containers have`} run into the memory cap. An OpenClaw 2026.9 gateway idles near 1 GB, and an agent's own jobs sit on top of that: give that agent more (its sheet → Runtime → Memory cap, applied right away) or ask it to run smaller jobs.</div>` : ''}` : ''}</div>`;
+      </tbody></table>${h.totals?.machineMemBytes && h.totals.memPeakBytes > 0.8 * h.totals.machineMemBytes ? html`<div class="sub" style="margin-top:6px;color:var(--warn)">⚠ If every container hit its peak at once they would want ${mb(h.totals.memPeakBytes)} of this machine's ${mb(h.totals.machineMemBytes)}. Caps are ceilings, not reservations — but this is close: lower some caps or move agents.</div>` : ''}${rows.some(c => c.memCapHits) ? html`<div class="sub" style="margin-top:6px">⚠ ${rows.filter(c => c.memCapHits).length === 1 ? 'One container has' : `${rows.filter(c => c.memCapHits).length} containers have`} run into the memory cap. An OpenClaw 2026.9 gateway idles near 1 GB, and an agent's own jobs sit on top of that: give that agent more (its Advanced tab → Memory cap, applied right away) or ask it to run smaller jobs.</div>` : ''}` : ''}</div>`;
   })}` : html`<div class="sub">Nothing running.</div>`;
 }
 async function fleetResClear(agentId) {
@@ -515,9 +515,9 @@ async function saveDescription() {
   const persona = $('editDesc').value.trim();
   const f = sheetSave('editDesc').hold('descBtn');
   try {
-    await f.request(`/v1/agents/${f.id}`, { method: 'PATCH', body: { persona } });
+    const r = await f.request(`/v1/agents/${f.id}`, { method: 'PATCH', body: { persona } });
     f.saved();
-    f.say(persona ? 'Description saved' : 'Description cleared');
+    f.say((persona ? 'Description saved' : 'Description cleared') + (r?.warning ? `, but ⚠ ${r.warning}` : ''), r?.warning ? 15000 : undefined);
     await refresh(false); // repaint the card's one-liner
   } catch (e) { f.fail(e); }
   finally { f.done(); }
@@ -603,7 +603,7 @@ function cronNoteHint(s) {
   if (s.noteReach) return '';
   const ops = (agents || []).find(a => a.ops);
   const fix = ops
-    ? html`Give your Hatchabot agent a Telegram bot and send it a message, so it knows where you are — <button type="button" class="linkish" ${onAction('click', 'openV2Agent', [`${ops.id ?? ''}`, "messaging"])}>its chat apps</button>.`
+    ? html`Give your Hatchabot agent a Telegram bot and send it a message, so it knows where you are — <button type="button" class="linkish" ${onAction('click', 'v2SwitchAgent', [`${ops.id ?? ''}`, "messaging"])}>its chat apps</button>.`
     : 'Set up your Hatchabot agent and give it a Telegram bot first.';
   return html`<div class="sub cron-note-hint" style="margin:6px 0">📱 "Tell me on Telegram when it runs" sends a note from your Hatchabot agent's bot. ${fix}${s.notes.size > (s.slackNotes?.size || 0) ? ' Until then, the Telegram notes already asked for are not sent.' : ''}</div>`;
 }
@@ -661,8 +661,8 @@ function editCronJob(id) {
   if (c.payloadKind === 'command') { toast('Shell-command tasks are edited by asking the agent (they carry scripts, not messages).'); return; }
   if (!c.scheduleExpr && !c.everyMs) { toast('This is a one-shot task — edit it by asking the agent, or delete and re-add.'); return; }
   s.editingId = id;
-  s.baseline = cronFormOf(s, c);
-  fillCronForm(s, s.baseline);
+  fillCronForm(s, cronFormOf(s, c));
+  s.baseline = s.draft; // as the form holds it (a line break of a message is another one there), so untouched is unchanged
   showCronEdit(s);
   s.field('cronEditNote').scrollIntoView({ block: 'start', behavior: 'smooth' });
   s.field('cronName').focus({ preventScroll: true });
@@ -1225,8 +1225,8 @@ async function del(id, name) {
   // Deliberately annoying: deletion erases the agent's memory for good, so it
   // costs a typed confirmation, not a reflex click.
   const a = agents.find(x => x.id === id);
-  // A copy downloaded while it stood stopped may be answering elsewhere: its bot is not parked then.
-  const copyElsewhere = !!a?.exportedAt && a.state !== 'RUNNING';
+  // A copy downloaded while it stood stopped may be answering elsewhere: its bot is not parked then, unless the copy went without it.
+  const copyElsewhere = !!a?.exportedAt && !a.botStayed && a.state !== 'RUNNING';
   // Held while Hatchabot's Docker had none of this machine's agents (HB-1733): its container may still run on the other one.
   // Not once "Rebuild here, empty" was chosen: the server parks its bot then (HB-1741).
   const heldElsewhere = !!a && v2DockerHeld(a);

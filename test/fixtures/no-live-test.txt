@@ -18,10 +18,10 @@ src/api/ops/cliChatModel.ts
 src/api/ops/mgmtChat.ts
 src/api/ops/mgmtLlm.ts
 src/api/ops/opsAgentRoutes.ts
-src/mgmt/anthropicModel.ts
+src/mgmt/answer.ts
 src/mgmt/apiClient.ts
 src/mgmt/broker.ts
-src/mgmt/llm.ts
+src/mgmt/definitionCard.ts
 src/ops/opsAgent.ts
 src/ops/push.ts
 src/orchestrator/ops/opsToolsRefresh.ts
@@ -83,6 +83,7 @@ src/orchestrator/backups/backupSets.ts
 src/api/data/googleRoutes.ts
 src/orchestrator/google/accessChecks.ts
 src/orchestrator/google/googleClient.ts
+src/orchestrator/google/noSendPass.ts
 
 # No live scenario submits a field report, reads release notes or searches the support playbook.
 src/api/machine/releaseNotesRoutes.ts

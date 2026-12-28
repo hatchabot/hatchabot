@@ -60,9 +60,10 @@ EOF
   exit 0
 fi
 if [ "${1:-}" = --uninstall ]; then
-  systemctl --user disable --now "$NAME.timer" 2>/dev/null || true
+  . "$(dirname "$0")/systemd-quote.sh"
+  stop_user_timer "$NAME" || exit 1
   rm -f "$UNITS/$NAME.service" "$UNITS/$NAME.timer"
-  systemctl --user daemon-reload
+  systemctl --user daemon-reload 2>/dev/null || true
   echo "Stopped following the newest release. Deploy by hand with deploy-release.sh."
   exit 0
 fi

@@ -49,9 +49,9 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/api/machine/machineRoutes.ts` — `'/v1/hosts/:id'`; `src/orchestrator/machines/hosts.ts` — `inUse`; `src/orchestrator/transfer/moveHost.ts` — `recoverMoveHost`
 
 ### A pinned agent moved "on the runner's default image" lost its image after a restart undid the move
-- **Check:** the move was made with "use the runner's default image" (`--drop-pin`), Hatchabot restarted during it, the move shows "interrupted by a restart and undone", and the agent's Runtime tab no longer names its image.
+- **Check:** the move was made with "use the runner's default image" (`--drop-pin`), Hatchabot restarted during it, the move shows "interrupted by a restart and undone", and the Image list on the agent's Advanced tab no longer names its image.
 - **Cause:** the pin was dropped before the move was recorded, so the rollback after the restart put the agent back on its machine without it; its next rebuild used the default image and lost the extra packages.
-- **Fix:** upgrade: the pin is dropped by the move itself and put back whenever the move is undone. For an agent already affected, pin it to its image again (Runtime tab), then rebuild.
+- **Fix:** upgrade: the pin is dropped by the move itself and put back whenever the move is undone. For an agent already affected, pin it to its image again (its Advanced tab, under Runtime), then rebuild.
 - **Fixed in:** `v2.168.0`
 - **Code:** `src/orchestrator/transfer/moveHost.ts` — `keepPin`, `droppedImage`; `src/api/data/transferRoutes.ts` — `'/v1/agents/:id/move-host'`
 
@@ -222,6 +222,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** delete the stranded agent and make it again on a machine that exists. Since the fix a runner being removed takes no new agent ("That host is being removed."), a move to it checks it is still there before it starts, and the removal looks again before it touches the runner and just before it deletes it, and stops if an agent arrived.
 - **Fixed in:** `v2.171.0`
 - **Code:** `src/api/machine/machineRoutes.ts` — the `'/v1/hosts/:id'` delete route; `src/orchestrator/machines/hosts.ts` — `remove`, `beginRemoval`; `src/orchestrator/machines/hostProviders.ts` — `removingHosts`; `src/orchestrator/transfer/transfer.ts` — `importAgent`; `src/orchestrator/transfer/moveHost.ts` — `moveAgentToHost`
+
 ### A second runner on the same machine, at the default port, is reached on the first one's port
 - **Check:** `ssh -G <runner-host> | grep -E '^(port|user) '` on the Hatchabot machine shows the port (or user) of an address added earlier, and `~/.ssh/config` has a `Port` or `User` line under `# agentclaw-runner: <host>`.
 - **Cause:** the managed block is one per hostname, and it kept the port and user of the first address added for that machine; a later address with no port (or no user) inherited them.
@@ -408,7 +409,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** after Install image to a runner of another CPU, agents there lack memory search or Slack and Discord, or behave differently than here.
 - **Check:** the Activity entry, or after upgrading the toast "It is not built quite as this machine's image is: …".
 - **Cause:** the runner pulls the published image, and only extra packages are built onto it.
-- **Fix:** build an image on the runner that matches this machine's (Settings → Advanced → Runtime images, or scripts/build-runtime-image.sh there), or use a default image that matches the published one.
+- **Fix:** build an image on the runner that matches this machine's (scripts/build-runtime-image.sh there), or use a default image that matches the published one.
 - **Fixed in:** `v2.191.0` (HB-1189).
 - **Code:** `src/orchestrator/machines/runnerSetup.ts` — `installRuntimeImage`; `src/orchestrator/machines/imageInstalls.ts` — `installedDiffers`; `src/orchestrator/machines/buildInputs.ts` — `inputsDiffer`; `web/app/hosts.js` — `followImageCopy`
 

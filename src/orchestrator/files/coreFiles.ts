@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { fieldsLeftOut, leftOutNote } from '../../domain/templateParams.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
@@ -12,8 +14,8 @@ export const EDITABLE_FILES = new Set<string>(CORE_FILES);
 export const workspacePath = (slug: string, name: string) =>
   `/home/node/.openclaw/agents/${slug}/agent/${name}`;
 
-/** Why not, with the status the route answers and its words. */
-export type FileRefusal = { ok: false; status: number; error: string };
+/** Why not, with the status the route answers and its words; `code` names a case the page decides on. */
+export type FileRefusal = { ok: false; status: number; error: string; code?: 'changed' };
 
 /**
  * An agent's core files (SOUL.md, AGENTS.md, MEMORY.md) read and saved from
@@ -25,10 +27,16 @@ export type FileRefusal = { ok: false; status: number; error: string };
  * is a result with its status and words.
  */
 export interface CoreFiles {
-  /** The file as it is, read under the snapshot's cap; one that is not there is editable as empty. */
-  read(agent: Agent, name: string): Promise<{ ok: true; body: { name: string; content: string; missing?: true } } | FileRefusal>;
-  /** Save it: the files turn, then the busy flag, a snapshot first. Throws what it does not word. */
-  save(agent: Agent, name: string, content: string): Promise<{ ok: true; body: { saved: true } } | FileRefusal>;
+  /** The file as it is, read under the snapshot's cap; one that is not there is editable as empty, its `revision` null. */
+  read(agent: Agent, name: string): Promise<{ ok: true; body: { name: string; content: string; revision: string | null; missing?: true } } | FileRefusal>;
+  /**
+   * Save it: the files turn, then the busy flag, a snapshot first. Throws what it does not word.
+   * `expected`: the revision the text was written from (HB-2111). The file is then replaced only
+   * while it is still that one, or refused as `changed`: an agent writes to its own MEMORY.md.
+   * Without it (the manager, a page from before it) the file is replaced whatever it is now.
+   * `warning`: the setup fields the file filled in before and does not now (HB-2110).
+   */
+  save(agent: Agent, name: string, content: string, expected?: string | null): Promise<{ ok: true; body: { saved: true; revision: string; warning?: string } } | FileRefusal>;
 }
 
 export interface CoreFilesDeps {
@@ -62,9 +70,9 @@ export function createCoreFiles(deps: CoreFilesDeps): CoreFiles {
     // link, a hard link, a folder or not a plain file is refused, saying what
     // it is and how to put a file in its place; a Save writes a file of its
     // own over a link, never through it.
-    let content: string | undefined;
+    let content: string | undefined, revision: string | null = null;
     try {
-      content = await readCoreFile(providerFor(agent.hostId), agent.runtimeRef!, agent.slug, name);
+      content = await readCoreFile(providerFor(agent.hostId), agent.runtimeRef!, agent.slug, name, { onRevision: (sha256) => { revision = sha256; } });
     } catch (err) {
       if (err instanceof CoreFileLinkError) {
         const folder = err.kind !== 'link' && err.kind !== 'hardlink';
@@ -79,13 +87,15 @@ export function createCoreFiles(deps: CoreFilesDeps): CoreFiles {
     // A file that is not there is editable as empty: saving creates it.
     // Said apart from one that is there and empty.
     return content === undefined
-      ? { ok: true, body: { name, content: '', missing: true } }
-      : { ok: true, body: { name, content } };
+      ? { ok: true, body: { name, content: '', revision, missing: true } }
+      : { ok: true, body: { name, content, revision } };
   };
 
-  const save: CoreFiles['save'] = async (agent, name, content) => {
+  const save: CoreFiles['save'] = async (agent, name, content, expected) => {
     // base64 through the shell so arbitrary content can't break quoting.
     const b64 = Buffer.from(content, 'utf8').toString('base64');
+    const revision = createHash('sha256').update(content, 'utf8').digest('hex');
+    let changed = false, warning: string | undefined;
     try {
       // The files turn first, then the busy flag, as Apply values takes
       // them: a snapshot by hand reading the files meanwhile kept the old
@@ -94,7 +104,14 @@ export function createCoreFiles(deps: CoreFilesDeps): CoreFiles {
         const fresh = freshRunning(agent.id, () => 'Start the agent to edit its files.');
         // Version the files BEFORE overwriting — a bad save must be recoverable.
         await autoSnapshot(snapshotDeps(fresh), agent.id, 'pre-edit');
-        const r = await writeFileInAgent(providerFor(fresh.hostId), fresh.runtimeRef, workspacePath(fresh.slug, name), b64);
+        let r = await writeFileInAgent(providerFor(fresh.hostId), fresh.runtimeRef, workspacePath(fresh.slug, name), b64, {},
+          expected === undefined ? undefined : { sha256: expected });
+        if (r.code === 3 && /it changed meanwhile/.test(r.stderr)) {
+          // This very text is there already (Save pressed again, its first answer lost): saved, and its layer below.
+          const found = await read(fresh, name);
+          if (found.ok && found.body.revision === revision) r = { ...r, code: 0 };
+          else changed = true;
+        }
         // Keep the template layer in step with a direct edit: the layer is
         // what "Apply values" re-renders from, and a frozen import-time copy
         // silently REVERTED any approved rewrite on the next value change
@@ -104,13 +121,19 @@ export function createCoreFiles(deps: CoreFilesDeps): CoreFiles {
         // Its one key, the rest as it is now: written back whole as read
         // before the write, a persona changed meanwhile went back (HB-0567).
         // Before the turn ends, so a snapshot after it has the pair.
-        if (r.code === 0 && store.getAgent(agent.id)?.paramFiles && (name === 'SOUL.md' || name === 'AGENTS.md')) {
-          store.setAgentParamFile(agent.id, name === 'SOUL.md' ? 'soul' : 'agents', content);
+        const now = store.getAgent(agent.id);
+        if (r.code === 0 && now?.paramFiles && (name === 'SOUL.md' || name === 'AGENTS.md')) {
+          const key = name === 'SOUL.md' ? 'soul' : 'agents';
+          warning = leftOutNote(name, fieldsLeftOut(now.parameters, now.paramFiles[key], content));
+          store.setAgentParamFile(agent.id, key, content);
         }
         return r;
       }));
+      if (changed) {
+        return { ok: false, status: 409, code: 'changed', error: `${name} changed after you opened it (an agent writes to its own files too), so nothing was saved.` };
+      }
       if (res.code !== 0) return { ok: false, status: 500, error: 'Write failed' };
-      return { ok: true, body: { saved: true } };
+      return { ok: true, body: { saved: true, revision, ...(warning && { warning }) } };
     } catch (err) {
       if (err instanceof TurnRefused) return { ok: false, status: err.status, error: err.message };
       if (err instanceof AgentBusyError) return { ok: false, status: 409, error: err.userMessage };

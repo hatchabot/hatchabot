@@ -14,6 +14,11 @@ dist/
 *.sqlite-shm
 .env.mgmt
 .env.*
+# What a Mac's Finder and editors leave beside the files they show or save: one
+# of them stopped every upgrade of a git install (HB-2191), and an editor's copy
+# of .env holds its keys.
+.DS_Store
+*~
 
 # Python venv for scripts/mybots.py (a one-off admin tool)
 .venv*/

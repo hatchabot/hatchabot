@@ -372,7 +372,7 @@ export function registerSecondFactorRoutes(app: FastifyInstance, deps: SecondFac
       const usableAfter = real(ownerId).filter((f) => f.id !== req.params.id && (f.kind === 'totp' || !host || f.rpId === host)).length;
       return api.config().on && api.hasOwnerRights(ownerId) && usableAfter === 0;
     };
-    const onlyFactor = 'This is your only second factor, and public access is on. Add another first, or turn public access off (Settings → Reach it from anywhere).';
+    const onlyFactor = 'This is your only second factor, and public access is on. Add another first, or turn public access off (Settings → You → Reach it from anywhere).';
     const row = real(ownerId).find((f) => f.id === req.params.id);
     if (!row) return reply.code(404).send({ error: 'Not found' });
     if (lastOne()) return reply.code(409).send({ error: onlyFactor });

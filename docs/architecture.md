@@ -32,34 +32,35 @@ local Docker.
 
 ## Modules
 
-99k lines of TypeScript in `src/`, 328 files (at v2.190.0: 88k lines in
-183 files; the split added the services' interfaces and moved code out of
-one file into many).
+The sizes on this page are v2.211.1's, to give the scale; nothing keeps them
+current. 151k lines in `src/`, 529 files (at v2.190.0: 88k lines in 183 files;
+the split added the services' interfaces and moved code out of one file into
+many).
 
 | Module | Size | Role |
 |---|---|---|
-| `src/orchestrator/` | 64k lines, 213 files in 30 folders | Use cases, a service per feature: lifecycle (create, edits, start, stop, sleep), provisioning (setup, rebuild, the runtime spec), the shared primitives (coordination: the reservation, operations), sources, usage and budgets, schedules, backups, transfer, apps, members, channels, console, machines, memory, Google and the rest |
-| `src/api/` | 21k lines, 69 files in 8 folders | HTTP: a route file per feature, in the folder of its area (sign-in, console, agents, chat, data, usage, machine, ops), with auth and the console proxy; at the top `routes.ts`, which builds the services and registers the route files, its context, and what every folder shares: public access, trust, the request log |
-| `src/store/` | 7k lines, 2 files | One `Store` class: 89 tables and about 500 methods; the schema's numbered steps (`schemaVersion.ts`) |
-| `src/providers/` | 6.3k lines | The `RuntimeProvider` interface and its capabilities; local Docker, mock, runner resolution; every docker CLI call the service makes itself (a runner's image install, a derived build, the image probe, since HB-1629; the runtime image build runs `scripts/build-runtime-image.sh`) |
-| `src/mgmt/` | 3.2k lines | Management chat broker, its tools, and the coverage ledger |
-| `src/openclaw/` | 2.4k lines | OpenClaw config commands, workspace files, skills |
-| `src/ops/`, `src/channels/`, `src/domain/`, `src/config/`, `src/embedder/`, `src/secrets/` | 6k lines | Tailnet and upgrades, Telegram pool, types and state machine, settings catalog, embedding service, encrypted secrets |
-| `src/cli.ts`, `src/doctor.ts` | 4.2k lines | The CLI (a client of the API) and install checks |
+| `src/orchestrator/` | 80k lines, 246 files in 30 folders | Use cases, a service per feature: lifecycle (create, edits, start, stop, sleep), provisioning (setup, rebuild, the runtime spec), the shared primitives (coordination: the reservation, operations), sources, usage and budgets, schedules, backups, transfer, apps, members, channels, console, machines, memory, Google and the rest |
+| `src/api/` | 23k lines, 97 files in 8 folders | HTTP: a route file per feature, in the folder of its area (sign-in, console, agents, chat, data, usage, machine, ops), with auth and the console proxy; at the top `routes.ts`, which builds the services and registers the route files, its context, and what every folder shares: public access, trust, the request log |
+| `src/store/` | 13k lines, 40 files | The database, 105 tables: the `Store` class (`store.ts`, about 550 methods), the parts that have a file of their own (accounts, members, usage, budgets and others), and the schema's numbered steps (`schemaVersion.ts`) |
+| `src/providers/` | 9k lines | The `RuntimeProvider` interface and its capabilities; local Docker, mock, runner resolution; every docker CLI call the service makes itself (a runner's image install, a derived build, the image probe, since HB-1629; the runtime image build runs `scripts/build-runtime-image.sh`) |
+| `src/mgmt/` | 3.3k lines | Management chat broker, its tools, and the coverage ledger |
+| `src/openclaw/` | 3.3k lines | OpenClaw config commands, workspace files, skills |
+| `src/ops/`, `src/channels/`, `src/domain/`, `src/config/`, `src/embedder/`, `src/secrets/` | 12k lines | Tailnet and upgrades, Telegram pool, types and state machine, settings catalog, embedding service, encrypted secrets |
+| `src/cli.ts`, `src/doctor.ts` | 5.8k lines | The CLI (a client of the API) and install checks |
 
 ## Other parts
 
 - **Web client:** `web/index.html`, 3k lines of markup and styles, and
-  since HB-0811 its code in 32 classic scripts in `web/app/` (about
-  850 global functions and about 320 `innerHTML` writes). No framework, no
+  since HB-0811 its code in 34 classic scripts in `web/app/` (20k lines, about
+  1,050 global functions and 320 `innerHTML` writes). No framework, no
   modules, no build. Elements name their event actions in data attributes
   (`data-on-click`, through `onAction()`); there are no inline handlers
   since HB-0810. Each file names what the others may use of it
-  (`/* offers: … */`, about 320 names), and check-web fails any other
+  (`/* offers: … */`, about 260 names), and check-web fails any other
   use of another file's top-level name (HB-1625).
-- **Lifecycle scripts:** about 80 files in `scripts/` for install, upgrade
+- **Lifecycle scripts:** 120 files in `scripts/` for install, upgrade
   with rollback, deploy, backup, release and the privacy checks.
-- **Tests:** 428 test files in `test/`, plus a browser click-through
+- **Tests:** 632 test files in `test/`, plus a browser click-through
   (`scripts/ui-clickthrough.mjs`, its scenarios in `scripts/ui/`).
 
 ## Intended dependency direction
@@ -91,7 +92,7 @@ outward. Routes contain no SQL: all data access goes through `Store`.
 - Secrets are encrypted at rest and never pass through a model.
 - Since 2.191.0:
   - imports point only down the direction above (`test/layers.test.ts`);
-  - no two folders of `src/orchestrator/` newly import each other: the pairs that do are listed and the list only shrinks (`test/orchestratorFolders.test.ts`, HB-1620); the shared primitives (`src/orchestrator/coordination/`: the reservation, durable operations, a confirmed stop, a wait for a container, the rebuilds refused at render, the compactions running now, the door policies last asserted) import no feature folder, and the builds (`src/orchestrator/provisioning/`: setup, rebuild, the runtime spec, the memory re-index) import no lifecycle;
+  - no two folders of `src/orchestrator/` newly import each other: the pairs that do are listed and the list only shrinks (`test/orchestratorFolders.test.ts`, HB-1620); the shared primitives (`src/orchestrator/coordination/`: the reservation, durable operations, a confirmed stop, a wait for a container, the rebuilds refused at render, the compactions running now, the door policies last asserted, the name and slug a new agent may have) import no feature folder, and the builds (`src/orchestrator/provisioning/`: setup, rebuild, the runtime spec, the memory re-index) import no lifecycle;
   - `src/api/routes.ts` registers no route and `src/api/` casts no request
     body, both held at zero (`test/sizeRatchets.test.ts`);
   - `test/routeComposition.test.ts` checks the executable syntax in
@@ -424,7 +425,9 @@ checked again a quarter of an hour after the start. A snapshot taken or
 restored waits in the agent's core-files turn, which is `agentsMdTurns`
 (the agent files service's, below). Whether a backup or
 a drill is running is a plain variable in `backupFiles.ts` and `drills.ts`
-(`runState`), not a Map: a Back up now or a drill cut off by a restart is
+(`runState`), not a Map, and so are the read of the backup folder going on
+for a page and the one waiting for it to end (`backupFolder.ts`): a restart
+begins with neither. A Back up now or a drill cut off by a restart is
 failed at the start (its `backup-run` or `restore-drill` operation), and
 the set's lock and `backup-status.json` say the rest. A restore, from a set
 or a snapshot, holds the busy flag only while it runs; it is an operation on
@@ -572,6 +575,8 @@ import are the store's (`getPendingSchedules`), added by schedules/templateTasks
 | `accessVerifies` | `accessChecks.ts` | lock | Nothing: one Verify now per agent at a time (an `underWay`). |
 | `secretRetries` | `clientSecretDelivery.ts` | cache | The back-off of an agent whose import of a new client secret keeps failing: tried once more, sooner. What is owed is in the store (`connectionsOwedClientSecret`). |
 | `secretPassRunning` | `clientSecretDelivery.ts` | lock | Nothing: the client-secret pass under way, one at a time (an `underWay`); what is owed is in the store, and the next pass takes it up. |
+| `noSendPassRunning` | `noSendPass.ts` | lock | Nothing: the "no send" pass under way, one at a time (an `underWay`); the accounts attached with it are in the store (`attachmentsWithNoSend`), and the first pass after the start asks for each. |
+| `noSendFailing` | `noSendPass.ts` | cache | Why "no send" could not be put in place in an agent, as last logged: said once while it lasts. After a restart it is logged once more. |
 | `cleanupPassRunning` | `connectionVault.ts` | lock | Nothing: the vault's pass under way, one at a time (an `underWay`); the cleanups owed are in the store (`connectionCleanups`), and the next pass tries them. |
 | `grantChain` | `googleConnections.ts` | lock | Nothing: the installation's Google grant turn (`withGoogleGrantTurn`), a `keyedLock` with one key: a link's code exchange and save, and a revoke with the judging before it, one at a time across every account, so a revoke never ends another account's consent made while it was on its way. A link cut off is begun again with Connect, and a revoke cut off is the vault's pass's to try again. |
 
@@ -626,13 +631,13 @@ Beside these: the two rebuild gates (`rebuildGate`, `checkpointGate`, `semaphore
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
 | `operatorFanout` | `hatchabotAgent.ts` | lock | The order of an owner's pushes; unfinished syncs are in `agent_holds` as `docs-sync`, stored with the profile for every running target, including busy agents (HB-0834, HB-1408). The next process syncs those still owed. |
-| `doormen` | `hatchabotAgent.ts` | cache | Nothing: the doormen's addresses are read again on the first miss. |
 | `doormenRefreshing` | `doormen.ts` | lock | Nothing: the doormen's read under way, which a knock meanwhile shares (a `coalescer` with one key), and waits for at most a second. Until a look after the start has ended, an address nobody named is told to try again (HB-1641). |
 
-Not a Map: the doormen's last look (`doormenLastLook`) is a plain
-variable. The notes posted into the manager's
-conversation queue in `src/ops/notify.ts` (`chains`, `queued`, built once by
-the service, as before). Its one timer, the lockdown check every ten minutes
+Not a Map: the doormen's last look (`last` and `lastStarted` in
+`createDoormen`, `doormen.ts`) is two plain variables, and a restart loses
+nothing by it: the first knock starts a new look. The notes posted into the
+manager's conversation queue in `src/ops/notify.ts` (`chains`, `queued`, built
+once by the service, as before). Its one timer, the lockdown check every ten minutes
 (`HATCHABOT_OPS_DRIFT_MS`, `unref()`'d, off under NODE_ENV=test only, as
 before), starts as the service is built and ends with `stop()`; it was never
 cleared at shutdown before.
@@ -871,7 +876,7 @@ tables below.
 | `settlingBuilds` | `machines/runtimeImages.ts` | lock | One tag comparison per interrupted operation at a time. The recorded checking-tags step lets the timer finish an abandoned comparison. |
 | `owedHooks` | `provisioning/readiness.ts` | lock | Nothing: the owed rebuild hooks under way (a coalescer by agent, host, container name and due value), one run of each at a time, so a start handed on twice runs its hook once (HB-1768). Before dispatch, the verified container and due value go into an `owed-hook-attempt` hold in the same transaction that consumes `rebuild_hook_due`. Boot and periodic recovery settle abandoned receipts. The confirmed Activity result and receipt removal commit together. |
 | `sessionsGapAfterForce` | `provisioning/memoryIndex.ts` | cache | One forced index more at the next rebuild, at most. |
-| `unsureSaid`, `budgetUnsureSaid` | `files/agentsMd.ts` | cache | A section its code fences leave unsure, or an AGENTS.md that is a link (HB-2061), is said once more, at the next sync and at each start's `tellRunning`. |
+| `unsureSaid`, `budgetUnsureSaid` | `files/agentsMd.ts` | cache | A section its code fences leave unsure, or an AGENTS.md or TOOLS.md that is a link (HB-2061) or too large, is said once more, at the next sync and at each start's `tellRunning`. |
 | `markPending`, `waking`, `idleSweeping`, `sweeping` | `lifecycle/hibernate.ts` | lock | Nothing: a bedtime is on the record before the container stops. `markPending` is the bedtime mark being read per durable sleep ID (an `underWay`, a hold per read: two sleeps of one agent can read at once, after each one's reservation is let go). `waking` is the wake under way per agent (a `coalescer`), which every ask meanwhile awaits. `idleSweeping` and `sweeping` are the idle sweep and the wake sweep under way, one pass of each at a time (each an `underWay`); the next interval sweeps again. |
 | `wakeFailures`, `refusedTokens` | `lifecycle/hibernate.ts` | cache | Three more tries at a wake that fails; a refused token is said once more. |
 | `compactingNow`, `capSyncs` | `coordination/compactionState.ts`, `memory/compaction.ts` | lock | Nothing: `compactingNow` is the compactions under way, by agent (an `underWay`). a cap not written is found by the next pass. A compaction cut off is finished in the ledger as interrupted at the next start (`finishInterruptedCompactions`), saying whether it had been sent to the agent; it is not run again. |

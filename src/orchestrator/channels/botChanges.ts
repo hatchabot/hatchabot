@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { ChannelSetupRequired, type ProvisionedChannel } from '../../channels/channel.js';
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
 import { ConnectorError, verifiedRoomSettings, type ConnectorKind } from '../../channels/connector.js';
-import { InvalidBotTokenError, verifyBotToken } from '../../channels/telegramManual.js';
+import { InvalidBotTokenError, telegramRefusedToken, verifyBotToken } from '../../channels/telegramManual.js';
 import { pendingRebuildReply, type RebuildTiming } from '../../domain/rebuildPolicy.js';
 import { filesMb } from '../../domain/filesLimit.js';
 import { wearerViewer, wearerWords } from '../../domain/botWearer.js';
@@ -137,15 +137,6 @@ export const queuedName = (v: unknown): { name: string; retryAt?: string } | und
   return p && typeof p.name === 'string' && p.name ? { name: p.name, ...(typeof p.retryAt === 'string' ? { retryAt: p.retryAt } : {}) } : undefined;
 };
 
-/**
- * Telegram's own "no" to a bot's getMe: ok:false with 401 or 404, the rule a
- * pasted token is checked by (verifyBotToken). Anything else that is not a
- * bot (a rate limit, a 5xx, an outage page) says nothing of the token: the
- * bot was not checked (the agent's Re-check HB-1038, the pool's HB-1260),
- * and the bot inventory's verdict is unknown, not dead (HB-1261).
- */
-export const telegramRefusedToken = (status: number, body: { ok?: boolean } | null | undefined): boolean =>
-  body?.ok === false && (status === 401 || status === 404);
 /** The words for a getMe that did not answer properly. */
 export const telegramUnanswered = (status: number): string =>
   `Telegram did not answer properly just now (${status === 429 ? 'too many requests' : `HTTP ${status}`}), so the bot was not checked. Try again in a minute.`;
@@ -880,6 +871,8 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
             ownBotsOnly: store.ownerPrefs(agent.ownerId).ownBotsOnly,
           });
         } catch (err) {
+          // Every spare counted above turned out dead at Telegram, or went to another agent meanwhile.
+          if (err instanceof ChannelSetupRequired) return { code: 409, error: 'No spare bot to move to that works. Add one under ⚙ Settings → Messaging → Telegram → Add a bot, then try again.' };
           return { code: 409, error: `Could not take a spare bot: ${String((err as Error)?.message ?? err).slice(0, 160)}` };
         }
         try {
@@ -1167,6 +1160,9 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
    * nobody is told the agent no longer answers there, as it may; and no pick
    * by name takes them (restoreOnly, discordPool.ts): only its restore, or
    * its delete, which forgets them (HB-1766 review 1 #2).
+   * Who is linked on them stays on record too: forgotten here, they were
+   * still let in after the Unarchive by what OpenClaw had approved, while the
+   * app said nobody was linked and a removal shut nobody out (HB-2138).
    */
   const parkArchivedChannels = async (agent: Agent, elsewhere?: OthersElsewhere): Promise<void> => {
     const why = elsewhere ?? (copyElsewhere(agent) ? 'a copy was downloaded' : botMayAnswerElsewhere(store, agent.id) ? 'held' : false);
@@ -1182,7 +1178,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
         if (why) store.reserveExistingSpare(dc.accountId, kind, agent.id);
       }
       retireChatSecrets(store.rawDb(), secrets, () => {
-        store.deleteChannelForAgent(agent.id, kind);
+        store.deleteChannelForAgent(agent.id, kind, true);
         return parked ? [] : [dc.secretRef];
       });
       trace(agent.id)('channel.detached', { kind, accountId: dc.accountId, parked, told, archived: true });

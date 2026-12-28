@@ -1,6 +1,7 @@
 import { redactSnapshotLabel, redactConsoleIdentities } from '../../domain/consoleIdentityShape.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { VOLUME_GONE, type ExecResult, type RuntimeProvider } from '../../providers/provider.js';
+import { isFileField, placeholdersIn } from '../../domain/templateParams.js';
 import type { TemplateParam } from '../../domain/types.js';
 import type { SnapshotParams, Store, StoredSnapshot } from '../../store/store.js';
 import { beginOperation, handleFor, rethrowIfCrash, type OperationRecorder } from '../coordination/operations.js';
@@ -26,6 +27,8 @@ const MASKED_LABEL_SUFFIX = '-v2';
 
 /** Per-file ceiling for both snapshot capture and edits (256 KB). */
 export const MAX_FILE_BYTES = 256 * 1024;
+/** The most the docs syncs read of a file (readWholeCoreFile): they go over its lines for each section they keep there, and the server waits. */
+const MAX_SYNC_BYTES = 2 * MAX_FILE_BYTES;
 
 export type SnapshotReason =
   | 'manual'
@@ -78,10 +81,11 @@ export class CoreFileTooBigError extends SnapshotError {}
  * What the checked read (checkedCoreRead) found where a core file of the agent's
  * own should be: a link (or a folder above it that is one), a link to a
  * folder, a hard link (a second name of another file), a folder, or another
- * kind of entry (a fifo, a socket).
+ * kind of entry (a fifo, a socket); 'large', the agent's own file, past what a
+ * docs sync reads (HB-2162).
  */
-export type CoreFileKind = 'link' | 'link-folder' | 'hardlink' | 'folder' | 'other';
-const CORE_FILE_KINDS: readonly CoreFileKind[] = ['link', 'link-folder', 'hardlink', 'folder', 'other'];
+export type CoreFileKind = 'link' | 'link-folder' | 'hardlink' | 'folder' | 'other' | 'large';
+const CORE_FILE_KINDS: readonly CoreFileKind[] = ['link', 'link-folder', 'hardlink', 'folder', 'other', 'large'];
 
 const KIND_WORDS: Record<CoreFileKind, string> = {
   link: 'a link',
@@ -89,15 +93,18 @@ const KIND_WORDS: Record<CoreFileKind, string> = {
   hardlink: 'a hard link (a second name of another file)',
   folder: 'a folder',
   other: 'not a plain file',
+  large: `larger than ${MAX_SYNC_BYTES / 1024} KB`,
 };
 
 /**
  * What the owner does about it. A link to a file, a hard link, a fifo or a
  * socket gives way to an upload of that name (its replace renames a file over
  * it); a folder, or a link to one, does not ("Not that kind of path."), so
- * the agent moves it aside, or a restore does (HB-2058).
+ * the agent moves it aside, or a restore does (HB-2058). A file too large is
+ * the agent's own, to make shorter.
  */
 export function putFileInPlace(name: string, kind: CoreFileKind = 'link'): string {
+  if (kind === 'large') return 'ask the agent to shorten it';
   return kind === 'link' || kind === 'hardlink' || kind === 'other'
     ? `upload a file named ${name} into the agent's workspace from its Files tab to put one in its place`
     : `ask the agent to move it aside`;
@@ -242,27 +249,35 @@ if (!st.isFile()) refuse('other');
 if (fs.readlinkSync('/proc/self/fd/' + fd) !== file) refuse('link');
 if (st.nlink > 1) refuse('hardlink');`;
 
-function checkedCoreRead(path: string): string {
+function checkedCoreRead(path: string, revision = false): string {
   return `node - ${path} <<'HB_CORE_FILE'
 ${CHECKED_OPEN}
 if (!st.size) process.stderr.write('${EMPTY_FILE_MARK}');
-fs.createReadStream(file, { fd, end: ${MAX_FILE_BYTES} }).pipe(process.stdout);
+${revision ? `const sha = require('node:crypto').createHash('sha256');
+fs.createReadStream(file, { fd, end: ${MAX_FILE_BYTES} }).on('data', (bytes) => sha.update(bytes))
+  .on('end', () => process.stderr.write('${REVISION_MARK}' + sha.digest('hex'))).pipe(process.stdout);`
+    : `fs.createReadStream(file, { fd, end: ${MAX_FILE_BYTES} }).pipe(process.stdout);`}
 HB_CORE_FILE`;
 }
+/** Before the SHA-256 of what a read gave, on its stderr (readCoreFile's `onRevision`). */
+const REVISION_MARK = 'HB_CORE_SHA256:';
 
 // The same rule, the whole file, for the AGENTS.md docs syncs (HB-2061):
 // `cat` read it whole, through a link, and they wrote what it led to back as
 // the agent's own. As text, or as bytes (base64) for the memory budget's, as
-// each `cat` gave it. No cap, as `cat` had none: a sync writes the whole file
-// back, so a part of it would lose the rest.
+// each `cat` gave it. A file past MAX_SYNC_BYTES, as counted on disk, is 'large'
+// and not read; any other is read to its end, never cut, as a sync writes the
+// whole file back and the rest would be lost.
 function checkedCoreWhole(path: string, as: 'text' | 'base64'): string {
   return as === 'text'
     ? `node - ${path} <<'HB_CORE_TEXT'
 ${CHECKED_OPEN}
+if (st.size > ${MAX_SYNC_BYTES}) refuse('large');
 fs.createReadStream(file, { fd }).pipe(process.stdout);
 HB_CORE_TEXT`
     : `node - ${path} <<'HB_CORE_BASE64'
 ${CHECKED_OPEN}
+if (st.size > ${MAX_SYNC_BYTES}) refuse('large');
 process.stdout.write(fs.readFileSync(fd).toString('base64'));
 HB_CORE_BASE64`;
 }
@@ -286,19 +301,22 @@ HB_CORE_BASE64`;
  *
  * `onSharedLink`: a share's read instead (sharedCoreRead), told where a link
  * within the workspace leads (HB-1938).
+ * `onRevision`: told the SHA-256 of the file's bytes as read, null when there
+ * is no file: what writeFileInAgent's `ifUnchanged` compares (HB-2111). Of the
+ * bytes, not of the text: a character cut in half is not the same in both.
  */
 export async function readCoreFile(
   provider: RuntimeProvider,
   runtimeRef: string,
   slug: string,
   name: string,
-  via: VolumeAccess & { onSharedLink?: (target: string) => void } = {},
+  via: VolumeAccess & { onSharedLink?: (target: string) => void; onRevision?: (sha256: string | null) => void } = {},
 ): Promise<string | undefined> {
   const q = JSON.stringify(workspacePath(slug, name));
   // Both read one byte past the cap so an oversized file is *detectable*:
   // silently truncating would store a partial MEMORY.md and later restore
   // it over the real one — data loss by the system meant to prevent it.
-  const script = via.onSharedLink ? sharedCoreRead(q) : checkedCoreRead(q);
+  const script = via.onSharedLink ? sharedCoreRead(q) : checkedCoreRead(q, !!via.onRevision);
   const res = via.onVolume
     ? await provider.execShellOnVolume(runtimeRef, script, { readOnly: true, image: via.image })
     : await provider.execShell(runtimeRef, script);
@@ -322,8 +340,10 @@ export async function readCoreFile(
         'Trim it, or back the agent up with an export instead.',
     );
   }
-  if (res.stdout) return res.stdout;
-  return res.stderr.includes(EMPTY_FILE_MARK) ? '' : undefined;
+  const text = res.stdout || (res.stderr.includes(EMPTY_FILE_MARK) ? '' : undefined);
+  via.onRevision?.(text === undefined ? null
+    : new RegExp(`${REVISION_MARK}([0-9a-f]{64})`).exec(res.stderr)?.[1] ?? createHash('sha256').update(text).digest('hex'));
+  return text;
 }
 
 /**
@@ -332,8 +352,9 @@ export async function readCoreFile(
  * when it is not there, is empty, or is there but cannot be read (exit 3), as
  * `cat … || true` and `cat … | base64` read each; `refused`, what is there in
  * place of a plain file (a link, a hard link, a folder, a fifo or a socket),
- * which is not read; `failed`, a read that did not run (its container not up,
- * its machine not answering).
+ * which is not read, or a file past MAX_SYNC_BYTES ('large'), which is left as
+ * it is; `failed`, a read that did not run (its container not up, its machine
+ * not answering).
  */
 export async function readWholeCoreFile(
   provider: RuntimeProvider, runtimeRef: string, slug: string, name: string, as: 'text' | 'base64',
@@ -345,6 +366,8 @@ export async function readWholeCoreFile(
   }
   if (res.code === 3) return { content: '' };
   if (res.code !== 0) return { failed: res };
+  // It grew as it was read, or the container's word on it is not to be taken: a file has never more characters than bytes.
+  if ((as === 'text' ? res.stdout.length : Buffer.byteLength(res.stdout, 'base64')) > MAX_SYNC_BYTES) return { refused: new CoreFileLinkError(name, 'large') };
   return { content: res.stdout };
 }
 
@@ -391,8 +414,8 @@ export async function readCoreFiles(
  * a MEMORY.md past ~98 KB failed to spawn ("Docker is not available") and a
  * snapshot restore stopped half-way (night review, 2026-09-27).
  * `ifUnchanged`: the file is replaced only while it is still the one with
- * this SHA-256 (what the caller read); otherwise nothing is written and it
- * exits 3. A sync that does not hold the agent busy so never writes over a
+ * this SHA-256 (what the caller read), or, given null, while there is still
+ * none; otherwise nothing is written and it exits 3. A sync that does not hold the agent busy so never writes over a
  * save made while it worked (HB-0599). The content goes to a file of its
  * own first, and the file is hashed right before the rename, in one shell
  * with nothing read between (larger content: staged on the volume, then
@@ -404,7 +427,7 @@ export async function readCoreFiles(
  */
 export async function writeFileInAgent(
   provider: RuntimeProvider, runtimeRef: string, path: string, b64: string, via: VolumeAccess = {},
-  ifUnchanged?: { sha256: string; hold?: <T>(commit: () => Promise<T>) => Promise<T> },
+  ifUnchanged?: { sha256: string | null; hold?: <T>(commit: () => Promise<T>) => Promise<T> },
 ): Promise<ExecResult> {
   const q = JSON.stringify(path);
   const exec = (script: string) => via.onVolume ? provider.execShellOnVolume(runtimeRef, script, { image: via.image }) : provider.execShell(runtimeRef, script);
@@ -437,7 +460,8 @@ export async function writeFileInAgent(
   // A guarded large write stages and publishes in different shells. Check the
   // requested bytes at the published path before acknowledging either size.
   const checksum = `"$(sha256sum < ${q} | cut -d' ' -f1)"`;
-  const swap = `[ ${checksum} = ${JSON.stringify(ifUnchanged.sha256)} ] || { echo 'it changed meanwhile' >&2; exit 3; }; ` +
+  const same = ifUnchanged.sha256 === null ? `{ [ ! -e ${q} ] && [ ! -L ${q} ]; }` : `[ ${checksum} = ${JSON.stringify(ifUnchanged.sha256)} ]`;
+  const swap = `${same} || { echo 'it changed meanwhile' >&2; exit 3; }; ` +
     `mv -fT -- ${qt} ${q}; [ ! -L ${q} ] && [ -f ${q} ] && [ ${checksum} = "${expected}" ]`;
   const write = async (): Promise<ExecResult> => {
     let renamed = false;
@@ -893,14 +917,6 @@ function snapshotFieldConflict(fields: TemplateParam[] | undefined, snapshot: St
   const conflict = fields?.find(f => !isFileField(f) && saved?.some(old => isFileField(old) && old.key === f.key));
   if (conflict) return `The snapshot uses "${conflict.key}" as a file field. Rename the current ${conflict.target === 'env' ? 'environment' : 'data-source'} field with that key before restoring.`;
 }
-
-/** The {{keys}} a layer names (template.ts's placeholder pattern). */
-function placeholdersIn(text: string | undefined): Set<string> {
-  return new Set(text ? [...text.matchAll(/\{\{\s*([a-z][a-z0-9_]{0,31})\s*\}\}/g)].map((m) => m[1]!) : []);
-}
-
-/** A setup field that fills a {{placeholder}} in the files (not an env value or a data source). */
-const isFileField = (f: TemplateParam): boolean => f.target !== 'env' && f.target !== 'datasource';
 
 const isCoreFile = (n: string): boolean => (CORE_FILES as readonly string[]).includes(n);
 

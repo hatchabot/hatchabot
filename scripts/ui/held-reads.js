@@ -499,7 +499,7 @@
       window.__override['/v1/backups'] = { backups: [{ date: today, hasKey: true, hasDb: true, complete: true, sizeBytes: 1024, volumes: [] }], keepDays: 14, missing: [] };
       window.__override['/v1/runtime'] = { imageVersion: '2026.9.6', upgradeAvailable: false };
       window.__override['/v1/backups/readiness'] = { newestSet: today, newestFresh: true, staleDays: 2, canRestore: true, agents: [],
-        drill: { every: 'off', hours: { from: 5, to: 7 }, run: { status: 'idle' }, last: { at: today + 'T05:20:00Z', set: today, passed: false, checked: 12, failed: 1, restored: 11, database: 'ok', key: 'ok' } } };
+        drill: { every: 'off', hours: { from: 5, to: 7 }, run: { status: 'idle' }, last: { at: new Date(Date.parse(today + 'T00:00:00') - 6000_000).toISOString(), day: today, set: today, passed: false, checked: 12, failed: 1, restored: 11, database: 'ok', key: 'ok' } } };
       myAccount.hostOwner = true;
       myAccount.proxyOnAppPort = { at: '2026-11-24T10:00:00.000Z', lastSeen: '2026-11-24T10:20:00.000Z', port: 8080, proxyPort: 8094 };
       const line = () => document.getElementById('v2Machine').textContent;

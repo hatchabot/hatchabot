@@ -398,8 +398,23 @@ const MANAGED_APPS: ReadonlySet<string> = new Set(['telegram', 'discord', 'slack
  * with --best-effort-deliver every run still reads as ok, and the result reaches
  * nobody (HB-0401). `attached`: the apps it is in now; undefined = not known.
  */
-const namesRemovedApp = (j: Cron, attached: readonly string[] | undefined): boolean =>
-  !!attached && j.announce === true && !!j.deliveryChannel && MANAGED_APPS.has(j.deliveryChannel) && !attached.includes(j.deliveryChannel);
+const namesRemovedApp = (j: Cron, attached: AttachedBots | undefined): boolean =>
+  !!attached && j.announce === true && !!j.deliveryChannel && MANAGED_APPS.has(j.deliveryChannel) && !attached[j.deliveryChannel];
+
+/** The chat apps an agent is in, each with the name its bot has in the agent's config. */
+export type AttachedBots = Readonly<Partial<Record<string, string>>>;
+
+/**
+ * Announcing through a bot the agent no longer has, on an app it is still in.
+ * OpenClaw writes into a task the bot it was asked for on, and sends nothing
+ * through one that is not in the agent's config: after Change bot, or an
+ * Unarchive on another bot, a daily task asked for in the agent's chat reached
+ * nobody (HB-2141).
+ */
+const namesOldBot = (j: Cron, attached: AttachedBots | undefined): boolean => {
+  const bot = j.deliveryChannel ? attached?.[j.deliveryChannel] : undefined;
+  return !!bot && j.announce === true && !!j.deliveryAccountId && j.deliveryAccountId.toLowerCase() !== bot.toLowerCase();
+};
 
 /**
  * Every task of an agent that announces with no explicit recipient, pointed at
@@ -421,7 +436,9 @@ const namesRemovedApp = (j: Cron, attached: readonly string[] | undefined): bool
  *
  * `attached`: the chat apps the agent is in. A task naming one it has since left
  * is re-pointed the same way (namesRemovedApp); bound to a conversation of its
- * own, it stays there and only drops the app.
+ * own, it stays there and only drops the app. One naming a bot the agent no
+ * longer has on an app it is still in drops only the bot, so it goes through
+ * the one the agent has, to whom it went before (namesOldBot).
  *
  * `willQuiet`: told of each task just before it is made quiet, so its caller
  * remembers it first: a pass that ended before it kept `held` (the owner's
@@ -430,7 +447,7 @@ const namesRemovedApp = (j: Cron, attached: readonly string[] | undefined): bool
  */
 export async function retargetImplicitCrons(
   provider: RuntimeProvider, runtimeRef: string, slug: string, target: CronTarget | undefined,
-  held: readonly string[] = [], attached?: readonly string[], stillCurrent: () => boolean = () => true,
+  held: readonly string[] = [], attached?: AttachedBots, stillCurrent: () => boolean = () => true,
   willQuiet: (jobId: string) => void = () => {},
   beforeRemovedApp: (job: Cron) => void = () => {},
   listed?: (jobs: Cron[]) => void,
@@ -445,7 +462,8 @@ export async function retargetImplicitCrons(
   const waiting = jobs.filter((j) => !j.system && wasHeld.has(j.id) && j.announce === false);
   const removed = (j: Cron) => namesRemovedApp(j, attached);
   const todo = jobs.filter((j) => !j.system && (j.implicitDelivery || removed(j)));
-  if (!todo.length && !waiting.length) return { changed: 0, failed: 0, held: [] };
+  const otherBot = jobs.filter((j) => !j.system && !j.implicitDelivery && namesOldBot(j, attached));
+  if (!todo.length && !waiting.length && !otherBot.length) return { changed: 0, failed: 0, held: [] };
   const to = await usableTarget(provider, runtimeRef, target);
   if (!stillCurrent()) return cancelled();
   let changed = 0, failed = 0;
@@ -458,6 +476,12 @@ export async function retargetImplicitCrons(
     if (removed(j) && j.deliveryTo) beforeRemovedApp(j);
     return retargetCron(provider, runtimeRef, j.id, t, j).catch(() => undefined);
   };
+  for (const j of otherBot) {
+    if (!stillCurrent()) { failed++; continue; }
+    beforeRemovedApp(j);
+    const res = await provider.exec(runtimeRef, ['cron', 'edit', j.id, '--clear-account']).catch(() => undefined);
+    if (res?.code === 0) changed++; else failed++;
+  }
   if (!to) {
     // Nowhere to post: quiet, and remembered so a later pass can undo it
     // (one that may have gone quiet too: still announcing, it is not held).
@@ -536,14 +560,14 @@ export function cronStoreReadShell(slug: string): string {
  * The tasks a retarget pass would change, judged from the list alone (no
  * version check, no CLI): announcing to no one in particular (a task bound to
  * a conversation of its own stays, for an agent posting to its console
- * conversation), naming a chat app the agent has left, or held quiet earlier
- * while there is now someone to post to.
+ * conversation), naming a chat app the agent has left or a bot it no longer
+ * has, or held quiet earlier while there is now someone to post to.
  */
-export function tasksToRetarget(jobs: Cron[], target: CronTarget | undefined, held: readonly string[] = [], attached?: readonly string[]): Cron[] {
+export function tasksToRetarget(jobs: Cron[], target: CronTarget | undefined, held: readonly string[] = [], attached?: AttachedBots): Cron[] {
   const wasHeld = new Set(held);
   return jobs.filter((j) => !j.system && (
     (j.implicitDelivery && !(isConversation(target) && bound(j)))
-    || namesRemovedApp(j, attached)
+    || namesRemovedApp(j, attached) || namesOldBot(j, attached)
     || (!!target && wasHeld.has(j.id) && j.announce === false)));
 }
 
@@ -555,7 +579,7 @@ export function tasksToRetarget(jobs: Cron[], target: CronTarget | undefined, he
  * only the full pass (after a start, and daily) looks.
  */
 export async function pendingRetarget(
-  provider: RuntimeProvider, runtimeRef: string, slug: string, target: CronTarget | undefined, held: readonly string[] = [], attached?: readonly string[],
+  provider: RuntimeProvider, runtimeRef: string, slug: string, target: CronTarget | undefined, held: readonly string[] = [], attached?: AttachedBots,
 ): Promise<{ ids: string[]; sig: string } | undefined> {
   const read = await readCronStore(provider, runtimeRef, slug);
   return read && retargetDue(read, target, held, attached);
@@ -585,7 +609,7 @@ export async function readCronStore(provider: RuntimeProvider, runtimeRef: strin
 }
 
 /** From one read: the tasks a retargetImplicitCrons pass would change, with their signature (pendingRetarget). */
-export function retargetDue(read: CronStoreRead, target: CronTarget | undefined, held: readonly string[] = [], attached?: readonly string[]): { ids: string[]; sig: string } {
+export function retargetDue(read: CronStoreRead, target: CronTarget | undefined, held: readonly string[] = [], attached?: AttachedBots): { ids: string[]; sig: string } {
   const ids = tasksToRetarget(read.jobs, target, held, attached).map((j) => j.id).sort();
   return { ids, sig: ids.map((id) => `${id}@${read.stamp.get(id)}`).join(',') };
 }

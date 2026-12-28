@@ -64,6 +64,35 @@ export function capsUserMd(version: string | undefined): boolean {
   return typeof version === 'string' && atLeast(version, FIRST_USER_MD_CAP, 'patch') === true;
 }
 
+/**
+ * Names OpenClaw takes out of the environment of every command an agent runs,
+ * through its own exec tool and through the Claude CLI, and says nothing of it
+ * (HB-2202). A scheduled shell-command task keeps them. Read in the npm
+ * packages of 2026.6.11 and 2026.9.8, which have these alike. Only the names a
+ * person would save for an agent; to list them all, take from a package's
+ * dist/host-env-security-* every name in `blockedEverywhereKeys`, and those in
+ * `blockedOverrideOnlyKeys` that `allowedInheritedOverrideOnlyKeys` lacks.
+ * Any case of a name counts.
+ */
+const HIDDEN_ENV = new Set([
+  'DATABASE_URL', 'REDIS_URL', 'MONGODB_URI', 'AMQP_URL', 'GITLAB_TOKEN', 'NPM_TOKEN', 'ENV',
+  'PIP_INDEX_URL', 'PIP_EXTRA_INDEX_URL', 'PIP_TRUSTED_HOST', 'PIP_CONFIG_FILE', 'PIP_FIND_LINKS',
+  'UV_INDEX', 'UV_INDEX_URL', 'UV_EXTRA_INDEX_URL', 'UV_DEFAULT_INDEX', 'BUN_CONFIG_REGISTRY', 'GOPROXY', 'GOPRIVATE',
+  'GOFLAGS', 'GOPATH', 'CARGO_HOME', 'GEM_HOME', 'CLASSPATH', 'JAVA_OPTS', 'JAVA_TOOL_OPTIONS', 'MAVEN_OPTS', 'GRADLE_OPTS',
+  'PYTHONHOME', 'PYTHONUSERBASE', 'VIRTUAL_ENV', 'EDITOR', 'VISUAL', 'BROWSER',
+  'GIT_SSH_COMMAND', 'GIT_ASKPASS', 'GIT_SSL_NO_VERIFY', 'ANSIBLE_CONFIG', 'TF_CLI_CONFIG_FILE',
+]);
+/** 2026.9.8's exec tool gives these two back, unless OpenClaw has a GitHub identity of its own; the Claude CLI does not get them. */
+const SOMETIMES_HIDDEN_ENV = new Set(['GITHUB_TOKEN', 'GH_TOKEN']);
+
+/** What the owner is told of a variable by this name, with one that gets through; undefined when this one does. */
+export function hiddenEnvNote(name: string): string | undefined {
+  const key = name.toUpperCase(), sometimes = SOMETIMES_HIDDEN_ENV.has(key);
+  if (!sometimes && !HIDDEN_ENV.has(key)) return undefined;
+  return `OpenClaw ${sometimes ? 'can keep' : 'keeps'} ${name} from the commands the agent runs (a scheduled shell-command task does get it). `
+    + `${sometimes ? 'If its scripts find it empty, save' : 'Save'} it under another name, such as ${name === key ? 'MY_' : 'my_'}${name}, and have ${sometimes ? 'them' : 'its scripts'} read that.`;
+}
+
 /** The CLI accepts a version plus a Docker tag revision (including underscores).
  * Fully qualified image references are handled by the caller. */
 export function cliImageRelease(ref: string): string | undefined {

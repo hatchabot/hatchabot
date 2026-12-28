@@ -19,7 +19,7 @@ export const STUB = `(() => {
     slug: name.toLowerCase().replace(/\\W+/g, '-'), state: 'RUNNING', role: 'owner',
     ownerId: 'o1', aiProfileId: 'p1', hostId: 'h1', model: 'claude-sonnet-5',
     createdAt: now, updatedAt: now, runtimeRef: 'docker://x', hasGateway: true,
-    botUsername: name.replace(/\\W+/g, '') + 'Bot', botDisplayName: name,
+    botUsername: name.replace(/\\W+/g, '') + 'Bot',
     deepLink: 'https://t.me/x', sharedMemory: true, otherChannels: [],
     persona: 'Helps with ' + name.toLowerCase() + '.', dataSources: [], envVars: [], ...extra,
   });
@@ -224,7 +224,7 @@ export const STUB = `(() => {
     const channel = { warnings: [], createdAt: now, youAreLinked: false, people: [] };
     R[base + '/channels'] = {
       channels: [...(a.botUsername ? [{ ...channel, kind: 'telegram', accountId: a.botUsername, deepLink: a.deepLink,
-        displayName: a.botDisplayName, botName: a.botDisplayName, rooms: { mode: 'members' }, pooled: false, richMessages: true, filesMb: 50 }] : []),
+        displayName: a.name, botName: a.name, rooms: { mode: 'members' }, pooled: false, richMessages: true, filesMb: 50 }] : []),
         ...a.otherChannels.map(c => ({ ...channel, ...c, accountId: a.id + '-' + c.kind, rooms: { mode: 'off' }, servers: [], filesMb: 10 }))],
       imageSupports: ['telegram', 'slack', 'discord'], allowKnocks: false, spare: { telegram: 3, discord: 0, slack: 0 },
     };
@@ -236,7 +236,7 @@ export const STUB = `(() => {
     R[base + '/connections'] = { accounts: [] };
     R[base + '/console/pending'] = { pending: 0 };
     for (const name of ['SOUL.md', 'MEMORY.md', 'AGENTS.md']) {
-      R[base + '/files/' + name] = { name, content: name === 'SOUL.md' ? a.persona : '' };
+      R[base + '/files/' + name] = { name, content: name === 'SOUL.md' ? a.persona : '', revision: 'a'.repeat(64) };
     }
   }
   window.fetch = async (input) => {

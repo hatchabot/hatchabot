@@ -356,7 +356,10 @@ describe('attach / detach / remove', () => {
     const script = provider.execLog.filter((c) => c[0] === 'sh').map((c) => c[1]).join('\n');
     expect(script).toContain('gog auth credentials');
     expect(script).toContain('gog auth import --email "chris@example.com" --refresh-token-stdin');
-    expect(script).toContain('--gmail-no-send');
+    // "No send" in gog's own settings, before the account and only with it: the flag `--gmail-no-send`
+    // holds for the one command it is given to, and was all this ever set (HB-2116).
+    expect(script).toMatch(/gog config no-send set "chris@example\.com" [^\n]*false; \}; \} && echo "[A-Za-z0-9+/=]+" \| base64 -d \| [^\n]*gog auth import/);
+    expect(script).not.toContain('--gmail-no-send');
     // Overwrites an entry the volume already holds (a rebuild or wake re-imports it; review, 2026-09-29).
     expect(script).toMatch(/gog auth import [^\n]*--force/);
     expect(script).toContain('keyring_password'); // non-interactive plumbing bootstrapped
@@ -367,6 +370,35 @@ describe('attach / detach / remove', () => {
     expect(attached[0]).toMatchObject({ connectionId: connId, gmailNoSend: true });
     expect(attached[0]!.attachedAt).toBeTruthy();
     expect(attached[0]!.materializedAt).toBeTruthy(); // materialize stamped the pull
+    expect(attached[0]!.noSendInPlace).toBe(true);
+  });
+
+  // HB-2205: the App dialog names only the account it needs (web/app/sheet.js `appGo`).
+  it('an attach that says nothing of "no send" keeps the choice the account is attached with, and a first one may send', async () => {
+    const { f, provider, connId, store } = await connectedWorld();
+    const attach = async (choice: object) => {
+      const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/connections/attach', headers: H, payload: { connectionId: connId, ...choice } });
+      expect(res.json()).toMatchObject({ attached: true, live: true });
+      const listed = (await f.inject({ method: 'GET', url: '/v1/connections', headers: H })).json().connections[0].attachedTo;
+      expect(listed).toMatchObject([{ id: 'a1', gmailNoSend: store.listAgentConnections('a1')[0]!.gmailNoSend }]); // what the dialog says beside the account
+      const imported = provider.execLog.map((c) => c.join(' ')).filter((c) => c.includes('gog auth import')).at(-1)!;
+      return { kept: listed[0].gmailNoSend, imported: /--gmail-no-send|config no-send set/.test(imported) };
+    };
+    const cannot = { kept: true, imported: true }, may = { kept: false, imported: false };
+    expect(await attach({})).toEqual(may);
+    expect(await attach({ gmailNoSend: true })).toEqual(cannot);
+    expect(await attach({})).toEqual(cannot);
+    expect(await attach({ gmailNoSend: null })).toEqual(cannot);
+    expect(await attach({ gmailNoSend: false })).toEqual(may); // said, it is as said
+    expect(await attach({})).toEqual(may);
+  });
+
+  it('an install\'s attach waiting behind the one that says "no send" keeps that choice (HB-2205)', async () => {
+    const { f, connId, store } = await connectedWorld();
+    const attach = (choice: object) => f.inject({ method: 'POST', url: '/v1/agents/a1/connections/attach', headers: H, payload: { connectionId: connId, ...choice } });
+    const both = await Promise.all([attach({ gmailNoSend: true }), attach({})]);
+    expect(both.map((r) => r.statusCode)).toEqual([200, 200]);
+    expect(store.listAgentConnections('a1')).toMatchObject([{ gmailNoSend: true }]);
   });
 
   describe("the agent's AGENTS.md names its accounts (HB-0394)", () => {

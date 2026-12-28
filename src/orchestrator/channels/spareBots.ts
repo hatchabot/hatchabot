@@ -1,12 +1,12 @@
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
 import { TelegramParkConflict } from '../../channels/telegramSpare.js';
 import { ConnectorError, verifiedRoomSettings } from '../../channels/connector.js';
-import { InvalidBotTokenError, verifyBotToken } from '../../channels/telegramManual.js';
+import { InvalidBotTokenError, telegramRefusedToken, verifyBotToken } from '../../channels/telegramManual.js';
 import { mayNameWearer, wearerViewer, wearerWords } from '../../domain/botWearer.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import { withSpareSecret } from '../../store/chatSecrets.js';
 import type { Store } from '../../store/store.js';
-import { telegramRefusedToken, telegramUnanswered, TOKEN_CHECK_THROTTLED, type ChangeAnswer, type ChangeCaller } from './botChanges.js';
+import { telegramUnanswered, TOKEN_CHECK_THROTTLED, type ChangeAnswer, type ChangeCaller } from './botChanges.js';
 import type { ChatBots } from './chatBots.js';
 import { removeParkedApp, poolRef, publicDiscordBot, restoreOnly, type DiscordBotRow, type PoolViewer } from './discordPool.js';
 

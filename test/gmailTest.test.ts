@@ -8,7 +8,7 @@ const GOOD = { email: 'mara@example.org', client: 'default', auth: 'oauth', vali
 const out = (stdout: string, code = 0, stderr = '') => ({ code, stdout, stderr });
 
 type Res = ReturnType<typeof out> | 'throw';
-function run(check: Res, read?: Res, opts: { attached?: { gmailNoSend?: boolean; materializedAt?: string | null; createdAt?: string } } = {}) {
+function run(check: Res, read?: Res, opts: { attached?: { gmailNoSend?: boolean; noSendInPlace?: boolean; materializedAt?: string | null; createdAt?: string } } = {}) {
   const scripts: string[] = [];
   const answers = [check, read];
   const provider = { execShell: async (_r: string, s: string) => {
@@ -19,7 +19,7 @@ function run(check: Res, read?: Res, opts: { attached?: { gmailNoSend?: boolean;
   } };
   const at = opts.attached;
   const store = {
-    listAgentConnections: () => (at ? [{ connectionId: 'c1', gmailNoSend: !!at.gmailNoSend, attachedAt: null, materializedAt: at.materializedAt ?? null }] : []),
+    listAgentConnections: () => (at ? [{ connectionId: 'c1', gmailNoSend: !!at.gmailNoSend, noSendInPlace: !!at.noSendInPlace, attachedAt: null, materializedAt: at.materializedAt ?? null }] : []),
     getConnection: () => ({ email: 'Mara@example.org', createdAt: at?.createdAt ?? '2026-10-01T00:00:00Z' }),
   };
   return testGmail({ store, provider } as never, { id: 'a1', runtimeRef: 'docker://a1' }, 'mara@example.org').then((r) => ({ r, scripts }));
@@ -41,8 +41,11 @@ describe('Test Gmail', () => {
   });
 
   it('says so when sending is switched off for this agent', async () => {
-    const { r } = await run(out(listed(GOOD)), out(LABEL), { attached: { gmailNoSend: true } });
+    const { r } = await run(out(listed(GOOD)), out(LABEL), { attached: { gmailNoSend: true, noSendInPlace: true } });
     expect(r.detail).toContain('Sending is switched off here');
+    // Chosen, but not in place in the agent yet: not said (HB-2116).
+    const { r: owed } = await run(out(listed(GOOD)), out(LABEL), { attached: { gmailNoSend: true } });
+    expect(owed.detail).not.toContain('switched off');
   });
 
   it('a revoked sign-in fails at the check, even though a cached token would still read the inbox', async () => {

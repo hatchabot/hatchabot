@@ -94,6 +94,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.193.0` (HB-1458).
 - **Code:** `web/app/cards.js` — `loadProposals`
 
+### With the internet down, every look at the home screen takes four seconds
+- **Symptom:** your home's internet is down (or Telegram does not answer). The agents run on, but the home screen, and each refresh of it, takes about four seconds, for every person who opens it.
+- **Check:** another page of the app, such as Settings, opens at once; the home screen is quick again when the internet is back.
+- **Cause:** the list asked Telegram for the display name of each agent's bot, waited four seconds for the answer, and showed that name nowhere.
+- **Fix:** upgrade: the list no longer asks. An agent's **Messaging** settings, which do show the name, still ask.
+- **Fixed in:** `v2.212.0` (HB-2143).
+- **Code:** `src/orchestrator/lifecycle/agentList.ts` — `createAgentList`; `src/orchestrator/channels/chatBots.ts` — `botDisplayNameFor`
+
 ### The home screen is slow to show a new or renamed agent
 - **Symptom:** an agent renamed, added or stopped elsewhere (another tab, the phone, the CLI) takes several seconds more than usual to show on the home screen or in an open sheet, now and then.
 - **Check:** several agents run with a chat app, and the slow updates come every third poll (about every 25 s): the server's `/v1/pending` read is slow while it asks each agent's container who is knocking.
@@ -131,7 +139,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** inspect `HATCHABOT_MAX_AGENTS_PER_ACCOUNT` in the install settings. A negative value used to reach the dialog as a negative cap.
 - **Cause:** the page interpreted the setting differently from the create route (HB-1730).
 - **Fix:** upgrade. The dialog uses the same setting as the server. With HB-0081, a blank or malformed value uses the default of 10 for members. Set 0 to disable this cap.
-- **Fixed in:** — (unreleased, HB-1730 and HB-0081).
+- **Fixed in:** `v2.205.0` (HB-1730); a blank or malformed cap is 10 for members: `v2.208.0` (HB-0081).
 - **Code:** `src/orchestrator/reach/appConfig.ts` — `createAppConfig`; `src/config/envCatalog.ts` — `maxAgentsPerAccount`; `src/orchestrator/lifecycle/capacity.ts` — `createCapacity`; `web/app/create.js`
 
 ### I can’t create more agents
@@ -139,7 +147,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** compare your live agents with the limit in the refusal message. For a move to another install, check the destination account. Stopped agents count. Archived agents and agents someone else shared with you do not count.
 - **Cause:** each member gets 10 live agents by default. If a lower limit takes effect, existing agents keep running and the server refuses another until there is room. A move to another installation checks available space before the source stops and checks again at import. The machine owner is exempt from this cap.
 - **Fix:** archive agents until your count is below the limit, or ask the machine owner to raise `HATCHABOT_MAX_AGENTS_PER_ACCOUNT` and restart Hatchabot. Setting it to 0 removes the per-account limit. Separate member and server-wide limits still apply if configured.
-- **Fixed in:** — (unreleased, HB-0081).
+- **Fixed in:** — (a setting; the default of 10 is new in `v2.208.0`, HB-0081).
 - **Code:** `src/orchestrator/lifecycle/capacity.ts` — `createCapacity`; `src/config/envCatalog.ts` — `maxAgentsPerAccount`.
 
 ### On a phone, a message at the foot of the screen runs off its right edge
@@ -164,8 +172,39 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** this happens on a fresh page while the last page script is still downloading. Opening the menu again after the download finishes works.
 - **Cause:** the menu and report footer accepted clicks before their actions had registered.
 - **Fix:** wait for the page to finish loading and click again. The fixed page enables the report footer once its action registers and enables the account button once its menu actions register.
-- **Fixed in:** — (unreleased, HB-1672).
+- **Fixed in:** `v2.205.0` (HB-1672).
 - **Code:** `web/app/start.js` — `v2ToggleAccount`, `openReport`. `web/app/pwa.js` — `installApp`.
+
+### An agent's settings closed by themselves, and what I had typed was gone
+- **Check:** on a computer, open an agent → Personality, type in SOUL.md, press in the text and drag left past the edge of the panel, then let go on the dimmed page. The settings close; opened again, the editor holds the old text. Close, Back, Esc, a click outside and Chat dropped unsaved text the same way, without a question.
+- **Cause:** a browser gives the click that ends such a drag to the dialog, from outside its box, and the page took it for a click on the page behind. And only the menu that switches agents asked about unsaved changes.
+- **Fix:** a press that began in the panel never closes it. Every button, key and click that leaves an agent's settings now asks first while something in them is not saved, and names the tabs it is on. Reloading or closing the browser tab, or its Back button, still drops it without a question. Text lost cannot be brought back.
+- **Fixed in:** `v2.212.0` (HB-2151).
+- **Code:** `web/app/pwa.js` (the click on a dialog's backdrop); `web/app/sheet.js` — `v2Leave`, `v2UnsavedTabs`; `scripts/ui/agent-sheet-edits.js` — `leavingUnsavedSettingsAsksFirst`
+
+### A group got only the first letters of the name I was typing
+- **Symptom:** while you rename a group on the home screen, or name the new one an agent was just dropped into, the typing stops by itself after a few letters. The group is called by those letters, and the rest you type goes nowhere.
+- **Check:** something on the home screen changed just then: an agent started, stopped or got a message.
+- **Cause:** the page reads the agents every few seconds, and drew the headings anew under the one being typed in. The heading that was replaced sent what was in it.
+- **Fix:** rename the group again (✏️ beside its name). Since the fix the headings wait until you press Enter or Esc, or click elsewhere.
+- **Fixed in:** `v2.212.0` (HB-2155).
+- **Code:** `web/app/home.js` — `editGroupName`, `renderV2`
+
+### The Planned group is empty, though I planned agents
+- **Symptom:** the Planned group on the home screen shows 0, right after the page opened or after you planned one more, and the agents you planned are not there.
+- **Check:** reload the page: they are back.
+- **Cause:** one failed read of the plans (Hatchabot restarting, the connection) was taken for "none planned", and nothing read them again until one was added or removed.
+- **Fix:** reload the page. Since the fix a failed read takes nothing away, and the plans are read again with the agents a few seconds later.
+- **Fixed in:** `v2.212.0` (HB-2156).
+- **Code:** `web/app/home.js` — `loadTodos`, `retireMadeTodos`
+
+### An agent's Files tab says only "No such file or folder."
+- **Symptom:** an agent's Files tab holds the one line "No such file or folder.": no list, and no link to its other folders.
+- **Check:** the folder you had open the last time was removed or renamed since; the agent may have tidied up.
+- **Cause:** the tab opens in the folder it was left in, and when that one was gone, the refusal took the place of everything.
+- **Fix:** reload the page: the tab opens in the agent's home folder again. Since the fix it does so by itself, and says which folder is not there any more.
+- **Fixed in:** `v2.212.0` (HB-2157).
+- **Code:** `web/app/sheet.js` — `v2LoadFiles`
 
 ### Pressing Close leaves the agent's settings open
 
@@ -180,7 +219,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the account name stayed the same during a failed account read, but the agent list changed after a sign-in in another tab. For sources and hosts, a newer list briefly appeared before an earlier Settings read finished.
 - **Cause:** a poll accepted its agents even when its companion identity read failed. Settings and fleet refreshes also used different rules to decide which source or host reply could replace the list.
 - **Fix:** reload the page under the intended account. The fixed poll keeps the last verified agent list through a failed identity check and reads the fleet again when it discovers an account change. The previous account's tiles, runner rows and machine summary retire immediately. Hosts shows a loading message until the new account's runner list is verified. A full read can finish updating the sources and hosts after a newer poll has updated just the agents. Replacement and standalone reads verify their account alongside their lists. A fresh invitation uses its verified owner for **Share my AI source** even while the home page is still reading the account. If an invitation's source read fails or a newer read overtakes it, the invitation leaves existing source sharing in place.
-- **Fixed in:** — (unreleased, HB-1841).
+- **Fixed in:** `v2.205.0` (HB-1841).
 - **Code:** `web/app/cards.js` — `fleetIdentity`, `refreshNow`. `web/app/core.js` — `verifyListIdentity`, `readProfiles`, `readHosts`, `readFleetMeta`.
 
 ### The previous agent tiles stay on screen after signing back in
@@ -188,7 +227,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the sign-in completes, the account read fails, and selecting a tile leaves the chat closed.
 - **Cause:** the page cleared its fleet in memory and waited for another successful poll to redraw the tiles.
 - **Fix:** let the next successful poll restore the fleet, then open the chat. The updated page clears the tiles as soon as the account lookup fails after sign-in. A returning account gets its draft back when its agent is visible again.
-- **Fixed in:** — (unreleased, HB-1841).
+- **Fixed in:** `v2.205.0` (HB-1841).
 - **Code:** `web/app/signin.js` — `pageSignedIn`. `web/app/sheet.js` — `openWebChatPanel`.
 
 ### A bookmarked console opens the home screen after sign-in
@@ -196,7 +235,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the bookmark ends in `#console=` followed by the agent's slug or ID. The agent appears in the fleet and opens from its tile after sign-in.
 - **Cause:** the account change checked the bookmark against an empty fleet before the agent list arrived.
 - **Fix:** reopen the bookmark after the agents appear. The fixed page keeps the bookmark through sign-in and opens it when the verified list arrives.
-- **Fixed in:** — (unreleased, HB-1841).
+- **Fixed in:** `v2.205.0` (HB-1841).
 - **Code:** `web/app/console.js` — `consoleFromHash`. `web/app/cards.js` — `refreshNow`.
 
 ### Opening the sign-in page logs a 401 for the bot pool or proposals
@@ -204,7 +243,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** in the browser's Network panel, compare the failed GET with the successful login POST. If the GET started first and the same route succeeds after a reload with the session cookie, the failure came from opening the signed-out page.
 - **Cause:** the page requested proposals during setup and started the pool read before it knew whether the browser had a session.
 - **Fix:** sign in normally. The updated page uses the startup configuration to show the sign-in form when the browser has no credentials. It reads the pool after verifying the account and proposals with the accepted fleet.
-- **Fixed in:** — (unreleased, HB-1841).
+- **Fixed in:** `v2.205.0` (HB-1841).
 - **Code:** `src/api/machine/configRoutes.ts` — `registerConfigRoutes`. `web/app/signin.js` — `startPageSession`. `web/app/cards.js` — `refreshNow`, `loadProposals`.
 
 ### New agent omits the account limit at the public address
@@ -212,7 +251,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Sign in as a member, open **New agent** and compare the count with your own non-archived agents. Stopped agents count. Shared and archived agents use no slot.
 - **Cause:** The public config omitted the cap after sign-in. The private dialog also missed tighter member and server limits.
 - **Fix:** Upgrade and reopen **New agent**. The dialog reads your current usage and remaining slots, including reservations, on either address. At zero slots it shows which limit prevents creation. Reopening the dialog also discards any late response from its previous opening.
-- **Fixed in:** — (unreleased, HB-1930).
+- **Fixed in:** `v2.210.0` (HB-1930).
 - **Code:** `src/api/machine/configRoutes.ts`, `src/orchestrator/reach/appConfig.ts` — `publicConfigView`. `web/app/create.js` — `openCreateDialog`.
 
 ### Switching agents in the settings header opens a copy that was moved away
@@ -223,3 +262,30 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** if an edit of yours is still on screen, save it, or copy it, before you close the sheet. Then open the agent you want from the home screen. After upgrading, the chosen agent is checked again after **Discard changes**. If it was moved, archived or deleted, the sheet stays on the agent it was on, with your edit kept, and a line under its header says why.
 - **Fixed in:** `v2.211.0` (HB-2017).
 - **Code:** `web/app/sheet.js` — `v2SwitchAgent`, `v2Switchable`, `v2SwitchRefusal`, `v2SheetSay`; `web/index.html` — `v2SheetNote`.
+
+### With many agents on several AI sources, all of Hatchabot stalls for a second or two, again and again
+
+- **Symptom:** with fifty agents or so spread over several AI sources, every page, web chat and agent stops answering for a second or two at a time while anyone has the home screen open: about twice a minute, and about every ten seconds while an agent is being rebuilt.
+- **Check:** your agents times your AI sources (Settings → AI) come to 300 or more, and the stalls end when every Hatchabot page is closed.
+- **Cause:** the home screen asks what each AI source has used. To answer, the server read a week of every agent's token samples again for each source and each period (an hour, 5 hours, a day, a week), and it serves nobody else while it reads.
+- **Fix:** upgrade: the samples are read once for all the sources, so another source adds next to nothing. Before that, close the pages nobody is looking at, or put the agents on fewer sources.
+- **Fixed in:** `v2.212.0` (HB-2213).
+- **Code:** `src/orchestrator/usage/sourceUsage.ts` — `summarizeSourceUsage`; `src/store/usageStore.ts` — `tokenIncreases`, `firstTokenSampleAt`
+
+### The whole home screen is blank or errors for everyone at once
+
+- **Symptom:** nobody's home screen loads. It stays blank, spins on "Loading your agents…", or shows an error, for every account on the machine at the same time — not one agent's tile missing, the entire screen. It started on its own, with no change on your side.
+- **Check:** the server log shows a `RangeError: Invalid time value` while listing agents (the fleet for `GET /v1/agents`), pointing at reading an agent's recent activity. One agent is enough to do this, because every account shares the same list.
+- **Cause:** an agent is not trusted and writes its own session file. A "last active" time outside the range a date can hold (more than about 8.64e15 milliseconds, around the year 275760) made Hatchabot throw while turning that time into text for the fleet list, so building the list failed for the whole household.
+- **Fix:** upgrade. Hatchabot now reads a time it cannot use — out of range, negative, or not a number — as no activity for that conversation, the way the home screen's Recent list already did, so one bad record can no longer take the screen down. A real time in the same agent still shows, and nothing has to be changed on the agent itself.
+- **Fixed in:** `v2.212.0` (HB-2222).
+- **Code:** `src/orchestrator/conversation/conversations.ts` — `newestActivity`; `src/orchestrator/conversation/recent.ts` — `sessionTime`, `newestActivity`; `src/orchestrator/lifecycle/agentList.ts`.
+
+### A message or the docs send you to a Settings tab that is not there
+
+- **Symptom:** a message in the app, the docs or this playbook names a tab the app does not have, such as Settings → AI sources, Settings → Access, Settings → Images, an agent's Settings → Data, or its Environment tab.
+- **Check:** **⚙ Settings** has nine tabs: You, AI, Classes, Messaging, Connections, Hosts, Backups, Security and Advanced. An agent's page has twelve: Overview, Personality, AI, Data, Files, Telegram, Discord, Slack, Sharing, Schedule, Usage and Advanced.
+- **Cause:** tabs were renamed and merged over several releases, and some of the words that name them were left as they were.
+- **Fix:** look for the old name here. In **⚙ Settings**: AI sources, Budgets, and Voice & media (it was under Connections) are on **AI**; Access, Accounts, Operator profile and Reach it from anywhere on **You**, and access tokens on **Security**; Telegram, Bot pool, Discord and Slack on **Messaging**; Images, Runtime images and Derived images on **Advanced** (they are tried, promoted and deleted there; to have a base image built, ask the Hatchabot agent, and to fetch this release's, run `./scripts/build-runtime-image.sh` in the install folder); Memory search on **Hosts**. On an agent's page: Settings → Data and Knowledge are **Data**; Messaging and Chat apps are **Telegram**, **Discord** and **Slack**; Runtime, Environment and the memory cap are on **Advanced**; Definition is on **Personality**; Peers and Access are on **Sharing**; Tasks is **Schedule**. Status is now two buttons at the top of the home screen, **Usage** and **Resources**, and **Report a problem** is at its foot.
+- **Fixed in:** `v2.212.0` (HB-2107).
+- **Code:** `web/app/settings.js` — `V2_SETTINGS`, `V2_SETTINGS_ALIAS`; `web/app/sheet.js` — `V2_TABS`

@@ -42,7 +42,7 @@ const INTL_RE = /(?<![\w+])\+\d{1,3}(?:[ .-]?\(?\d{1,4}\)?){2,5}(?![\w-])/g;
 // Credential shapes — the same families redact.ts masks, minus its catch-all
 // (a 40-character commit hash is not a secret worth a warning).
 const TOKEN_RES: RegExp[] = [
-  /\b\d{8,10}:AA[A-Za-z0-9_-]{30,}/g,          // a Telegram bot token
+  /(?<!\d)\d{8,10}:AA[A-Za-z0-9_-]{30,}/g,     // a Telegram bot token
   /\bxox[baprs]-[A-Za-z0-9-]{10,}/gi,          // a Slack token
   /\bxapp-\d-[A-Za-z0-9-]{10,}/gi,             // a Slack app-level token
   /\bsk-[A-Za-z0-9_-]{16,}/g,                  // an API key (Anthropic, OpenAI…)

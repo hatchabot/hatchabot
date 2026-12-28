@@ -53,6 +53,14 @@ const run = (w: ReturnType<typeof world>, args: string[], extra: Record<string, 
     cwd: w.home, encoding: 'utf8', env: scriptEnv(w.home, w.path, { TMPDIR: w.home, ...extra }),
   });
 
+/** The same install with its service: a unit in the user's home folder, naming it. */
+function withService(w: ReturnType<typeof world>) {
+  const unit = join(w.home, '.config/systemd/user/hatchabot.service');
+  mkdirSync(dirname(unit), { recursive: true });
+  writeFileSync(unit, `[Service]\nWorkingDirectory=${w.repo}\n`);
+  return w;
+}
+
 /** Files an early purge refusal must leave usable, including this install's launcher and channel. */
 function refusalFiles(w: ReturnType<typeof world>, db: string, manager = 'Linux') {
   const unit = manager === 'Linux' ? join(w.home, '.config/systemd/user/hatchabot.service') :
@@ -177,6 +185,73 @@ describe('scripts/uninstall.sh', () => {
     expect(existsSync(w.log)).toBe(false); // nothing was stopped or removed
     // Without the purge it is no danger: the install folder's .env decides, as before.
     expect(run(world(), ['--yes'], { HATCHABOT_ENV_FILE: join(w.home, 'other-settings') }).status).toBe(0);
+  });
+
+  describe('run with sudo (HB-2225)', () => {
+    /**
+     * The script as root: `id -u` is 0 and HOME is root's (on a Mac, sudo keeps
+     * the user's). The checkout belongs to ada, by `ls` of what is in it; a link
+     * to it is root's. The machine's list of users has ada's home folder.
+     */
+    function asRoot(w: ReturnType<typeof world>, system = 'Linux') {
+      const ada = join(dirname(w.home), 'ada');
+      const shim = (name: string, body: string) => writeFileSync(join(w.bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+      shim('id', 'case "$1" in -u) echo 0 ;; *) echo root ;; esac');
+      shim('uname', `echo ${system}`);
+      shim('ls', `case "$1 $2" in "-ld "*/.) echo "drwxr-xr-x 9 ada ada 4096 Dec 28 03:00 $2" ;; "-ld "*) echo "lrwxrwxrwx 1 root root 4 Dec 28 03:00 $2" ;; *) exec ${systemTool('ls')} "$@" ;; esac`);
+      if (system === 'Darwin') shim('dscl', `[ "$*" = ". -read /Users/ada NFSHomeDirectory" ] && echo "NFSHomeDirectory: ${ada}"`);
+      else shim('getent', `[ "$*" = "passwd ada" ] && echo "ada:x:1000:1000::${ada}:/bin/bash"`);
+      const unit = join(ada, system === 'Darwin' ? 'Library/LaunchAgents/com.hatchabot.control-plane.plist' : '.config/systemd/user/hatchabot.service');
+      const put = (file: string) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, `[Service]\nWorkingDirectory=${w.repo}\n`); };
+      return { unit, put, rootsUnit: join(w.home, '.config/systemd/user/hatchabot.service') };
+    }
+    const refused = (w: ReturnType<typeof world>, r: ReturnType<typeof run>, unit: string) => {
+      expect(r.status, r.stdout + r.stderr).toBe(2);
+      expect(r.stderr).toContain(`✗ This is root, and Hatchabot runs as ada, whose checkout this is (${unit}): from here it cannot see or stop the service. Nothing was stopped or removed. Log in as ada and run it again without sudo.`);
+      expect(r.stdout).not.toContain('no longer');
+      expect(existsSync(w.log)).toBe(false); // neither systemd, launchd nor docker was asked for anything
+      for (const kept of [unit, join(w.repo, 'data/hatchabot.sqlite'), join(w.repo, '.env')]) expect(existsSync(kept), kept).toBe(true);
+    };
+
+    it.each([['Linux', ['--yes']], ['Linux', ['--purge', '--yes']], ['Darwin', ['--yes']]])('on %s with %j it refuses before anything, and says whose it is', (system, args) => {
+      const w = purgeWorld(), { unit, put } = asRoot(w, system);
+      put(unit);
+      refused(w, run(w, args), unit);
+    });
+
+    it('nor does a link root made to the checkout, or a unit left in root\'s own home folder, get past it', () => {
+      const w = purgeWorld(), { unit, put, rootsUnit } = asRoot(w);
+      put(unit); put(rootsUnit);
+      refused(w, run(w, ['--purge', '--yes']), unit);
+      rmSync(rootsUnit);
+      const link = join(dirname(w.home), 'opt-hatchabot');
+      symlinkSync(w.repo, link);
+      refused(w, run({ ...w, repo: link }, ['--purge', '--yes']), unit);
+    });
+
+    it('goes on for an install root runs itself in a checkout that is ada\'s, and again on the second run, with its unit gone', () => {
+      const w = world(), { put, rootsUnit } = asRoot(w);
+      put(rootsUnit);
+      const first = run(w, ['--yes']);
+      expect(first.status, first.stdout + first.stderr).toBe(0);
+      expect(readFileSync(w.log, 'utf8')).toContain('systemctl --user stop hatchabot.service');
+      expect(first.stdout).toContain('Hatchabot is no longer running or installed on this machine.');
+      expect(existsSync(rootsUnit)).toBe(false);
+      const second = run(w, ['--yes']);
+      expect(second.status, second.stdout + second.stderr).toBe(0);
+    });
+  });
+
+  it('with no service found to stop it says so, and never that Hatchabot is no longer running (HB-2225)', () => {
+    for (const system of ['Linux', 'Darwin']) {
+      const w = world();
+      writeFileSync(join(w.bin, 'uname'), `#!/bin/sh\necho ${system}\n`, { mode: 0o755 });
+      const r = run(w, ['--yes']);
+      expect(r.status, r.stdout + r.stderr).toBe(0);
+      expect(r.stdout).toMatch(/no (systemd units|launchd jobs) found \(nothing was installed, or it runs under a different user\)/);
+      expect(r.stdout).toContain('This found no service of Hatchabot\'s to stop, so it stopped none: one that another user of this machine runs, or that was started by hand, is still running.');
+      expect(r.stdout).not.toContain('no longer running');
+    }
   });
 
   it('without --purge the user\'s CLI token and channel pin stay; the service is stopped, not the data', () => {
@@ -597,6 +672,71 @@ exit 0
     const { w, unit, r } = failingStop('inactive');
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(existsSync(unit)).toBe(false);
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(false);
+  });
+
+  /**
+   * This install's service and its backup timer by their unit files, and a
+   * systemctl that answers as the real one does (systemd 255) where: no user
+   * bus is there (a shell from su or sudo -iu); another program is PID 1; the
+   * command is not installed; or systemd never loaded the units.
+   */
+  function askedOf(systemd: 'no user bus' | 'not PID 1' | 'no systemctl' | 'never loaded', args: string[]) {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    writeFileSync(join(w.bin, 'uname'), '#!/bin/sh\necho Linux\n', { mode: 0o755 });
+    const dir = join(w.home, '.config', 'systemd', 'user'); mkdirSync(dir, { recursive: true });
+    const units = [join(dir, 'hatchabot.service'), join(dir, 'hatchabot-backup.timer')];
+    writeFileSync(units[0]!, `[Service]\nWorkingDirectory=${w.repo}\n`); writeFileSync(units[1]!, '[Timer]\nOnCalendar=daily\n');
+    const answers = {
+      'no user bus': `[ "$1" != --user ] || { echo "Failed to connect to bus: No medium found" >&2; exit 1; }
+[ "$1" != is-system-running ] || echo running`,
+      'not PID 1': `[ "$1" != is-system-running ] || { echo offline; exit 1; }
+echo "System has not been booted with systemd as init system (PID 1). Can't operate." >&2; exit 1`,
+      'never loaded': `case "$2" in
+  stop) echo "Failed to stop $3: Unit $3 not loaded." >&2; exit 5 ;;
+  is-active) echo inactive; exit 4 ;;
+  list-unit-files) echo "0 unit files listed."; exit 1 ;;
+esac`,
+    };
+    if (systemd === 'no systemctl') {
+      rmSync(join(w.bin, 'systemctl'));
+      // The machine's own is not on this PATH: never asked.
+      expect(childProcess.spawnSync('bash', ['-c', 'command -v systemctl'], { env: scriptEnv(w.home, w.path) }).status).not.toBe(0);
+    } else writeFileSync(join(w.bin, 'systemctl'), `#!/usr/bin/env bash\necho "systemctl $*" >> ${shellWord(w.log)}\n${answers[systemd]}\n`, { mode: 0o755 });
+    return { w, units, r: run(w, args) };
+  }
+
+  it.each([['a plain uninstall', ['--yes']], ['a purge', ['--purge', '--yes']]])('%s in a shell that cannot reach the user\'s systemd (su -, sudo -iu) removes nothing, never says the service is gone, and gives the command that reaches it (HB-2174)', (_what, args) => {
+    const { w, units, r } = askedOf('no user bus', args);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toContain('could NOT stop hatchabot.service');
+    expect(r.stdout).toContain('no user bus');
+    expect(r.stdout).toContain('\n  export XDG_RUNTIME_DIR=/run/user/$(id -u)\n');
+    expect(r.stdout).not.toMatch(/no longer (running|installed)|systemd does not run/);
+    for (const u of units) expect(existsSync(u), u).toBe(true);
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(true);
+    expect(existsSync(join(w.repo, '.env'))).toBe(true);
+    expect(readFileSync(w.log, 'utf8')).not.toMatch(/docker (stop|rm|volume rm|rmi|network rm)|npm unlink/);
+  });
+
+  it('a unit whose file is there and that systemd never loaded is no service that runs: uninstalled, its file too (HB-2174)', () => {
+    const { w, units, r } = askedOf('never loaded', ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toContain('Hatchabot is no longer running or installed on this machine.');
+    for (const u of units) expect(existsSync(u), u).toBe(false);
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(false);
+  });
+
+  // WSL without systemd, a container, a home copied from another machine.
+  it.each(['not PID 1', 'no systemctl'] as const)('where systemd does not run the machine (%s) it is still uninstalled, unit files too, and it says that it stopped no server (HB-2174)', (systemd) => {
+    const { w, units, r } = askedOf(systemd, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toContain('systemd does not run on this machine');
+    expect(r.stdout).toContain('one started by hand runs until you stop it');
+    expect(r.stdout).not.toContain('no longer running');
+    expect(r.stderr).not.toMatch(/systemctl|not been booted/); // nor an error for each thing systemd was not there to do
+    for (const u of units) expect(existsSync(u), u).toBe(false);
     expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(false);
   });
 
@@ -2284,7 +2424,7 @@ describe('scripts/uninstall.sh finds, stops and reports every runtime of its age
   });
 
   it('a stop that failed for an agent no longer running (gone meanwhile) is a stop', () => {
-    const w = stateWorld([MODERN]);
+    const w = withService(stateWorld([MODERN]));
     dockerShim(w, `"ps -aq --filter name=^/hatchabot-garden-notes-22222222$") echo garden1 ;;
   "stop garden1") echo "Error response from daemon: No such container: garden1" >&2; exit 1 ;;`);
     const r = run(w, ['--yes']);
@@ -2294,7 +2434,7 @@ describe('scripts/uninstall.sh finds, stops and reports every runtime of its age
   });
 
   it('a --purge whose stop was refused but whose removal worked ends clean', () => {
-    const w = stateWorld([MODERN]);
+    const w = withService(stateWorld([MODERN]));
     dockerShim(w, `"ps -aq --filter name=^/hatchabot-garden-notes-22222222$") echo garden1 ;;
   "ps -q --filter name=^/hatchabot-garden-notes-22222222$") echo garden1 ;;
   "stop garden1") exit 1 ;;

@@ -184,7 +184,7 @@ gateway range publicly.
 
 ## 7. AI credentials and bots
 
-- In the web app (⚙ Settings → AI sources) add an **API-key** source — the
+- In the web app (⚙ Settings → AI) add an **API-key** source — the
   supported cloud path. Different agents can run different models from it
   (`docs/ai-profiles.md`).
 - Telegram bots poll **outbound**, so nothing extra is needed for them to work;

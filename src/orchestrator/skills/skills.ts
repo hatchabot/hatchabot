@@ -1,5 +1,5 @@
 import type { Agent } from '../../domain/types.js';
-import { CURATED_SKILLS, selectedCuratedSkills } from '../../openclaw/skills.js';
+import { CURATED_SKILL_IDS, CURATED_SKILLS, selectedCuratedSkills } from '../../openclaw/skills.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { AgentBusyError, whileBusy } from '../coordination/busy.js';
@@ -57,8 +57,8 @@ export interface Skills {
     skills: Array<Omit<CuratedSkill, 'content'> & { trial: ReturnType<typeof describeSkillTrial>; selected: boolean; applied: boolean | null }>;
     selected: string[]; applied: string[] | null; pending: boolean; managed: boolean; canEdit: boolean; message: string;
   };
-  /** Save the choices (a next-start rebuild owed); the view after. */
-  save(agent: Agent, chosen: string[]): Answer<SkillsView>;
+  /** Save the choices (a next-start rebuild owed); the view after. `was`: those the caller changed them from, else all are as `chosen` has them. */
+  save(agent: Agent, chosen: string[], was?: string[]): Answer<SkillsView>;
   /** One instruction file as installed beside the catalog's, with what may be done to it. */
   readFile(agent: Agent, skill: CuratedSkill, caller: SkillCaller): Promise<Answer<SkillFileView | Record<string, unknown>>>;
   /** Update, replace or roll back one instruction file. */
@@ -114,9 +114,12 @@ export function createSkills(deps: SkillsDeps): Skills {
     };
   };
 
-  const save: Skills['save'] = (agent, chosen) => {
+  const save: Skills['save'] = (agent, chosen, was) => {
     if (!skillsEditable(agent)) return refused(409, 'Finish the current operation or restore the archived agent before changing its skills.');
-    const selected = selectedCuratedSkills(chosen);
+    // One left as the list showed it (`was`) is as it is now: saved on another page since, it went back (HB-2211).
+    const now = selectedCuratedSkills(agent.curatedSkills);
+    const selected = selectedCuratedSkills(!was ? chosen
+      : CURATED_SKILL_IDS.filter((id) => (chosen.includes(id) === was.includes(id) ? now : chosen).includes(id)));
     // No await between ownership/lifecycle checks and the transaction. A
     // repeated save is a no-op; an empty array is an intentional disable-all.
     if (agent.curatedSkills === undefined || JSON.stringify(selectedCuratedSkills(agent.curatedSkills)) !== JSON.stringify(selected)) {
@@ -225,6 +228,8 @@ export function createSkills(deps: SkillsDeps): Skills {
         if (pausedNow) throw new TurnRefused(409, pausedNow);
         skillTrialNext.set(agent.id, Date.now() + 120_000);
         const { spent, spentFrom, ...result } = await runSkillTrial(provider, { runtimeRef: fresh.runtimeRef!, slug: fresh.slug }, { id: skillId, content: file.installed.content });
+        // Answered before any model ran: nothing to wait two minutes for once it is put right (HB-1421).
+        if (result.status === 'unsupported' || result.reason === 'release_unread') skillTrialNext.delete(agent.id);
         // What it spent is written before anything can refuse the answer (HB-0933):
         // its transcript went with its folder, so nothing else will ever count it.
         const tokens = recordPracticeUsage(store, fresh, skillId, result.status, spent, Date.now());

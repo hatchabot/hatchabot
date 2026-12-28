@@ -67,8 +67,9 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     }
     const latestRow = tags.find(t => t.tag === base);
     const latestId = latestRow?.imageId;
+    const cpu = async (id: string) => (await providerFor(localHost!.id).currentImageInfo(id).catch(() => undefined))?.platform;
     const defaults = req.query.runnerDefaults === '1'
-      ? await ctx.machines.promotion.runnerDefaults(latestRow?.fullImageId ?? latestId) : undefined;
+      ? await ctx.machines.promotion.runnerDefaults(latestRow && { ...latestRow, platform: await cpu(latestRow.fullImageId ?? latestRow.imageId) }) : undefined;
     // Human answer to "what does :latest point to?": the version tags sharing its image id.
     const resolvesTo = tags.filter((t) => t.tag !== base && t.imageId === latestId && !t.tag.includes(':derived-')).map((t) => t.tag);
     const derived = new Map(store.listDerivedImages().map((d) => [d.tag, shownRecord(d)]));
@@ -168,7 +169,7 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     const ofRecord = !cleanup && tag.includes(':derived-') ? derivedOfTag(tag) : undefined;
     if (ofRecord && !ofRecord.copyOf) {
       return reply.code(400).send({
-        error: `"${ofRecord.name}" is a derived image: delete it under Settings → Derived images, which also forgets its Dockerfile.`,
+        error: `"${ofRecord.name}" is a derived image: delete it under Settings → Advanced → Derived images, which also forgets its Dockerfile.`,
       });
     }
     // falls through: a leftover image with no row of its own, or a copy
@@ -185,7 +186,7 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
       // one whose record went is a leftover (HB-1572).
       const now = cleanup || !tag.includes(':derived-') ? undefined : derivedOfTag(tag);
       if (now && !now.copyOf) {
-        return { status: 409, body: { error: `"${now.name}" is a derived image: delete it under Settings → Derived images, which also forgets its Dockerfile.` } };
+        return { status: 409, body: { error: `"${now.name}" is a derived image: delete it under Settings → Advanced → Derived images, which also forgets its Dockerfile.` } };
       }
       const copy = !!now?.copyOf;
       const check = checkTag(tag);

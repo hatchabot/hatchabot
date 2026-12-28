@@ -224,7 +224,9 @@ class ScheduleSheetSession extends AgentSheetSession {
       mode: this.field('cronMode').value, every: this.field('cronEvery').value,
       cron: this.field('cronExpr').value, tz: this.field('cronTz').value, notify: this.field('cronNote').checked };
   }
-  get dirty() { return !!this.editingId || JSON.stringify(this.draft) !== JSON.stringify(this.baseline); }
+  /** Its form is not as it was put there. A task that Edit only opened is dirty all the same, which holds the redraw. */
+  get edited() { return JSON.stringify(this.draft) !== JSON.stringify(this.baseline); }
+  get dirty() { return !!this.editingId || this.edited; }
   snapshot() {
     return { id: this.id, draft: this.draft, baseline: this.baseline, editingId: this.editingId };
   }

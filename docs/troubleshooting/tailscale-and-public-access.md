@@ -49,6 +49,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** —
 - **Code:** `src/doctor.ts` — `publicAccessLines`; `src/api/safeguards.ts` — `evaluateSafeguards`
 
+### Automatic upgrades are not on: "The channel timer's service could not be read", though its file can be read
+- **Symptom:** public access is refused, or its automatic-upgrades safeguard has a ✗, with "The channel timer's service could not be read, so the channel it follows is unknown."
+- **Check:** `cat ~/.config/systemd/user/hatchabot-follow-channel.service` works, and its `ExecStart` line runs something other than `follow-channel.sh`, or names no channel after it. Neither `<install>/data/channel` nor `~/.config/hatchabot/channel` is there.
+- **Cause:** a service that names no channel was taken for one that could not be read.
+- **Fix:** `scripts/follow-channel.sh --install stable` writes the service again, with this install and its channel. After upgrading the words are "The channel timer's service names no install or channel to follow."
+- **Fixed in:** `v2.212.0` (HB-1244).
+- **Code:** `src/ops/autoUpgrade.ts` — `autoUpgradeStatus`
+
 ### At the public address, one visitor's wrong passwords lock everyone out ("Too many failed attempts")
 - **Check:** the service log has `public.no_client_address` (from `v2.169.0`): public requests are arriving without `X-Forwarded-For`.
 - **Cause:** the public address counts sign-in failures and requests per visitor, by the address in `X-Forwarded-For`, which Tailscale Funnel sets. Something else in front of the public port (another proxy, or a connection straight to it) does not send it, so every visitor is the one visitor "unknown".
@@ -76,6 +84,15 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade. Until then, turn on "only invited people" in the app (Settings → You → Reach it from anywhere), then run `hatchabot reach on`.
 - **Fixed in:** `v2.160.0` (#84)
 - **Code:** `src/cli.ts` — `parseArgs`
+
+### Turn on public access says only "Turn on Funnel (EIO)"
+
+- **Symptom:** every safeguard has its check mark, and **Turn on public access** (or `hatchabot reach on`) answers "Turn on Funnel (EIO)" with nothing more. The service's log has no reason either. **Turn on HTTPS** on the same machine says "Access denied: serve config denied".
+- **Check:** `tailscale debug prefs | grep OperatorUser` prints nothing, or names a user other than the one Hatchabot runs as.
+- **Cause:** on Linux, Tailscale takes a change of its settings only from root or the user it has as its operator, and says so; Hatchabot dropped Tailscale's words, since they can carry a link with the machine's id.
+- **Fix:** run `sudo tailscale set --operator=$USER` once, as the user Hatchabot runs as, then turn public access on again. Upgrade to be told: the page, `hatchabot reach on` and the log (`public.funnel_refused`) now give Tailscale's reason and what to run, for this and for anything else it refuses.
+- **Fixed in:** `v2.212.0` (HB-2108).
+- **Code:** `src/ops/tailnet.ts` — `funnelRefusal`, `funnelOn`; `src/api/machine/reachRoutes.ts` — `registerReachRoutes`; `web/app/signin.js` — `reachTurnOn`
 
 ### Turning on public access failed, and `tailscale funnel status` still lists an entry
 - **Check:** `tailscale funnel status` lists this Hatchabot's port, while Settings → You → Reach it from anywhere says Off. Nothing answers there: Hatchabot's listener is closed.
@@ -142,7 +159,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** the service log says it at start; the setup guide's HTTPS step says "Not yet. Hatchabot's listener for Tailscale serve, 127.0.0.1:8094, is not open"; doctor says "Hatchabot's listener for tailscale serve, 127.0.0.1:8094, is not open"; or the tailnet address stops answering.
 - **Check:** the log line's reason, and `ss -ltnp | grep 8094` for another program on the port.
 - **Cause:** another program has the port, or `HATCHABOT_PROXY_PORT` is the same as another of Hatchabot's ports (the management door's or memory search's). Hatchabot never moves serve onto a listener that did not open.
-- **Fix:** set `HATCHABOT_PROXY_PORT` to a free port in `.env`, then restart Hatchabot; `hatchabot doctor` checks it.
+- **Fix:** set `HATCHABOT_PROXY_PORT` to a free port in `.env`, then restart Hatchabot; `hatchabot doctor` checks it. Your tailnet address still leads to the old port: point it at the new one with `tailscale serve --bg http://127.0.0.1:<port>`. **Turn on HTTPS** leaves the old entry alone, since Hatchabot cannot tell it from another program's, and gives this command (HB-2057).
 - **Fixed in:** `v2.192.0` (HB-1239)
 - **Code:** `src/api/proxyListener.ts` — `openProxyListener`; `src/ops/tailnet.ts` — `listenerDownWords`, `proxyPort`; `src/doctor.ts`
 
@@ -208,16 +225,16 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Check the security record for the member’s factor reset and whether the same console connection stayed open across it. This affected hosts using the unreleased two-phase route registration.
 - **Cause:** The host had to supply the public-console close callback separately. Without it the ordinary socket check could still admit a Google member after the last factor was removed.
 - **Fix:** Use the corrected route composition. The public gate supplies the factor-change subscription whenever a host registers the console routes with that gate.
-- **Fixed in:** — (HB-1654, unreleased)
+- **Fixed in:** `v2.204.0` (HB-1654)
 - **Code:** `src/api/signIn/secondFactor.ts` — `registerSecondFactorRoutes`. `src/api/console/consoleRoutes.ts` — `registerConsoleRoutes`.
 
 ### A public bot-token lockout has no entry in the security record
 
 - **Symptom:** Bot-token checks start answering 429 after repeated refusals, but the public security record has no matching failure burst.
-- **Check:** Compare the time and account of the refused bot-pool or agent setup request with the failure bursts in Settings → Reach it from anywhere → Record.
+- **Check:** Compare the time and account of the refused bot-pool or agent setup request with the failure bursts in Settings → You → Reach it from anywhere → Record.
 - **Cause:** In the unreleased two-phase registration, both routes counted the failure directly and missed the public recorder.
 - **Fix:** Use the corrected route composition. It passes the configured sign-in throttle to both token checks.
-- **Fixed in:** — (HB-1654, unreleased)
+- **Fixed in:** `v2.204.0` (HB-1654)
 - **Code:** `src/api/chat/channelRoutes.ts` — `registerChannelRoutes`. `src/api/agents/agentSecretRoutes.ts` — `registerAgentSecretRoutes`.
 
 ### Public access briefly opens during recovery from an interrupted switch
@@ -226,7 +243,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** In the security record, look for `public.recovered` with `when` set to `status` during startup. Compare its time with the startup log for the public listener.
 - **Cause:** An owner's private status request could start rollback before startup read the saved setting. Startup could then use the old setting while Funnel was still being removed.
 - **Fix:** Upgrade to the build with the startup ordering fix. With a pending switch, Hatchabot binds the private port and answers connections accepted during rollback with 503 starting, including HTTP and WebSocket upgrades on either localhost binding. A disconnected upgrade can be retried on a fresh private connection while recovery continues. If recovery throws, the private address stays available and the public listener stays closed.
-- **Fixed in:** — (HB-1654, unreleased)
+- **Fixed in:** `v2.204.0` (HB-1654)
 - **Code:** `src/index.ts` — `start`. `src/api/bootListeners.ts` — `listenerPhase`. `src/api/machine/reachRoutes.ts` — `createPublicSwitch`.
 
 ### Public cleanup is incomplete and the public listener is closed
@@ -235,7 +252,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Run `hatchabot doctor`. A pending-switch read error such as `EACCES` indicates a permission problem. `ELOOP` indicates a symbolic link. `EINVAL` can indicate a FIFO, directory or invalid target in the note. Off can also report a settings readback or Funnel removal failure.
 - **Cause:** An interrupted switch may have used different ports from today's settings. Hatchabot records each target before removal and retains failed targets across further port changes.
 - **Fix:** From the private address, check the contents and service account permissions of the note beside the settings file. Restore a readable regular file and preserve its recorded ports. Restore the service account's access and run `hatchabot reach off`. If settings verification failed, check the saved public setting and URL, including pre-rename names. On a Mac, `ENOTSUP` means the verifier found shell logic or a name outside the service settings it accepts. It can check comments and literal assignments to `PORT`, `HATCHABOT_*` and `AGENTCLAW_*`. Check the other lines before retrying Off. If Funnel removal failed, run the displayed command. When the remaining forwards need different commands or their HTTPS port is uncertain, run `hatchabot reach off`. Settings keeps the warning and **Retry cleanup** when a status refresh cannot confirm cleanup. Status can finish rollback once the note is readable, or you can retry Off after fixing the reported problem.
-- **Fixed in:** — (HB-1702, unreleased)
+- **Fixed in:** `v2.204.0` (HB-1702)
 - **Code:** `src/ops/publicIntent.ts` — `readPublicIntent`. `src/api/machine/reachRoutes.ts` — `createPublicSwitch`. `src/index.ts` — `start`. `src/doctor.ts` — `publicAccessFacts`.
 
 ### Public access came back after a restart, although it was turned off
@@ -243,11 +260,11 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** Off answered that public cleanup is incomplete (`Clear public settings (EACCES)` or `Write switch note`), and after the next restart the public address answered again.
 - **Check:** Can the service account write the folder that holds its settings file, and does the file exist? Is `HATCHABOT_PUBLIC_ACCESS=funnel` still active there? On a release with the fix, `hatchabot doctor` says "Turning public access off has not finished", and the owner has a `public.recover_failed` notice after each start.
 - **Cause:** With the settings folder read-only, Off could neither write its switch note nor clear the saved setting. It closed the listener and answered 409, but the next start saw the saved setting and no note, and opened the public listener again. If removing Funnel's entry had failed too, public access resumed.
-- **Fix:** Upgrade. An Off the settings folder cannot keep is then held in the database beside the data: each start and each look at Settings → Reach it from anywhere tries the cleanup again and keeps the public listener closed, and On is refused, until it finishes. Once Hatchabot's own Funnel entry is verified gone, those retries turn off only what lands on the public listener, so another service published on that HTTPS port meanwhile stays.
+- **Fix:** Upgrade. An Off the settings folder cannot keep is then held in the database beside the data: each start and each look at Settings → You → Reach it from anywhere tries the cleanup again and keeps the public listener closed, and On is refused, until it finishes. Once Hatchabot's own Funnel entry is verified gone, those retries turn off only what lands on the public listener, so another service published on that HTTPS port meanwhile stays.
   - Give the service account write access to its settings folder, then run `hatchabot reach off` (or restart). Its answer names the step that still fails.
   - If the settings file is missing, create an empty one where `HATCHABOT_ENV_FILE` points (`.env` in the install folder by default), then run `hatchabot reach off`.
   - If Off's answer mentions "Nothing could keep this decision", neither the note nor the database could be written (usually a full disk): see the next entry.
-- **Fixed in:** — (HB-1707, unreleased)
+- **Fixed in:** `v2.204.0` (HB-1707)
 - **Code:** `src/api/machine/reachRoutes.ts` — `createPublicSwitch`, `readRecord`. `src/ops/publicIntent.ts` — `readCleanupRecord`, `keepCleanupRecord`, `releaseCleanupRecord`. `src/store/publicCleanupStore.ts` — `PublicCleanupStore`. `src/doctor.ts` — `publicAccessFacts`, `offHeld`.
 
 ### Public access came back after a restart that followed an Off on a full disk
@@ -257,7 +274,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** A full disk can refuse the switch note, the database write and the settings edit. A full directory or exhausted inodes can also prevent creating an empty file beside the database. Without that mark the doctor can only report the saved setting, even while the running service holds Off.
 - **Fix:** Free space or restore write access to the settings and database folders, then run `hatchabot reach off` from the private address. Each status check and the stop retry the decision. If the process has already stopped with no mark and the saved setting is still on, comment out `HATCHABOT_PUBLIC_ACCESS` and `HATCHABOT_PUBLIC_ACCESS_URL` before restarting. If a mark survived, the listener stays closed across restarts. Reach settings explains why and offers **Turn on public access** when the safeguards pass.
   The stop reserves time for the database checkpoint and close. If its settings readback times out, the log can say `public.off_unkept` even after the file was cleared. Check the saved setting.
-- **Fixed in:** `v2.204.0` added the in-memory hold. Recovery from a surviving mark is unreleased (HB-1761).
+- **Fixed in:** `v2.204.0` added the in-memory hold; recovery from a surviving mark is in `v2.206.0` (HB-1761).
 - **Code:** `src/api/machine/reachRoutes.ts` — `createPublicSwitch`, `unkept`, `settingsCleared`, `inTime`, `stopReserveMs`, `unkeptOff`, `marked`. `src/ops/publicSettings.ts` — `verifyPublicSettingsOff`. `src/ops/publicIntent.ts` — `switchTargets`, `markedTarget`. `src/doctor.ts` — `publicAccessLines`.
 
 ### `hatchabot doctor` says public access is on and advises `hatchabot reach on`, which Hatchabot refuses
@@ -266,8 +283,26 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Run `hatchabot doctor`. Check the database folder for an empty file named `hatchabot.sqlite.public-off-unkept.<pid>.<boot-id>`, or one ending at the PID from an earlier release. After startup, a recovered mark is also reported in Reach settings and the log (`public.off_held`).
 - **Cause:** The doctor reads the saved settings, database and mark. An unwritable database folder or exhausted inodes can prevent even an empty mark. Without a saved Off or a cleanup record, the doctor then reports the saved On and a restart can reopen the listener. The service retries the mark at each cleanup attempt.
 - **Fix:** A PID in use may belong to another process. Check Reach at the private address. If cleanup is incomplete, free space and run `hatchabot reach off` to finish. If the holder stopped with a mark, start Hatchabot normally. It stays private until the owner chooses **Turn on public access** at the private address or runs `hatchabot reach on`. A Linux mark records the kernel boot ID. A Mac uses the boot session UUID. Both survive wall-clock adjustments. If the boot ID is unavailable, a new mark uses the PID for diagnostics. A legacy PID-only mark uses its modification time and estimated boot time. Startup honours every surviving mark independently of this diagnostic. If Reach says it cannot check the database folder, restore the service account’s read access and reopen Reach. Reach resumes saved public access once it can read the directory, find no mark and verify the forward to the public listener. If the forward is missing, choose **Retry cleanup** and then **Turn on public access** to publish it again. On a migrated install, check read access to the old checkout and the linked data folder. If startup says “Cannot verify held-Off startup”, run `tailscale funnel status`, remove any forward to a Hatchabot port and restart once status is readable. Other published services can stay at their own ports. Give a dynamically allocated private listener a fixed port if Funnel still publishes other services.
-- **Fixed in:** — (unreleased, HB-1726 and HB-1761).
+- **Fixed in:** `v2.205.0` (HB-1726) for the mark the doctor reads; in `v2.206.0` (HB-1761) a start that finds one keeps public access off.
 - **Code:** `src/ops/publicOffMark.ts` — `markUnkeptOff`, `unkeptOffMarks`, `unkeptOffHolders`, `clearUnkeptOffMarks`, `OFF_MARK`; `src/domain/processAlive.ts` — `writerAlive`; `src/api/machine/reachRoutes.ts` — `createPublicSwitch`, `syncMark`; `src/store/publicCleanupStore.ts` — `file`; `src/doctor.ts` — `publicAccessFacts`, `publicAccessLines`, `offUnkept`.
+
+### Another program's pages are on the internet since public access was turned on, or On is refused because of one
+
+- **Symptom:** A program you serve on your tailnet only, at the public address's port (8443 unless set otherwise), opens from the internet too, and still does after Off. Since the fix: turning public access on is refused with "Tailscale serves …:8443/photos → … for your tailnet only", or a notice says "Tailscale Funnel publishes … at the same port as Hatchabot's public address".
+- **Check:** `tailscale funnel status` lists the program's path under the same address and port as Hatchabot. `hatchabot doctor` names it (since the fix).
+- **Cause:** Funnel opens a whole address and port. Turning public access on opened port 8443, with every path other programs had there, and said nothing. Off removed Hatchabot's path only, and Funnel stays on for a port while any path is left on it.
+- **Fix:** Upgrade. If you did not mean the program to be public, move it with the two commands shown, such as `tailscale serve --bg --https=8444 --set-path=/photos http://127.0.0.1:2342`, then `tailscale funnel --https=8443 --set-path=/photos off`. Or, with public access off, keep it where it is and close the port: `tailscale serve --bg --https=8443 --set-path=/photos http://127.0.0.1:2342`. To keep both where they are, the program on your tailnet and Hatchabot on the internet, take these steps in this order: turn public access off; close the old port with that last command; set `HATCHABOT_PUBLIC_FUNNEL_PORT=10000` in `.env` and restart Hatchabot; turn public access on again. The other port alone leaves the program on the internet. Hatchabot does not turn off what is public already: it cannot tell it from a program you published there yourself.
+- **Fixed in:** `v2.212.0` (HB-2109).
+- **Code:** `src/ops/tailnet.ts` — `funnelPreflight`, `funnelOn`, `publishedAt`, `publishedBeside`, `besideWords`, `stillPublicWords`; `src/api/machine/reachRoutes.ts` — `createPublicSwitch`; `src/api/bootListeners.ts` — `openSavedPublicListener`; `test/sharedFunnelPort.test.ts`
+
+### Another program's address opens Hatchabot since Turn on HTTPS, or since public access was turned on
+
+- **Symptom:** The address a program of yours had on your tailnet, `https://<name>` or `https://<name>:8443`, opens Hatchabot's sign-in page. It began when **Turn on HTTPS** was pressed (`https://<name>`), or when public access was turned on (`:8443`). Since the fix both are refused instead, naming the program: "Tailscale serve sends <name>:443 to 127.0.0.1:8123, but Hatchabot listens on … only, so that is another program's", or "Tailscale serves <name>:8443/ → …: public access at port 8443 would take that address from it."
+- **Check:** `tailscale serve status` lists `/` at that address with Hatchabot's port (8094, or 8092 for the public address), not the program's.
+- **Cause:** Tailscale keeps one target for each address and path. Hatchabot set its own without looking at what was there.
+- **Fix:** Upgrade. Give the program its address back with the command you served it with, such as `tailscale serve --bg http://127.0.0.1:8123`, then serve Hatchabot beside it: `tailscale serve --bg --https=8444 http://127.0.0.1:8094`. For the public address, turn public access off first, then either move the program or give the public address another port, as the refusal says. If the entry named was Hatchabot's own, from before `HATCHABOT_PROXY_PORT` or `HATCHABOT_PUBLIC_PORT` was changed, run the refusal's last command instead.
+- **Fixed in:** `v2.212.0` (HB-2057).
+- **Code:** `src/ops/tailnet.ts` — `tailnetInfo`, `otherProgramWords`, `takesTailnetRoot`, `funnelPreflight`, `funnelOn`; `src/orchestrator/reach/tailscaleSetup.ts` — `createTailscaleSetup`; `test/sharedFunnelPort.test.ts`
 
 ### Turning public access off removes another service on the same Funnel port
 
@@ -275,16 +310,16 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Run `tailscale funnel status`. Compare the node name, paths and upstream addresses listed on the shared port. In `tailscale funnel status --json`, check every published port for a forward to a private listener. For the sibling, verify its handler, its `AllowFunnel` flag and any previously listed `TCP` listener. The local service log records the attempted mount and the CLI’s refusal under `public.funnel_cleanup`. If cleanup already ran, compare the listing with the other service's configured mount.
 - **Cause:** Hatchabot selected a matching destination but passed only its HTTPS port to Tailscale. That command selects every mount on the port.
 - **Fix:** Upgrade Hatchabot and retry with `hatchabot reach off`. If a sibling lost publication, restore it from that service’s original configuration and check its URL externally. For a refused private forward to the app's own port, keep Hatchabot stopped until you confirm its exposure has ended; one to the listener for tailscale serve Hatchabot closes itself (see "Tailnet devices get "This address is closed while Tailscale Funnel publishes it""). If the proxy could not bind because its address was in use, identify the service listening there before changing its mount. A foreground mount belongs to its originating session. Ask the Tailscale administrator to resolve an old node name, an unknown destination or a client that cannot address a single mount. Once the forward is gone, restart Hatchabot.
-- **Fixed in:** — (unreleased, HB-1853).
+- **Fixed in:** `v2.207.0` (HB-1853); a forward to the listener for tailscale serve, which Hatchabot closes itself: `v2.211.0` (HB-1861).
 - **Code:** `src/ops/tailnet.ts` — `parseFunnelStatus`, `funnelOff`. `src/api/machine/reachRoutes.ts` — `removeFunnel`.
 
 ### Each status look turns off another service's Funnel entry, after an Off whose settings could not be cleared
 
-- **Symptom:** Off answered that public cleanup is incomplete because of the settings (`Clear public settings` or `Verify public settings`), although removing Hatchabot's Funnel entry had worked. Since then, something else published with Tailscale Funnel on the same HTTPS port as Hatchabot's public address (8443 unless set otherwise) stops answering after each look at Settings → Reach it from anywhere, `hatchabot reach status` or a restart.
+- **Symptom:** Off answered that public cleanup is incomplete because of the settings (`Clear public settings` or `Verify public settings`), although removing Hatchabot's Funnel entry had worked. Since then, something else published with Tailscale Funnel on the same HTTPS port as Hatchabot's public address (8443 unless set otherwise) stops answering after each look at Settings → You → Reach it from anywhere, `hatchabot reach status` or a restart.
 - **Check:** `tailscale funnel status` no longer lists the other service's entry after a look. The switch note beside the settings file (`.env.public-access-pending` beside `.env` by default) lists that HTTPS port, and on a release before the fix, without `"verified":true`. The security record has `public.recovered` after each look.
 - **Cause:** The switch note kept only the ports of each target, and was rewritten only while some target was still published, keeping just those. A target whose removal had been verified was turned off in full again at every retry (`tailscale funnel --https=<port> off`), which takes whatever Funnel publishes at that HTTPS port. The database record had the mark already (HB-1707); the note did not.
 - **Fix:** Upgrade: while the note holds the decision it now keeps every target, as the database record does, those still published unmarked and those verified gone marked (today's included, which each retry adds again), so later retries turn off only what lands on the public listener at a marked one. A note written before the fix reads as never verified. With the HB-1853 fix, that first retry also checks each mount before removing it. Fix the settings as "Public cleanup is incomplete and the public listener is closed" says, run `hatchabot reach off`, and publish the other service again with its own `tailscale funnel` command. Give Hatchabot's public address an HTTPS port of its own (`HATCHABOT_PUBLIC_FUNNEL_PORT`).
-- **Fixed in:** — (HB-1722, unreleased; the case is older than HB-1722, and its review found it)
+- **Fixed in:** `v2.204.0` (HB-1722; the case is older than HB-1722, and its review found it); the first retry after an upgrade checks each mount: `v2.207.0` (HB-1853)
 - **Code:** `src/api/machine/reachRoutes.ts` — `createPublicSwitch`, `undo`, `marked`, `journaled`. `src/ops/publicIntent.ts` — `switchTargets`, `markedTarget`, `portPairs`, `verified`.
 
 ### On is refused with "Read cleanup record (EINVAL)"
@@ -293,7 +328,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** `hatchabot doctor` says "Turning public access off has not finished, and its record in the database cannot be read". `sqlite3 data/hatchabot.sqlite "SELECT targets FROM public_cleanup"` (or the database `HATCHABOT_DB` names) shows a row whose ports this release does not accept.
 - **Cause:** The record of an unfinished Off (see the entry above) was damaged, or written by another release with other ports. Hatchabot cannot tell what that Off was meant to remove, so it keeps public access off and leaves the record for the owner.
 - **Fix:** Run `tailscale funnel status` and turn off every entry that lands on the public port (`HATCHABOT_PUBLIC_PORT`, 8092 unless set). Verify the node name, owning session and upstream address before changing a mount. Ask the Tailscale administrator to resolve ambiguous entries. Confirm the matching forwards are gone. Then stop Hatchabot, delete the record with `sqlite3 data/hatchabot.sqlite "DELETE FROM public_cleanup"` (or the database `HATCHABOT_DB` names), and start it again.
-- **Fixed in:** — (HB-1707, unreleased; the way out, not a code fix)
+- **Fixed in:** — (the way out, not a code fix; the record is new in `v2.204.0`, HB-1707)
 - **Code:** `src/ops/publicIntent.ts` — `readCleanupRecord`. `src/api/machine/reachRoutes.ts` — `readRecord`. `src/doctor.ts` — `publicAccessLines`, `offHeld`.
 
 ### Another service's Funnel entry disappeared after turning public access on failed
@@ -301,17 +336,17 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** Something else this machine published with Tailscale Funnel stopped answering: on the same HTTPS port as Hatchabot's public address (8443 unless set otherwise), or a program that listens on Hatchabot's public port itself (8092 unless `HATCHABOT_PUBLIC_PORT` says otherwise). Just before, `hatchabot reach on` failed: the public listener's port was in use, or Funnel already published a private port.
 - **Check:** `tailscale funnel status` no longer lists the other service's entry. The security record has `public.recovered` after the failed attempt, or the attempt's answer named `EADDRINUSE`, or a Funnel refusal about a private port.
 - **Cause:** A failed On, or the status look that retried its cleanup, removed whatever Funnel published on the configured HTTPS port, although that attempt had never asked Funnel for anything (HB-1707). And a public listener that never opened still counted as Hatchabot's by its address, so a forward to another program listening on that port was removed, on any HTTPS port (HB-1862). Hatchabot's own forward (`/` on its HTTPS port to `http://127.0.0.1:<public port>`, from an On that reached Funnel) is still removed when another program has taken the public port since, as before: it publishes that program, and the answer and the security record say it reached another program and was removed.
-- **Fix:** Upgrade. The switch note says when an attempt has not reached its Funnel command, and its cleanup then removes only what lands on the public listener. A forward is Hatchabot's only while Hatchabot holds the listener it reaches, or when nothing answers there: another program's is left alone, and the answer (and Settings → Reach it from anywhere, `hatchabot reach status`) says so with the command that removes it if it was not yours. On now refuses before it changes anything when something already listens on the public port: "Something already listens on 127.0.0.1:P: choose another HATCHABOT_PUBLIC_PORT or stop it." Publish the other service again with its own `tailscale funnel` command, and give Hatchabot's public address a port and an HTTPS port of its own (`HATCHABOT_PUBLIC_PORT`, `HATCHABOT_PUBLIC_FUNNEL_PORT`).
-- **Fixed in:** — (HB-1707, unreleased); `v2.211.0` (HB-1862)
+- **Fix:** Upgrade. The switch note says when an attempt has not reached its Funnel command, and its cleanup then removes only what lands on the public listener. A forward is Hatchabot's only while Hatchabot holds the listener it reaches, or when nothing answers there: another program's is left alone, and the answer (and Settings → You → Reach it from anywhere, `hatchabot reach status`) says so with the command that removes it if it was not yours. On now refuses before it changes anything when something already listens on the public port: "Something already listens on 127.0.0.1:P: choose another HATCHABOT_PUBLIC_PORT or stop it." Publish the other service again with its own `tailscale funnel` command, and give Hatchabot's public address a port and an HTTPS port of its own (`HATCHABOT_PUBLIC_PORT`, `HATCHABOT_PUBLIC_FUNNEL_PORT`).
+- **Fixed in:** `v2.204.0` (HB-1707); `v2.211.0` (HB-1862)
 - **Code:** `src/api/machine/reachRoutes.ts` — `createPublicSwitch`, `registerReachRoutes`, `publicFor`, `removeFunnel`. `src/ops/tailnet.ts` — `funnelOn`, `beforeChange`, `funnelOff`, `onlyTargeting`, `probeListener`, `connectListener`. `src/api/publicAccess.ts` — `publicBinding`. `src/ops/publicIntent.ts` — `beforeFunnel`.
 
 ### Another service's Funnel entry disappeared after a status look or `hatchabot doctor` removed a leftover
 
-- **Symptom:** Something else this machine published with Tailscale Funnel on the same HTTPS port as Hatchabot's public address (8443 unless set otherwise) stopped answering while public access was off. Just before, Settings → Reach it from anywhere or `hatchabot reach status` found a leftover Funnel entry and removed it, or `hatchabot doctor` said the entry "has been removed".
+- **Symptom:** Something else this machine published with Tailscale Funnel on the same HTTPS port as Hatchabot's public address (8443 unless set otherwise) stopped answering while public access was off. Just before, Settings → You → Reach it from anywhere or `hatchabot reach status` found a leftover Funnel entry and removed it, or `hatchabot doctor` said the entry "has been removed".
 - **Check:** `tailscale funnel status` no longer lists the other service's entry. The security record has `public.funnel_leftover` with `removed: true`, or the doctor printed "Tailscale Funnel pointed at the public listener's port … the entry has been removed".
 - **Cause:** A forward to the public listener had been left on another HTTPS port (an Off that Tailscale refused, an entry made by hand). Removing it, the start, the status look and the doctor also turned off whatever Funnel published at Hatchabot's own HTTPS port, whatever that entry pointed at.
 - **Fix:** Upgrade. The doctor reports the forward. Open Reach settings or run `hatchabot reach off` so the service can clean it up while it holds the switch lock. Publish the other service again with its own `tailscale funnel` command, and give Hatchabot's public address an HTTPS port of its own (`HATCHABOT_PUBLIC_FUNNEL_PORT`). Since HB-1862 a leftover is removed only when nothing answers at the public port: when another program listens there, its forward is left alone, nothing is recorded as removed, and the status look and the doctor say "Tailscale Funnel publishes another program that listens on Hatchabot's public port" with the command to remove it if it is not yours.
-- **Fixed in:** — (HB-1723 and HB-1761, unreleased); `v2.211.0` (HB-1862)
+- **Fixed in:** `v2.204.0` (HB-1723), `v2.206.0` (HB-1761); `v2.211.0` (HB-1862)
 - **Code:** `src/api/machine/reachRoutes.ts` — `createPublicSwitch`, `removeFunnel`. `src/doctor.ts` — `publicAccessFacts`, `publicAccessLines`, `publicPortOther`. `src/ops/tailnet.ts` — `funnelOff`, `onlyTargeting`, `probeListener`.
 
 ### Every start is refused after `hatchabot reach off` on an install without Tailscale, or with a slow one
@@ -325,7 +360,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ### Tailnet devices get "This address is closed while Tailscale Funnel publishes it"
 
-- **Symptom:** On your tailnet, Hatchabot's address (the `https://` one `tailscale serve` gives) answers only "This address is closed while Tailscale Funnel publishes it to the internet. The machine's owner can see why with hatchabot doctor." Agents' consoles do not connect. Settings → Reach it from anywhere at the machine's own address, or `hatchabot reach off` / `hatchabot reach status`, says "Hatchabot closed its tailnet address (the listener for tailscale serve, 127.0.0.1:8094) because Tailscale Funnel publishes it to the internet: …".
+- **Symptom:** On your tailnet, Hatchabot's address (the `https://` one `tailscale serve` gives) answers only "This address is closed while Tailscale Funnel publishes it to the internet. The machine's owner can see why with hatchabot doctor." Agents' consoles do not connect. Settings → You → Reach it from anywhere at the machine's own address, or `hatchabot reach off` / `hatchabot reach status`, says "Hatchabot closed its tailnet address (the listener for tailscale serve, 127.0.0.1:8094) because Tailscale Funnel publishes it to the internet: …".
 - **Check:** `tailscale funnel status` lists a forward to `http://127.0.0.1:8094` (or the port `HATCHABOT_PROXY_PORT` names) on some HTTPS port. `hatchabot doctor` says "Tailscale Funnel publishes the listener for tailscale serve (127.0.0.1:8094) to the internet", and either that Hatchabot holds it closed or that the listener is serving it (nothing has found it yet: run `hatchabot reach off`); the doctor asks the listener itself, which answers it with that page while held. Before the fix of HB-1861's release review, the doctor read that page as a listener that "is not open" and said to set `HATCHABOT_PROXY_PORT` to a free port: do not, since another port leaves the forward to this one and takes your tailnet address away.
 - **Cause:** That listener is where `tailscale serve` sends your tailnet, and Hatchabot believes the tailnet devices it names. A Funnel forward to it (made by hand, or one Off could not remove: Off removes only what it can tell is Hatchabot's, on the HTTPS ports it recorded) puts it on the internet, where visitors would count as your tailnet devices. Before the fix, the running listener went on serving them until the service stopped. Now, when Off, a failed On, or a look at Reach while a switch is pending (a note, a cleanup record, or an Off nothing on disk could keep) reads Funnel's listing and sees such a forward, Hatchabot keeps the port but closes the address: every request gets that page, a console's connection is refused, and connections already open are ended (the one asking gets its answer, then closes). A forward counts when its address at that port may be 127.0.0.1 (`localhost`, `0.0.0.0` and `[::ffff:127.0.0.1]` too, and a TCP forward); one to `[::1]`, another loopback address or a LAN address does not reach that listener and closes nothing. While Tailscale's listing cannot be read, or there is no `tailscale` command, nothing is closed: the address stays open until a forward is actually seen. The app's own port (8080 unless `PORT` says otherwise) is never closed.
 - **Fix:** Remove the forward with the command the message names (`tailscale funnel --https=<port> --set-path=<path> off`), then open Reach at this machine's own address (`http://<this machine>:8080`) or run `hatchabot reach status`: the first look that finds no forward opens the tailnet address again, and so does a successful **Turn on public access**. While the switch note or the cleanup record cannot be read (Reach says "Read switch note" or "Read cleanup record"), a look does not check: choose **Retry cleanup** or run `hatchabot reach off` instead. A forward on 443 is your tailnet address itself made public, and removing it may take `tailscale serve` with it: the message then also gives `tailscale serve --bg http://127.0.0.1:8094` to put the tailnet address back. For a foreground session or a node name the CLI cannot select, the doctor gives the step instead (stop that session; ask the Tailscale administrator). A restart also works: the start first removes a forward to a Hatchabot listener on any HTTPS port, and is refused ("… remove forwards to Hatchabot before restarting", or "Tailscale did not answer" when the listing cannot be read) only while one it cannot remove is there (on 443, a foreground session, a node name the CLI cannot select, or a removal Tailscale refuses). A refused start's other steps say to run `hatchabot reach off` once Hatchabot starts, since that command needs the service. If Off's answer says "Nothing could keep the check a start makes for that forward" (a full disk refused the note, the database and the mark; the stop log says `public.private_unkept`), remove the forward before you restart, since that start will not look for it.
@@ -338,7 +373,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Look in the second install's log for `public.funnel_leftover` followed by `EADDRINUSE`. Check whether both installs use the same private and public ports.
 - **Cause:** An unreleased startup change let the second install check for leftovers before binding its private port. With public access off, it could remove the running install's Funnel entry.
 - **Fix:** Stop the competing install. From the running install's private address, turn public access off and back on to recreate its Funnel entry. Use the corrected build before starting a second install and give each install its own ports.
-- **Fixed in:** — (HB-1654, unreleased)
+- **Fixed in:** `v2.204.0` (HB-1654)
 - **Code:** `src/index.ts` — `start`. `src/api/machine/reachRoutes.ts` — `createPublicSwitch`.
 
 ### The guest password exception comes back after switching it off
@@ -346,7 +381,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** At the private address, check the guest switch after a restart. Look for an active `AGENTCLAW_PUBLIC_GUESTS_WITHOUT_SECOND_FACTOR=1` in the service settings file. The invited-only switch has the same symptom with `AGENTCLAW_PUBLIC_INVITED_ONLY=1`. An embedded service can also show an old switch after stopping and starting in the same process.
 - **Cause:** Off used to leave the pre-rename spelling in the file. Startup restored it. In an embedding, a write that finished after the shutdown deadline could put the old guest exception back into the replacement service.
 - **Fix:** On a release with the fix, turn the affected switch off again. Off clears both spellings together. Each service start owns a fresh set of live overrides. A chat-only password guest then needs a second factor at the public address.
-- **Fixed in:** — (unreleased, HB-1650).
+- **Fixed in:** `v2.204.0` (HB-1650).
 - **Code:** `src/api/machine/reachRoutes.ts`, `src/ops/tailnet.ts` — `unsetEnvVar`, `src/config/liveSettings.ts` — `withServiceSettings`.
 
 ### A public switch refuses to save because of the settings file layout
@@ -354,7 +389,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** The switch reports a bare carriage return or multiple assignments on an export line. Check the line endings in the service settings file and look for the switch's current or pre-rename name in an export with another setting.
 - **Cause:** systemd treats a bare carriage return as a line ending. Bash accepts several assignments on one export line. A line-based edit could leave the switch enabled or remove a different setting.
 - **Fix:** Replace bare carriage returns with ordinary line endings. Give each exported assignment its own export line, preserving each value. Save the switch again.
-- **Fixed in:** — (unreleased, HB-1650).
+- **Fixed in:** `v2.204.0` (HB-1650).
 - **Code:** `src/ops/tailnet.ts` — `settingsEditError`, `unsetEnvVar`, `writeEnvVar`. `src/api/machine/reachRoutes.ts` — `registerReachRoutes`.
 
 ### A guest loses password-only access after a settings request
@@ -362,5 +397,5 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Inspect the request to the guest switch. Its `on` field must be a JSON boolean.
 - **Cause:** Earlier versions treated a missing or malformed value as Off.
 - **Fix:** Send `true` or `false`. To restore an exemption, confirm the switch at the private address.
-- **Fixed in:** — (unreleased, HB-1874). Invalid values return HTTP 400 and preserve the saved and running settings.
+- **Fixed in:** `v2.209.0` (HB-1874). Invalid values return HTTP 400 and preserve the saved and running settings.
 - **Code:** `src/api/machine/reachRoutes.ts`.

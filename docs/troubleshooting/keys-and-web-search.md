@@ -59,7 +59,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ### A new agent's web search fails, or goes through Gemini or DuckDuckGo, though a Brave key is set
 - **Symptom:** an agent made in the last weeks cannot search, or says its search provider refused (often Gemini with HTTP 402), while older agents search with Brave on the same key. Its tile may say "its web search is failing".
-- **Check:** its settings → Advanced → **Test web search**. From `v2.197.0` the test asks the agent's running gateway and says "This agent has a Brave key, but its running gateway is not searching with Brave". On the machine, `docker exec <its container> ls /home/node/.openclaw/npm/projects/` shows no `openclaw-brave-plugin-*` folder, while `docker exec <its container> printenv BRAVE_API_KEY` is set (do not print the value anywhere you share).
+- **Check:** its Advanced tab → **Test web search**. From `v2.197.0` the test asks the agent's running gateway and says "This agent has a Brave key, but its running gateway is not searching with Brave". On the machine, `docker exec <its container> ls /home/node/.openclaw/npm/projects/` shows no `openclaw-brave-plugin-*` folder, while `docker exec <its container> printenv BRAVE_API_KEY` is set (do not print the value anywhere you share).
 - **Cause:** Hatchabot moved an existing Brave plugin to the image's version but never installed one on a volume that had none; on OpenClaw 2026.9 nothing else installs it (the setup step runs with no network and without the agent's environment, and the gateway installs nothing). So only agents made before the fleet moved to 2026.9 had it, and a newer one searched through whatever other provider OpenClaw picked (HB-1597).
 - **Fix:** upgrade, then **Rebuild** the agent: its setup installs the Brave plugin from the image's own cache when the agent has a Brave key (the fleet's or its own). Before upgrading, on an idle agent: `openclaw plugins install @openclaw/brave-plugin@<version> --force --accept-capabilities --acknowledge-install-policy-warning --pin` inside its container, with the version from `/opt/hatchabot/plugins/brave/node_modules/@openclaw/brave-plugin/package.json` there; it can take minutes, so do not time it out and run it again. A restart alone does not install a missing plugin. Do not set `tools.web.search.provider` to brave by hand: Hatchabot then leaves that agent's provider alone, fallback included.
 - **Fixed in:** `v2.197.0` (HB-1597).
@@ -69,7 +69,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** an agent with a Brave key fails its Rebuild or its first setup with that sentence.
 - **Check:** the same Rebuild of another agent on that image; `docker run --rm --network none <image> ls /opt/hatchabot/npm-cache /opt/hatchabot/plugins/brave` shows whether the image carries the package and its cache.
 - **Cause:** the setup installs the Brave plugin from the image, offline; the install did not leave the image's version on the agent's volume (a damaged or partial image, a full disk).
-- **Fix:** Rebuild once more; if it fails the same way, build the runtime image again (Settings → Advanced → Runtime images), or free disk space. To get the agent up meanwhile, remove its own `BRAVE_API_KEY` or the fleet search key: without a key it is built without the plugin and searches with DuckDuckGo.
+- **Fix:** Rebuild once more; if it fails the same way, build the runtime image again (`./scripts/build-runtime-image.sh` in the install folder), or free disk space. To get the agent up meanwhile, remove its own `BRAVE_API_KEY` or the fleet search key: without a key it is built without the plugin and searches with DuckDuckGo.
 - **Fixed in:** not a defect: said since `v2.197.0` (HB-1597), where the failure was swallowed and the search failed later.
 - **Code:** `src/openclaw/configWriter.ts` — `buildConfigCommands`; `src/providers/localDockerProvider.ts` — `seedFailure`
 
@@ -83,7 +83,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ### An agent's tile says "its web search is failing"
 - **Symptom:** an agent is under Alerts with "its web search is failing: N of its last M searches failed in the last day", or Settings → AI → the search panel says searches failed this period.
-- **Check:** its settings → Advanced → **Test web search**, which says which provider refused and why (quota, key, no provider, its gateway not answering). The counts come from the agent's own conversations, read about once an hour; no search is spent on them.
+- **Check:** its Advanced tab → **Test web search**, which says which provider refused and why (quota, key, no provider, its gateway not answering). The counts come from the agent's own conversations, read about once an hour; no search is spent on them.
 - **Cause:** whatever the test says: most often a missing Brave plugin (above), a key that ran out or was revoked, or a provider that cannot be reached from that machine.
 - **Fix:** as the test says; a Rebuild puts the agent's search provider back as Hatchabot sets it. The alert goes when its searches work again (a day without more failures than successes), or cleared, until the next day.
 - **Fixed in:** not a defect: said since `v2.197.0` (HB-1599).
@@ -120,12 +120,12 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Check the agent’s search findings after Start. A saved Brave key requires the package even when the container predates the key. If the gateway reports Brave loaded, selecting DuckDuckGo alone produces no Brave load finding.
 - **Cause:** Older containers had no applied-key record, so the capability check skipped search.
 - **Fix:** Upgrade and start the agent, then rebuild it if the Brave package is missing.
-- **Fixed in:** — (unreleased).
+- **Fixed in:** `v2.209.0`.
 - **Code:** `src/orchestrator/health/capabilities.ts` (`capabilitySettings`), `src/orchestrator/lifecycle/afterStart.ts`.
 
 ### A Brave installation warning persists while DuckDuckGo is selected
 - **Check:** The gateway reports Brave loaded or the plugin list contains Brave, but the agent still says Brave search isn't installed.
 - **Cause:** The installation check depended on the plugin list even when gateway health had confirmed the plugin was loaded.
 - **Fix:** Upgrade and let the agent's capability check run again.
-- **Fixed in:** — unreleased (HB-1606).
+- **Fixed in:** `v2.209.0` (HB-1606).
 - **Code:** `src/openclaw/capabilityProbe.cjs`, `src/orchestrator/health/capabilities.ts`.

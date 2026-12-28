@@ -115,16 +115,23 @@ document.addEventListener('click', (e) => {
 // target, so we only act when the dialog element itself is the target AND the
 // pointer is outside its box.
 for (const dlg of document.querySelectorAll('dialog')) {
+  const onBackdrop = (e) => {
+    const r = dlg.getBoundingClientRect();
+    return e.target === dlg && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom);
+  };
+  // A press that began in the panel is not one on the backdrop, wherever it is let go: a selection dragged past the
+  // panel's edge sends its click to the dialog, from out there, and closed an agent's settings over what was typed (HB-2151).
+  let fromPanel = false;
+  dlg.addEventListener('pointerdown', (e) => { fromPanel = !onBackdrop(e); }, true);
   dlg.addEventListener('click', (e) => {
-    if (e.target !== dlg) return;
+    const dragged = fromPanel; fromPanel = false;
+    if (dragged || !onBackdrop(e)) return;
     // The second click of a double-click is not one on the backdrop: the first, on a button that asks, opened the dialog
     // before it landed, and a browser's confirm() swallowed it (HB-1626).
     if (e.detail > 1) return;
-    const r = dlg.getBoundingClientRect();
-    const inPanel = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
     // Through 'cancel', so a dialog that refuses to go (the sign-in, a
     // recovery code not yet saved) refuses a stray click too, as it does Esc.
-    if (!inPanel && dlg.dispatchEvent(new Event('cancel', { cancelable: true }))) dlg.close();
+    if (dlg.dispatchEvent(new Event('cancel', { cancelable: true }))) dlg.close();
   });
 }
 

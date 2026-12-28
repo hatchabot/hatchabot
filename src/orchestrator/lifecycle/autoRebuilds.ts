@@ -9,6 +9,7 @@ import type { Store } from '../../store/store.js';
 import { cachedReads, sixAtATime, underWay } from '../../util/queues.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { renderRefusedRecently } from '../coordination/renderRefusals.js';
+import { agentTimeZone, givenTimeZone } from '../schedules/timezone.js';
 import { MAX_REBUILD_CONCURRENCY } from './rebuildQueue.js';
 
 /**
@@ -78,7 +79,7 @@ export function createAutoRebuilds(deps: AutoRebuildsDeps): AutoRebuilds {
     const provider = providerFor(a.hostId);
     const [running, current] = await Promise.all([provider.info(a.runtimeRef), currentImageInfoFor(a.hostId)]);
     const imageBehind = !a.image && !!(running.imageId && current.imageId && running.imageId !== current.imageId);
-    return { running, current, imageBehind, need: rebuildNeed(running, imageBehind, undefined, { running: running.openclawVersion, current: current.openclawVersion }) };
+    return { running, current, imageBehind, need: rebuildNeed(running, imageBehind, undefined, { running: running.openclawVersion, current: current.openclawVersion }, givenTimeZone(store, a.id)) };
   };
 
   const setAtOnce = async (n: number): Promise<{ ok: boolean; error?: string }> => {
@@ -138,7 +139,7 @@ export function createAutoRebuilds(deps: AutoRebuildsDeps): AutoRebuilds {
     // Six agents at a time: each look is a docker inspect (or ssh) and maybe
     // an exec, and every running agent's at once was a burst the size of the
     // fleet (HB-1128).
-    const quiet = inQuietHours(now), maxAge = rebuildMaxAgeDays();
+    const quiet = inQuietHours(now, undefined, agentTimeZone()), maxAge = rebuildMaxAgeDays();
     const candidates = await sixAtATime(agents, async (a) => {
       const looked = await rebuildNeedOf(a).catch(() => undefined);
       const need = looked?.need;
@@ -162,7 +163,7 @@ export function createAutoRebuilds(deps: AutoRebuildsDeps): AutoRebuilds {
         activityRead: activity.read,
       };
     });
-    const picked = pickAutoRebuilds(candidates, policy, now);
+    const picked = pickAutoRebuilds(candidates, policy, now, { quiet });
     const kicked: string[] = [];
     for (const id of picked) {
       const c = candidates.find((x) => x.id === id)!;

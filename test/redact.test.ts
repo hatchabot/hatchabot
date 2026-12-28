@@ -111,7 +111,7 @@ describe('redacting a failure', () => {
 
   it('masks the service prefixes with their character classes, length bounds and replacement', () => {
     const serviceRules = [
-      [/\b\d{8,10}:AA[A-Za-z0-9_-]{30,}/g, '***'],
+      [/(?<!\d)\d{8,10}:AA[A-Za-z0-9_-]{30,}/g, '***'],
       [/\bxox[baprs]-[A-Za-z0-9-]{10,}/gi, '***'],
       [/\bxapp-[0-9]-[A-Za-z0-9-]{10,}/gi, '***'],
     ] as const;
@@ -136,6 +136,16 @@ describe('redacting a failure', () => {
       expect(out, text).not.toContain(secret);
       expect(out).toContain('***');
     }
+  });
+
+  it("masks a Telegram bot's token inside its own web address, where it follows `bot` (HB-2166)", () => {
+    // Put together here, so that nothing in this file has its shape.
+    const made = (digits: number) => ['4'.repeat(digits), `AA${'made-up'.repeat(5)}`.slice(0, 35)].join(':');
+    for (const digits of [8, 9, 10]) for (const [before, after] of [['GET https://api.telegram.org/bot', '/getMe failed'], ['/file/bot', '/photos/file_1.jpg'], ['the bot is ', ''], ['', ' was refused'], ['id_', ' x']] as const) {
+      expect(redactSecrets(`${before}${made(digits)}${after}`), `${before}${digits}`).toBe(`${before}***${after}`);
+    }
+    // Eleven digits are no bot's number.
+    expect(redactSecrets(`x ${made(11)} y`)).toBe(`x ${made(11)} y`);
   });
 
   it('masks a credential field by its name, however short the value (2026-10-09)', () => {

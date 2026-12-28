@@ -1,12 +1,20 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { profileRevision } from '../../orchestrator/ops/hatchabotAgent.js';
 import { ownerIdOf } from '../principal.js';
 import { zodMessage, type RouteContext } from '../routeContext.js';
 
 /** POST /v1/ops-agent (HB-0814): the AI source to run it on, or none for the default. */
 const NewOpsAgent = z.object({ aiProfileId: z.string().nullish() }).nullish();
-/** PUT /v1/operator-profile (HB-0814): the operator's "about you", as text; none clears it. */
-const OperatorProfile = z.object({ content: z.string().nullish() }).nullish();
+/**
+ * PUT /v1/operator-profile (HB-0814): the operator's "about you", as text; none clears it.
+ * `expectedRevision` (HB-2208, as a file's save has it): the `revision` the GET gave with the text this one was written
+ * from, null where there was none.
+ */
+const OperatorProfile = z.object({
+  content: z.string().nullish(),
+  expectedRevision: z.string().regex(/^[0-9a-f]{64}$/, 'That is not a revision this text was read with.').nullable().optional(),
+}).nullish();
 
 /**
  * The Hatchabot agent: the routes (HB-0808).
@@ -58,7 +66,10 @@ export function registerOpsAgentRoutes(app: FastifyInstance, ctx: RouteContext):
   });
 
   // ---- operator identity profile --------------------------------------------
-  app.get('/v1/operator-profile', async (req) => ({ content: store.getOperatorProfile(ownerIdOf(req)) }));
+  app.get('/v1/operator-profile', async (req) => {
+    const content = store.getOperatorProfile(ownerIdOf(req));
+    return { content, revision: profileRevision(content) };
+  });
 
   app.put('/v1/operator-profile', async (req, reply) => {
     const ownerId = ownerIdOf(req);
@@ -66,8 +77,9 @@ export function registerOpsAgentRoutes(app: FastifyInstance, ctx: RouteContext):
     if (!parsed.success) return reply.code(400).send({ error: zodMessage(parsed.error) });
     const content = String(parsed.data?.content ?? '').slice(0, 8000);
     // The push into the running agents is fired and not waited for (the service's setOperatorProfile).
-    const { pushing } = ops.setOperatorProfile(ownerId, content);
-    return reply.code(202).send({ content, pushing });
+    const saved = ops.setOperatorProfile(ownerId, content, parsed.data?.expectedRevision);
+    if ('changed' in saved) return reply.code(409).send({ error: '“About you” changed after you opened it (on another page), so nothing was saved.', code: 'changed' });
+    return reply.code(202).send({ content, revision: profileRevision(content), pushing: saved.pushing });
   });
 
   // The account's management agent (docs/ops-agent-design.md): an OpenClaw

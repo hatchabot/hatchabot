@@ -40,7 +40,7 @@
         const rebuilds = calls('POST', /\/rebuild$/).length, writes = calls('PUT', /\/skills$/).length;
         window.__answer = { ['PUT ' + path]: [{ body: skillReply(['gog'], null) }] };
         await v2SkillsSave();
-        eq('unchanged legacy defaults become an explicit selection', calls('PUT', /\/skills$/).slice(writes).map(c => c.body), [{ selected: ['gog'] }]);
+        eq('unchanged legacy defaults become an explicit selection', calls('PUT', /\/skills$/).slice(writes).map(c => c.body), [{ selected: ['gog'], selectedWas: ['gog'] }]);
         ok('saved choices need no further save', $('skillsSave').disabled);
         ok('saving the legacy default explicitly marks it pending', $('skillsStatus').textContent.includes('changes pending'));
         checked('hatchabot-writing').click();
@@ -48,7 +48,7 @@
         window.__override[path] = skillReply(selected, ['gog']);
         window.__answer = { ['PUT ' + path]: [{ body: window.__override[path] }] };
         await v2SkillsSave();
-        eq('only the selected catalog ids are saved', calls('PUT', /\/skills$/).at(-1).body, { selected });
+        eq('only the selected catalog ids are saved', calls('PUT', /\/skills$/).at(-1).body, { selected, selectedWas: ['gog'] });
         ok('saved selection remains separate from applied selection', $('skillsStatus').textContent.includes('2 selected') && $('skillsStatus').textContent.includes('1 applied at last build') && $('skillsStatus').textContent.includes('changes pending'));
         eq('saving never starts a rebuild', calls('POST', /\/rebuild$/).length, rebuilds);
         v2SkillsClose(); await v2SkillsOpen(a.id);
@@ -56,7 +56,7 @@
         checked('gog').click(); checked('hatchabot-writing').click();
         window.__answer = { ['PUT ' + path]: [{ body: skillReply([], ['gog']) }] };
         await v2SkillsSave();
-        eq('an explicit empty selection is preserved', calls('PUT', /\/skills$/).at(-1).body, { selected: [] });
+        eq('an explicit empty selection is preserved', calls('PUT', /\/skills$/).at(-1).body, { selected: [], selectedWas: selected });
         v2SkillsClose(); window.__answer = { ['GET ' + path]: [{ status: 503, body: { error: 'The library is temporarily unavailable.' } }] };
         await v2SkillsOpen(a.id);
         ok('an unavailable read is not an empty selection ready to save', $('skillsChoices').hidden && $('skillsSave').disabled && $('skillsErr').textContent.includes('unavailable'));
@@ -85,7 +85,7 @@
       try {
         openV2Agent('a1', 'advanced'); await v2SkillsOpen('a1'); checked('hatchabot-writing').click();
         const saving = v2SkillsSave(); running.push(saving);
-        eq('the first save carries the draft', replies[0].body, { selected: ['gog', 'hatchabot-writing'] });
+        eq('the first save carries the draft', replies[0].body, { selected: ['gog', 'hatchabot-writing'], selectedWas: ['gog'] });
         ok('choices and Save are disabled during the request', [...$('skillsChoices').querySelectorAll('input')].every(el => el.disabled) && $('skillsSave').disabled);
         await v2SkillsSave(); eq('a second press cannot duplicate the save', replies.length, 1);
         replies[0].resolve(new Response(JSON.stringify({ error: 'The selection could not be saved (made up).' }), { status: 503 })); await saving;
@@ -234,7 +234,7 @@
           ok(status + ' has its own availability explanation', text().includes(words));
           ok(status + ' leaves code-created visuals available without an image key', text().includes('Diagrams, charts and SVG artwork written as code need no image-provider key'));
           if (status === 'present') ok('configuration never implies successful generation', text().includes('no image was generated') && text().includes('Provider access and quota were not tested'));
-          if (status === 'missing') ok('missing credentials name the machine owner’s setup and rebuild path', text().includes('The machine owner can save') && text().includes('Settings → Connections → Voice & media') && text().includes('applies on Rebuild'));
+          if (status === 'missing') ok('missing credentials name the machine owner’s setup and rebuild path', text().includes('The machine owner can save') && text().includes('Settings → AI → Voice & media') && text().includes('applies on Rebuild'));
         }
         eq('checking images never starts generation or saves a setting', calls('POST', /./).length + calls('PUT', /./).length, writes);
       } finally { v2Close(); delete window.__override[path]; delete window.__override[statusPath]; }

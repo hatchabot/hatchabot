@@ -56,13 +56,26 @@ it('recognizes a copied month minimum and accepts a release passed to a boundary
   }
 });
 
+it.each(['2026.7.1', '2026.8', '2026.9.7', '2026.9.9', '2026.10.1', '2026.11.0-beta.1', '2027.1.0'])('recognizes a copied minimum of any release, %s, by its shape (HB-2127)', release => {
+  const file = 'src/orchestrator/schedules/timezone.ts';
+  expect(executableCopies(`return openclawAtLeast(openclawVersion, '${release}');`, file)).toEqual([`"${release}"`]);
+  const numbers = `[${release.split('-')[0]!.replaceAll('.', ', ')}]`;
+  expect(executableCopies(`return atLeast(label, ${numbers}, 'stable');`, file)).toEqual([numbers]);
+  expect(executableCopies(`if [[ "$OPENCLAW_VERSION" < "${release}" ]]; then exit 1; fi`, 'scripts/example.sh')).toEqual([`"${release}"`]);
+});
+
+it('takes no size, time limit or date for a release', () => {
+  expect(executableCopies("if (ms > 2000 || mb <= 2048 || n === 2050 || day < '2026-09-07') stop();", 'src/openclaw/example.ts')).toEqual([]);
+});
+
 const files = boundaryFiles();
 
 it('rejects additional executable pilot keys, minima or release parsers, including inside listed files', () => {
   const copies = files.filter(file => !['src/openclaw/compatibility.ts', 'src/openclaw/releaseLabel.mjs'].includes(file))
     .flatMap(file => executableCopies(readFileSync(file, 'utf8'), file).map(hit => `${file}: ${hit}`));
-  // Remaining copies in release and runner scripts.
+  // Remaining copies in release and runner scripts, and the live tests' own cutoff (checkpointEligible says why it is theirs).
   expect(copies).toEqual([
+    "scripts/live.mjs: [2026, 9, 7]",
     "scripts/release-manifest.mjs: i.openclaw /^\\d{4}\\.\\d+\\.\\d+(-[\\w.]+)?$/",
     "scripts/runner-scenarios.mjs: 2026",
     "scripts/runner-scenarios.mjs: 2026",
@@ -78,6 +91,8 @@ it('ratchets files with OpenClaw config literals or release parsers outside the 
     "scripts/browser-scenarios.mjs",
     "scripts/core-scenarios.mjs",
     "scripts/google-scenarios.mjs",
+    "scripts/live.mjs",
+    "scripts/public-access-mutants.mjs", // quotes configWriter.ts's own lines, to change them
     "scripts/release-manifest.mjs",
     "scripts/runner-scenarios.mjs",
     "scripts/skills-scenarios.mjs",

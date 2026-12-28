@@ -33,9 +33,11 @@ export interface GoogleClient {
   /**
    * The code exchanged and the account in the owner's vault, with only what
    * Google granted. None granted: nothing is stored (`granted` empty). Throws
-   * with words for the page when Google refuses.
+   * with words for the page when Google refuses. `dropped`: the services the
+   * account had and was not asked for this time, which the new sign-in, in
+   * the old one's place, has not (HB-2113).
    */
-  link(claim: { ownerId: string; services: string[] }, client: OAuthClient, redirectUri: string, code: string): Promise<{ email: string; granted: string[]; refused: string[] }>;
+  link(claim: { ownerId: string; services: string[] }, client: OAuthClient, redirectUri: string, code: string): Promise<{ email: string; granted: string[]; refused: string[]; dropped: string[] }>;
 }
 
 interface GoogleClientDeps {
@@ -51,11 +53,11 @@ interface GoogleClientDeps {
 export function createGoogleClient(
   deps: GoogleClientDeps,
   helpers: { getOAuthClient: () => Promise<OAuthClient | null> },
-  delivery: Pick<ClientSecretDelivery, 'pushClientSecret' | 'deliverClientSecretNow'>,
+  delivery: Pick<ClientSecretDelivery, 'pushClientSecret' | 'deliverClientSecretNow' | 'deliverSignIn'>,
 ): GoogleClient {
   const { store, secrets, trace, oauthFetch } = deps;
   const { getOAuthClient } = helpers;
-  const { pushClientSecret, deliverClientSecretNow } = delivery;
+  const { pushClientSecret, deliverClientSecretNow, deliverSignIn } = delivery;
   const stateJar = new OAuthStateJar();
 
   // A refresh token works only with the client that issued it: a different
@@ -100,10 +102,9 @@ export function createGoogleClient(
     // Record only what Google granted: an unticked service would be
     // offered to agents and fail them with permission errors (#174).
     const { granted, refused } = grantedServices(claim.services, scope);
-    if (!granted.length) return { email, granted, refused };
-    // Upsert: reconnecting the same account refreshes its token in place
-    // (and every agent it's attached to picks the new token up on its
-    // next rebuild/materialization).
+    if (!granted.length) return { email, granted, refused, dropped: [] };
+    // Upsert: reconnecting the same account refreshes its token in place,
+    // and the agents it is attached to are given it below.
     const existing = store.findConnection(claim.ownerId, 'google', email);
     const id = existing?.id ?? randomUUID();
     const secretRef = existing?.secretRef ?? `connection/${id}`;
@@ -157,8 +158,11 @@ export function createGoogleClient(
       // Another connection here shares its grant: revoking it would end theirs too.
       await dropKept(kept);
     }
-    trace()('connection.linked', { email, services: granted, ...(refused.length ? { refused } : {}), ...oldToken });
-    return { email, granted, refused };
+    const dropped = (was?.services ?? []).filter((s) => !granted.includes(s) && !refused.includes(s));
+    // Only this connection's agents: one connected as another Google account is another connection, attached to none.
+    const sent = existing ? deliverSignIn(client.clientId, id) : { pushing: 0, waiting: 0 };
+    trace()('connection.linked', { email, services: granted, ...(refused.length ? { refused } : {}), ...(dropped.length ? { dropped } : {}), ...oldToken, ...(sent.pushing + sent.waiting ? sent : {}) });
+    return { email, granted, refused, dropped };
   }));
 
   return {

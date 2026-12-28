@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { GOOGLE_ACCOUNTS_HEADING, googleAccountsSection, buildWorkspaceSeed, dataSourcePath, dataSourcesSection, extractSection, fenceDisagreement, fenceScansForTests, memoryPolicySection, readFences, removeSectionEverywhere, replaceSection, unsureSections, DATA_SOURCES_HEADING, installConventionsSection, INSTALL_HEADING, toolsMdWithoutInstallSection, withInstallSection, removeSection, peerToolsSection, peerOneLine, PEERS_HEADING } from '../src/openclaw/workspace.js';
+import { GOOGLE_ACCOUNTS_HEADING, googleAccountsSection, buildWorkspaceSeed, dataSourcePath, dataSourcesSection, extractSection, fenceDisagreement, fenceScansForTests, memoryPolicySection, readFences, removeInstallSections, removeSectionEverywhere, replaceSection, unsureSections, DATA_SOURCES_HEADING, installConventionsSection, INSTALL_HEADING, toolsMdWithoutInstallSection, withInstallSection, removeSection, peerToolsSection, peerOneLine, PEERS_HEADING } from '../src/openclaw/workspace.js';
 import { GOG_SKILL_MD } from '../src/openclaw/skills.js';
 import { cpuMs } from './helpers/cpuTime.js';
 
@@ -194,6 +194,12 @@ describe('installConventionsSection: the rules of the house, told to the agent',
     expect(GOG_SKILL_MD).toContain('await exec({ command:');
     expect(GOG_SKILL_MD).not.toContain('Until an account is connected');
   });
+
+  it('the gog skill does not teach the agent to undo its owner\'s "no send", and says where it is changed (HB-2116)', () => {
+    expect(GOG_SKILL_MD).toContain('gog config no-send set');
+    expect(GOG_SKILL_MD).not.toContain('no-send remove');
+    expect(GOG_SKILL_MD.replace(/\s+/g, ' ')).toContain('listed under "Google accounts" in your AGENTS.md is changed only in the Hatchabot app');
+  });
 });
 
 /**
@@ -217,6 +223,8 @@ const LEFT_BEFORE = `# AGENTS.md\n\nBe kind.\n\n## Tools\n\n${MIGRATED}\n\n# TOO
 /** The TOOLS.md the earlier Hatchabot wrote back: its title and the section. */
 const TOOLS_BACK = `# TOOLS.md - Local Notes\n\n${installConventionsSection()}\n`;
 const sections = (s: string) => s.split('\n').filter((l) => l.trimEnd() === INSTALL_HEADING).length;
+/** OpenClaw's own TOOLS.md template after its title, as its doctor merges it. */
+const TOOLS_TEMPLATE = "Skills define _how_ tools work. This file is for _your_ specifics — the stuff that's unique to your setup: camera names and locations, SSH hosts and aliases, preferred TTS voices, speaker/room names, device nicknames, anything environment-specific.\n\n## Examples\n\n```markdown\n### Cameras\n\n- living-room → Main area, 180° wide angle\n- front-door → Entrance, motion-triggered\n\n### SSH\n\n- home-server → 192.168.1.100, user: admin\n\n### TTS\n\n- Preferred voice: \"Nova\" (warm, slightly British)\n- Default speaker: Kitchen HomePod\n```\n\n## Why Separate?\n\nSkills are shared. Your setup is yours. Keeping them apart means you can update skills without losing your notes, and share skills without leaking your infrastructure.\n\n---\n\nAdd whatever helps you do your job. This is your cheat sheet.\n\n## Related\n\n- [Agent workspace](/concepts/agent-workspace)\n";
 
 describe("the doctor's merges of TOOLS.md into AGENTS.md (HB-0397 review)", () => {
   it('a second merge on a new OpenClaw: the notes the first one brought are kept, under their title', () => {
@@ -262,16 +270,34 @@ describe("the doctor's merges of TOOLS.md into AGENTS.md (HB-0397 review)", () =
   });
 
   it("OpenClaw's own TOOLS.md template, merged word for word, goes; an edited one stays", () => {
-    const template = "Skills define _how_ tools work. This file is for _your_ specifics — the stuff that's unique to your setup: camera names and locations, SSH hosts and aliases, preferred TTS voices, speaker/room names, device nicknames, anything environment-specific.\n\n## Examples\n\n```markdown\n### Cameras\n\n- living-room → Main area, 180° wide angle\n- front-door → Entrance, motion-triggered\n\n### SSH\n\n- home-server → 192.168.1.100, user: admin\n\n### TTS\n\n- Preferred voice: \"Nova\" (warm, slightly British)\n- Default speaker: Kitchen HomePod\n```\n\n## Why Separate?\n\nSkills are shared. Your setup is yours. Keeping them apart means you can update skills without losing your notes, and share skills without leaking your infrastructure.\n\n---\n\nAdd whatever helps you do your job. This is your cheat sheet.\n\n## Related\n\n- [Agent workspace](/concepts/agent-workspace)\n";
     // The earlier Hatchabot appended its section to the template OpenClaw seeded.
-    const tools = `# TOOLS.md - Local Notes\n\n${template.trimEnd()}\n\n${installConventionsSection()}\n`;
+    const tools = `# TOOLS.md - Local Notes\n\n${TOOLS_TEMPLATE.trimEnd()}\n\n${installConventionsSection()}\n`;
     const out = withInstallSection(doctorMerge('# AGENTS.md\n\nBe kind.\n', tools));
     expect(out).not.toContain('## Why Separate?');
     expect(out).not.toContain('# TOOLS.md - Local Notes');
     expect(sections(out)).toBe(1);
-    const edited = withInstallSection(doctorMerge('# AGENTS.md\n', `# TOOLS.md - Local Notes\n\n${template.replace('Kitchen HomePod', 'Hall speaker').trimEnd()}\n\n${installConventionsSection()}\n`));
+    const edited = withInstallSection(doctorMerge('# AGENTS.md\n', `# TOOLS.md - Local Notes\n\n${TOOLS_TEMPLATE.replace('Kitchen HomePod', 'Hall speaker').trimEnd()}\n\n${installConventionsSection()}\n`));
     expect(edited).toContain('Hall speaker');
     expect(edited).toContain('## Why Separate?');
+  });
+
+  it('hundreds of merged copies of that template go in one read of the file, and nothing around them does (HB-2221)', () => {
+    // Each copy was cut on its own, the whole file read again for each: 400 of them took seconds.
+    const copies = Array.from({ length: 400 }, (_, i) => (i % 200 ? '' : `- note ${i}\n\n`) + TOOLS_TEMPLATE).join('\n\n');
+    const doc = doctorMerge('# AGENTS.md\n\nBe kind.\n', `${copies}${'\n'.repeat(20_000)}- the last note\n`);
+    let out = '';
+    expect(cpuMs(() => { out = withInstallSection(doc); }, 500)).toBeLessThan(500);
+    expect(out).toBe(`# AGENTS.md\n\nBe kind.\n\n## Tools\n\n${MIGRATED}\n\n- note 0\n\n- note 200\n\n- the last note\n\n${installConventionsSection()}\n`);
+  });
+
+  it('thousands of copies of the section itself are taken out in one read, up to one its fences leave unsure (HB-2221)', () => {
+    const copy = `${INSTALL_HEADING}\n\nold words\n\n`;
+    let out = '';
+    expect(cpuMs(() => { out = removeInstallSections(`# AGENTS.md\n\nMine.\n\n${copy.repeat(3000)}## Mine\n\nkeep\n`); }, 500)).toBeLessThan(500);
+    expect(out).toBe('# AGENTS.md\n\nMine.\n\n## Mine\n\nkeep\n');
+    // Whether the second is quoted depends on who reads the fences: it stays, with all after it.
+    const unsure = `\`\`\`bash\n\`\`\`\`\n${copy}\`\`\`\`\n${copy}`;
+    expect(removeInstallSections(`${copy}${unsure}`)).toBe(unsure);
   });
 
   it('CRLF files stay CRLF, with the section in place or added', () => {
@@ -468,6 +494,16 @@ describe('fences that do not balance never cost the agent text (HB-0520)', () =>
     ]) {
       // CPU time, not the wall clock: at load 40 to 130 the wall clock is the test's wait for a core (HB-1631).
       expect(cpuMs(run, 3000)).toBeLessThan(3000);
+    }
+  });
+
+  it('a run of backticks with a line separator later on its line is no fence, and is read once however long it is (HB-2162)', () => {
+    for (const run of ['`', '~']) for (const rest of ['\u2028x', '\u2029x', '\rx', ' js\u2028']) {
+      const line = run.repeat(100_000) + rest;
+      let out = '';
+      expect(cpuMs(() => { out = replaceSection(['# Notes', line, DATA_SOURCES_HEADING, '- an old one', '', '## Mine', '- kept', ''].join('\n'), DATA_SOURCES_HEADING, SEC); }, 500)).toBeLessThan(500);
+      // Not a fence: the section under it is found and written, and nothing else is changed.
+      expect(out).toBe(['# Notes', line, ...SEC.trimEnd().split('\n'), '', '## Mine', '- kept', ''].join('\n'));
     }
   });
 

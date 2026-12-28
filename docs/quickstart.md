@@ -82,7 +82,7 @@ and "Add to Home Screen" to get an app icon.
 The **Welcome** card asks for exactly one thing. Paste the `claude setup-token`
 from step 2, pick a model (Opus for best, Sonnet for faster), and tap
 **Use my Claude subscription**. That's your first *AI source*. (⚙ Settings →
-AI sources is where you add an API key or a local Ollama server later.)
+AI is where you add an API key or a local Ollama server later.)
 
 ## 5. Create the agent (1 min)
 
@@ -101,9 +101,9 @@ machine, survives restarts and rebuilds, and is yours to read and edit.
 
 ## Where to go next (all optional)
 
-- **Tell it who you are once** — ⚙ Settings → **👤 You**. Injected into every agent you make.
-- **Let family in** — **Invite…** in the agent's Sharing tab: a link or QR for chat-only access, or a full invite so they can also log into Hatchabot. Or make an agent a **group room**.
-- **Give it your Google account** — ⚙ Settings → Connections (Gmail, Calendar, Drive, Sheets). Per agent, with a "no send" option: sending is switched off in the agent's mail tool (a tool setting, not a Google permission — don't rely on it against someone determined).
+- **Tell it who you are once** — the box in ⚙ Settings → **You**. Injected into every agent you make.
+- **Let family in** — **Invite…** in the agent's Sharing tab: a link or QR for chat-only access, or a full invite so they can also log into Hatchabot. Or put it in a **group**: its Telegram tab → **Group chats**.
+- **Give it your Google account** — ⚙ Settings → Connections (Gmail, Calendar, Drive, Sheets). Per agent, with a "no send" option: sending is switched off in the agent's mail tool (a tool setting, not a Google permission — don't rely on it against someone determined). The agent's **Sharing** tab → **Access** says "cannot send mail" once it is in place.
 - **Give it data** — the agent's **Data** tab: a read-only folder, a writable one, or a git repo it commits to.
 - **Schedule it** — the agent's **Schedule** tab: a morning briefing, an inbox poll, a weekly digest.
 - **Let agents consult each other** — the agent's **Sharing** tab → **Other
@@ -117,8 +117,8 @@ machine, survives restarts and rebuilds, and is yours to read and edit.
   this agent asks** for that agent; it asks you to confirm, and it never relaxes
   the rule against handing over credentials. Long jobs need
   `HATCHABOT_A2A_TIMEOUT_MS` raised from its 120 s default.
-- **Keep it cheap** — **Classes** (⚙ → AI sources) put simple agents on a cheaper model and demanding ones on the best, in one place.
-- **Back up / move / share** — every card: Download (a single file), Rehost (to another Hatchabot), Share (as a template with no bot, members or secrets; you choose whether its memory goes too).
+- **Keep it cheap** — **Classes** (⚙ Settings → Classes) put simple agents on a cheaper model and demanding ones on the best, in one place.
+- **Back up / move / share** — the agent's **Advanced** tab: **Download copy** (a single file) and **Move to another Hatchabot**. Its **Sharing** tab: **📤 Share a copy** (a template with no bot, members or secrets; you choose whether its memory goes too).
 - **Share a screenshot** — add `?demo` to the app's address (e.g. `http://localhost:8080/?demo`): your email is hidden and family members' names, bot handles, connected accounts and Telegram ids are blurred. Nothing changes on the server; remove `?demo` to see everything again.
 
 ## Moved to a new machine, or `hatchabot: command not found`?
@@ -147,14 +147,14 @@ only ever moves you forward. Installs older than v2.32.0 do not have the
 command yet: re-run the installer once, which upgrades the same way.
 
 Agents keep running throughout; only the control plane restarts (~10 s). If a
-release changes the runtime image, the app shows "newer image available" on each
-agent and you rebuild them when convenient (memory is kept). Release notes say
+release changes the runtime image, the app says on each agent that a newer one
+is ready and you rebuild them when convenient (memory is kept). Release notes say
 when an upgrade needs anything more — see `CHANGELOG.md` → *Upgrading*.
 
 ## If something's off
 
 - **An agent's icon says it failed** → the reason is in its tooltip and its Overview; **Retry** usually fixes a first-boot hiccup.
-- **"Couldn't reach the AI"** → check the AI source in ⚙ Settings; a setup token can expire — run `claude setup-token` again and paste the new one.
+- **An agent's icon says its AI source has been failing** → check the source in ⚙ Settings → AI; a setup token can expire — run `claude setup-token` again and paste the new one.
 - **Local model agents can't connect** → the model server must listen on an address containers can reach (not `localhost`); the README's "Running on your own hardware" section has the exact settings.
 - **Something looks stale** → the app is a PWA; pull to refresh or reopen it.
 
@@ -194,7 +194,7 @@ exposed to the internet.
 4. Install the Tailscale app on your phone, sign in with the same account, toggle on. Open `http://<machine>.<tailnet>.ts.net:8080` — add it to your home screen.
 5. To let a family member in: admin console → **Users → Invite users** (or **Machines → your machine → Share** to share only this box). They install the app, accept, and your invite links open on their phone.
 
-**Optional: HTTPS without owning a certificate.** The setup guide (**Setup** in the top bar) does this for you: it finds Tailscale — including the macOS app's copy, which is not on the PATH — offers **Turn on HTTPS**, checks the address actually answers before saying so, and offers **Use this address for links**, which writes `HATCHABOT_PUBLIC_URL`. By hand:
+**Optional: HTTPS without owning a certificate.** The setup guide (**Setup guide** in the account menu) does this for you: it finds Tailscale — including the macOS app's copy, which is not on the PATH — offers **Turn on HTTPS**, checks the address actually answers before saying so, and offers **Use this address for links**, which writes `HATCHABOT_PUBLIC_URL`. By hand:
 ```sh
 sudo tailscale set --operator=$USER      # once: let your user manage serve
 tailscale serve --bg http://127.0.0.1:8094

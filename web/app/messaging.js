@@ -74,7 +74,7 @@ async function loadBotInventory() {
           ${b.tokenMissing ? html`<div class="sub" style="color:var(--warn);flex-basis:100%">${MISSING[b.where] ?? 'This server no longer has this bot\'s token.'}</div>` : ''}
           ${b.tokenUnreadable ? html`<div class="sub" style="color:var(--warn);flex-basis:100%">This server could not read this bot's token, so Telegram was not asked. Look again in a moment; if this lasts, this install's secret key may have changed.</div>` : ''}</span>
         ${(b.alive === false || b.tokenMissing) && b.where === 'pool-free' ? html`<button class="hbtn" ${onAction('click', 'removePoolBotAndList', [`${b.username ?? ''}`])}>Remove</button>` : ''}
-        ${b.tokenMissing ? '' : html`<button class="hbtn" ${onAction('click', 'revealInvToken', [{ $: 'el' }, `${b.username ?? ''}`])} title="Show this bot's token — for moving it to another machine">🔑 Show</button>`}
+        ${b.tokenMissing || b.tokenUnreadable ? '' : html`<button class="hbtn" ${onAction('click', 'revealInvToken', [{ $: 'el' }, `${b.username ?? ''}`])} title="Show this bot's token — for moving it to another machine">🔑 Show</button>`}
         <span title="${b.alive === true ? 'token works' : b.alive === false ? 'token revoked/dead — the bot may still exist at BotFather' : b.tokenMissing ? 'no token here — Telegram was not asked' : b.tokenUnreadable ? 'its token could not be read — Telegram was not asked' : 'Telegram unreachable — unknown'}">
           ${b.alive === true ? '✅' : b.alive === false ? '❌' : b.tokenMissing || b.tokenUnreadable ? '⚠' : '❓'}</span>
         <code class="invtok" hidden style="flex-basis:100%;word-break:break-all;font-size:11.5px"></code>
@@ -102,7 +102,7 @@ async function loadPool() {
     const bots = p.bots ?? [];
     // The at-a-glance answer to "can I make an agent instantly?"
     const ready = p.availableBots ?? bots.filter(b => !b.leasedTo).length;
-    const inUse = bots.filter(b => b.leasedTo).length;
+    const inUse = bots.filter(b => b.leasedTo && !b.agentDeleted).length;
     $('poolStatus').innerHTML = html`<span class="pool-dot"${ready > 0 ? '' : html` style="color:var(--off)"`}>●</span>
       <b>${ready}</b> instant bot${ready === 1 ? '' : 's'} ready${inUse ? html` <span class="sub">· ${inUse} in use by agents</span>` : ''}
       ${ready ? '' : html`<span class="sub">· a new agent will ask for a BotFather token, or can go without Telegram</span>`}`;
@@ -112,16 +112,17 @@ async function loadPool() {
     // drawn at all.
     const GROUPS = [
       ['Free — yours', b => b.mine && !b.leasedTo, 'Ready for your next agent.'],
-      ['In use — yours', b => b.mine && b.leasedTo, ''],
+      ['In use — yours', b => b.mine && b.leasedTo && !b.agentDeleted, ''],
       ['Free — shared with you', b => !b.mine && !b.leasedTo, myAccount.prefs?.ownBotsOnly ? 'Parked by someone else on this server. Not for your agents: you chose your own bots only.' : 'Parked by someone else on this server; your next agent can take one.'],
-      ['In use — someone else’s', b => !b.mine && b.leasedTo, ''],
+      ['In use — someone else’s', b => !b.mine && b.leasedTo && !b.agentDeleted, ''],
+      ['Left by a deleted agent', b => b.agentDeleted, 'No agent uses these and none is given them, since a copy of the deleted agent may still answer there. Delete one here to have its place back; to use it again, park it again with its token from @BotFather.'],
     ];
     const row = (b) => html`<div class="pair" style="align-items:center;padding:6px 0;border-top:1px solid var(--line)">
         <span class="grow">🤖 <b class="pii">@${b.username}</b>${b.shared ? html` <span class="chip">shared</span>` : ''}
-          ${b.leasedTo ? html`<span class="sub">· ${b.leasedToName || 'an agent'}</span>` : ''}</span>
-        ${b.leasedTo
+          ${b.leasedTo ? html`<span class="sub">· ${b.leasedToName || 'an agent'}${b.agentDeleted ? ', deleted' : ''}</span>` : ''}</span>
+        ${b.leasedTo && !b.agentDeleted
           ? html`<span class="sub" title="Its agent would lose the bot it answers on. Delete or archive the agent instead — that parks the bot back here.">in use</span>`
-          : html`<span style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end"><button ${onAction('click', 'recheckPoolBot', [`${b.username ?? ''}`, { $: 'el' }])} title="Ask Telegram again: does the token still work, and what is the bot called">↻ Re-check</button>
+          : html`<span style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">${b.agentDeleted ? '' : html`<button ${onAction('click', 'recheckPoolBot', [`${b.username ?? ''}`, { $: 'el' }])} title="Ask Telegram again: does the token still work, and what is the bot called">↻ Re-check</button>`}
              ${b.mine || myAccount.hostOwner ? html`<button class="hbtn danger" ${onAction('click', 'removePoolBot', [`${b.username ?? ''}`])} title="Discard the stored token. The bot itself still exists at @BotFather.">🗑 Delete</button>` : ''}</span>`}
       </div>`;
     el.innerHTML = bots.length

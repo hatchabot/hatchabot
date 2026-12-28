@@ -89,7 +89,7 @@ describe('GET/PUT /v1/agents/:id/files/:name', () => {
     provider.execResponses.set('sh', { code: 0, stdout: 'file body', stderr: '' });
     const get = await f.inject({ method: 'GET', url: '/v1/agents/a1/files/SOUL.md', headers: H });
     expect(get.statusCode).toBe(200);
-    expect(get.json()).toEqual({ name: 'SOUL.md', content: 'file body' });
+    expect(get.json()).toEqual({ name: 'SOUL.md', content: 'file body', revision: expect.stringMatching(/^[0-9a-f]{64}$/) });
 
     const put = await f.inject({ method: 'PUT', url: '/v1/agents/a1/files/SOUL.md', headers: H, payload: { content: 'new body' } });
     expect(put.statusCode).toBe(200);
@@ -131,12 +131,12 @@ describe('GET/PUT /v1/agents/:id/files/:name', () => {
     provider.execResponses.set('sh', { code: 0, stdout: '', stderr: '' });
     const missing = await f.inject({ method: 'GET', url: '/v1/agents/a1/files/MEMORY.md', headers: H });
     expect(missing.statusCode).toBe(200);
-    expect(missing.json()).toEqual({ name: 'MEMORY.md', content: '', missing: true });
+    expect(missing.json()).toEqual({ name: 'MEMORY.md', content: '', revision: null, missing: true });
     // The read says on stderr when the file is there and empty.
     provider.execResponses.set('sh', { code: 0, stdout: '', stderr: 'hatchabot:empty-file\n' });
     const empty = await f.inject({ method: 'GET', url: '/v1/agents/a1/files/MEMORY.md', headers: H });
     expect(empty.statusCode).toBe(200);
-    expect(empty.json()).toEqual({ name: 'MEMORY.md', content: '' });
+    expect(empty.json()).toEqual({ name: 'MEMORY.md', content: '', revision: expect.stringMatching(/^[0-9a-f]{64}$/) });
   });
 });
 

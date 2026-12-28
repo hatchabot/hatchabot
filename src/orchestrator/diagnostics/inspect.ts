@@ -1,4 +1,5 @@
 import { VOLUME_GONE, type RuntimeProvider } from '../../providers/provider.js';
+import { OPEN_DB_JS } from '../../openclaw/volumeDb.js';
 import { MAX_FILE_BYTES } from '../files/snapshots.js';
 
 /**
@@ -106,6 +107,7 @@ export interface TranscriptTurn {
  */
 export const TRANSCRIPT_TAIL_SCRIPT = String.raw`
 const fs = require('fs'), path = require('path'), zlib = require('zlib');
+${OPEN_DB_JS}
 const env = process.env;
 const slug = env.SLUG, max = Number(env.MAX_TURNS) || 400, budget = Number(env.MAX_BYTES) || 4194304;
 const root = (env.AGENTS_DIR || '/home/node/.openclaw/agents') + '/' + slug; // AGENTS_DIR: tests only
@@ -129,47 +131,29 @@ function fromDb() {
   let sqlite = null; try { sqlite = require('node:sqlite'); } catch {}
   const dbf = path.join(root, 'agent', 'openclaw-agent.sqlite');
   if (!sqlite || !fs.existsSync(dbf)) return {};
-  const read = (name) => {
-    const db = new sqlite.DatabaseSync(name, { readOnly: true });
-    try {
-      try { db.exec('PRAGMA busy_timeout = 3000'); } catch {}
-      const noTable = (e) => /no such (table|column)/i.test(String(e && e.message));
-      const get = (sql, ...a) => { try { return db.prepare(sql).get(...a); } catch (e) { if (noTable(e)) return undefined; throw e; } };
-      const tail = (id) => {
-        const total = get('SELECT COUNT(*) AS n FROM transcript_events WHERE session_id = ?', id).n;
-        const rows = db.prepare('SELECT * FROM transcript_events WHERE session_id = ? ORDER BY seq DESC LIMIT ?').all(id, max).reverse();
-        const lines = rows.map((r) => {
-          if (r.event_json != null) return oneLine(r.event_json);
-          try { return r.event_zstd ? oneLine(zlib.zstdDecompressSync(Buffer.from(r.event_zstd)).toString('utf8')) : null; } catch { return null; }
-        }).filter(Boolean);
-        return { head: { sessionFile: id, totalTurns: total }, lines };
-      };
-      if (!get("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'transcript_events'")) return {};
-      // The main key's current session is the chat even when a reset just
-      // emptied it: an empty history, never another key's conversation.
-      const node = get('SELECT current_session_id AS id FROM session_nodes WHERE session_key = ?', mainKey);
-      if (node && node.id) return { main: tail(node.id) };
-      const big = get('SELECT session_id AS id FROM transcript_events GROUP BY session_id ORDER BY COUNT(*) DESC LIMIT 1');
-      return big ? { biggest: tail(big.id) } : {};
-    } finally { try { db.close(); } catch {} }
-  };
-  try { return read(dbf); }
-  catch (first) {
-    // The volume is mounted read-only, and a WAL database cannot make the
-    // -wal and -shm files it reads through. With no -wal left (the agent
-    // stopped cleanly) the file alone is the whole database: read it as
-    // immutable. With one left, read a copy of both in /tmp.
-    let wal = 0; try { wal = fs.statSync(dbf + '-wal').size; } catch {}
-    let tmp = null;
-    try {
-      if (!wal) return read(require('url').pathToFileURL(dbf).href + '?immutable=1');
-      tmp = fs.mkdtempSync(path.join(require('os').tmpdir(), 'hatchabot-inspect-db-'));
-      const copy = path.join(tmp, 'agent.sqlite');
-      fs.copyFileSync(dbf, copy); fs.copyFileSync(dbf + '-wal', copy + '-wal');
-      return read(copy);
-    } catch (e) { throw new Unreadable('the agent database', e); }
-    finally { if (tmp) try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} }
-  }
+  let db = null;
+  try {
+    db = openDb(dbf);
+    const noTable = (e) => /no such (table|column)/i.test(String(e && e.message));
+    const get = (sql, ...a) => { try { return db.prepare(sql).get(...a); } catch (e) { if (noTable(e)) return undefined; throw e; } };
+    const tail = (id) => {
+      const total = get('SELECT COUNT(*) AS n FROM transcript_events WHERE session_id = ?', id).n;
+      const rows = db.prepare('SELECT * FROM transcript_events WHERE session_id = ? ORDER BY seq DESC LIMIT ?').all(id, max).reverse();
+      const lines = rows.map((r) => {
+        if (r.event_json != null) return oneLine(r.event_json);
+        try { return r.event_zstd ? oneLine(zlib.zstdDecompressSync(Buffer.from(r.event_zstd)).toString('utf8')) : null; } catch { return null; }
+      }).filter(Boolean);
+      return { head: { sessionFile: id, totalTurns: total }, lines };
+    };
+    if (!get("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'transcript_events'")) return {};
+    // The main key's current session is the chat even when a reset just
+    // emptied it: an empty history, never another key's conversation.
+    const node = get('SELECT current_session_id AS id FROM session_nodes WHERE session_key = ?', mainKey);
+    if (node && node.id) return { main: tail(node.id) };
+    const big = get('SELECT session_id AS id FROM transcript_events GROUP BY session_id ORDER BY COUNT(*) DESC LIMIT 1');
+    return big ? { biggest: tail(big.id) } : {};
+  } catch (e) { throw new Unreadable('the agent database', e); }
+  finally { try { if (db) db.close(); } catch {} }
 }
 
 // 2026.7: one .jsonl per conversation; sessions.json names the current one of each key.

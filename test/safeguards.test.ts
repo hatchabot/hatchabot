@@ -99,6 +99,12 @@ describe('automatic upgrades: what counts as on', () => {
     expect((await autoUpgradeStatus(probes({ pin: 'v2.100.0\n' }))).why).toContain('pinned to v2.100.0');
     expect((await autoUpgradeStatus(probes({ platform: 'darwin' }))).ok).toBe(false);
   });
+  it('a timer whose service was read but names no channel is said so, not that it could not be read (HB-1244)', async () => {
+    const why = async (unit: string | undefined) => (await autoUpgradeStatus(probes({ unit }))).why;
+    expect(await why('[Service]\nExecStart=/usr/local/bin/other-upgrader --quiet\n')).toBe("The channel timer's service names no install or channel to follow.");
+    expect(await why('[Service]\nExecStart=/usr/bin/env bash "/home/x/hatchabot/scripts/follow-channel.sh"\n')).toBe("The channel timer's service names no channel to follow.");
+    expect(await why(undefined)).toBe("The channel timer's service could not be read, so the channel it follows is unknown.");
+  });
   it('the channel chosen last is the one the timer follows (audit #043)', async () => {
     expect(await autoUpgradeStatus(probes({ pin: 'beta\n' }))).toMatchObject({ ok: false, channel: 'beta' });
     const beta = `ExecStart=/usr/bin/env bash "/home/x/hatchabot/scripts/follow-channel.sh" beta\n`;

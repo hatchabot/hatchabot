@@ -5,6 +5,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Store } from '../../store/store.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import { quoteOutput } from '../../ops/notify.js';
+import { answerText } from '../../mgmt/answer.js';
 import { Broker } from '../../mgmt/broker.js';
 import { FilingRefused, type PendingConfirm } from '../../mgmt/pendingStore.js';
 import { OPEN_CARDS_CAP, RefiledMeanwhile, type MgmtCards } from '../../orchestrator/ops/mgmtCards.js';
@@ -186,7 +187,7 @@ export function createOpsDoorHandlers(app: FastifyInstance, deps: OpsDoorDeps): 
             : '';
           return text(`Filed for the owner's approval: "${r.pending.summary.split('\n')[0]}". It is NOT done. It appears under "Alerts" on their Hatchabot home screen and only happens if they press Confirm there. Tell them so; never say it succeeded.${warned}`);
         }
-        if (r.ok) return text(JSON.stringify(r.data).slice(0, 12_000));
+        if (r.ok) return text(answerText(name, r.data));
         // The list filled while this one was being resolved: the same answer as the early check's (HB-0942).
         if (r.error.code === 'TOO_MANY_OPEN') return text(r.error.message, true);
         return text(`Error ${r.error.code}: ${r.error.message}`, true);

@@ -2,12 +2,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathEntry, fixtureBin, fixtureToolPath, scriptEnv } from './helpers/scriptEnv.js';
 // @ts-expect-error — a plain .mjs script, no types
-import { LIVE_TESTS, checkpointEligible, completedCheckpoint, committedRuns, coreSearchWarning, dueFor, endedOn, planRun, readRuns, resultOf, runDueArgs, splitDue, touches } from '../scripts/live.mjs';
+import { LIVE_TESTS, checkpointEligible, completedCheckpoint, committedRuns, coreSearchWarning, dueAndNewer, dueFor, endedOn, planRun, readRuns, resultOf, runDueArgs, shippedOpenclaw, splitDue, touches } from '../scripts/live.mjs';
 
 /**
  * The live tests' register (scripts/live.mjs): every test names a script that
@@ -15,7 +15,7 @@ import { LIVE_TESTS, checkpointEligible, completedCheckpoint, committedRuns, cor
  * what docs/live-tests.md says — checked in a throwaway git repository
  * (hooks off, no global config).
  */
-type T = { name: string; cmd: string[]; area: string[]; onHold?: string; parallel?: boolean };
+type T = { name: string; cmd: string[]; area: string[]; agentOnInstall?: boolean; onHold?: string; parallel?: boolean };
 const tests = LIVE_TESTS as T[];
 
 describe('the register', () => {
@@ -29,6 +29,16 @@ describe('the register', () => {
     }
     const rows = [...doc.matchAll(/^\| `([a-z0-9-]+)` \|/gm)].map((m) => m[1]);
     expect(rows.sort()).toEqual(tests.map((t) => t.name).sort());
+  });
+
+  it('every live test says whether it runs an agent on the install, which holds its passes to the OpenClaw a release ships (HB-2121)', () => {
+    for (const t of tests) expect(typeof t.agentOnInstall, `${t.name}: agentOnInstall, true or false`).toBe('boolean');
+    // The ones that do not: no agent at all, one in a VM on the release's own image, or one on a
+    // throwaway control plane. Said here by name, so that a new one is a decision and not a slip.
+    expect(tests.filter((t) => !t.agentOnInstall).map((t) => t.name)).toEqual(['privacy', 'restore-drill', 'upgrade-check', 'smoke-adopt',
+      'clean-install', 'clean-install-ubuntu-2204', 'clean-install-debian-12', 'shared-host']);
+    // And the one it ships is found: with none, every pass would count again.
+    expect(shippedOpenclaw('HEAD')).toMatch(/^\d{4}\.\d+\.\d+/);
   });
 
   it('requires a C6 result and only accepts a reset skip for an older stable OpenClaw', () => {
@@ -76,18 +86,18 @@ describe('the register', () => {
     const covered = (file: string) => paths.some((a) => file === a || file.startsWith(a.replace(/\/?$/, '/')));
     for (const f of reached) if (!NOT_LIVE[f]) expect(covered(f), `${f} is run by the install or an upgrade, and no live test's area names it (scripts/live.mjs)`).toBe(true);
     for (const f of Object.keys(NOT_LIVE)) expect(reached.has(f), `${f} is in NOT_LIVE but nothing the install or an upgrade runs names it`).toBe(true);
-    // Named by the extractor above, but used by separate scenarios: one is the backup unit’s command,
-    // the other prepares the Debian VM only. Everything else the installer follows belongs to each clean install.
+    // Named by the extractor above, but used by separate scenarios: two are the backup unit’s command
+    // and what that hands its containers, the other prepares the Debian VM only. Everything else the installer follows belongs to each clean install.
     const clean = tests.filter((t) => t.name.startsWith('clean-install'));
     expect(clean).toHaveLength(3);
     for (const t of clean) {
       for (const f of reached) {
-        if (NOT_LIVE[f] || f === 'scripts/backup-volumes.sh' || f === 'scripts/make-debian-test-image.sh') continue;
+        if (NOT_LIVE[f] || f === 'scripts/backup-volumes.sh' || f === 'scripts/volume-databases.cjs' || f === 'scripts/make-debian-test-image.sh') continue;
         expect(t.area, `${t.name}: ${f}`).toContain(f);
       }
     }
-    // And the scripts the backups source are in the drill's.
-    for (const f of ['scripts/backup-owner.sh', 'scripts/service-env.sh']) expect(tests.find((t) => t.name === 'restore-drill')!.area).toContain(f);
+    // And the scripts the backups source, and the one they run in a container, are in the drill's.
+    for (const f of ['scripts/backup-owner.sh', 'scripts/service-env.sh', 'scripts/volume-databases.cjs']) expect(tests.find((t) => t.name === 'restore-drill')!.area).toContain(f);
   });
 
   it('classifies every tracked source and deployment file in a live area or a documented exception', () => {
@@ -142,18 +152,15 @@ describe('run-due arguments', () => {
 describe('when a live test is due', () => {
   const dirs: string[] = [];
   afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
-  /** A repo with v1 → v2 (changes src/x.ts, the area) → v3 (changes elsewhere only). */
-  function repo() {
+  /** A repo with v1 → v2 (changes src/x.ts, the area) → v3 (changes elsewhere only), or the releases given: a file, what it holds, the tag. */
+  function repo(releases = [['src/x.ts', 'one', 'v1'], ['src/x.ts', 'two', 'v2'], ['README.md', 'docs', 'v3']]) {
     const dir = mkdtempSync(join(tmpdir(), 'hb-live-')); dirs.push(dir);
     const tools = mkdtempSync(join(tmpdir(), 'hb-git-tools-')); dirs.push(tools);
     const env = scriptEnv(dir, fixtureToolPath(fixtureBin(tools, dirs), ['git']));
     const git = (...a: string[]) => { const r = spawnSync('git', a, { cwd: dir, env, encoding: 'utf8' }); if (r.status !== 0) throw new Error(r.stderr); };
     git('init', '-q', '-b', 'main');
-    mkdirSync(join(dir, 'src'));
-    const commit = (file: string, body: string, tag: string) => { writeFileSync(join(dir, file), body); git('add', '.'); git('commit', '-q', '-m', tag); git('tag', tag); };
-    commit('src/x.ts', 'one', 'v1');
-    commit('src/x.ts', 'two', 'v2');
-    commit('README.md', 'docs', 'v3');
+    mkdirSync(join(dir, 'src')); mkdirSync(join(dir, 'docker'));
+    for (const [file, body, tag] of releases) { writeFileSync(join(dir, file!), body!); git('add', '.'); git('commit', '-q', '-m', tag!); git('tag', tag!); }
     return dir;
   }
   const T1 = [{ name: 'alpha', cmd: ['node', 'a.mjs'], area: ['src/x.ts'] }];
@@ -315,6 +322,82 @@ describe('when a live test is due', () => {
     expect(dueFor('v2', [run('v1')], T, dir)).toEqual([]);
     expect(dueFor('v3', [run('v2')], T, dir)[0]?.why).toMatch(/package\.json/);
   });
+  describe('one that runs an agent on the install, against the OpenClaw the release ships (HB-2121)', () => {
+    const OLD = '2026.9.8', NEW = '2026.10.1';
+    const dockerfile = (v: string) => `FROM made-up\nARG OPENCLAW_VERSION=${v}\nARG CHANNEL_PLUGIN_VERSION=${v}\n`;
+    /** v1 and v2 ship OLD, v3 ships NEW; the area changes in v2 only. */
+    const shipping = () => repo([['docker/Dockerfile.runtime', dockerfile(OLD), 'v1'], ['src/x.ts', 'two', 'v2'], ['docker/Dockerfile.runtime', dockerfile(NEW), 'v3']]);
+    const agent = [{ ...T1[0], agentOnInstall: true }];
+    /** A row as `run` writes it, on an install whose agents are on `openclaw`. */
+    const on = (openclaw: string, release: string, result = 'pass', ...rest: string[]) => ({ ...run(release, result), note: [openclaw && `OpenClaw ${openclaw}`, ...rest].filter(Boolean).join('; ') });
+    const why = (rows: unknown[], tag = 'v3', T: unknown[] = agent, dir = shipping()) => dueFor(tag, rows, T, dir).map((d: { why: string }) => d.why);
+
+    it('a pass on an older one, on this release or an earlier one, does not count: due, and why', () => {
+      const dir = shipping();
+      expect(why([on(OLD, 'v3')], 'v3', agent, dir)).toEqual([`its pass on v3 ran on OpenClaw ${OLD}, and v3 ships ${NEW}`]);
+      expect(why([on(OLD, 'v2')], 'v3', agent, dir)).toEqual([`its pass on v2 ran on OpenClaw ${OLD}, and v3 ships ${NEW}`]);
+      // A prerelease comes before its release. One that names no release cannot be placed.
+      for (const v of [`${NEW}-rc.1`, 'made-up']) expect(why([on(v, 'v3')], 'v3', agent, dir)).toEqual([`its pass on v3 ran on OpenClaw ${v}, and v3 ships ${NEW}`]);
+      // One due on every release passed on this one: what is wrong with that pass is what it says.
+      expect(why([on(NEW, 'v2'), on(OLD, 'v3')], 'v3', [{ ...agent[0], everyRelease: true }], dir)).toEqual([`its pass on v3 ran on OpenClaw ${OLD}, and v3 ships ${NEW}`]);
+    });
+    it('a pass that names none does not count either, whatever its note says besides', () => {
+      const dir = shipping();
+      expect(why([on('', 'v3')], 'v3', agent, dir)).toEqual([`its pass on v3 names no OpenClaw, and v3 ships ${NEW}`]);
+      expect(why([on('', 'v3', 'pass', `tried OpenClaw ${NEW} by hand`)], 'v3', agent, dir)).toEqual([`its pass on v3 names no OpenClaw, and v3 ships ${NEW}`]);
+      expect(why([on('', 'v2')], 'v2', agent, dir)).toEqual([`its pass on v2 names no OpenClaw, and v2 ships ${OLD}`]);
+    });
+    it('a pass on the one it ships counts, on this release or an earlier one that changed nothing since; so does one on a newer, which is said', () => {
+      const dir = shipping();
+      for (const rows of [[on(NEW, 'v3')], [on(NEW, 'v2')], [on(NEW, 'v3', 'pass', 'rerun')], [on(NEW, 'v3'), on(OLD, 'v3')]]) {
+        expect(dueAndNewer('v3', rows, agent, dir)).toEqual({ due: [], newer: [], ships: NEW });
+      }
+      // The checkpoint's skip names the OpenClaw it ran on in words of its own, before the install's.
+      expect(why([{ ...run('v3'), note: `OpenClaw 2026.9.6 predates the session-memory hook; OpenClaw ${NEW}` }], 'v3', agent, dir)).toEqual([]);
+      expect(dueAndNewer('v2', [on(NEW, 'v2')], agent, dir)).toEqual({ due: [], newer: [{ test: 'alpha', openclaw: NEW }], ships: OLD });
+      // Due for another reason: that pass is not what lets it through.
+      expect(dueAndNewer('v2', [on(NEW, 'v1')], agent, dir)).toEqual({ due: [{ test: 'alpha', why: expect.stringMatching(/changed since it passed on v1/) }], newer: [], ships: OLD });
+    });
+    it('a failure on the one it ships is not cleared by a pass on the older one', () => {
+      const dir = shipping();
+      expect(why([on(NEW, 'v3'), on(NEW, 'v3', 'fail'), on(OLD, 'v3')], 'v3', agent, dir)).toEqual([`its pass on v3 ran on OpenClaw ${OLD}, and v3 ships ${NEW}`]);
+      expect(why([on(OLD, 'v3'), on(NEW, 'v3', 'fail')], 'v3', agent, dir)).toEqual(['its latest run on v3 failed']);
+      expect(why([on(NEW, 'v3', 'fail'), on(NEW, 'v3')], 'v3', agent, dir)).toEqual([]);
+    });
+    it('run and run-due say before they start that the install is on an older one, for a test this holds only', () => {
+      const dir = shipping(), bin = fixtureBin(dir, dirs);
+      symlinkSync(process.execPath, join(bin, 'node'));
+      const env = scriptEnv(dir, fixtureToolPath(bin, ['git', 'bash']), { NODE_OPTIONS: '--require=./diagnostics.cjs', TMPDIR: dir });
+      for (const f of ['scripts/live.mjs', 'src/openclaw/releaseLabel.mjs']) { mkdirSync(join(dir, dirname(f)), { recursive: true }); writeFileSync(join(dir, f), readFileSync(f)); }
+      writeFileSync(join(dir, 'scripts/regress-autonomous.sh'), 'echo ran\n'); writeFileSync(join(dir, 'scripts/privacy-check.mjs'), "console.log('ran');\n");
+      mkdirSync(join(dir, 'docs'));
+      const live = (openclaw: string | undefined, ...args: string[]) => {
+        writeFileSync(join(dir, 'diagnostics.cjs'), `global.fetch = async () => ({ json: async () => (${JSON.stringify({ version: 'v3', openclaw })}) });`);
+        // Every other test has passed on v3 and its OpenClaw: run-due has this one to run.
+        writeFileSync(join(dir, 'docs/live-test-runs.md'), tests.filter((t) => t.name !== 'regress-autonomous').map((t) => `| 2026-10-08 | ${t.name} | pass | v3 | 1 | OpenClaw ${NEW} |\n`).join(''));
+        const r = spawnSync(process.execPath, ['scripts/live.mjs', ...args], { cwd: dir, env, encoding: 'utf8' });
+        expect(r.status, r.stdout + r.stderr).toBe(0);
+        return { said: r.stderr.split('\n').filter((l) => l.startsWith('⚠')), last: readRuns(readFileSync(join(dir, 'docs/live-test-runs.md'), 'utf8')).at(-1)! };
+      };
+      const end = `: a pass here will not count for v3. Move the install to ${NEW} first (docs/live-tests.md, "A release that ships a new OpenClaw").`;
+      const older = [`⚠ v3 ships OpenClaw ${NEW}, and this install builds its agents on ${OLD}${end}`];
+      const run = live(OLD, 'run', 'regress-autonomous');
+      expect(run).toEqual({ said: older, last: expect.objectContaining({ test: 'regress-autonomous', result: 'pass', note: `OpenClaw ${OLD}` }) });
+      expect(why([run.last], 'v3', agent.map((t) => ({ ...t, name: 'regress-autonomous' })), dir)).toEqual([`its pass on v3 ran on OpenClaw ${OLD}, and v3 ships ${NEW}`]);
+      expect(live(OLD, 'run-due').said).toEqual(older);
+      expect(live(undefined, 'run', 'regress-autonomous').said).toEqual([`⚠ v3 ships OpenClaw ${NEW}, and this install does not say which one it builds its agents on${end}`]);
+      for (const v of [NEW, '2026.10.2']) expect(live(v, 'run', 'regress-autonomous').said).toEqual([]);
+      expect(live(OLD, 'run', 'privacy').said).toEqual([]);
+      // What docs/live-tests.md is pointed at for is there.
+      expect(readFileSync('docs/live-tests.md', 'utf8')).toMatch(/^#+ A release that ships a new OpenClaw$/m);
+    });
+    it('one that runs no agent there is not held to it, nor is a release whose Dockerfile names none', () => {
+      const dir = shipping();
+      for (const v of [OLD, '']) expect(why([on(v, 'v3')], 'v3', [{ ...T1[0], agentOnInstall: false }], dir)).toEqual([]);
+      expect(why([on('', 'v3')], 'v3', agent, repo())).toEqual([]);
+    });
+  });
+
   it('a test on hold is never due', () => {
     expect(dueFor('v1', [], [{ ...T1[0], onHold: 'Cloud is on hold' }], repo())).toEqual([]);
   });
@@ -496,17 +579,20 @@ describe('a clean install must end on the release under test (HB-0378)', () => {
       expect(r.status, r.stderr).toBe(result === 'pass' ? 0 : 1);
     }
   });
-  it.each([
+  it.each<{ scenario: string; skip: string; left?: Record<string, string>; result: string; note: string }>([
     { scenario: 'phase A skipped', skip: 'A', result: 'skip', note: 'phase A skipped; copy check from a classic store to a classic store, ids the same (asserted); Install image of hatchabot-runtime:latest (the same image, by id) copied from a classic store to a classic store, ids the same (asserted)' },
     { scenario: 'phase B skipped', skip: 'B', result: 'skip', note: 'phase B skipped; copy check from a classic store to a classic store, ids the same (asserted); Install image not run (--no-image)' },
     { scenario: 'both phases passed', skip: '', result: 'pass', note: 'copy check from a classic store to a classic store, ids the same (asserted); Install image of hatchabot-runtime:latest (the runner behind) copied from a classic store to a classic store, ids the same (asserted)' },
+    // A current runner, phase A on --old-image, and Install image left out for its reason: the row says it, and the run is a pass (HB-2124).
+    { scenario: 'both phases passed, the runner on another build of this OpenClaw', skip: '', left: { FIXTURE_BUILD: 'another' }, result: 'pass', note: 'copy check from a classic store to a classic store, ids the same (asserted); Install image not run: the runner\'s hatchabot-runtime:latest is another build' },
+    { scenario: 'both phases passed, the default image named by its digest', skip: '', left: { FIXTURE_DEFAULT: 'registry.example/runtime@sha256:0000fixture' }, result: 'pass', note: 'copy check from a classic store to a classic store, ids the same (asserted); Install image not run: the default is named by its digest' },
     { scenario: 'no Install image check', skip: '', result: 'fail', note: 'no Install image check reported' },
     { scenario: 'no summary', skip: 'A', result: 'fail', note: 'no confirmation that runner phases A and B passed' },
-  ])('records the runner ledger for $scenario', ({ scenario, skip, result, note }) => {
+  ])('records the runner ledger for $scenario', ({ scenario, skip, left, result, note }) => {
     const root = mkdtempSync(join(tmpdir(), 'hb-runner-skip-')); dirs.push(root);
     const bin = fixtureBin(root, dirs);
     const env = scriptEnv(root, fixtureToolPath(bin, ['node']), {
-      FIXTURE_SKIP: skip, HATCHABOT_TOKEN: 'fixture', NODE_OPTIONS: '--require=' + join(root, 'runner.cjs'),
+      FIXTURE_SKIP: skip, HATCHABOT_TOKEN: 'fixture', NODE_OPTIONS: '--require=' + join(root, 'runner.cjs'), ...(left && { FIXTURE_CURRENT: '1', ...left }),
     });
     mkdirSync(join(root, 'docs')); mkdirSync(join(root, 'scripts'));
     mkdirSync(join(root, 'src/openclaw'), { recursive: true });
@@ -518,27 +604,32 @@ describe('a clean install must end on the release under test (HB-0378)', () => {
     // A warning on stderr after the summary must not hide the confirmation.
     if (scenario === 'both phases passed') appendFileSync(join(root, 'runner.cjs'), "\nprocess.on('exit', () => process.stderr.write('(node) a late warning\\n'));\n");
     writeFileSync(join(bin, 'docker'), `#!/bin/sh
-version=2026.9.8
+version=2026.9.8 build=fixture
 if [ "$1" = -H ]; then
   shift 2
+  build="\${FIXTURE_BUILD:-fixture}"
   read -r version < runner-version
 fi
 case "$*" in
+  "tag old-image:test hatchabot-runtime:latest") echo 2026.7.1 > runner-version ;;
+  "tag sha256:0000$build hatchabot-runtime:latest") echo 2026.9.8 > runner-version ;;
+  "image inspect "*" --format {{.Id}}") echo "sha256:0000$build" ;;
   "volume ls"*) echo fixture-embed-keys ;;
   *"/v/keys.json") read -r keys < runner-keys; echo "$keys" ;;
   *"openclaw --version") echo "$version" ;;
   *"memory search"*) read -r note < "$2-note"; echo "$note" ;;
   *"memory status"*) echo 'embeddings: ready' ;;
-  "image inspect --format"*" hatchabot-runtime-check:"*) echo "sha256:0000fixture000000|linux/amd64|2026.9.8|||node" ;;
-  "image inspect --format"*) echo "sha256:0000fixture000000|linux/amd64|$version|||node" ;;
+  "image inspect --format"*" hatchabot-runtime-check:"*) echo "sha256:0000fixture|linux/amd64|2026.9.8||fixture|node" ;;
+  "image inspect --format"*) echo "sha256:0000$build|linux/amd64|$version||$build|node" ;;
   "version --format"*) echo linux/amd64 ;;
 esac
 `, { mode: 0o700 });
-    writeFileSync(join(bin, 'hbt'), `#!/bin/sh\nexec node -e 'console.log("x".repeat(25_000))'\n`, { mode: 0o700 });
+    // A long end pushes what a phase said out of the kept output; a run that left Install image out is read whole.
+    writeFileSync(join(bin, 'hbt'), `#!/bin/sh\nexec node -e 'console.log("x".repeat(${left ? 100 : 25_000}))'\n`, { mode: 0o700 });
     if (scenario === 'no summary') writeFileSync(join(root, 'scripts/runner-scenarios.mjs'), '// exits successfully without a phase report\n');
     // Both phases passed, and no word of Install image (a run of a script from before HB-2032's check).
     if (scenario === 'no Install image check') writeFileSync(join(root, 'scripts/runner-scenarios.mjs'), "console.log('Summary\\n  PASS  B1 rebuilt\\nRunner phases A and B passed');\n");
-    const r = spawnSync(process.execPath, ['scripts/live.mjs', 'run', 'runner-scenarios', '--', ...(skip === 'B' ? ['--no-image'] : [])], { cwd: root, env, encoding: 'utf8' });
+    const r = spawnSync(process.execPath, ['scripts/live.mjs', 'run', 'runner-scenarios', '--', ...(skip === 'B' ? ['--no-image'] : []), ...(left ? ['--old-image', 'old-image:test'] : [])], { cwd: root, env, encoding: 'utf8' });
     const row = readRuns(readFileSync(join(root, 'docs/live-test-runs.md'), 'utf8')).at(-1);
     expect(row, r.stdout.slice(-2000) + r.stderr).toMatchObject({
       test: 'runner-scenarios', release: 'v2.209.0', result, note,
@@ -548,7 +639,8 @@ esac
     if (scenario === 'no summary' || scenario === 'no Install image check') return;
     if (skip !== 'A') for (const phase of ['A0', 'A1', 'A2']) expect(r.stdout).toContain('PASS  ' + phase);
     if (skip !== 'B') {
-      expect(r.stdout).toMatch(/x{20001}/);
+      if (left) expect(r.stdout.length).toBeLessThan(20_000);
+      else expect(r.stdout).toMatch(/x{20001}/);
       expect(r.stdout).toMatch(/PASS  B2/);
       expect(r.stdout).toMatch(/PASS  B3/);
     }
@@ -601,6 +693,8 @@ esac
     product('releaseLabel.mjs', 'export const atLeast=()=>false, practiceVersionOutput=/^(OpenClaw)/');
     product('workspace.ts', 'export const googleAccountsSection = () => "tagged mail section for pat@example.org"');
     product('configWriter.ts', 'export const RELIED_PLUGINS = [{ id: "tagged-required", from: "bundled" }]');
+    mkdirSync(join(root, 'src/orchestrator/google'), { recursive: true });
+    writeFileSync(join(root, 'src/orchestrator/google/googleConnections.ts'), 'export const materializeConnections = async () => [{ ok: false, error: "the tagged import" }]');
     product('capabilityProbe.cjs', 'exports.registryPlugins = () => new Map()');
     writeFileSync(join(root, 'scripts/live-lib.mjs'), `
       export const api = path => ({status:200,json:path.endsWith('/usage') ? {calls:1,totalTokens:12} : {active:'duckduckgo',keySet:false}});
@@ -634,6 +728,7 @@ esac
     const mail = run('google');
     expect(mail).toContain(Buffer.from('tagged mail section for pat@example.org').toString('base64'));
     expect(mail).not.toContain(Buffer.from('checkout mail section').toString('base64'));
+    expect(mail).toContain('the tagged import');
     const core = run('core');
     expect(core).toContain('tagged-required (undefined) is no longer part of this OpenClaw');
     expect(core).toContain('reset saved this turn');
@@ -947,14 +1042,14 @@ exit 0
     other.runnerDefault('sha256:0000other0000000000|linux/amd64|2026.9.8|||node');
     const o = await other.run([]);
     expect(other.install.posted).toBe(0);
-    expect(o.out).toContain('SKIP I: Test runner\'s hatchabot-runtime:latest (0000other000: OpenClaw 2026.9.8, extra packages "", linux/amd64) is not this machine\'s image (0000current0: OpenClaw 2026.9.8, extra packages "jq", linux/amd64), by id or as the same build by its labels, and installing it would change what the agents there that follow their default are rebuilt onto. Nothing was installed.');
+    expect(o.out).toContain('Skipped I: Test runner\'s hatchabot-runtime:latest (0000other000: OpenClaw 2026.9.8, extra packages "", linux/amd64) is not this machine\'s image (0000current0: OpenClaw 2026.9.8, extra packages "jq", linux/amd64), by id or as the same build by its labels, and installing it would change what the agents there that follow their default are rebuilt onto. Nothing was installed.');
     // HATCHABOT_IMAGE pinned to a version tag: that name is the one compared, copied and installed, not :latest
     // (both machines' :latest the same image; the runner's pinned tag another build): nothing is installed over it.
     const pinned = await world(current, (child) => child.kill('SIGINT'), 'hatchabot-runtime:2026.9.8');
     pinned.runnerDefault('sha256:0000older000000000|linux/amd64|2026.9.8|||node');
     const pr = await pinned.run([]);
     expect(pinned.install.posted).toBe(0);
-    expect(pr.out).toContain("SKIP I: Test runner's hatchabot-runtime:2026.9.8 (0000older000: OpenClaw 2026.9.8, extra packages \"\", linux/amd64) is not this machine's image");
+    expect(pr.out).toContain("Skipped I: Test runner's hatchabot-runtime:2026.9.8 (0000older000: OpenClaw 2026.9.8, extra packages \"\", linux/amd64) is not this machine's image");
     expect(pinned.dockerLog()).toMatch(/^image inspect --format .* hatchabot-runtime:2026\.9\.8$/m);
     expect(pinned.dockerLog()).toMatch(/^-H ssh:\/\/runner\.test image inspect --format .* hatchabot-runtime:2026\.9\.8$/m);
     // --no-image: the copy check still runs (it changes no name); Install does not.

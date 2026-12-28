@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, w
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
-import { agentArchiveName, foreignSet, listBackups, ownerMark, pruneBackup, restoreAgentFromBackup, RestoreError } from '../src/orchestrator/backups/backupFiles.js';
+import { agentArchiveName, backupDirectories, foreignSet, listBackups, ownerMark, pruneBackup, restoreAgentFromBackup, RestoreError } from '../src/orchestrator/backups/backupFiles.js';
 import { applyLegacyEnv } from '../src/envCompat.js';
 import { listDrills } from '../src/orchestrator/backups/drills.js';
 import { computeReadiness } from '../src/orchestrator/backups/recoveryReadiness.js';
@@ -227,6 +227,18 @@ describe('one owner mark in the scripts: scripts/backup-owner.sh (second review 
     expect(setOwner(legacy, '')).toBe('');
     expect(setOwner(legacy, mark(OURS))).toBe(mark(THEIRS));
   });
+  it.each([
+    [['hatchabot.sqlite'], true], [['agentclaw.sqlite'], true], [['backup-status.json'], true],
+    [['hatchabot-kitchen-1-vol.tgz'], true], [['agentclaw-vol-0123456789ab.tgz'], true],
+    [[], false], [['IMG_0001.jpg', 'holiday.tgz'], false], [['.backup-owner', 'hatchabot-kitchen-1-vol.tgz.part'], false], [['hatchabot.sqlite/'], false],
+  ])('a dated folder with %j in it holds a backup set (%s), in the scripts (holds_set) as in the app (backupDirectories) (review of HB-2175)', (files, is) => {
+    const dir = join(base, '2026-10-01'); mkdirSync(dir);
+    for (const f of files) if (f.endsWith('/')) mkdirSync(join(dir, f)); else writeFileSync(join(dir, f), 'x');
+    const r = spawnSync('bash', ['-c', '. "$1"; holds_set "$2"', 'sh', helper, dir], { env: { PATH: '/usr/bin:/bin' } });
+    expect(r.status).toBe(is ? 0 : 1);
+    expect([...backupDirectories(base, undefined)].length).toBe(is ? 1 : 0);
+  });
+
   it('a set whose saved key file holds no key names no owner, here as in set_owner: not this install\'s by default (fifteenth review)', () => {
     const dir = set('2026-11-06');
     writeFileSync(join(dir, 'secret-key.env'), 'MADE_UP_SETTING=1\n');

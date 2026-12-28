@@ -72,7 +72,7 @@ See the pinned [OpenClaw image-generation documentation](https://github.com/open
 For a Claude-powered agent that should make photos or paintings with Google:
 
 1. Have the machine owner save a compatible Gemini API key under
-   **Settings → Connections → Voice & media**.
+   **Settings → AI → Voice & media**.
 2. In the agent's **Advanced → Skills**, select **Image generation** and save.
 3. **Rebuild** the agent to apply the key and instructions. A Google AI source's
    own key takes precedence over the shared key.

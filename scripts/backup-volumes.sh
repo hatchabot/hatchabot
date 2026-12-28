@@ -155,7 +155,7 @@ fi
 # the app lists as a complete set from today (fifteenth review). Not stand-ins
 # that say no owner, as restore-drill.sh has (it only reads): this run writes
 # into a set that may be another install's, and could not tell.
-if ! { [ -r scripts/backup-owner.sh ] && . scripts/backup-owner.sh && declare -F key_owner set_owner >/dev/null; }; then
+if ! { [ -r scripts/backup-owner.sh ] && . scripts/backup-owner.sh && declare -F key_owner set_owner holds_set >/dev/null; }; then
   echo "✗ Could not read $PWD/scripts/backup-owner.sh: without it this run cannot tell whose the sets in $BASE are, so it stops before writing anything. Put the install's files back (a reinstall or an upgrade does)." >&2
   exit 1
 fi
@@ -240,6 +240,11 @@ replacing_list=""
 failed_list=""
 missing_list=""
 captured_list=""
+# Volumes whose databases were copied as the agent had them open, not as
+# snapshots, and those whose archive has a damaged one (DATABASES, below).
+live_list=""
+damaged_n=0
+damaged_list=""
 orphan_list=""
 skipped_list=""
 # The sets the retention kept only for volumes no agent here has had
@@ -254,8 +259,8 @@ json_list() { local out="" x; for x in $1; do out="$out${out:+,}\"$x\""; done; p
 write_status() {
   local kept=""
   [ -z "$retention_ran" ] || kept=",\"keptUnlisted\":{$kept_unlisted}"
-  printf '{"state":"%s","startedAt":"%s","finishedAt":"%s","volumes":%d,"failed":%d,"failedVolumes":%s,"replacing":%s,"missing":%s,"orphans":%s,"skipped":%s,"captured":%s%s}\n' \
-    "$1" "$started" "$(date -u +%FT%TZ)" "$count" "$failed" "$(json_list "$failed_list")" "$(json_list "$replacing_list")" "$(json_list "$missing_list")" "$(json_list "$orphan_list")" "$(json_list "$skipped_list")" "$(json_list "$captured_list")" "$kept" \
+  printf '{"state":"%s","startedAt":"%s","finishedAt":"%s","volumes":%d,"failed":%d,"failedVolumes":%s,"replacing":%s,"missing":%s,"orphans":%s,"skipped":%s,"captured":%s,"liveDatabases":%s,"damaged":%s%s}\n' \
+    "$1" "$started" "$(date -u +%FT%TZ)" "$count" "$failed" "$(json_list "$failed_list")" "$(json_list "$replacing_list")" "$(json_list "$missing_list")" "$(json_list "$orphan_list")" "$(json_list "$skipped_list")" "$(json_list "$captured_list")" "$(json_list "$live_list")" "$(json_list "$damaged_list")" "$kept" \
     > "$STATUS.tmp" && mv -f "$STATUS.tmp" "$STATUS"
 }
 # The record starts only once the run can really begin (below): a run that
@@ -692,6 +697,50 @@ archive_began() { echo $(( $(date +%s) * 1000 - 1000 )); }
 # .npm or .cache/pip inside the workspace is still backed up.
 TAR_EXCLUDES="--anchored --exclude=./.openclaw/cache/control-ui-assets --exclude=./.openclaw/tmp --exclude=./.npm --exclude=./.cache/pip"
 
+# An agent's SQLite databases (its conversations are in one) go in as SQLite's
+# own snapshots: read by tar while the agent wrote, one came out damaged, in a
+# set that said complete (HB-2134). The agent's image has the Node that takes
+# them: scripts/volume-databases.cjs, handed over as text, stands in for tar
+# with tar's own arguments, and says how each went in "@db" lines.
+DATABASES="$(cat scripts/volume-databases.cjs 2>/dev/null || true)"; export DATABASES
+SAID="$LOCK/said"
+# After a try at an archive that ended with $1: whether to try once more, and
+# which way. "again": one it had to copy as it was came out damaged, and may
+# not a second time. "plain", by tar alone, as before those snapshots: that
+# image could not do it, and the volume is in the set all the same.
+another_way() {
+  grep -v '^@db ' "$SAID" >&2 || true
+  [ "$way" != plain ] || return 1
+  if [ "$1" -gt 1 ] || ! grep -qx '@db done' "$SAID"; then way=plain; return 0; fi
+  if [ "$way" = again ] || ! grep -q '^@db damaged ' "$SAID"; then return 1; fi
+  way=again
+}
+has_damaged() { [ "$way" != plain ] && grep -q '^@db damaged ' "$SAID"; }
+# Of $1's archive, just taken: the databases in it that are no snapshots.
+databases_said() {
+  if [ "$way" = plain ]; then
+    live_list="$live_list $1"
+    [ -z "$DATABASES" ] || echo "    • its databases, if it has any, were copied as the agent had them open: this image could not take snapshots of them"
+    return 0
+  fi
+  if grep -q '^@db live ' "$SAID"; then live_list="$live_list $1"; fi
+  sed -n -e 's/^@db live \(.*\)$/    • copied as the agent had it open, not as a snapshot: \1/p' \
+    -e 's/^@db own \(.*\)$/    ⚠ this database is damaged in the agent itself: \1/p' "$SAID"
+}
+# $1's archive (on the runner $2) has a damaged database, the second one too:
+# it is in the set, for all else it holds, and named as not whole. An archive
+# an earlier run of the day took whole stays instead.
+not_whole() {
+  echo "  ✗ $1${2:+ on $2}: a database in it came out damaged twice, so this copy is not whole: $(awk '/^@db damaged / && n++ < 3 { printf "%s%s", (n > 1 ? "; " : ""), substr($0, 13) }' "$SAID")" >&2
+  case " $captured_list " in
+    *" $1 "*) rm -f "$DEST/$1.tgz.part" ;;
+    *) mv -f "$DEST/$1.tgz.part" "$DEST/$1.tgz" && chmod 600 "$DEST/$1.tgz"; damaged_list="$damaged_list $1" ;;
+  esac
+  failed=$((failed + 1))
+  damaged_n=$((damaged_n + 1))
+  failed_list="$failed_list $1"
+}
+
 while IFS= read -r vol; do
   [ -n "$vol" ] || continue
   # No agent uses it: say so and leave it out, or a pre-rename leftover rides
@@ -734,31 +783,38 @@ while IFS= read -r vol; do
   # Written as .part and renamed once whole: a <volume>.tgz in a set is
   # always a finished archive (a failed tar left a torn one under the real
   # name, which the retention below would have trusted).
-  rc=0
-  # Named and labelled as the app's one-shots are, so a failed client's
-  # container can be removed (reap_oneshot); with no network, as theirs: on
-  # docker's bridge, a "<prefix>-…" name was taken by `hatchabot doctor` for
-  # an agent left on the shared network.
-  oneshot="|${PREFIX}-bk-$$-$RANDOM$RANDOM"
   hand_over="chown $(id -u):$(id -g) '/out/$vol.tgz.part' 2>/dev/null;"
   if [ "$ROOTLESS" = 1 ]; then hand_over=""; fi
   # No more than what is left of the run's six hours (a minute at least):
   # one that hangs fails, and the run goes on. Not an hour: a big volume on
   # a slow disk took longer than that, and failed every night though Docker
   # was answering (review of HB-0923).
-  left=$((RUN_LIMIT_SEC - SECONDS)); [ "$left" -ge 60 ] || left=60
+  # Named and labelled as the app's one-shots are, so a failed client's
+  # container can be removed (reap_oneshot); with no network, as theirs: on
+  # docker's bridge, a "<prefix>-…" name was taken by `hatchabot doctor` for
+  # an agent left on the shared network.
   # --sig-proxy=false: a TERM (the time limit's, or the app's) ends the client.
   # Passed on, it reached the archive's shell, PID 1 in the container, which
   # ignores it: the client waited for -k's KILL, and its exit 137 read as a
   # failed archive, not one that took too long (review of HB-0923). What it
   # leaves running is removed (reap_oneshot).
-  ${TL:+$TL $left} docker run --rm --name "${oneshot#|}" --label "hatchabot.oneshot=$PREFIX" --sig-proxy=false --network none --user root -v "$vol:/data:ro" -v "$DEST:/out" "$IMAGE" \
-    bash -c "umask 077 && tar czf '/out/$vol.tgz.part' $TAR_EXCLUDES -C /data . ; rc=\$?; $hand_over exit \$rc" || rc=$?
+  way=snapshots
+  if [ -z "$DATABASES" ] || [ "$IMAGE" = debian:stable-slim ]; then way=plain; fi
+  while :; do
+    rc=0
+    oneshot="|${PREFIX}-bk-$$-$RANDOM$RANDOM"
+    left=$((RUN_LIMIT_SEC - SECONDS)); [ "$left" -ge 60 ] || left=60
+    take='node --no-warnings -e "$DATABASES" archive'; [ "$way" != plain ] || take="tar czf"
+    ${TL:+$TL $left} docker run --rm --name "${oneshot#|}" --label "hatchabot.oneshot=$PREFIX" --sig-proxy=false --network none --user root -v "$vol:/data:ro" -v "$DEST:/out" -e DATABASES "$IMAGE" \
+      bash -c "umask 077 && $take '/out/$vol.tgz.part' $TAR_EXCLUDES -C /data . ; rc=\$?; $hand_over exit \$rc" 2>"$SAID" || rc=$?
+    # A client that failed or was killed may have left its container writing
+    # the .part: it is gone before the file is.
+    if [ "$rc" -gt 1 ]; then reap_oneshot; fi
+    oneshot=""
+    # At the run's own limit there is no time for another.
+    if ! another_way "$rc" || [ "$rc" -eq 124 ]; then break; fi
+  done
   if [ -n "$TL" ] && [ "$rc" -eq 124 ]; then echo "  ✗ $vol: archiving it was still going at this run's six-hour limit — stopped (is Docker answering? docker info)" >&2; fi
-  # A client that failed or was killed may have left its container writing
-  # the .part: it is gone before the file is.
-  if [ "$rc" -gt 1 ]; then reap_oneshot; fi
-  oneshot=""
   # One this user cannot read back is no backup, whatever docker said: a remapped
   # daemon this script does not know of, or a chown that went wrong (HB-0406). Asked
   # before the rename, so it cannot replace an earlier whole archive of the day.
@@ -779,6 +835,7 @@ while IFS= read -r vol; do
     failed_list="$failed_list $vol"
     continue
   fi
+  if [ "$rc" -le 1 ] && [ -f "$DEST/$vol.tgz.part" ] && has_damaged; then not_whole "$vol"; continue; fi
   if [ "$rc" -gt 1 ] || [ ! -f "$DEST/$vol.tgz.part" ] || ! mv -f "$DEST/$vol.tgz.part" "$DEST/$vol.tgz"; then
     rm -f "$DEST/$vol.tgz.part"
     echo "  ✗ $vol failed (exit $rc)" >&2
@@ -791,6 +848,7 @@ while IFS= read -r vol; do
   # chmod'd by the invoking user, but it's already 600).
   chmod 600 "$DEST/$vol.tgz" 2>/dev/null || true
   echo "  ✓ $vol → $DEST/$vol.tgz"
+  databases_said "$vol"
   count=$((count + 1))
   add_captured "$vol"
 done <<EOF
@@ -871,22 +929,38 @@ if [ -n "$remote" ]; then
       failed_list="$failed_list $vol"
       continue
     fi
-    rc=0
     began="$(archive_began)"
+    # Its databases' snapshots, as on this machine, are taken by the image its
+    # own container has there; where it has none, and where that fails, tar's
+    # own archive of the volume by alpine, as before.
+    # shellcheck disable=SC2046  # no flag, or one
+    rimage="$(${T:+$T 60} docker -H "$rhost" $(tls_args "$rhost") container inspect --format '{{.Image}}' "${vol%-vol}" </dev/null 2>/dev/null || true)"
+    way=snapshots
+    if [ -z "$DATABASES" ] || [[ "$rimage" != sha256:* ]]; then way=plain; fi
     # Named and labelled as the app's one-shots are (the app's sweep, at boot
     # and every 10 minutes, removes one left exited, on runners too), so a
     # failed run can remove it by name. Read-only: a restore leaves it running.
-    oneshot="$rhost|${PREFIX}-bk-$$-$RANDOM$RANDOM"
     # </dev/null: over ssh, docker would read the rest of this loop's list.
-    # shellcheck disable=SC2046,SC2086  # the TLS flag and the excludes are separate words
     # --sig-proxy=false, as on this machine: a TERM ends the client, not passed to tar.
-    ${T:+$T 3600} docker -H "$rhost" $(tls_args "$rhost") run --rm --name "${oneshot#*|}" --label "hatchabot.oneshot=$PREFIX" --sig-proxy=false --network none -v "$vol:/vol:ro" alpine \
-      tar cz ${TAR_EXCLUDES#--anchored } -C /vol . </dev/null > "$DEST/$vol.tgz.part" || rc=$?
-    # A client that failed or timed out may have left its container running
-    # on the runner: it is gone before the next volume, or the run ends.
-    if [ "$rc" -ne 0 ]; then reap_oneshot; fi
-    oneshot=""
-    # busybox tar has no "changed as we read it" exit 1: anything but 0 failed.
+    while :; do
+      rc=0
+      oneshot="$rhost|${PREFIX}-bk-$$-$RANDOM$RANDOM"
+      # shellcheck disable=SC2086  # the excludes are separate words
+      if [ "$way" = plain ]; then set -- alpine tar cz ${TAR_EXCLUDES#--anchored } -C /vol .
+      else set -- --user root -e DATABASES "$rimage" sh -c 'exec node --no-warnings -e "$DATABASES" archive - "$@"' sh $TAR_EXCLUDES -C /vol .; fi
+      # shellcheck disable=SC2046  # no flag, or one
+      ${T:+$T 3600} docker -H "$rhost" $(tls_args "$rhost") run --rm --name "${oneshot#*|}" --label "hatchabot.oneshot=$PREFIX" --sig-proxy=false --network none -v "$vol:/vol:ro" \
+        "$@" </dev/null > "$DEST/$vol.tgz.part" 2>"$SAID" || rc=$?
+      # A client that failed or timed out may have left its container running
+      # on the runner: it is gone before the next volume, or the run ends.
+      if [ "$rc" -ne 0 ]; then reap_oneshot; fi
+      oneshot=""
+      # Not after its hour ran out: a runner whose Docker hangs held the run for two.
+      if ! another_way "$rc" || [ "$rc" -eq 124 ]; then break; fi
+    done
+    # GNU tar, in the agent's image, exits 1 for a file that changed as it read
+    # it. busybox tar has no such exit: anything but 0 failed.
+    if [ "$way" != plain ] && [ "$rc" -eq 1 ]; then rc=0; fi
     if [ "$rc" -ne 0 ] || ! gzip -t "$DEST/$vol.tgz.part" 2>/dev/null; then
       rm -f "$DEST/$vol.tgz.part"
       echo "  ✗ $vol on ${rhost#*://} failed (exit $rc) — not in this set" >&2
@@ -904,9 +978,11 @@ if [ -n "$remote" ]; then
       failed_list="$failed_list $vol"
       continue
     fi
+    if has_damaged; then not_whole "$vol" "${rhost#*://}"; continue; fi
     mv -f "$DEST/$vol.tgz.part" "$DEST/$vol.tgz"
     chmod 600 "$DEST/$vol.tgz"
     echo "  ✓ $vol (on ${rhost#*://}) → $DEST/$vol.tgz"
+    databases_said "$vol"
     count=$((count + 1))
     add_captured "$vol"
   done <<REMOTE
@@ -931,7 +1007,9 @@ NOTHING_TO_TAKE=""
 [ -z "$registry_read" ] || [ -n "$expected$remote" ] || NOTHING_TO_TAKE=1
 # A reachable runner with only reconciled losses also keeps normal retention.
 if [ "$reconciled_missing_n" -gt 0 ] && [ -z "$skipped_list" ] && [ "$failed" -eq "$reconciled_missing_n" ]; then NOTHING_TO_TAKE=1; fi
-if [ "$((failed - replacing_n - reconciled_missing_n))" -gt 0 ] || { [ "$count" -eq 0 ] && [ -z "$NOTHING_TO_TAKE" ]; }; then
+# One whose copy has a damaged database is no reason to keep every set either:
+# the retention below keeps its newest whole copy as well.
+if [ "$((failed - replacing_n - reconciled_missing_n - damaged_n))" -gt 0 ] || { [ "$count" -eq 0 ] && [ -z "$NOTHING_TO_TAKE" ]; }; then
   if [ "$count" -eq 0 ] && [ "$failed" -eq 0 ] && [ -n "$skipped_list" ]; then
     echo "✗ No volume captured: every runner was asleep — incomplete backup, nothing pruned." >&2
   else
@@ -961,11 +1039,39 @@ fi
 # neither an agent's here nor a deleted one's, keeps its newest copy until
 # a restored database names it (its agent's, or deleted) or the owner
 # deletes the set.
-# Sets are dated directories, so newest first is reverse name order.
+# Sets are dated directories, so newest first is reverse name order. -H: the
+# backups folder may itself be a link (moved to a bigger disk, the link left
+# in its place). find stopped at that link, so no set was ever removed and the
+# disk filled (HB-2175). A dated link inside it is still no set (HB-0328).
+# An archive that is not whole (the set's "damaged") does not stand in for a
+# whole one: the newest of each is kept.
+# Nor is a folder that holds no backup (holds_set): it stays, and is said, what
+# a run cut off at its very start left among them.
+# remove_set DIR: takes away what a run writes in a set, by name, and then the
+# folder. Somebody's own files in it (photos filed in the folder of the same
+# day) stay, and the folder with them (review of HB-2175). The archives after
+# the rest and the owner's mark last: cut short, what is left still reads as a
+# set of this install's, and goes in its turn. A Mac's Finder leaves its own
+# file in a folder it was shown: alone there, it holds nothing.
+remove_set() {
+  rm -rf "$1/.backup-lock" "$1/.backup-lock.takeover"
+  rm -f "$1"/backup-status.json{,.tmp} "$1"/{hatchabot,agentclaw}.sqlite{,-wal,-shm,-journal} "$1/secret-key.env" \
+    "$1"/{"$PREFIX",agentclaw}-*.tgz{,.part} "$1"/*-vol{,-?*}.tgz{,.part} "$1/.backup-owner"
+  [ "$(ls -A "$1")" != .DS_Store ] || rm -f "$1/.DS_Store"
+  rmdir "$1" 2>/dev/null || true
+}
+# span DAY…: the days given, newest first, as "<oldest> … <newest>", or the one.
+span() { local new="$1"; shift $(($# - 1)); if [ "$1" = "$new" ]; then printf '%s' "$1"; else printf '%s' "$1 … $new"; fi; }
+removed=(); shared=(); no_set=()
 newer_vols=" "
-old_sets="$(find "$BASE" -mindepth 1 -maxdepth 1 -type d -name '20??-??-??' -mtime "+$KEEP_DAYS")"
+newer_damaged=" "
+old_sets="$(find -H "$BASE" -mindepth 1 -maxdepth 1 -type d -name '20??-??-??' -mtime "+$KEEP_DAYS")"
 while IFS= read -r set; do
   [ -n "$set" ] || continue
+  if ! holds_set "$set"; then
+    if grep -qxF -- "$set" <<<"$old_sets"; then no_set+=("$(basename "$set")"); fi
+    continue
+  fi
   # Another install's set (a shared base) is not this run's to prune. A set
   # from before the owner file is the install's whose key it saved: two
   # installs that wrote the same day's sets in turn left the later one's key
@@ -973,12 +1079,15 @@ while IFS= read -r set; do
   # once its own runs stopped at the owner file (HB-0280).
   so="$(set_owner "$set" "$owner")"
   if [ -n "$so" ] && [ "$so" != "$owner" ]; then continue; fi
+  if [ "$set" -ef "$DEST" ]; then damaged=" $damaged_list "
+  else damaged=" $(sed -n 's/.*"damaged":\[\([^]]*\)\].*/\1/p' "$set/backup-status.json" 2>/dev/null | tr -d '"' | tr ',' ' ' || true) "; fi
   if grep -qxF -- "$set" <<<"$old_sets"; then
     held=""; unlisted=""; listed=0
     for tgz in "$set"/*.tgz; do
       [ -e "$tgz" ] || continue
       v="$(basename "$tgz" .tgz)"
       [[ "$newer_vols" == *" $v "* ]] && continue
+      [[ "$damaged" == *" $v "* && "$newer_damaged" == *" $v "* ]] && continue
       if [ -n "$known" ] && grep -qxF -- "$v" <<<"$known"; then
         held="$held $v"; listed=1
       elif [ -n "$registry_read" ] && ! grep -qxF -- "$v" <<<"$deleted_vols"; then
@@ -1000,14 +1109,27 @@ while IFS= read -r set; do
         kept_unlisted="$kept_unlisted${kept_unlisted:+,}\"$set_name\":$(json_list "$names")"
       fi
     else
-      rm -rf "$set"
+      remove_set "$set"
+      removed+=("$(basename "$set")")
+      [ ! -d "$set" ] || shared+=("$(basename "$set")")
     fi
   fi
-  for tgz in "$set"/*.tgz; do if [ -e "$tgz" ]; then newer_vols="$newer_vols$(basename "$tgz" .tgz) "; fi; done
-done < <(find "$BASE" -mindepth 1 -maxdepth 1 -type d -name '20??-??-??' | sort -r)
+  for tgz in "$set"/*.tgz; do
+    [ -e "$tgz" ] || continue
+    v="$(basename "$tgz" .tgz)"
+    if [[ "$damaged" == *" $v "* ]]; then newer_damaged="$newer_damaged$v "; else newer_vols="$newer_vols$v "; fi
+  done
+done < <(find -H "$BASE" -mindepth 1 -maxdepth 1 -type d -name '20??-??-??' | sort -r)
 retention_ran=1
+[ "${#removed[@]}" = 0 ] || echo "  • removed ${#removed[@]} set(s) older than $KEEP_DAYS days ($(span "${removed[@]}"))"
+[ "${#shared[@]}" = 0 ] || echo "    (kept ${#shared[@]} of those folders, $(span "${shared[@]}"): other files are in there too, not the backup's)"
+[ "${#no_set[@]}" = 0 ] || echo "  • left alone ${#no_set[@]} old folder(s) named like a day that hold no backup ($(span "${no_set[@]}"))"
 if [ "$reconciled_missing_n" -gt 0 ]; then
   echo "✗ $reconciled_missing_n volume(s) missing after reconcile, $count succeeded — incomplete backup; older sets pruned as usual, each agent’s newest copy kept." >&2
+  exit 1
+fi
+if [ "$damaged_n" -gt 0 ]; then
+  echo "✗ $damaged_n volume(s) with a damaged database, $count succeeded — incomplete backup; older sets pruned as usual, each agent's newest whole copy kept." >&2
   exit 1
 fi
 if [ "$replacing_n" -gt 0 ]; then

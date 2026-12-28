@@ -5,6 +5,22 @@ import { as, makeWorld, seedRunningAgent, type World } from './support/world.js'
 const worlds: World[] = [];
 afterEach(async () => { while (worlds.length) await worlds.pop()!.f.close(); });
 
+// HB-2211: the page sends what its list showed with the choices (web/app/channels.js `v2SkillsSave`).
+it('a skill left as the list showed it keeps what another page saved since; the changed ones are as chosen', async () => {
+  const w = await makeWorld();
+  worlds.push(w);
+  await seedRunningAgent(w);
+  const put = async (payload: object) => { const r = await w.f.inject({ method: 'PUT', url: '/v1/agents/a1/skills', headers: as(), payload }); return [r.statusCode, r.json().selected]; };
+  const shown = ['gog', 'hatchabot-planning']; // both pages, once this is saved
+  expect(await put({ selected: shown, selectedWas: ['gog'] })).toEqual([200, shown]); // over the default, saved by nobody yet
+  expect(await put({ selected: ['gog', 'hatchabot-writing'], selectedWas: shown })).toEqual([200, ['gog', 'hatchabot-writing']]); // the phone
+  expect(await put({ selected: ['hatchabot-research', 'hatchabot-planning'], selectedWas: shown })).toEqual([200, ['hatchabot-research', 'hatchabot-writing']]);
+  // An older page, or a script: the choices are as sent.
+  expect(await put({ selected: shown })).toEqual([200, shown]);
+  expect((await put({ selected: shown, selectedWas: ['made-up'] }))[0]).toBe(400);
+  expect(w.store.getAgent('a1')!.curatedSkills).toEqual(shown);
+});
+
 describe('saved skills reach the next runtime through normal lifecycle routes', () => {
   it.each(['rebuild', 'start'] as const)('applies and records the selection on %s', async (action) => {
     const w = await makeWorld();

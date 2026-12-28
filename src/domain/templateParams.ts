@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { reservedEnvProblem } from './envPolicy.js';
+import type { TemplateParam } from './types.js';
 
 /** Placeholder syntax: {{ key }} — keys are snake_case, author-friendly. */
 export const PARAM_KEY_RE = /^[a-z][a-z0-9_]{0,31}$/;
@@ -22,6 +23,37 @@ export function templateFileHashes(files: { soul?: string; agents?: string }): {
 
 export function maskSetupDescription(template: string): string {
   return template.replace(/\{\{\s*[a-z][a-z0-9_]{0,31}\s*\}\}/g, '…');
+}
+
+/** The {{keys}} a text names. */
+export function placeholdersIn(text: string | undefined): Set<string> {
+  return new Set(text ? [...text.matchAll(/\{\{\s*([a-z][a-z0-9_]{0,31})\s*\}\}/g)].map((m) => m[1]!) : []);
+}
+
+/** A setup field that fills a {{placeholder}} in the files (not an env value or a data source). */
+export const isFileField = (f: TemplateParam): boolean => f.target !== 'env' && f.target !== 'datasource';
+
+/**
+ * The setup fields `before` fills in and `after` does not (HB-2110). A file is shown with its values
+ * in place, so one edited in the app is saved without its {{keys}}, and that text is what every later
+ * Apply values, push and new child is made from.
+ */
+export function fieldsLeftOut(fields: TemplateParam[] | undefined, before: string | undefined, after: string | undefined): TemplateParam[] {
+  const was = placeholdersIn(before), is = placeholdersIn(after);
+  return (fields ?? []).filter((f) => isFileField(f) && was.has(f.key) && !is.has(f.key));
+}
+/** The fields as a person reads them: `{{town}} (The town you shop in)`. */
+export const namedFields = (fields: TemplateParam[]): string => fields.map((f) => `{{${f.key}}} (${f.label})`).join(' and ');
+const itsKeys = (fields: TemplateParam[]): string => fields.map((f) => `{{${f.key}}}`).join(' and ');
+/** The way back for them, up to the save: "put {{town}} back where its value stands, save". */
+export const putBack = (fields: TemplateParam[]): string =>
+  `put ${itsKeys(fields)} back where ${fields.length === 1 ? 'its value stands' : 'their values stand'}, save`;
+/** What a save says when its text leaves fields out: `where` is the file, or "The description". */
+export function leftOutNote(where: string, fields: TemplateParam[]): string | undefined {
+  if (!fields.length) return undefined;
+  const it = fields.length === 1 ? 'it' : 'them';
+  return `${where} no longer uses the setup field${fields.length === 1 ? '' : 's'} ${namedFields(fields)}: a new value for ${it} will not reach that text. ` +
+    `To keep ${it}, ${putBack(fields)}, then press Apply values.`;
 }
 
 export const TemplateParamSchema = z

@@ -2,12 +2,14 @@ import type { UploadOptions, UploadedCopy } from './downloadFile.js';
 import { requireSettledClass } from '../coordination/classDetach.js';
 import { randomUUID } from 'node:crypto';
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
-import type { Agent, Host } from '../../domain/types.js';
+import { isFileField, namedFields, placeholdersIn, putBack } from '../../domain/templateParams.js';
+import type { Agent, Host, TemplateParam } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { markBusy, whileBusy } from '../coordination/busy.js';
 import { claimFirstContact } from '../members/claim.js';
+import { copyName } from '../../domain/copyName.js';
 import { modelOverrideProblem } from '../../domain/sourceRules.js';
 import { generateDeployKey } from '../apps/gitSource.js';
 import { receiveMove } from './migrate.js';
@@ -356,7 +358,7 @@ export function createCopies(deps: CopiesDeps): Copies {
         const manifest = await readCopyOf(agent, data);
         assertCloneSourceCurrent();
         const asked = ask();
-        const name = asked?.name?.trim() || `${agent.name} (copy)`;
+        const name = asked?.name?.trim() || copyName(agent.name);
         // Faithful copy: reuse the source's own filled values; lenient so a
         // required env/datasource field (whose materialized record lives on
         // the source, not in values) can't make cloning impossible.
@@ -473,7 +475,19 @@ export function createCopies(deps: CopiesDeps): Copies {
       const deps2 = { store, provider: providerFor(agent.hostId), log: trace() };
       const { data, originalHashes, filesNotCopied } = await exportInTurn(agent, deps2, false, ownerId);
       // Read off the event loop, then made in one turn (HB-1162).
-      const { agent: child, envValues, dataSourceValues } = importTemplate(deps2, await readCopyOf(agent, data), {
+      const template = await readCopyOf(agent, data);
+      // An answer of the child's own to a field that none of the master's texts uses reached none of the child's:
+      // the master's value stood there, and nobody was told (HB-2110). One that is the master's own (the form
+      // starts on the defaults) loses nothing. Not judged on a copy that a file was left out of.
+      const used = placeholdersIn([template.files['SOUL.md'], template.files['AGENTS.md'], template.agent.persona].join('\n'));
+      const own = (p: TemplateParam) => (values && Object.hasOwn(values, p.key) ? values[p.key]!.trim() : '');
+      const nowhere = filesNotCopied?.length ? [] : template.parameters.filter((p) =>
+        isFileField(p) && !used.has(p.key) && own(p) && own(p) !== (agent.paramValues?.[p.key] ?? p.default ?? '').trim());
+      if (nowhere.length) {
+        throw new TransferError(`Not made: none of ${agent.name}'s files uses ${namedFields(nowhere)}, so the child would not get that answer. ` +
+          `In ${agent.name}, ${putBack(nowhere)}, then make the child; or take ${nowhere.length === 1 ? 'the field' : 'the fields'} out under Setup fields.`);
+      }
+      const { agent: child, envValues, dataSourceValues } = importTemplate(deps2, template, {
         ownerId, name, values, originalHashes,
       });
       onRow?.();

@@ -1199,7 +1199,7 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     // A base with the messaging plugins a build from Settings bakes (docker/Dockerfile.runtime): one is offered.
     const file = tamper(await jqFile(), (i) => { i.recipe.inputs = label({ packages: ['jq'], channels: ['slack', 'discord'] }); });
     await expect(importAgent(dst.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' }))
-      .rejects.toThrow("Import failed and was rolled back — fix the cause and import again. (the image hatchabot-runtime:derived-media could not be built here: no image on this machine is built the way hatchabot-runtime:derived-media's base is: hatchabot-runtime:latest runs OpenClaw 2026.9.8, not 2026.7.1-2. Build an image of OpenClaw 2026.7.1-2 with jq on this machine (Settings → Advanced → Runtime images), then try again, or run it on this machine's default image)");
+      .rejects.toThrow("Import failed and was rolled back — fix the cause and import again. (the image hatchabot-runtime:derived-media could not be built here: no image on this machine is built the way hatchabot-runtime:derived-media's base is: hatchabot-runtime:latest runs OpenClaw 2026.9.8, not 2026.7.1-2. Build an image of OpenClaw 2026.7.1-2 with jq on this machine (ask the Hatchabot agent), then try again, or run it on this machine's default image)");
     expect(dst.provider.built).toEqual([]);
     expect(dst.store.getDerivedImage('media')).toBeUndefined();
   });

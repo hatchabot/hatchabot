@@ -242,6 +242,7 @@ const UI_FILES = [
   'adopt-bot-handover.js', // Adopt's bot hand-over: an agent kept when its end is not known; a pasted token
   'held-reads.js', // answers that come back out of order; defines heldReads
   'later-fixes.js', // single fixes since, each with its scenario; a desktop scenario with no better place goes at the end
+  'two-pages.js', // what one page saves while another is open
   'phone.js', // const P: what has to fit a phone, run at 360 and 390 px
   'bulk-detach.js', // desktop and phone: detaching chat apps from selected agents
   'release-notes.js', // the installed changelog from the home footer, on desktop and phone

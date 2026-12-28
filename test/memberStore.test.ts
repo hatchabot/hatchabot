@@ -366,7 +366,7 @@ it('member announcements, denials, grants and door operations take exactly their
 
   expectTypeOf<Parameters<typeof commandOwnersFor>[0]>().toEqualTypeOf<Pick<Store, 'memberIdentities' | 'knownChannelUserId'>>();
   expectTypeOf<Parameters<typeof waitingInvitees>[0]>().toEqualTypeOf<Data<'getMemberByIdentity', 'pairingWindows' | 'getMembership' | 'memberIdentities' | 'getAgent' | 'getActiveMembershipByChannelUser' | 'knownChannelUserId'>>();
-  expectTypeOf<Parameters<typeof revokedScrubTargets>[0]>().toEqualTypeOf<Pick<Store, 'listMemberships' | 'memberIdentities' | 'getChannelForAgent'>>();
+  expectTypeOf<Parameters<typeof revokedScrubTargets>[0]>().toEqualTypeOf<Pick<Store, 'listMemberships' | 'memberIdentities' | 'getChannelForAgent' | 'getMemberByIdentity'>>();
   expectTypeOf<Parameters<typeof inChannelConfigTurn>[0]>().toEqualTypeOf<Config>();
 
   expectTypeOf<Shape<Parameters<typeof announceToMembers>[0]>>().toEqualTypeOf<Shape<Runtime<Pick<Store, 'listMemberships' | 'memberIdentities'>>>>();

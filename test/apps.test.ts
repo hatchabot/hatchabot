@@ -2887,6 +2887,25 @@ describe('apps: what the 2026-10-27 audit found (waiting installs, replacing, ro
     return { ...w, first, newer, rollback, op };
   };
 
+  it('a roll back pressed on a page drawn before the app changed elsewhere changes nothing, and says which release runs (HB-2209)', async () => {
+    const w = await twoReleases();
+    const post = async (what: string, payload: object) => { const r = await w.f.inject({ method: 'POST', url: `/v1/agents/a1/app/${what}`, headers: hdr, payload }); return { status: r.statusCode, ...r.json() }; };
+    const runs = () => w.provider.live('mock://a1').current, short = (r: { sha: string }) => r.sha.slice(0, 12);
+    const changed = (now: { sha: string }) => ({ status: 409, unchanged: true, error: `The app changed since this page showed it, so nothing was rolled back: ${short(now)} runs now.` });
+    const both = { from: w.newer.sha, to: w.first.sha }; // what the phone's page and the laptop's show
+    expect(await post('rollback', both)).toMatchObject({ status: 200, app: { sha: w.first.sha } });
+    expect(await post('rollback', both)).toEqual(changed(w.first)); // it put the newer release back
+    expect(runs()).toBe(`releases/${short(w.first)}`);
+    // The release shown still runs, but the one before it is another by now: the button names it.
+    const shown = { from: w.first.sha, to: w.newer.sha };
+    commit(w.dir, { ...MANIFEST, tasks: [{ name: 'tick', every: '7m', command: ['python3', '-m', 'demo', 'tick'] }] });
+    expect((await post('update', {})).status).toBe(200);
+    expect((await post('rollback', {})).status).toBe(200); // as the CLI asks: whichever is before
+    expect(await post('rollback', shown)).toEqual(changed(w.first));
+    expect([runs(), w.provider.every('demoapp-tick')]).toEqual([`releases/${short(w.first)}`, ['1m']]);
+    await w.f.close();
+  });
+
   it('a roll back whose switch landed but whose reply was lost goes on from what the link says (HB-0254)', async () => {
     const w = await twoReleases();
     const shell = w.provider.execShell.bind(w.provider);

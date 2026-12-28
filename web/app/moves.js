@@ -34,10 +34,10 @@ async function delPeer(id, name) {
 }
 
 async function runsHere(id, name) {
-  if (!await askConfirm(`Mark "${name}" as running here again?\n\nOnly do this if it is NOT running on the other server — two copies polling one Telegram bot will fight over every message.`)) return;
+  if (!await askConfirm(`Mark "${name}" as running here again?\n\nOnly do this if it is NOT running on the other server — ${v2Find(id)?.botStayed ? 'two of one agent would each learn on their own' : 'two copies polling one Telegram bot will fight over every message'}.`)) return;
   try {
-    await api(`/v1/agents/${id}`, { method: 'PATCH', body: { runsHere: true } });
-    toast('Cleared — you can start it here now');
+    const r = await api(`/v1/agents/${id}`, { method: 'PATCH', body: { runsHere: true } });
+    toast(`Cleared — you can start it here now${r?.botLeft ? `. ${r.botLeft}` : ''}`);
     await refresh(false);
   } catch (e) { toast(e.message); }
 }
@@ -92,7 +92,7 @@ async function moveHostPost(id, host, name, request) {
 function channelsLostOnExport(id) {
   const a = v2Find ? v2Find(id) : (agents || []).find(x => x.id === id);
   const kinds = (a?.otherChannels ?? []).map(c => V2_CHAN_LABEL[c.kind] || c.kind);
-  return kinds.length ? `\n\n${kinds.join(' and ')} ${kinds.length > 1 ? 'do' : 'does'} not travel with it: the app belongs to your ${kinds.join('/')} account. Set it up again on the other side (Messaging → Set up).` : '';
+  return kinds.length ? `\n\n${kinds.join(' and ')} ${kinds.length > 1 ? 'do' : 'does'} not travel with it: the app belongs to your ${kinds.join('/')} account. Set it up again on the other side (its ${kinds.join(' or ')} tab → Set up…).` : '';
 }
 
 /**
@@ -120,7 +120,7 @@ async function rehostAgent(id, name) {
   if (!request.ok() || pick === null) return;
   const peer = peers[Number(pick) - 1];
   if (!peer) return toast('No such server');
-  if (!await request.confirm(`Move "${name}" to the cluster at ${peer.name}?${channelsLostOnExport(id)}${budgetSwitchLostOnExport(id)}\n\nIt stops here, transfers with its memory and members, and starts there — managed from that server's dashboard from now on. This copy stays STOPPED (not deleted) — never start both, they would fight over the same Telegram bot.`) || !request.ok()) return;
+  if (!await request.confirm(`Move "${name}" to the cluster at ${peer.name}?${channelsLostOnExport(id)}${budgetSwitchLostOnExport(id)}\n\nIt stops here, transfers with its memory and members, and starts there — managed from that server's dashboard from now on. This copy stays STOPPED (not deleted) — never start both: each would learn on its own, and they would fight over a Telegram bot that went along. A shared house bot goes along only when the machine's owner moves the agent; otherwise it stays here for another agent, and the people on it are told.`) || !request.ok()) return;
   // Waits only for the other server's yes (its preflight); the move then goes on on the server (202).
   toast(`Asking ${peer.name} whether it can take ${name}…`, 60000, 'progress');
   const body = { peerId: peer.id };

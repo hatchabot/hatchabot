@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import type { Agent } from '../../domain/types.js';
+import { isFileField, namedFields, placeholdersIn, putBack } from '../../domain/templateParams.js';
+import type { Agent, TemplateParam } from '../../domain/types.js';
 import { DATA_SOURCES_HEADING, GOOGLE_ACCOUNTS_HEADING, INSTALL_HEADING, OPERATOR_HEADING, PEERS_HEADING, readSection, removeInstallSections, removeSectionEverywhere, replaceSection, SCHEDULED_RESULTS_HEADING, unsureSections, withInstallSection } from '../../openclaw/workspace.js';
 import { OPS_MANAGED_HEADINGS, OPS_RENAMED_HEADINGS } from '../../ops/opsAgent.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -36,8 +37,32 @@ function withLiveSections(rendered: string, live: string, ops: boolean): string 
   return readSection(live, INSTALL_HEADING).text ? withInstallSection(out) : removeInstallSections(out);
 }
 
-/** What PUT /v1/agents/:id/params sends: the values to apply, or a reset to the defaults. */
-export interface SetupValuesAsk { values?: unknown; reset?: unknown }
+/** The setup values a form sends, or those it showed. */
+const SentValues = z.record(z.string().max(64), z.string().max(2000)).refine((r) => Object.keys(r).length <= 24).optional();
+
+/**
+ * What a form sent, with a field it left as it showed it (`was`) as it is
+ * stored now: one set from another page since went back to its older value
+ * (HB-2207). A stored value its field no longer takes (the option is gone) is
+ * what the form showed; a field it never showed is only as stored.
+ */
+function leftAsStored(fields: TemplateParam[], sent: Record<string, string>, was: Record<string, string>, stored: Record<string, string> = {}): Record<string, string> {
+  const own = (r: Record<string, string>, key: string) => (Object.hasOwn(r, key) ? r[key] : undefined);
+  const out = { ...sent };
+  for (const p of fields) {
+    const shown = own(was, p.key);
+    if (own(sent, p.key) !== shown) continue;
+    // As a form drawn now would show it.
+    const now = own(stored, p.key) ?? (shown === undefined ? undefined : p.default ?? '');
+    if (now === undefined) continue;
+    try { resolveParamValues([p], { [p.key]: now }); } catch (err) { if (err instanceof TransferError) continue; throw err; }
+    out[p.key] = now;
+  }
+  return out;
+}
+
+/** What PUT /v1/agents/:id/params sends: the values to apply (with `was`, those the form showed before they were changed), or a reset to the defaults. */
+export interface SetupValuesAsk { values?: unknown; was?: unknown; reset?: unknown }
 /** The answer once the values are in the files. */
 export interface SetupValuesApplied { applied: true; values: Record<string, string>; warning?: string }
 
@@ -87,15 +112,15 @@ export function createSetupValues(deps: SetupValuesDeps): SetupValues {
    * first, so a re-render over hand-edits is always recoverable.
    */
   const prepare: SetupValues['prepare'] = (agent, body) => {
-    const NO_FIELDS = 'This agent declares no setup fields — add them under 📖 Definition → Setup fields first.';
-    const NO_FILE_FIELDS = "All of this agent's setup fields are env credentials or repo bindings — change those under ⚙ Settings → Environment / Data.";
+    const NO_FIELDS = 'This agent declares no setup fields — add them first: its Personality tab → Setup fields.';
+    const NO_FILE_FIELDS = "All of this agent's setup fields are env credentials or repo bindings — change those on its Advanced tab (Environment) or its Data tab.";
     if (!agent.parameters?.length) return refused(400, NO_FIELDS);
     // Env-target fields (Phase 2b) are write-only credentials managed under
     // Settings → Environment, and datasource-target fields materialized as
     // git sources managed under Settings → Data — neither lives in
     // paramValues, and neither may block (as "required") the re-render of
     // the file-target fields.
-    const fileFields = (fields: NonNullable<Agent['parameters']>) => fields.filter((p) => p.target !== 'env' && p.target !== 'datasource');
+    const fileFields = (fields: TemplateParam[]) => fields.filter(isFileField);
     const editableParams = fileFields(agent.parameters);
     if (!editableParams.length) return refused(400, NO_FILE_FIELDS);
     if (agent.state !== 'RUNNING') {
@@ -106,17 +131,15 @@ export function createSetupValues(deps: SetupValuesDeps): SetupValues {
     if (body.values === undefined && !body.reset) {
       return refused(400, 'Send { values } to apply, or { reset: true } to restore defaults.');
     }
-    const vals = z
-      .record(z.string().max(64), z.string().max(2000))
-      .refine((r) => Object.keys(r).length <= 24)
-      .optional()
-      .safeParse(body.values);
-    if (!vals.success) return refused(400, 'Malformed setup values.');
+    const vals = SentValues.safeParse(body.values), was = SentValues.safeParse(body.was);
+    if (!vals.success || !was.success) return refused(400, 'Malformed setup values.');
+    /** What is asked for, over the values stored in `of`. */
+    const asked = (fields: TemplateParam[], of: Agent) => (was.data ? leftAsStored(fields, vals.data ?? {}, was.data, of.paramValues) : vals.data ?? {});
     let resolved: Record<string, string>;
     try {
       // reset → resolve with nothing supplied: defaults fill in (a required
       // field WITHOUT a default correctly refuses a blanket reset).
-      resolved = resolveParamValues(editableParams, body.reset ? {} : (vals.data ?? {}));
+      resolved = resolveParamValues(editableParams, body.reset ? {} : asked(editableParams, agent));
     } catch (err) {
       if (err instanceof TransferError) return refused(400, err.userMessage);
       throw err;
@@ -126,8 +149,9 @@ export function createSetupValues(deps: SetupValuesDeps): SetupValues {
       // become this agent's permanent template layer, and a concurrent file
       // save or restore interleaving with them would freeze a torn layer
       // (audit 2026-09-03).
-      class NoPlaceholders extends Error {}
       let warning: string | undefined;
+      /** Fields with a value and a {{key}} in no text: nothing to fill in (HB-2110). */
+      let nowhere: TemplateParam[] = [];
       /** Whether the pre-params snapshot was taken: a failed write names it only then. */
       let snapped = false;
       /**
@@ -164,7 +188,7 @@ export function createSetupValues(deps: SetupValuesDeps): SetupValues {
           const fields = fileFields(fresh.parameters);
           if (!fields.length) throw new TurnRefused(400, NO_FILE_FIELDS);
           const unseen = Object.fromEntries(Object.entries(fresh.paramValues ?? {}).filter(([key]) => !editableParams.some((p) => p.key === key)));
-          resolved = resolveParamValues(fields, body.reset ? unseen : { ...unseen, ...(vals.data ?? {}) });
+          resolved = resolveParamValues(fields, body.reset ? unseen : { ...unseen, ...asked(fields, fresh) });
           let paramFiles = fresh.paramFiles;
           // The live file (its sections Hatchabot keeps) is read never through
           // a link (HB-2051), as the editor and a merge read: `head` followed
@@ -199,11 +223,15 @@ export function createSetupValues(deps: SetupValuesDeps): SetupValues {
               agents: agentsMd || undefined,
               persona: fresh.persona || undefined,
             };
-            const PH = /\{\{\s*[a-z][a-z0-9_]{0,31}\s*\}\}/;
-            if (![paramFiles.soul, paramFiles.agents, paramFiles.persona].some((t) => typeof t === 'string' && PH.test(t))) {
-              throw new NoPlaceholders();
-            }
           }
+          // A text saved in the app holds the values, not their {{keys}}: applied, nothing changed in it while
+          // the answer said it had, and the form showed the new value (HB-2110).
+          const used = placeholdersIn([paramFiles.soul, paramFiles.agents, paramFiles.persona].join('\n'));
+          if (!fields.some((p) => used.has(p.key))) {
+            throw new TransferError(`No {{placeholders}} found in SOUL.md/AGENTS.md/persona for its setup fields, so applying values would change nothing. ` +
+              `Put ${namedFields(fields)} where ${fields.length === 1 ? 'its value belongs' : 'their values belong'}, save, then press Apply values.`);
+          }
+          nowhere = fields.filter((p) => !used.has(p.key) && (resolved[p.key] || fresh.paramValues?.[p.key]));
           const writes: Array<{ name: string; content: string }> = [];
           // Rendered past the core-file limit: refused before the snapshot and the writes (review R16),
           // SOUL.md before AGENTS.md is read for its live sections.
@@ -289,15 +317,13 @@ export function createSetupValues(deps: SetupValuesDeps): SetupValues {
         if (err instanceof AgentBusyError) return refused(409, err.userMessage);
         if (err instanceof TransferError) return refused(400, err.userMessage);
         if (err instanceof SnapshotError) return refused(502, `${err.userMessage} Nothing was changed.`);
-        if (err instanceof NoPlaceholders) {
-          return refused(400,
-            'No {{placeholders}} found in SOUL.md/AGENTS.md/persona — applying values would change nothing. ' +
-            'Reference the declared fields as {{key}} in the files first.',
-          );
-        }
         throw err;
       }
       trace(agent.id)('params.applied', { reset: !!body.reset, keys: Object.keys(resolved).length });
+      if (nowhere.length) {
+        warning = [warning, `${namedFields(nowhere)}: in no file, so not filled in anywhere. To use ${nowhere.length === 1 ? 'it' : 'them'}, ` +
+          `${putBack(nowhere)}, then press Apply values; or take ${nowhere.length === 1 ? 'the field' : 'the fields'} out under Setup fields.`].filter(Boolean).join(' ');
+      }
       return said({ applied: true as const, values: resolved, ...(warning ? { warning } : {}) });
     });
   };

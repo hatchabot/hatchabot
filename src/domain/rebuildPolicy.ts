@@ -1,4 +1,5 @@
 import { readSetting } from '../config/liveSettings.js';
+import { spelledZone } from './zoneName.js';
 /**
  * When does an agent need a rebuild, how badly, and may this machine do it on
  * its own?
@@ -10,12 +11,13 @@ import { readSetting } from '../config/liveSettings.js';
  * agents on the development machine were still on the shared one, because
  * nothing told anyone and the app badged every image difference alike.
  *
- * Three signals, each with a level:
+ * Four signals, each with a level:
  * - the container sits on docker's shared network instead of the isolated
  *   one — REQUIRED (other agents can reach it directly);
  * - the container was made before a release that changed how containers are
  *   made (SETUP_CHANGES, below) — that change's level;
- * - it runs an older runtime image than the default — RECOMMENDED.
+ * - it runs an older runtime image than the default — RECOMMENDED;
+ * - its clock is not the one the agents are given now — RECOMMENDED.
  *
  * The machine's policy (HATCHABOT_REBUILD_POLICY) decides what happens on its
  * own: `required-only` (the default) rebuilds required ones once the agent is
@@ -89,11 +91,47 @@ export function imageBehindReason(versions?: { running?: string; current?: strin
   return 'a newer runtime image is available';
 }
 
+/**
+ * Whether two zones' clocks agree through the coming year, as New York's and
+ * Toronto's do: at each noon, the weekday too (half the world away shows the
+ * same hour). By their names, every agent was told to rebuild for nothing.
+ */
+function sameClock(a: string, b: string): boolean {
+  const [x, y] = [a, b].map((timeZone) => new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short', hour: 'numeric', minute: 'numeric', hourCycle: 'h23' })) as [Intl.DateTimeFormat, Intl.DateTimeFormat];
+  const DAY = 86_400_000, noon = (Math.floor(Date.now() / DAY) + 0.5) * DAY;
+  for (let day = 0; day < 366; day++) if (x.format(noon + day * DAY) !== y.format(noon + day * DAY)) return false;
+  return true;
+}
+
+/**
+ * The zone a container's clock keeps with this TZ, as it is spelled there,
+ * when its clock is not the one of `zone`; undefined when it is, and when one
+ * of the two is not known or no zone's name. In the wrong capitals a TZ is no
+ * zone in a container, whose clock keeps UTC (spelledZone).
+ */
+function otherClock(tz: string | undefined, zone: string | undefined): string | undefined {
+  // The same name is the same clock: a list of agents asks Intl about none of them.
+  if (!tz || !zone || tz === zone) return undefined;
+  try {
+    const keeps = spelledZone(tz) === tz ? tz : 'UTC';
+    return sameClock(keeps, zone) ? undefined : keeps;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * `zone` is what a build now would give its clock (undefined: not to be
+ * judged, as an agent with a TZ of its own). A task with no zone of its own
+ * runs by that clock, which only a build sets: the household's zone set
+ * after it left "every day at 8" at the old hour, and nothing said so (HB-2193).
+ */
 export function rebuildNeed(
-  info: { containerGen?: number; onAgentNetwork?: boolean },
+  info: { containerGen?: number; onAgentNetwork?: boolean; timeZone?: string },
   imageBehind: boolean,
   changes: SetupChange[] = SETUP_CHANGES,
   versions?: { running?: string; current?: string },
+  zone?: string,
 ): RebuildNeed | undefined {
   const required: string[] = [];
   const recommended: string[] = [];
@@ -104,6 +142,8 @@ export function rebuildNeed(
     (c.level === 'required' ? required : recommended).push(c.why);
   }
   if (imageBehind) recommended.push(imageBehindReason(versions));
+  const keeps = otherClock(info.timeZone, zone);
+  if (keeps) recommended.push(`its clock still runs on ${keeps}, not ${zone}; a rebuild changes it, and the hour of any task with no zone of its own`);
   const reasons = [...required, ...recommended];
   if (!reasons.length) return undefined;
   return { level: required.length ? 'required' : 'recommended', reasons };
@@ -117,12 +157,24 @@ export function rebuildPolicy(env?: NodeJS.ProcessEnv): RebuildPolicy {
   return (REBUILD_POLICIES as string[]).includes(v) ? (v as RebuildPolicy) : 'required-only';
 }
 
-/** Quiet hours, local time: "3-5" = from 03:00 until 05:00. Wraps midnight ("23-5"). */
-export function inQuietHours(now: Date, spec = process.env.HATCHABOT_REBUILD_QUIET_HOURS ?? '3-5'): boolean {
+/** Whether a moment is in the quiet hours of inQuietHours: one reading of the hours and the zone, for many looks. */
+function quietClock(spec = process.env.HATCHABOT_REBUILD_QUIET_HOURS ?? '3-5', zone?: string): (at: number) => boolean {
   const m = /^\s*(\d{1,2})\s*-\s*(\d{1,2})\s*$/.exec(spec);
   const [from, to] = m ? [Number(m[1]) % 24, Number(m[2]) % 24] : [3, 5];
-  const h = now.getHours();
-  return from <= to ? h >= from && h < to : h >= from || h < to;
+  const clock = new Intl.DateTimeFormat('en-US', { timeZone: zone, hour: 'numeric', hourCycle: 'h23' });
+  return (at) => {
+    const h = Number(clock.format(at));
+    return from <= to ? h >= from && h < to : h >= from || h < to;
+  };
+}
+/**
+ * Quiet hours: "3-5" = from 03:00 until 05:00. Wraps midnight ("23-5"). By the
+ * clocks of `zone`, the household's (agentTimeZone); this machine's own when
+ * none is given. On a server left on UTC they were 22:00 to midnight in
+ * Toronto, and idle agents were rebuilt in the evening (HB-2223).
+ */
+export function inQuietHours(now: Date, spec?: string, zone?: string): boolean {
+  return quietClock(spec, zone)(now.getTime());
 }
 
 export const REBUILD_MAX_AGE_DEFAULT = 30;
@@ -152,21 +204,25 @@ export function overdueByAge(createdAt: string | undefined, now: Date, days = re
  * no limit, or when its age is not known. A running agent's only: the sweep
  * passes over one stopped or asleep.
  */
-export function rebuildDueAt(createdAt: string | undefined, env?: NodeJS.ProcessEnv, quiet?: string): string | undefined {
+export function rebuildDueAt(createdAt: string | undefined, env?: NodeJS.ProcessEnv, quiet?: string, zone?: string): string | undefined {
   const built = createdAt ? Date.parse(createdAt) : NaN;
   const days = rebuildMaxAgeDays(env);
   if (Number.isNaN(built) || days <= 0 || rebuildPolicy(env) === 'manual') return undefined;
-  return firstQuietAt(new Date(built + days * 86_400_000), quiet).toISOString();
+  return firstQuietAt(new Date(built + days * 86_400_000), quiet, zone).toISOString();
 }
 
-/** `from` when it is in the quiet hours, else the start of the next quiet hour (local time, as inQuietHours reads it). */
-export function firstQuietAt(from: Date, spec?: string): Date {
-  const inQuiet = (d: Date) => spec === undefined ? inQuietHours(d) : inQuietHours(d, spec);
-  if (inQuiet(from)) return from;
-  const d = new Date(from);
-  d.setMinutes(0, 0, 0);
-  // At most a day and a half of hours on (a day changing its clock included): the window recurs daily.
-  for (let i = 0; i < 36; i++) { d.setHours(d.getHours() + 1); if (inQuiet(d)) return d; }
+/** `from` when it is in the quiet hours, else the start of the next ones (by the clocks inQuietHours reads). */
+export function firstQuietAt(from: Date, spec?: string, zone?: string): Date {
+  const quiet = quietClock(spec, zone), start = from.getTime(), quarter = 900_000, hour = 4 * quarter;
+  if (quiet(start)) return from;
+  // An hour at a time, two days on at most: "2-3" is left out on the spring night, and comes the night after. Then
+  // back to where they start, on a quarter of an hour: not every zone's hours start when UTC's do (India's).
+  const first = Math.ceil(start / quarter) * quarter;
+  for (let at = first; at <= first + 48 * hour; at += hour) {
+    if (!quiet(at)) continue;
+    while (at - quarter > start && quiet(at - quarter)) at -= quarter;
+    return new Date(at);
+  }
   return from;
 }
 

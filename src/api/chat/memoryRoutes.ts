@@ -209,7 +209,7 @@ export function registerMemoryRoutes(app: FastifyInstance, ctx: RouteContext): v
       if (refuseAgentWork(master, reply)) return reply;
       const merged = await proposals.merge(master, proposal);
       if (!merged.ok) return reply.code(merged.status).send({ error: merged.error });
-      let pushed = 0;
+      let push = {};
       if (body.push) {
         const pushRes = await app.inject({
           method: 'POST',
@@ -223,9 +223,11 @@ export function registerMemoryRoutes(app: FastifyInstance, ctx: RouteContext): v
           },
           payload: '{}',
         });
-        if (pushRes.statusCode === 200) pushed = pushRes.json().pushed;
+        // Merged whatever this says: each child left out goes with the answer, or why none was tried (HB-2204).
+        const { pushed, results, error } = pushRes.json();
+        push = pushRes.statusCode === 200 ? { pushed, results } : { pushError: error };
       }
-      return { merged: true, pushed };
+      return { merged: true, pushed: 0, ...push };
     },
   );
 }

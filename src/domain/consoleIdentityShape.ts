@@ -127,11 +127,26 @@ export function boundedOperationOutcome(text: string, limit = 600): string {
 }
 
 /** JSON permits a gateway to escape any character in an email. Only rewrite
- * string literals that contain an identity, preserving numeric IDs and other bytes. */
+ * string literals that contain an identity, preserving numeric IDs and other bytes.
+ *
+ * The text comes from a gateway and is not trusted or parsed first, so the
+ * literal pattern must stay linear on any input. An unclosed string closes on
+ * end-of-string (`\\?$`) and the escape loop consumes `\\` plus ANY byte
+ * (`[^]`, newline included), so every attempt that starts at a `"` succeeds
+ * and matches never overlap. The old close-quote-only pattern retried from
+ * each `"` inside a long unclosed run, which was quadratic (HB-2092). On valid
+ * JSON the `\\?$` branch never fires, so the replacement is byte-for-byte what
+ * it was (checked on 200k generated texts). */
 export function redactConsoleJsonText(text: string): string {
   if (text.includes('\\u')) {
-    text = text.replace(/"[^"\\]*(?:\\.[^"\\]*)*"/g, quoted => {
-      if (!quoted.includes('\\u')) return quoted;
+    text = text.replace(/"[^"\\]*(?:\\[^][^"\\]*)*(?:"|\\?$)/g, quoted => {
+      // An identity is 48 characters (owner-/guest- + 24 hex + @hatchabot.invalid,
+      // consoleIdentityPattern), and JSON escapes only make a literal longer than
+      // what it decodes to, so a literal under 50 (its quotes included) cannot hold
+      // one. Skip JSON.parse for it: an answer of many tiny "\u" literals would
+      // otherwise cost a thrown error apiece and hold the single process (HB-2092).
+      // A plain identity, escapes or none, is still masked by the pass below.
+      if (quoted.length < 50 || !quoted.includes('\\u')) return quoted;
       try {
         const decoded: string = JSON.parse(quoted);
         const safe = redactConsoleIdentities(decoded);

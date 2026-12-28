@@ -53,6 +53,8 @@
         renderRebuildMaxAge({ policy: 'required-only', quietHours: '3-5', maxAgeDays: 30 });
         eq('the usual choices, and Never', [...sel.options].map((o) => o.value), ['7', '14', '30', '60', '90', '0']);
         ok('30 days chosen, and said: ' + note.textContent, sel.value === '30' && /30 days back is rebuilt in the quiet hours \(3-5h\)/.test(note.textContent) && !sel.closest('.pair').hidden);
+        renderRebuildMaxAge({ policy: 'required-only', quietHours: '3-5', quietZone: 'America/Toronto', maxAgeDays: 30 });
+        ok('whose clocks the quiet hours are by (HB-2223): ' + note.textContent, note.textContent.includes('in the quiet hours (3-5h, America/Toronto time), once it is idle'));
         renderRebuildMaxAge({ policy: 'auto', quietHours: '3-5', maxAgeDays: 45 });
         ok('a value from .env that is none of them is offered too', sel.value === '45' && [...sel.options].some((o) => o.value === '45'));
         renderRebuildMaxAge({ policy: 'manual', quietHours: '3-5', maxAgeDays: 30 });
@@ -171,6 +173,8 @@
         ok('one that works is as it was', !row('recipe_box_bot').textContent.includes('no longer has') && buttons('recipe_box_bot').some((t) => t.includes('Show')));
         ok('one whose token was not read says so, and offers no Remove: ' + row('garden_log_bot').textContent.trim().slice(0, 200),
           row('garden_log_bot').textContent.includes('could not read this bot') && !row('garden_log_bot').textContent.includes('no longer has') && !buttons('garden_log_bot').includes('Remove'));
+        // Nor Show, whose answer was "The stored token is missing." (HB-1547).
+        ok('nor its token to show', !buttons('garden_log_bot').some((t) => t.includes('Show')));
         const status = $('botInvStatus').textContent;
         ok('the count says them apart: ' + status, status.includes('❌ 1 dead') && status.includes('⚠ 2 with no token here') && status.includes('⚠ 1 whose token could not be read') && !status.includes('unknown'));
       } finally {

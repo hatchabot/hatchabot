@@ -254,6 +254,12 @@ describe('computePosture — per-agent Telegram exposure', () => {
     store.attachConnection('mail', 'c-mail', false);
     agent(store, 'blocked');
     store.attachConnection('blocked', 'c-mail', true);
+    const capsNow = (id: string) => computePosture(store, { ownerId: OWNER, isHostOwner: true, authMode: 'identity' }).agents.find((a) => a.id === id)!.capabilities;
+    // Never in the agent: it comes with "no send" or not at all. In it, and "no send" not in place yet: it can still send (HB-2116).
+    expect(capsNow('blocked').some((c) => c.startsWith('send email'))).toBe(false);
+    store.markConnectionMaterialized('blocked', 'c-mail');
+    expect(capsNow('blocked')).toContain('send email as mail@example.com');
+    store.markNoSend('blocked', 'c-mail', new Date().toISOString());
     const report = computePosture(store, { ownerId: OWNER, isHostOwner: true, authMode: 'identity' });
     const caps = (id: string) => report.agents.find((a) => a.id === id)!.capabilities;
     expect(caps('cal').some((c) => c.startsWith('send email'))).toBe(false);

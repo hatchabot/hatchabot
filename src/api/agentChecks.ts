@@ -1,7 +1,7 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { Agent } from '../domain/types.js';
 import { agentWorkRefusal, type WorkRefusal } from '../orchestrator/coordination/agentWork.js';
-import { dockerHoldRefusal, wakeRefusal } from '../orchestrator/coordination/dockerHold.js';
+import { botStayed, dockerHoldRefusal, wakeRefusal } from '../orchestrator/coordination/dockerHold.js';
 import type { Store } from '../store/store.js';
 import { ownerIdOf } from './principal.js';
 
@@ -113,9 +113,9 @@ export function createAgentChecks(deps: AgentChecksDeps): AgentChecks {
     if (!agent.migratedTo) return false;
     reply.code(409).send({
       error:
-        `"${agent.name}" was moved to ${agent.migratedTo}. Starting this copy would make two ` +
-        `agents poll the same Telegram bot and messages would go to whichever answers first. ` +
-        `If the move was undone, clear it first (Edit → "Runs here again").`,
+        `"${agent.name}" was moved to ${agent.migratedTo}. Starting this copy would make two agents ` +
+        (botStayed(store, agent) ? 'of one, each learning on its own. ' : 'poll the same Telegram bot and messages would go to whichever answers first. ') +
+        `If the move was undone, clear it first (its Overview → "Runs here again").`,
     });
     return true;
   };

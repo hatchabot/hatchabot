@@ -73,7 +73,7 @@ have the provider storing and relaying its customer's Claude.ai credentials,
 which Anthropic's terms bar third parties from doing
 ([code.claude.com/docs/en/legal-and-compliance](https://code.claude.com/docs/en/legal-and-compliance),
 "Authentication and credential use"). So the app does not show the option
-(Settings → AI sources, and the setup guide asks for an API key instead), and
+(Settings → AI, and the setup guide asks for an API key instead), and
 `POST /v1/ai-profiles` refuses a subscription source of either kind — and a
 setup token pasted as an API key — with *"On a hosted Hatchabot, connect
 Claude with an API key from console.anthropic.com."*
@@ -131,7 +131,7 @@ Two things to know:
 ## Copying a source to another installation
 
 A second Hatchabot machine needs its own copy of the credential — sources are
-per-installation. ⚙ Settings → AI sources → **🔑 Credential → Show** reveals the
+per-installation. ⚙ Settings → AI → **🔑 Credential → Show** reveals the
 stored token or key (and copies it to the clipboard), so you can add it on the
 other machine as the same kind of source.
 
@@ -151,19 +151,19 @@ With per-user identity, every account brings its own AI sources — a second
 sign-in starts with none, and it cannot lean on this machine's Claude login
 (that file is the machine owner's Max subscription; billing it silently
 would be wrong). Sharing is the owner's explicit call instead: flip
-**Shared** on your profile (⚙ Settings → AI sources) and every account on
+**Shared** on your profile (⚙ Settings → AI) and every account on
 this installation can pick it for their agents — labelled "(shared)" in
 their create dialog. Flip it off and no new agents can take it; agents
 already on it keep working until switched. Only the profile's owner can
 edit, share, or delete it.
 
-A second per-profile toggle, **🛠 Management** (single-select, any Anthropic
-source), names the source that backs the management assistant — no extra
-credential is ever required. An api-key source calls the Messages API
-directly; a subscription source (setup-token or machine-login) rides the
-Claude CLI on the host, the surface a Max plan sanctions. Calls run
-server-side either way; nothing reaches the bot process. With none flagged, a
-source is auto-picked (api-key → setup-token → machine-login).
+A second per-profile toggle, **🛠 Helper calls** (single-select, any Anthropic
+source), names the source for Hatchabot's own small calls, the ideas for an
+agent's icon — no extra credential is ever required. An api-key source calls
+the Messages API directly; a subscription source (setup-token or
+machine-login) rides the Claude CLI on the host, the surface a Max plan
+sanctions. Calls run server-side either way; no agent takes part. With none
+flagged, a source is auto-picked (api-key → setup-token → machine-login).
 
 **Sharing is a credential hand-off, not a metered proxy.** A borrower's agent
 runs with your key as container env (or, for a subscription, your `~/.claude`
@@ -175,35 +175,37 @@ sharing where you can.
 
 ## Usage and rate limits — see what your agents are spending
 
-Each source in **⚙ Settings → AI sources** shows what its agents have used:
-requests and tokens in the last 5 hours and the last 7 days, a 7-day chart
-(red bars mark hours where calls were refused), and the agents using it most.
-When the provider starts refusing calls, the affected agents' icons say their AI
-source is rate-limited (and they are listed under View by → Alerts), until a call
-succeeds again.
+Each source in **⚙ Settings → AI** has **💲 Costs**: what your agents on it cost
+at API prices, with their tokens, from the last hour to the last month; a
+shaded bar is a time when calls were refused. **Usage**, at the top of the home
+screen, shows the same for all your agents, and an agent's own **Usage** tab for
+that one. When the provider starts refusing calls, the source's row says since
+when, and the affected agents' icons say their AI source is rate-limited (and
+they are listed under View by → Alerts), until a call succeeds again.
 
 Where the numbers come from: every ~10 minutes the control plane reads each
 running agent's own record of its model calls (its container log) and its token
 counter. The first pass after an upgrade backfills the last 7 days of calls;
-token counts start from that first pass. A source you own also shows how many
-requests other accounts' agents made on it — they draw on the same limit — as
-counts only.
+token counts start from that first pass. A source you share also says how many
+agents of other accounts use it: they draw on the same limit, and your chart
+does not count them.
 
 What it can't show: the exact share of a Claude plan that's left. Anthropic
 only reports that to logins with the `user:profile` scope, and
 `claude setup-token` tokens don't carry it. Claude plans limit use per 5-hour
-window and per week, so the 5 h and 7 d figures here are the ones to watch;
+window and per week, so the 6-hour and 1-week views are the ones to watch;
 the Claude app's **/usage** shows the account's exact percentage.
 
 Set `HATCHABOT_USAGE_SAMPLE_MS` to change how often it samples (default
-600000, 10 minutes). The host owner can also press **Refresh usage**.
+600000, 10 minutes).
 
 ## Per-agent model — pick without switching sources
 
 One AI source can drive many agents on different models. A source has a
 **default model** plus a switchable `/model` list; each agent may pin any model
-from that list, or follow the default. Set it in the agent's **⚙ Settings → AI** tab (the row
-appears only for cloud sources) — it applies on the agent's next Rebuild.
+from that list, or follow the default. Set it on the agent's **AI** tab (the row
+appears only for cloud sources): a running agent uses it from its next message,
+with no Rebuild, and a stopped one when it next starts.
 
 Why this shape:
 
@@ -232,8 +234,8 @@ Why this shape:
 
 ## Sharing your files with an agent
 
-An agent normally sees only its own workspace. **⚙ Settings → "Data this agent
-can read"** mounts a host folder into its container at `/data/<folder>`,
+An agent normally sees only its own workspace. **Its Data tab → Folders**
+mounts a host folder into its container at `/data/<folder>`,
 **read-only**, for that agent alone.
 
 Two properties make this safe enough to offer:
@@ -261,5 +263,5 @@ container and nothing sent off the machine.
   Profile creation checks the login exists on this host; the local-host-only
   rule is enforced where an agent binds a profile to a host — belt and
   suspenders in `POST /v1/agents` and `buildRuntimeSpec`.
-- Profiles are managed from the app (⚙ Settings → AI sources): default model, the switchable
+- Profiles are managed from the app (⚙ Settings → AI): default model, the switchable
   `/model` list, additional API-key profiles.

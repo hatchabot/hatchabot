@@ -24,7 +24,7 @@ import { until } from './helpers/until.js';
 // Each door write asked for from outside members.ts (a window's watch, claim.ts), with its app and policy: a
 // test waits until the write has been asked for, not for a time (HB-1631). members.ts's own calls are its own
 // binding, not this one.
-const doorAsks = vi.hoisted(() => [] as Array<{ kind: string; policy: string }>);
+const doorAsks = vi.hoisted(() => [] as Array<{ kind: string; policy?: string }>);
 vi.mock('../src/orchestrator/members/members.js', async (importOriginal) => {
   const real = await importOriginal<typeof import('../src/orchestrator/members/members.js')>();
   return {

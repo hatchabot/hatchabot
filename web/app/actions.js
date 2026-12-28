@@ -14,6 +14,8 @@
  *   return   a false result prevents the default, as an inline handler's did
  *   key=K    keydown: only for that key
  * Several names, space-separated, run in turn, with one argument array each.
+ * One that gives a promise holds the rest until it settles, and one that
+ * gives false, or settles to it, ends them ('v2Leave openGateway', HB-2151).
  * An argument {$: 'el'} is the element itself; {$: 'value' | 'checked' |
  * 'open' | 'files' | 'file'} that property of it; {$: 'data', k} one of its
  * data- values; {$: 'event'} the event. Markup built in the script gets
@@ -75,18 +77,19 @@ function runActions(ev) {
     let args = [];
     try { args = JSON.parse(el.getAttribute(`${attr}-args`) || '[]'); } catch { args = []; }
     const each = list.length > 1 ? args : [args];
+    // As a throwing inline handler did: reported, and the next element's action still runs.
+    const failed = (e) => { if (typeof reportError === 'function') reportError(e); else console.error(e); };
+    const run = (i) => {
+      const fn = actionFor(list[i]);
+      if (!fn) throw new Error(`No action named "${list[i]}" (web/index.html, actionFor)`);
+      const result = fn(...(each[i] || []).map((x) => actionArg(x, el, ev)));
+      if (i + 1 === list.length || result === false) return result;
+      if (typeof result?.then !== 'function') return run(i + 1);
+      result.then((go) => (go === false ? undefined : run(i + 1))).catch(failed);
+    };
     try {
-      let result;
-      list.forEach((name, i) => {
-        const fn = actionFor(name);
-        if (!fn) throw new Error(`No action named "${name}" (web/index.html, actionFor)`);
-        result = fn(...(each[i] || []).map((x) => actionArg(x, el, ev)));
-      });
-      if (mods.includes('return') && result === false) ev.preventDefault();
-    } catch (e) {
-      // As a throwing inline handler did: reported, and the next element's action still runs.
-      if (typeof reportError === 'function') reportError(e); else console.error(e);
-    }
+      if (run(0) === false && mods.includes('return')) ev.preventDefault();
+    } catch (e) { failed(e); }
     if (mods.includes('stop')) break;
   }
 }

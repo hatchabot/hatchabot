@@ -261,7 +261,7 @@ It refuses to start with an empty allowlist.
 LLM that proposes tools through the **same broker** — reads run, changes still
 become confirm cards. The bot needs **no AI credential of its own**: the
 control plane runs the calls (`POST /v1/mgmt/llm/complete`) with the AI
-source flagged **🛠 Management** in ⚙ Settings → AI sources (auto-picked when
+source flagged **🛠 Helper calls** in ⚙ Settings → AI (auto-picked when
 none is flagged — api-key → setup-token → machine-login). An api-key source
 hits the Messages API directly; a subscription source rides the host's
 Claude CLI — the sanctioned Max surface, so no new credential is ever needed
@@ -269,11 +269,7 @@ Claude CLI — the sanctioned Max surface, so no new credential is ever needed
 The CLI child is locked down: no built-in tools, no MCP, no session
 persistence, minimal env, scratch cwd — a pure completion engine
 (`HATCHABOT_CLAUDE_BIN` overrides the binary path,
-`HATCHABOT_CLI_TIMEOUT_MS` the 180s call timeout).
-`HATCHABOT_MGMT_ANTHROPIC_KEY` — or an ambient `ANTHROPIC_API_KEY` in the
-bot's environment — remains as a dedicated-key override for the Telegram
-bot (`HATCHABOT_MGMT_MODEL`, default `claude-sonnet-5`, applies only on
-that path). The model holds no token and no
+`HATCHABOT_CLI_TIMEOUT_MS` the 180s call timeout). The model holds no token and no
 `/v1` access; it gains no authority the broker doesn't already gate. Slash
 commands keep working alongside it.
 
@@ -347,7 +343,7 @@ The native app (push, offline, in-app chat) is the upgrade, not the prerequisite
 |---|---|---|---|
 | 0 | **PWA-ify the web UI** | hours | Installable phone app now |
 | 1 | **Broker + slash commands** (password mode): tool tiers, confirm gates, allowlist, read + lifecycle + approvals + notifications — **no LLM yet** | days | Fast phone ops + push; the hardened surface everything else builds on |
-| 2 | **LLM layer** on top of the same broker: natural-language reads/queries/summaries, mutate-by-proposal into the existing confirm gates — *implemented (`src/mgmt/llm.ts`)* | days | Conversational management, safely |
+| 2 | **LLM layer** on top of the same broker: natural-language reads/queries/summaries, mutate-by-proposal into the existing confirm gates — *built, and gone with the bot (v2.0.0) and the chat pane (v2.2.0)* | days | Conversational management, safely |
 | 3 | **SSE stream** + **OpenAPI spec** | ~2 days | Live updates; typed app client |
 | 4 | **Native app** + **push relay** | weeks | Polished app, background alerts, secret entry, create/config |
 | 5 | **Identity-mode linking** for bot & app | days | Real multi-user |

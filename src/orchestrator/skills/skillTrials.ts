@@ -1,4 +1,5 @@
 import { CURATED_SKILLS } from '../../openclaw/skills.js';
+import { MESSAGE_KEY_SCRIPT } from '../../openclaw/messageKey.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import { versionBehind } from '../../openclaw/compatibility.js';
 import { PRACTICE_OPENCLAW, practiceVersionOutput, isPracticeRelease } from '../../openclaw/releaseLabel.mjs';
@@ -23,6 +24,7 @@ export type SkillTrialStatus = 'completed' | 'not_observed' | 'timeout' | 'unava
  * Which step failed when Practice could not finish (HB-1596): a fixed word,
  * never anything the model or the CLI said. Beside `unavailable` in the
  * answer and on the agent's timeline.
+ *   release_unread     OpenClaw did not say which release it is, in time or at all: no model ran
  *   model_unknown      the isolated run does not know the agent's model
  *   run_failed         the model run ended in an error
  *   run_output         its answer was not JSON, or was too long
@@ -32,7 +34,7 @@ export type SkillTrialStatus = 'completed' | 'not_observed' | 'timeout' | 'unava
  *   exec_failed        the command in the container ended abnormally
  *   answer_unreadable  the script's answer could not be read, or did not hold together
  */
-export const PRACTICE_REASONS = ['model_unknown', 'run_failed', 'run_output', 'threw', 'cleanup', 'exec_lost', 'exec_failed', 'answer_unreadable'] as const;
+export const PRACTICE_REASONS = ['release_unread', 'model_unknown', 'run_failed', 'run_output', 'threw', 'cleanup', 'exec_lost', 'exec_failed', 'answer_unreadable'] as const;
 export type PracticeReason = (typeof PRACTICE_REASONS)[number];
 export interface SkillTrialResult {
   status: SkillTrialStatus;
@@ -67,6 +69,8 @@ const MESSAGES: Record<SkillTrialStatus, string> = {
   unavailable: 'Practice could not finish. Check the running agent and its AI source, then try again.',
   unsupported: 'This runtime or model harness does not support the isolated practice check.',
 };
+/** Its words when OpenClaw did not say which release it is: no model ran, so neither "a time limit" (which may have spent) nor "this runtime does not support it" is true (HB-1250). */
+const RELEASE_UNREAD = 'Practice did not start: OpenClaw in the agent did not say which release it is within 20 seconds, as when the machine is busy or short of memory. Nothing was run or spent. Try again when the machine is quieter.';
 /** Practice's words when the isolated run does not know the agent's model: not the agent or its source, so "check them" would mislead. */
 const MODEL_UNKNOWN = "Practice could not finish: the isolated practice run does not know this agent's model. The agent itself is not affected. Nothing was spent.";
 /**
@@ -142,6 +146,7 @@ const refusal=msg=>msg.role==='assistant'&&(msg.stopReason==='error'||msg.stopRe
 // takes them (usage.ts USAGE_READER_SCRIPT w1, HB-1978): a whole count, no more
 // than its writes; priced at that cache's rate (HB-1984).
 const w1=u=>Math.min(n(u.cacheWrite),Number.isSafeInteger(u.cacheWrite1h)&&u.cacheWrite1h>0?u.cacheWrite1h:0);
+${MESSAGE_KEY_SCRIPT}
 function tally(fallback){
   const models={},seen=new Set();
   const entry=k=>models[k]||(models[k]={model:k,calls:0,input:0,output:0,cacheRead:0,cacheWrite:0});
@@ -152,7 +157,9 @@ function tally(fallback){
       const u=object(msg.usage)?msg.usage:null;
       const spent=u?n(u.input)+n(u.output)+n(u.cacheRead)+n(u.cacheWrite):0;
       if(!spent&&!refusal(msg))return;
-      if(e.id){if(seen.has(e.id))return;seen.add(e.id);}
+      const same=messageKey(e),had=seen.has(e.id)||seen.has(same);
+      if(e.id)seen.add(e.id);if(same)seen.add(same);
+      if(had)return;
       const k=typeof msg.model==='string'&&MODEL.test(msg.model)?msg.model:fallback;
       const m=entry(k);t.found=true;
       if(!spent){m.refused=(m.refused||0)+1;return;}
@@ -240,12 +247,16 @@ function child(args,env,ms) {
 async function main() {
   if(Date.now()>=input.expiresAt) return result('timeout');
   root=fs.mkdtempSync(path.join(os.tmpdir(),'hb-skill-practice-'));fs.chmodSync(root,0o700);
-  const version=await child(['--version'],process.env,Math.min(5000,input.expiresAt-Date.now()));
+  // Twenty seconds: a start of the CLI alone takes 4 to 8 s on 2026.9, and one cut off at
+  // five was said to be a release without practice (HB-1250). Cut off, or dead as it started
+  // (killed for memory), it named none, and nothing was run.
+  const version=await child(['--version'],process.env,Math.min(20000,input.expiresAt-Date.now()));
+  if(version.timedOut||version.code!==0)return result('unavailable',{reason:'release_unread'});
   // Only 2026.9.8 (PRACTICE_OPENCLAW): where it keeps the run's transcript (above) was
   // read in that release. Another is named, so Practice says which it runs (HB-1253).
   // The candidate gate lets in its candidate's release instead, to check it (HB-1418).
-  if(version.code!==0||!/^OpenClaw\s+${letIn}(?:\s|$)|^${letIn}(?:\s|$)/m.test(version.out)){
-    const seen=version.code===0?${practiceVersionOutput}.exec(version.out):null;
+  if(!/^OpenClaw\s+${letIn}(?:\s|$)|^${letIn}(?:\s|$)/m.test(version.out)){
+    const seen=${practiceVersionOutput}.exec(version.out);
     return result('unsupported',seen?{openclaw:seen[1]}:{});
   }
   const source=JSON.parse(loadFile(path.join(base,'openclaw.json')));
@@ -443,6 +454,7 @@ function projected(value: Record<string, unknown>): SkillTrialResult {
   // The step that failed, only as one of the fixed words (HB-1596).
   const reason = PRACTICE_REASONS.find((r) => r === value.reason);
   const status = value.status as SkillTrialStatus, out = empty(status, status === 'unavailable' ? reason : undefined);
+  if (out.reason === 'release_unread') out.message = RELEASE_UNREAD;
   if (reason === 'model_unknown' && status === 'unavailable') out.message = MODEL_UNKNOWN;
   // The agent's OpenClaw release, when that is the reason: checked to its shape before it is in any words.
   if (status === 'unsupported' && typeof value.openclaw === 'string' && isPracticeRelease(value.openclaw) && value.openclaw !== PRACTICE_OPENCLAW) out.message = practiceReleaseWords(value.openclaw);

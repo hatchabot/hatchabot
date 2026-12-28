@@ -15,6 +15,13 @@ import { publishedRuntimeImage, type PublishedImage } from './releaseManifest.js
 // A registry's host and port may begin it (`registry.example:5000/runtime:x`):
 // refused, a fleet whose default is in such a registry could run no agent (HB-1357).
 export const IMAGE_REF_RE = /^(?:[a-z0-9][a-z0-9.-]*:[0-9]{1,5}\/)?[a-z0-9][a-z0-9._\/-]*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?$/;
+/**
+ * Whether `ref` is an image to run or to copy from: a name, or one pinned by
+ * its digest, as HATCHABOT_IMAGE may be: refused, a fleet on such a pin could
+ * make or rebuild no agent (HB-2129). What is tagged, built or removed is a
+ * name (IMAGE_REF_RE).
+ */
+export const imageToRunOk = (ref: string): boolean => IMAGE_REF_RE.test(ref.replace(/@sha256:[0-9a-f]{64}$/, ''));
 
 /**
  * The end of one `image inspect` line in listImageTags: `|<layers as JSON>|<config
@@ -275,7 +282,7 @@ export class DockerImages implements ImageBuilds {
   }
 
   async copyFromImage(image: string, srcPath: string, destPath: string): Promise<boolean> {
-    if (!IMAGE_REF_RE.test(image)) return false;
+    if (!imageToRunOk(image)) return false;
     // Named and labelled as every one-shot is (#oneShot): one this process
     // left (it ended after the create, or the removal below failed) was a
     // 'created' container nothing could find, pinning an old runtime image

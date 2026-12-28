@@ -1,4 +1,5 @@
 import type { RuntimeProvider } from '../../providers/provider.js';
+import { MESSAGE_KEY_SCRIPT } from '../../openclaw/messageKey.js';
 import { countOf, LONG_PROMPT_TOKENS, type TokenMix } from '../../domain/modelOptions.js';
 
 /**
@@ -316,9 +317,17 @@ const callSlots = D();
 // HB-1922), so every count of tokens below keeps the long calls' part apart.
 const LONG = ${LONG_PROMPT_TOKENS};
 const longOf = (u) => n(u.input) + n(u.cacheRead) + n(u.cacheWrite) > LONG;
-// One call can be in two places (a deleted session's archive row and its
-// published .deleted file): each event id counts once.
+// One call can be in two places: a deleted session's archive row and its
+// published .deleted file, under one event id; and a conversation OpenClaw
+// wrote again, under another (messageKey, HB-2170). Each counts once, at the
+// time it was first recorded.
 const seen = new Set();
+${MESSAGE_KEY_SCRIPT}
+const readBefore = (sid, e) => {
+  const key = messageKey(e, sid), had = seen.has(e.id) || seen.has(key);
+  if (e.id) seen.add(e.id); if (key) seen.add(key);
+  return had;
+};
 const n = (x) => (typeof x === "number" && isFinite(x) && x > 0 ? x : 0);
 // Of a call's cache writes, those to the one-hour cache: OpenClaw (2026.9.8)
 // records Anthropic's cache_creation.ephemeral_1h_input_tokens as cacheWrite1h,
@@ -489,14 +498,13 @@ const prof = (sid, at, msg) => {
 const ev = (sid, at, e) => {
   if (!e) return;
   if (at > 0 && at < seenFrom) seenFrom = at;
+  if (readBefore(sid, e)) return;
   if (e.type === "custom" && /prompt-error/.test(String(e.customType || ""))) { if (at >= W30) promptErrors++; return; }
   if (e.type === "compaction") {
-    if (e.id) { if (seen.has(e.id)) return; seen.add(e.id); }
     if (at >= W30) { HW.comp.n++; if (at >= HW.comp.last) { HW.comp.last = at; HW.comp.before = n(e.tokensBefore); } }
     return;
   }
   const msg = e.message; if (!msg || typeof msg !== "object") return;
-  if (e.id) { if (seen.has(e.id)) return; seen.add(e.id); }
   srch(at, msg);
   health(sid, at, msg);
   prof(sid, at, msg);

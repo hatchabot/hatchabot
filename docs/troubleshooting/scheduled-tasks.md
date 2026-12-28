@@ -20,6 +20,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.109.0`
 - **Code:** `src/orchestrator/schedules/crons.ts` — `implicitDelivery`
 
+### After Change bot, a daily task you asked for in the chat stops arriving
+- **Symptom:** the agent has another Telegram bot than before (**Change bot**, an Unarchive that came back on another bot, a copy, or a workspace adopted from your own OpenClaw). A task you asked for in its Telegram chat still runs, and nothing arrives. One made on the **Schedule** tab does arrive.
+- **Check:** in the agent, `openclaw cron list --json` shows the task's `delivery.accountId` with the name of the old bot, and its runs say `Telegram bot token missing for account "…"`.
+- **Cause:** a task asked for in a chat remembers the bot it was asked on. OpenClaw sends nothing through a bot the agent no longer has.
+- **Fix:** upgrade: a task that names a bot the agent no longer has is put on the agent's own bot within about five minutes, and still goes to whom it went before. Before upgrading: ask the agent to make the task again.
+- **Fixed in:** `v2.212.0` (HB-2141).
+- **Code:** `src/orchestrator/schedules/crons.ts` — `namesOldBot`, `retargetImplicitCrons`; `src/orchestrator/schedules/sweeps.ts` — `attachedApps`, `quickCronRetarget`; `test/tasksAfterBotChange.test.ts`
+
 ### Every run of a task on an agent with no chat app fails: "Channel is required (no configured channels detected)"
 - **Check:** the agent has no Telegram, Discord or Slack.
 - **Cause:** the task did its work, then tried to deliver to a channel that does not exist.
@@ -114,8 +122,8 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### A budget or "Tell me every $X" never fires on an agent using an OpenAI or Google key; it shows $0.00
 - **Check:** the agent's AI source is an OpenAI or Google API key (Settings, AI sources). Its row in Budgets read $0.00 this month and $0.00 "a month now", though the key is being billed. Models on the price list (the Model prices drawer) are Anthropic's only.
 - **Cause:** Hatchabot has no prices for those models, and the budget's daily figures counted a model with no price as $0, so the limit, the step alarm and the machine's total never saw that spend.
-- **Fix:** upgrade: the row says "no price known", and a limit or step on such an agent says it cannot be enforced. There is no dollar figure to enforce, so watch the spend at your provider, and set a limit there. Spend on Anthropic models still counts as before. A model with no known price is left out of the machine's total, which says how many agents that leaves out.
-- **Fixed in:** `v2.173.0`
+- **Fix:** upgrade: the row says "no price known", and a limit or step on such an agent says it cannot be enforced. There is no dollar figure to enforce, so watch the spend at your provider, and set a limit there. Spend on Anthropic models still counts as before. A model with no known price is left out of the machine's total, which says how many agents that leaves out. While an agent waited to be switched between a local source and a paid one, its days were judged by the source chosen and not the one it still ran, so "no price known" was said of a local model, or not of a paid one (HB-1579).
+- **Fixed in:** `v2.173.0`; the switch: `v2.212.0` (HB-1579).
 - **Code:** `src/orchestrator/usage/budgets.ts` — `dailyCosts`, `priceGapNote`, `monthUnpriced`; `src/store/usageStore.ts` — `unpricedBetween`; `web/app/spend.js` — `bgCost`
 
 ### No budget, spending or loop message ever arrives, on Discord, Slack or with no chat app
@@ -173,6 +181,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade: a bound task is unbound as it is pointed at the chat (`--session isolated --clear-session-key`; OpenClaw 2026.9.6 and 2026.9.8 both have the flags). A task pointed at the chat before the fix is not looked at again, since its delivery already names the chat: in the agent run `openclaw cron edit <id> --session isolated --clear-session-key`, or delete it and ask the agent for it again.
 - **Fixed in:** `v2.166.0`
 - **Code:** `src/orchestrator/schedules/crons.ts` — `retargetCron`, `deliveryArgs`, `unbind`
+
 ### Bring in from OpenClaw: a one-time task (or a daily one) is missing, though the import counted it as carried
 - **Check:** the source OpenClaw had a one-time task with the same name as one the agent already has, but for another day (two "Reminder"s), or a recurring task with the same name and schedule but another prompt or time zone. The import's result counted it as carried; the agent's Schedule tab has only the one it had before, and the log says `cron.migrate_already_present` for it.
 - **Cause:** a task was taken as "brought over before" by its name and schedule kind alone (and the expression or interval for a recurring one): the one-time task's date, the prompt and the time zone were not compared. The guard against adding a task twice on a second adopt (v2.164.2) took an unrelated task for the earlier copy.
@@ -276,7 +285,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** nothing kept the deferred work: the paths and tasks were re-pointed only during the adopt itself, and only when the agent was running and free.
 - **Fix:** upgrade, then start the agent: within 5 minutes the adopt finishes (`adopt.deferred_done` on its timeline), with the tasks carried disabled. If its gateway does not answer yet, it is looked at again within the hour (`adopt.deferred_waiting`), for up to a day of the agent running; while the agent stays busy it is tried at each 5-minute pass (`adopt.repoint_busy`, said once), and a re-point that failed (`adopt.repoint_failed`, with its error) is tried again within the hour; tasks that still could not be brought over are told to you (`adopt.deferred_failed`): add them in its Tasks page. An adopt from before the upgrade was not remembered; adopt it again.
 - If the re-point itself keeps throwing, for example because its runner was removed, upgrade. After a day of running, the timeline identifies the missing tasks by name when the source is readable and the hourly retries end. A long list gives the number of additional tasks. Restarting Hatchabot starts the running-day count again. Restore access and adopt again, or add the missing tasks by hand.
-- **Fixed in:** next release for persistent errors (HB-1504), `v2.164.2` for the original fix; in `v2.192.0` (HB-1466) an adopt whose re-point was refused says its tasks were put off, and is tried again at the next 5-minute pass, not an hour on.
+- **Fixed in:** `v2.164.2` for the original fix, `v2.209.0` for persistent errors (HB-1504); in `v2.192.0` (HB-1466) an adopt whose re-point was refused says its tasks were put off, and is tried again at the next 5-minute pass, not an hour on.
 - **Code:** `src/orchestrator/transfer/adopts.ts` — `repointAdopted`, `repoint`, `finishDeferredAdopts`; `src/store/store.ts` — `setAdoptPending`, `listAdoptPending`
 
 ### A copy from a template ran a shortened scheduled task
@@ -364,7 +373,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the task is quiet (no delivery) in Tasks; the agent's log has `schedule.apply_failed` with "exec failed" or a timeout, `schedule.model_review_failed`, or a Tasks add that failed with a timeout, and later `schedule.already_present` or the model review found again; no `cron.retargeted` event mentions the task.
 - **Cause:** the add timed out but landed, made quiet because there was no one to post to yet. Found again later (the template's retry found it already there, the model review found it present), it was not remembered as waiting for you, and the repair pass leaves a quiet task alone unless it is.
 - **Fix:** upgrade: an add sent quiet that timed out is looked for (a template's task at its next try, the weekly review and a Tasks add at once), and if it is there, remembered and pointed at you on the next pass once you have messaged the bot. A look that fails, or a task from before the upgrade, stays quiet: ask the agent to announce it to you, or delete it and add it again in Tasks.
-- **Fixed in:** — (unreleased, HB-1660).
+- **Fixed in:** `v2.204.0` (HB-1660).
 - **Code:** `src/orchestrator/schedules/crons.ts` — `addCron`, `markFoundQuiet`, `markCutOffQuietAdd`, `sameSchedule`; `src/orchestrator/schedules/templateTasks.ts` — `applyPendingSchedules`; `src/orchestrator/usage/modelReview.ts` — `syncModelReviewCron`; `src/orchestrator/schedules/tasks.ts` — `createScheduledTasks`
 
 ### After adopting, a scheduled task is missing, or appears twice
@@ -428,7 +437,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** A task with notes enabled has finished, and the owner is linked to the manager on Discord only.
 - **Cause:** The upgrade labelled existing subscriptions as Telegram and delivery skipped their Discord fallback.
 - **Fix:** Upgrade to the fixed release. The next eligible run uses the manager’s Telegram bot first, then Discord. A Slack subscription sends only to Slack.
-- **Fixed in:** — unreleased.
+- **Fixed in:** `v2.208.0`.
 - **Code:** `src/ops/push.ts` — `createOpsPush`; `src/orchestrator/ops/ownerNotes.ts` — `createOwnerNotes`.
 
 ### Confirming a scheduled task in management chat fails with “give exactly one of cron / everyMinutes”
@@ -436,7 +445,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** The confirmation card showed a cron expression, but pressing Confirm returned this error.
 - **Cause:** The proposal included both a cron expression and a repeat interval. The card showed only the expression, and Confirm sent both.
 - **Fix:** Ask again with just the cron expression or just the interval. The fixed version checks the schedule before offering the card. A cron proposal can leave the zone blank or give a null zone to use the default.
-- **Fixed in:** — unreleased (HB-1881).
+- **Fixed in:** `v2.210.0` (HB-1881).
 - **Code:** `src/mgmt/restTools.ts` — `taskFromChat`; `src/domain/newTask.ts` — `NewTask`.
 
 ### Management chat shows a different repeat interval or rules out tasks longer than a week apart
@@ -444,5 +453,33 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** A proposal for 0.26 minutes shows that value on the card, then installs a 16-second interval. A client following the tool's declared maximum stops at 10,080 minutes.
 - **Cause:** The card showed the input in minutes while the gateway takes whole seconds. The tool also advertised a shorter maximum than the create route enforced.
 - **Fix:** Upgrade to the release containing HB-1881. The tool accepts intervals from 0.25 through 43,200 minutes (30 days), and the card shows the rounded duration sent to the gateway.
-- **Fixed in:** — unreleased (HB-1881).
+- **Fixed in:** `v2.210.0` (HB-1881).
 - **Code:** `src/mgmt/restTools.ts` — `REST_TOOLS`; `src/domain/newTask.ts` — `NewTask`, `msToEvery`.
+
+### The Hatchabot agent's morning check comes in the middle of the night
+- **Check:** `HATCHABOT_TIMEZONE` is set to another zone than the machine's own (often UTC on a server), and the Hatchabot agent's "Morning fleet check" shows `0 8 * * *` with the machine's zone on its Schedule tab.
+- **Cause:** the task was made for 8 in the machine's zone, while every agent's clock follows `HATCHABOT_TIMEZONE`.
+- **Fix:** edit the task and type the household's zone (`America/Toronto`): a check that was made before keeps the zone it has, through an upgrade and a rebuild too. Since the fix, a new Hatchabot agent's check is made in the agents' zone.
+- **Fixed in:** `v2.212.0` (HB-2194).
+- **Code:** `src/orchestrator/ops/hatchabotAgent.ts` — `createHatchabotAgent`; `src/orchestrator/schedules/timezone.ts` — `agentTimeZone`
+
+### A daily task still comes at the old hour after the household's time zone was set
+- **Check:** the agent tells the right time, but `hatchabot tasks "<agent>"` shows the task's schedule with no zone after it (`0 8 * * *`, not `0 8 * * * America/Toronto`), and the agent was last built before `HATCHABOT_TIMEZONE` was set or the machine's zone was changed.
+- **Cause:** a task with no zone of its own runs by its container's clock, which only a build sets. Nothing said the agent had to be rebuilt for it.
+- **Fix:** rebuild the agent (its memory and tasks are kept), or edit the task and give it a zone. Since the fix the agent says it needs this rebuild ("its clock still runs on UTC, not America/Toronto"), one last built before 2.143.0 too, and a new task given no zone (`hatchabot tasks … add`, the Hatchabot agent) is made in the agents' zone and says which. A task that names a zone keeps it: edit it.
+- **Fixed in:** `v2.212.0` (HB-2193).
+- **Code:** `src/domain/rebuildPolicy.ts` — `rebuildNeed`; `src/orchestrator/schedules/timezone.ts` — `givenTimeZone`; `src/orchestrator/schedules/tasks.ts` — `createScheduledTasks`; `src/providers/localDockerProvider.ts` — `timeZone`
+
+### `hatchabot tasks` lists a reminder for another hour, or for the next day
+- **Check:** the app's Schedule tab shows the right time; the command line's is ahead or behind by your distance from UTC. `hatchabot tasks … runs`, `hatchabot events` and `hatchabot files` were off the same way.
+- **Cause:** the command line printed these times in UTC and did not say so. The task itself runs when it should.
+- **Fix:** nothing to mend: upgrade, and they are in this machine's own time, a task's with the zone's short name.
+- **Fixed in:** `v2.212.0` (HB-2195).
+- **Code:** `src/util/localTime.ts` — `localTime`
+
+### The Schedule tab says "next Fri" for a task that is weeks away
+- **Check:** the task runs once a month or once a year (`0 9 1 * *`).
+- **Cause:** the next run was shown by its weekday and hour only.
+- **Fix:** nothing to mend: upgrade. A time six days away or more is shown with its date.
+- **Fixed in:** `v2.212.0` (HB-2196).
+- **Code:** `web/app/core.js` — `clock`; `web/app/panels.js` — `cronRunLine`

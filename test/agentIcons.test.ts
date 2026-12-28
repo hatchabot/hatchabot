@@ -384,7 +384,7 @@ describe('a Clear from Alerts lasts as long as what it cleared (HB-0409)', () =>
 
   it("the keys the store drops are the ones the page's Alerts use", () => {
     const page = readPage('web/index.html');
-    for (const k of ["'state:FAILED'", "key: 'failed'", "key: 'pending'", "key: 'opsDrift'", "key: 'restart:'", "key: 'memory'"]) expect(page, k).toContain(k);
+    for (const k of ["'state:FAILED'", "key: 'failed'", "key: 'pending'", "key: 'opsDrift'", "key: 'restart:'", "key: 'memory'", "key: 'rebuild:'", "key: 'unsynced:'"]) expect(page, k).toContain(k);
   });
 });
 

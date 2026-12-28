@@ -170,7 +170,9 @@ export async function reconcileAgents(
 
       const inspectedAt = Date.now();
       const status = await provider.status(agent.runtimeRef);
-      // The docker call above is its own staleness window — a Start, Rebuild or
+      const silent = agent.state === 'RUNNING' && status.phase === 'running' && !status.healthy;
+      const startedAt = silent ? (await provider.info(agent.runtimeRef).catch(() => undefined))?.startedAt : undefined;
+      // The docker calls above are their own staleness window — a Start, Rebuild or
       // Delete can begin and finish inside it. Anything that moved underneath
       // us is judged on the NEXT sweep, with a status that matches the row.
       // The host and the row's last write count too: a move to another
@@ -193,11 +195,41 @@ export async function reconcileAgents(
         continue;
       }
       applyReconcileRule(store, agent, status, log, inspectedAt);
+      // Docker down, or starting it again after a crash (its restarts are said by themselves), says nothing of its gateway.
+      if (status.phase !== 'unknown' && status.phase !== 'starting') noteGateway(store, agent.id, silent, startedAt);
       if (agent.state !== 'RUNNING' && store.getAgent(agent.id)?.state === 'RUNNING') opts.markedRunning(agent.id);
     } catch (err) {
       log('reconcile.error', { agentId: agent.id, error: String(err) });
     }
   }
+}
+
+/**
+ * How many sweeps in a row a running agent's gateway misses before the app says so: one look has 2.5 seconds, and a busy
+ * machine, or an agent still coming up, can take longer than that.
+ */
+const MISSES_BEFORE_SAID = 3;
+/** What is kept of a gateway that does not answer (`agent_holds`, 'not-answering'): its first and last miss, and how many in a row. */
+interface Silence { since: string; last: string; misses: number }
+
+/** One sweep's look at a gateway. The count ends when it answers or no longer runs, and starts again with its container. */
+function noteGateway(store: Pick<Store, 'agentHold' | 'setAgentHold' | 'clearAgentHold'>, agentId: string, silent: boolean, startedAt?: string): void {
+  const kept = store.agentHold(agentId, 'not-answering');
+  if (!silent) { if (kept) store.clearAgentHold(agentId, 'not-answering'); return; }
+  const was = kept ? JSON.parse(kept) as Silence : undefined, now = new Date().toISOString();
+  const goesOn = was && !(startedAt && startedAt > was.last);
+  store.setAgentHold(agentId, 'not-answering', JSON.stringify({ since: goesOn ? was.since : now, last: now, misses: goesOn ? was.misses + 1 : 1 } satisfies Silence));
+}
+
+/**
+ * Since when an agent's gateway has not answered, once enough sweeps in a row missed it: its container is up, and OpenClaw
+ * in it hangs. Only the timeline said so, and its tile went on saying Ready (HB-2147). `startedAt`: when the container it
+ * has now started; a miss from before that says nothing of it.
+ */
+export function notAnsweringSince(kept: string | undefined, startedAt?: string): string | undefined {
+  if (!kept) return undefined;
+  const { since, last, misses } = JSON.parse(kept) as Silence;
+  return misses >= MISSES_BEFORE_SAID && !(startedAt && startedAt > last) ? since : undefined;
 }
 
 /**
@@ -244,10 +276,11 @@ export function applyReconcileRule(
     if (agent.hibernateMark === STOP_UNCONFIRMED && inspectedAt - Date.parse(agent.updatedAt) < 10_000) return 'unknown';
     store.setAgentState(agent.id, 'RUNNING');
     log('reconcile.marked_running', { agentId: agent.id });
-  } else if (status.phase === 'running' && !status.healthy && (s === 'REBUILDING' || (s === 'PROVISIONING' && !agent.pendingAction))) {
+  } else if ((status.phase === 'starting' || (status.phase === 'running' && !status.healthy)) && (s === 'REBUILDING' || (s === 'PROVISIONING' && !agent.pendingAction))) {
     // A container that is up is not a finished setup: cut off before its
     // gateway answered (the health step), it may never have. Retry reuses
-    // the volume and runs the steps again (#90).
+    // the volume and runs the steps again (#90). Nor is one that keeps
+    // quitting, seen between two tries (HB-2095).
     store.setAgentState(agent.id, 'FAILED', s === 'REBUILDING' ? 'The rebuild was interrupted — tap Retry.' : 'Setup was interrupted — tap Retry.');
     log('reconcile.interrupted', { agentId: agent.id, was: s, unhealthy: true });
   } else if (status.phase === 'running' && s === 'REBUILDING') {
@@ -272,8 +305,7 @@ export function applyReconcileRule(
     log('reconcile.interrupted', { agentId: agent.id });
   } else if (status.phase === 'running' && s === 'RUNNING' && !status.healthy) {
     // The container is up but its gateway isn't answering — the way an
-    // agent actually dies. Previously invisible: the chip stayed green
-    // and only "last active" quietly stopped moving.
+    // agent actually dies. Said on the agent once it lasts (noteGateway).
     log('reconcile.unhealthy', { agentId: agent.id });
   } else if (status.phase === 'error' && (s === 'RUNNING' || (s === 'STOPPED' && agent.hibernatedAt))) {
     markRuntimeFailure(store, agent.id, status);

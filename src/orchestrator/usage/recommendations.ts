@@ -255,11 +255,12 @@ function budgetItems(c: Ctx, machineOwner: boolean): Recommendation[] {
     const whose = agent ? agent.name : 'This Hatchabot (every agent)';
     const pace = v.onPace ?? (agent ? rates[agent.id]?.monthly : undefined);
     const raiseTo = suggestBudget(Math.max(pace ?? 0, v.spent));
-    const raise: RecAction = { kind: 'set-budget', label: `Raise it to ${whole(raiseTo)}`, method: 'PUT', path: agent ? `/v1/agents/${agent.id}/budget` : '/v1/budgets/machine', body: { usd: raiseTo, atLimit: b.atLimit } };
+    // Each action names what it changes: the rest stays as it is when it is pressed, not as it was when it was listed (HB-2206).
+    const raise: RecAction = { kind: 'set-budget', label: `Raise it to ${whole(raiseTo)}`, method: 'PUT', path: agent ? `/v1/agents/${agent.id}/budget` : '/v1/budgets/machine', body: { usd: raiseTo } };
     const open: RecAction = agent ? { kind: 'open-usage', label: 'Details', agentId: agent.id } : { kind: 'open-budgets', label: 'Details' };
     // Most of it one agent's figures: warn comes first, not only a raise sized on a pace those figures make.
     // Warn stays until it is set back (nothing does on the 1st): the effect says so.
-    const warn: RecAction | undefined = mostly && b.atLimit !== 'warn' ? { kind: 'set-budget', label: 'Set it to warn', method: 'PUT', path: '/v1/budgets/machine', body: { usd: b.usd, atLimit: 'warn' } } : undefined;
+    const warn: RecAction | undefined = mostly && b.atLimit !== 'warn' ? { kind: 'set-budget', label: 'Set it to warn', method: 'PUT', path: '/v1/budgets/machine', body: { atLimit: 'warn' } } : undefined;
     const evidence = [
       `${money(v.spent)} of ${whole(v.usd)} in ${monthName(month)} (${v.pct}%)${v.onPace ? `, on pace for ${money(v.onPace)}` : ''}`,
       b.atLimit === 'pause' ? 'At the limit it pauses until the 1st' : b.atLimit === 'cheaper' ? 'At the limit it moves to the cheapest model its source offers until the 1st' : 'At the limit it only warns',
@@ -520,7 +521,7 @@ function cardItem(c: Ctx, p: PendingConfirm): Recommendation | undefined {
  * card that does exactly what the item's own action does is merged: a card to
  * remove a budget is not "Raise it to $75" (#181).
  */
-function matchCard(items: Recommendation[], p: PendingConfirm): Recommendation | undefined {
+function matchCard(items: Recommendation[], p: PendingConfirm, store: Pick<Store, 'getBudget'>): Recommendation | undefined {
   const agentId = p.resolved.agentId;
   const body = (p.resolved.rest?.call.body ?? {}) as Record<string, unknown>;
   const on = (id: string) => items.find((x) => x.id === id && !x.proposalId);
@@ -542,10 +543,12 @@ function matchCard(items: Recommendation[], p: PendingConfirm): Recommendation |
     }
     case 'set_context_cap': return typeof body.tokens === 'number' ? same(on(`conversation:${agentId}`), 'context-cap', { tokens: body.tokens }) : undefined;
     case 'set_budget': {
-      // A card with no atLimit keeps the budget's own (the route's rule), which is what the item sends too.
       if (typeof body.usd !== 'number') return undefined;
       const want = { usd: body.usd, atLimit: body.atLimit };
-      return same(on(`no-budget:${agentId}`), 'set-budget', want) ?? same(on(`budget:${agentId}`), 'set-budget', want) ?? same(on(`budget-pace:${agentId}`), 'set-budget', want);
+      // An item that raises a budget names no atLimit: the budget keeps its own (HB-2206). A card names one always
+      // (mgmt/restTools.ts `set_budget`): the budget's own changes no more than that.
+      const raise = body.atLimit === store.getBudget(agentId ?? '')?.atLimit ? { usd: body.usd } : want;
+      return same(on(`no-budget:${agentId}`), 'set-budget', want) ?? same(on(`budget:${agentId}`), 'set-budget', raise) ?? same(on(`budget-pace:${agentId}`), 'set-budget', raise);
     }
     case 'set_cron_enabled': {
       const job = decodeURIComponent(String(p.resolved.rest?.call.path ?? '').split('/').pop() ?? '');
@@ -640,7 +643,7 @@ export function buildRecommendations(store: RecommendationsStore, ownerId: strin
   const cards = store.listMgmtProposals<PendingConfirm>(ownerId, now).filter((p) => p.status === 'pending' && isCostCard(p));
   for (const p of cards) {
     if (p.source === 'guard') { const it = switchBackItem(c, p); if (it) items.push(it); continue; }
-    const same = matchCard(items, p);
+    const same = matchCard(items, p, store);
     if (same) {
       same.proposedBy = 'agent';
       same.proposalId = p.id;

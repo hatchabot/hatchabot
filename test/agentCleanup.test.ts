@@ -11,6 +11,7 @@ import { leaveBotToCopy } from '../src/orchestrator/lifecycle/archive.js';
 import { AGENT_CLEANUP, TOMBSTONE, forgetAgentRows, pruneAgentRows, type AgentCleanup } from '../src/store/agentCleanup.js';
 import { Store } from '../src/store/store.js';
 import { SCHEMA_STEPS } from '../src/store/schemaVersion.js';
+import { testWorld } from './helpers/testWorld.js';
 import { MemSecrets } from './helpers/memSecrets.js';
 
 /**
@@ -470,6 +471,30 @@ describe('the pool settles a lease left on a deleted agent (HB-1767)', () => {
     expect([leftBy('shelfbot'), leftBy('gardenbot'), leftBy('gonebot')]).toEqual(['shelf', null, null]);
     // The next start retires none again, and still counts the one kept.
     expect(await w.pool.settleDeletedLeases()).toEqual({ settled: [], kept: { count: 1, some: [{ username: 'gonebot', agentId: GONE }] } });
+  });
+
+  it('one it keeps can be taken out by hand, on Settings → Messaging, and is never given to another agent (HB-1546)', async () => {
+    const w = await poolWorld();
+    const { f, register } = testWorld({ store: w.store, secrets: w.secrets, localOwner: OWNER });
+    await register({ channel: { pool: w.pool, release: async () => {} } as never });
+    for (const [id, state] of [[GONE, 'DELETED'], [STAYING, 'RUNNING'], ['shelf', 'ARCHIVED']] as const) agentOf(w.store, id, state);
+    for (const [bot, id] of [['gonebot', GONE], ['gardenbot', STAYING], ['shelfbot', 'shelf']] as const) await w.leased(bot, id);
+    // A living agent's lease is its own while its channel says so (returnUnusedTelegramLeases).
+    for (const { username: bot, secretRef, leasedTo: id } of w.pool.list()) {
+      if (id !== GONE) w.store.insertChannel({ id: `${bot}-channel`, agentId: id!, accountId: bot, kind: 'telegram', secretRef, deepLink: `https://t.me/${bot}`, createdAt: AT });
+    }
+    await w.pool.settleDeletedLeases();
+    const headers = { 'x-hatchabot-owner': OWNER };
+    const list = async () => (await f.inject({ url: '/v1/pool', headers })).json();
+    const remove = (bot: string) => f.inject({ method: 'DELETE', url: `/v1/pool/${bot}`, headers });
+    expect((await list()).bots.map((b: { username: string; agentDeleted?: boolean }) => [b.username, b.agentDeleted])).toEqual([['gardenbot', undefined], ['gonebot', true], ['shelfbot', undefined]]);
+    // It is some agent's, one that is archived too: refused, as before.
+    for (const bot of ['gardenbot', 'shelfbot']) expect((await remove(bot)).json()).toEqual({ error: `@${bot} is leased to an agent — delete that agent first.` });
+    const ref = w.pool.list().find((b) => b.username === 'gonebot')!.secretRef;
+    const gone = await remove('gonebot');
+    expect({ status: gone.statusCode, ...gone.json() }).toEqual({ status: 200, removed: true, availableBots: 0 });
+    expect((await list()).bots.map((b: { username: string }) => b.username)).toEqual(['gardenbot', 'shelfbot']);
+    expect(await w.secrets.get(ref).catch(() => undefined)).toBeUndefined();
   });
 
   // HB-1781 review 2 #1: the start marks on an archived agent the lease its

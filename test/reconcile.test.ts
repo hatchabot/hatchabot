@@ -145,18 +145,22 @@ describe('unhealthy detection', () => {
   });
 
   it('an interrupted setup or rebuild whose container is up but not answering is not marked running (#90)', async () => {
-    for (const was of ['PROVISIONING', 'REBUILDING'] as const) {
+    // Up and not answering, or between two tries of a gateway that keeps quitting (HB-2095).
+    for (const [was, phase] of [['PROVISIONING', 'running'], ['REBUILDING', 'running'], ['PROVISIONING', 'restarting'], ['REBUILDING', 'restarting']] as const) {
       const store = new Store(new Database(':memory:'));
       store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
       store.insertAgent({ id: 'a1', ownerId: 'o', name: 'A', slug: 'a1', state: 'PROVISIONING', aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
       const provider = new MockProvider({ healthyAfter: 99 });
       const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} });
       await provider.start(runtimeRef);
+      provider.runtimes.get(runtimeRef)!.phase = phase;
       store.setAgentRuntimeRef('a1', runtimeRef);
       if (was === 'REBUILDING') { store.setAgentState('a1', 'RUNNING'); store.setAgentState('a1', 'REBUILDING'); }
       await reconcileAgents(store, new Map([['mock', provider as RuntimeProvider]]), () => {}, { markedRunning: () => {} });
       expect(store.getAgent('a1')!.state).toBe('FAILED');
       expect(store.getAgent('a1')!.stateReason).toMatch(/interrupted — tap Retry/);
+      // A sweep only looks: what stops one is the recovery of its operation (operationsResume.ts).
+      expect(provider.runtimes.get(runtimeRef)!.phase).toBe(phase);
     }
   });
 });

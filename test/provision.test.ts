@@ -545,8 +545,8 @@ describe('rebuildAgent', () => {
   it('a new container ends what its Clear from Alerts covered, so the next one shows again (HB-0409)', async () => {
     const w = await world();
     const { agent } = await provisionAgent(w.deps, INPUT);
-    // Restart and memory counts start again with the container, and a rebuild puts the lockdown back. Disk use carries on.
-    w.store.setAgentAttentionAck(agent.id, 'disk:12\nmemory\nopsDrift\nrestart:1');
+    // Restart and memory counts start again with the container, a rebuild puts the lockdown back, and it is the one that was needed (HB-0473). Disk use carries on.
+    w.store.setAgentAttentionAck(agent.id, 'disk:12\nmemory\nopsDrift\nrebuild:a newer runtime image is available\nrestart:1');
     await rebuildAgent(w.deps, agent.id);
     expect(w.store.getAgent(agent.id)!.attentionAck).toBe('disk:12');
     w.store.setAgentAttentionAck(agent.id, 'opsDrift');

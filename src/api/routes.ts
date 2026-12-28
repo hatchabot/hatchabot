@@ -833,7 +833,6 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     // The agent list (agentList.ts).
     publicAgent, noteSelfRestart, swapViewOf, defaultAliasesFor,
     conversations,
-    botDisplayNameFor: (id, secretRef) => channels.bots.botDisplayNameFor(id, secretRef),
     warmLocalModels: (baseUrl) => warmLocalModels(baseUrl),
     peakSinceClear: (a, kernelPeak, current) => machines.resources.peakSinceClear(a, kernelPeak, current),
     capHitsSince: (a, raw, startedAt) => machines.resources.capHitsSince(a, raw, startedAt),
@@ -893,6 +892,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
   const publicSwitch = createPublicSwitch(app, sessions.publicAccess, accounts.security, store.publicCleanup, shutdown, opsDoor.binding, deps.listenerProbe);
   const handle: RoutesHandle = {
     recoverPublicAccess: (when, inspected, bindings) => publicSwitch?.recover(when, undefined, inspected, bindings),
+    publicBeside: async () => publicSwitch?.beside(),
     /**
      * At boot, before anything is served: waiting app installs from before
      * v2.160.0 move their secret values out of the row (the apps service's,
@@ -1033,6 +1033,8 @@ function registerFeatures(app: FastifyInstance, {
 /** What registerRoutes hands back to index.ts. */
 export interface RoutesHandle {
   recoverPublicAccess(when: 'startup' | 'status', inspected?: (pending: boolean) => void, bindings?: { main: number; proxy: number }): Promise<PublicRecovery> | undefined;
+  /** Other programs that are public beside Hatchabot now (HB-2109), for the start to say. */
+  publicBeside(): Promise<{ count: number; words: string } | undefined>;
   stashOldPendingSecrets(): Promise<void>;
   /**
    * `marked`: the agents the start's reconcile marked running before this,

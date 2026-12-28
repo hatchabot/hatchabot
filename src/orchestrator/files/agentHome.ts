@@ -1,4 +1,5 @@
 import { isUtf8 } from 'node:buffer';
+import { fieldsLeftOut, leftOutNote } from '../../domain/templateParams.js';
 import type { Agent } from '../../domain/types.js';
 import type { ExecResult, RuntimeProvider, VolumeFiles } from '../../providers/provider.js';
 import { VOLUME_GONE } from '../../providers/provider.js';
@@ -39,7 +40,7 @@ export interface AgentHome {
    * and `refuseAgentWork`.
    */
   upload(agent: Agent, rel: string, name: string, body: Buffer, opts: { overwrite: boolean; owned: (id: string) => Agent | undefined }):
-    Promise<{ ok: true; body: { ok: true; path: string; name: string; size: number } } | FileRefusal>;
+    Promise<{ ok: true; body: { ok: true; path: string; name: string; size: number; warning?: string } } | FileRefusal>;
 }
 
 export interface AgentHomeDeps {
@@ -96,7 +97,7 @@ export function createAgentHome(deps: AgentHomeDeps): AgentHome {
   };
 
   const upload: AgentHome['upload'] = async (agent, rel, name, body, opts) => {
-    let res: ExecResult;
+    let res: ExecResult, warning: string | undefined;
     try {
       // All uploads take the turn: an ordinary-looking folder can be a link
       // into the workspace. The one-shot reports its resolved destination.
@@ -116,8 +117,11 @@ export function createAgentHome(deps: AgentHomeDeps): AgentHome {
         const tooLarge = body.length > MAX_FILE_BYTES;
         const core = EDITABLE_FILES.has(name) ? { tooLarge, invalidText: !tooLarge && !isUtf8(body) } : undefined;
         const result = await files.writeToVolume(fresh.runtimeRef, putArgv(rel, name, opts.overwrite, fresh.slug, core), body);
-        if (result.code === 0 && result.stdout.trim() === 'hatchabot:core' && store.getAgent(fresh.id)?.paramFiles && (name === 'SOUL.md' || name === 'AGENTS.md')) {
-          store.setAgentParamFile(fresh.id, name === 'SOUL.md' ? 'soul' : 'agents', body.toString('utf8'));
+        const now = store.getAgent(fresh.id);
+        if (result.code === 0 && result.stdout.trim() === 'hatchabot:core' && now?.paramFiles && (name === 'SOUL.md' || name === 'AGENTS.md')) {
+          const key = name === 'SOUL.md' ? 'soul' : 'agents', text = body.toString('utf8');
+          warning = leftOutNote(name, fieldsLeftOut(now.parameters, now.paramFiles[key], text)); // as the editor's save says it (HB-2110)
+          store.setAgentParamFile(fresh.id, key, text);
         }
         return result;
       }));
@@ -131,7 +135,7 @@ export function createAgentHome(deps: AgentHomeDeps): AgentHome {
     if (res.code === 7) return refused(413, `Too large — core files cap at ${MAX_FILE_BYTES / 1024}KB.`);
     if (res.code === 8) return refused(400, 'Core files must contain UTF-8 text.');
     if (res.code !== 0) return failure(res);
-    return { ok: true, body: { ok: true, path: rel, name, size: body.length } };
+    return { ok: true, body: { ok: true, path: rel, name, size: body.length, ...(warning && { warning }) } };
   };
 
   return { failure, list, readable, upload };

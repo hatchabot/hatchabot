@@ -122,6 +122,45 @@
         await loadProposals();
       }
     },
+    aCardWhoseAnswerFailedCanBeAnsweredAgain: async () => {
+      // HB-2154: Confirm that failed, or whose second factor was not given, took the card's buttons away, and no later look
+      // put them back: the server still listed it, so it was not drawn anew. Made-up card.
+      const card = { confirmId: 'c-again', summary: '🗑 Delete the task "Weekly menu"', risk: 'careful' }, confirm = 'POST /v1/proposals/c-again/confirm';
+      const shown = () => [...document.querySelectorAll('#v2PropList > div')].find((d) => d.textContent.includes('Weekly menu'));
+      const buttons = () => [...shown().querySelectorAll('button')].map((b) => b.textContent + (b.disabled ? ' (off)' : ''));
+      const press = (word) => [...shown().querySelectorAll('button')].find((b) => b.textContent.includes(word)).click();
+      const both = ['✖ Cancel', '✅ Confirm'], pub = appConfig.publicAddress;
+      window.__override['/v1/second-factor'] = { factors: [{ id: 'sf-1', kind: 'totp' }], backupCodes: 3, need: 'yes', methods: ['totp', 'backup'], passkeyHere: false };
+      window.__override['/v1/proposals'] = { pending: [card], recent: [] };
+      try {
+        v2PropSig = ''; await loadProposals();
+        window.__answer = { [confirm]: [{ status: 502, body: { error: 'Bad gateway' } }, { status: 503, body: { error: 'Restarting' } }] };
+        for (const why of ['Bad gateway', 'Restarting']) {
+          press('Confirm');
+          await until(() => shown().textContent.includes('⚠ ' + why));
+          await loadProposals(); // a later look: it still waits
+          eq('failed: it can still be answered', buttons(), both);
+        }
+        ok('the last reason only: ' + shown().textContent, !shown().textContent.includes('Bad gateway'));
+        appConfig.publicAddress = true;
+        window.__answer = { [confirm]: [{ status: 401, body: { error: 'second factor required', secondFactor: 'step-up' } }] };
+        press('Confirm');
+        await until(() => sfDlg.open);
+        [...sfDlg.querySelectorAll('button')].find((b) => b.textContent.includes('Cancel')).click();
+        await until(() => shown().textContent.includes('The second factor was not given'));
+        await loadProposals();
+        eq('no second factor given: it can still be answered', buttons(), both);
+        appConfig.publicAddress = pub;
+        window.__answer = { [confirm]: [{ body: { done: true, text: '✅ Done.' } }] };
+        press('Confirm');
+        await until(() => shown().textContent.includes('✅ Done.'));
+        eq('done: no buttons, and no reason left', [buttons(), shown().textContent.includes('⚠')], [[], false]);
+      } finally {
+        sfDrop(); appConfig.publicAddress = pub; window.__answer = {};
+        delete window.__override['/v1/proposals']; delete window.__override['/v1/second-factor'];
+        v2PropSig = ''; await loadProposals();
+      }
+    },
     imageCopyFollowsOnlyACopyUnderWay: async () => {
       // HB-1307: a runner's image copy is followed only while the answer says one is under way (done: false). An answer
       // of another shape was read every 3 s for the page's life. Made-up runner.
@@ -260,6 +299,19 @@
         ok('one that finished: ' + said, said.startsWith('✓ The last base image build (OpenClaw 2026.9.9, started ') && said.endsWith(') finished.'));
         said = await shown({ running: true, candidate: true, version: '2026.9.9', startedAt: '2026-11-25T09:30:00.000Z', log: '' });
         eq('one running', said, 'Building an image for OpenClaw 2026.9.9…');
+        // It ends while a read fails: the next one is still asked, and says so (HB-1624).
+        const before = window.__answer;
+        window.__answer = { ...before, ['GET ' + K]: [{ status: 503, body: { error: 'Restarting, for the test.' } }] };
+        window.__override[K] = { running: false, candidate: true, version: '2026.9.9', startedAt: '2026-11-25T09:30:00.000Z', ok: true, log: '' };
+        await until(() => line().textContent.includes('finished.'), 10_000);
+        ok('a read that failed is not the last: ' + line().textContent, line().textContent.replace(/\s+/g, ' ').trim().endsWith(') finished.'));
+        // Refused for good (not the machine's owner), it is not asked again.
+        window.__answer = { ...before, ['GET ' + K]: [{ status: 403, body: { error: 'Not yours, for the test.' } }] };
+        const asked = () => calls('GET', /^\/v1\/runtime\/build$/).length, n = asked();
+        pollBaseBuild();
+        await sleep(3400);
+        eq('a refusal is the last read', asked(), n + 1);
+        window.__answer = before;
         rtBuildPoll?.();
         eq('none since the start: nothing', await shown({ running: false, candidate: true, log: '' }), '');
       } finally {
@@ -441,6 +493,7 @@
       window.__override['/v1/backups'] = { dir: '/backups', keepDays: 7, run: { status: 'idle' }, backups: [
         set('2026-11-25', { failedVolumes: ['agentclaw-reading-list'], replacing: ['agentclaw-reading-list'] }),
         set('2026-11-24', { failedVolumes: ['agentclaw-reading-list', 'agentclaw-soccer'], replacing: ['agentclaw-reading-list'] }),
+        set('2026-11-21', { failedVolumes: ['agentclaw-soccer'], damaged: ['agentclaw-soccer'] }),
         // A record from before the list: its failed volume is a failure, as before.
         set('2026-11-23', { failedVolumes: ['agentclaw-soccer'] })] };
       window.__override['/v1/backups/readiness'] = { newestSet: '2026-11-25', newestFresh: true, staleDays: 2, canRestore: true,
@@ -454,6 +507,7 @@
         const list = await until(() => { const t = $('bkList').textContent.replace(/\s+/g, ' '); return t.includes('2026-11-23') ? t : null; });
         const of = (date) => list.slice(list.indexOf(date), list.indexOf(date) + 160);
         ok('left out while replaced, not failed: ' + of('2026-11-25'), of('2026-11-25').includes('⚠ incomplete (1 left out while their files were replaced)') && !of('2026-11-25').includes('failed'));
+        ok('one whose copy has a damaged database is not failed either (HB-2134): ' + of('2026-11-21'), of('2026-11-21').includes('⚠ incomplete (1 with a damaged database)'));
         ok('beside one that failed, each counted apart: ' + of('2026-11-24'), of('2026-11-24').includes('⚠ incomplete (1 agent failed, 1 left out while their files were replaced)'));
         ok('a record from before the list, as before: ' + of('2026-11-23'), of('2026-11-23').includes('⚠ incomplete (1 agent failed)'));
         const row = await until(() => document.querySelector('#bkReadyTable tbody tr'));
@@ -1311,6 +1365,36 @@
       } finally {
         window.__answer = {};
         delete window.__override['/v1/agents/a1/proposals'];
+        if ($('proposalsDlg').open) $('proposalsDlg').close();
+      }
+    },
+    mergeAndPushNamesWhoWasSkipped: async () => {
+      // HB-2204: Merge + Push to children said "pushed to 1 child(ren)" and not which child it left out, nor why none
+      // was tried. It says what Push alone says.
+      const list = await (await fetch('/v1/agents')).json();
+      const lesson = (id) => ({ id, childName: 'Garden Helper', createdAt: new Date(Date.now() - 3_600_000).toISOString(), text: 'Water before noon: leaves stay dry overnight.' });
+      const pushOf = (id) => [...$('proposalsList').querySelectorAll('button')].find((b) => b.textContent.trim() === 'Merge + Push to children' && JSON.parse(b.dataset.onClickArgs || '[]')[0] === id);
+      const results = [{ id: 'k1', name: 'Garden Helper', ok: true }, { id: 'k2', name: 'Soccer Schedule', ok: false, error: 'not running (STOPPED)' }];
+      try {
+        window.__override['/v1/agents'] = list.map((a) => a.id === 'a2' ? { ...a, parentAgentId: 'a1' } : a);
+        window.__override['/v1/agents/a1/proposals'] = { proposals: [lesson('pr-one'), lesson('pr-two')] };
+        await refresh(false);
+        await openProposals('a1', 'Test Agent');
+        window.__confirmAnswer = true;
+        for (const [id, answer, said] of [
+          ['pr-one', { pushed: 1, results }, "Merged into the master's AGENTS.md — pushed to 1/2 children — skipped: Soccer Schedule (not running (STOPPED))."],
+          ['pr-two', { pushed: 0, pushError: 'This agent has no derived children.' }, "Merged into the master's AGENTS.md, but not pushed to the children: This agent has no derived children."],
+        ]) {
+          await until(() => pushOf(id));
+          $('toastBox').textContent = '';
+          window.__answer = { ['POST /v1/agents/a1/proposals/' + id + '/resolve']: [{ body: { merged: true, ...answer } }] };
+          pushOf(id).click();
+          await until(() => $('toastBox').textContent.startsWith('Merged'));
+          eq(id + ': the push in full', $('toastBox').textContent, said);
+        }
+      } finally {
+        window.__answer = {}; delete window.__override['/v1/agents']; delete window.__override['/v1/agents/a1/proposals'];
+        await refresh(false);
         if ($('proposalsDlg').open) $('proposalsDlg').close();
       }
     },

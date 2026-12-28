@@ -1,8 +1,9 @@
 import { retireChatSecrets } from '../store/chatSecrets.js';
 import type Database from 'better-sqlite3';
-import type { SecretStore } from '../secrets/secretStore.js';
+import { SecretNotFoundError, type SecretStore } from '../secrets/secretStore.js';
 import { leaseRecoveryErrorCode, markTelegramCopyLeases, returnUnusedTelegramLeases, telegramLeaseHandedOff } from './telegramLeaseRecovery.js';
 import { parkTelegramSpare, type TelegramParkOptions } from './telegramSpare.js';
+import { telegramRefusedToken } from './telegramManual.js';
 import { setTelegramDisplayName } from './telegramName.js';
 import { keyedLock, underWay } from '../util/queues.js';
 import type {
@@ -343,7 +344,10 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
   /**
    * Remove an UNLEASED bot from the pool, scrubbing its stored token. A leased
    * bot is refused — it is some agent's live identity; delete that agent (or
-   * let it release) first. `leasedTo` also takes it while leased to that one
+   * let it release) first — but one whose agent is deleted already, its lease
+   * left by a release that failed: it held its place for good, with nothing
+   * left to delete (HB-1546, HB-1767). Taken out, never freed: a copy of that
+   * agent may still answer on it. `leasedTo` also takes it while leased to that one
    * agent: a bot leaving with it (a move, a downloaded copy) goes in one
    * statement, where a release and then a remove let a lease take it between
    * the two (HB-0065).
@@ -358,14 +362,15 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
       if (opts.authorized && (row.username !== username || row.owner_id !== (opts.authorized.ownerId ?? null) || row.secret_ref !== opts.authorized.secretRef)) {
         throw new Error('That spare changed. Refresh the pool and try again.');
       }
-      if (row.leased_to && row.leased_to !== opts.leasedTo) throw new Error(`@${username} is leased to an agent — delete that agent first.`);
+      const holder = opts.leasedTo ?? (row.leased_to && this.#deletedAgent(row.leased_to) ? row.leased_to : undefined);
+      if (row.leased_to && row.leased_to !== holder) throw new Error(`@${username} is leased to an agent — delete that agent first.`);
       // Free in the pool, but a live agent's bot still (a detach or a delete a
       // restart cut off): its token is the one that agent runs on.
       const on = (this.db.prepare(`SELECT ${this.#connectedTo()} AS connected_to FROM telegram_pool WHERE username = ?`).get(row.username) as { connected_to: string | null }).connected_to;
-      if (on && on !== opts.leasedTo) throw new Error(`@${username} is still connected to an agent — detach it on that agent's card first.`);
+      if (on && on !== holder) throw new Error(`@${username} is still connected to an agent — detach it on that agent's card first.`);
       // The row goes first, and only while still unleased: a lease taken while the
       // secret store answered would have lost its bot (review R14, 2026-10-23).
-      const gone = this.db.prepare(`DELETE FROM telegram_pool WHERE username = ? AND (leased_to IS NULL OR leased_to = ?)`).run(row.username, opts.leasedTo ?? null);
+      const gone = this.db.prepare(`DELETE FROM telegram_pool WHERE username = ? AND (leased_to IS NULL OR leased_to = ?)`).run(row.username, holder ?? null);
       if (gone.changes === 0) throw new Error(`@${username} was leased to an agent just now — delete that agent first.`);
       this.#releasedFrom.delete(row.username.toLowerCase());
       if (row.owner_id === null && this.#connectedTo() !== 'NULL') {
@@ -374,6 +379,11 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
       }
       return [row.secret_ref];
     });
+  }
+
+  /** The agent was deleted: its row is the record of that (no agents table, a harness of the pool alone: not known). */
+  #deletedAgent(id: string): boolean {
+    return this.#connectedTo() !== 'NULL' && !!this.db.prepare(`SELECT 1 FROM agents WHERE id = ? AND state = 'DELETED'`).get(id);
   }
 
   /** Every pool bot with its lease state and token ref — for the bot audit. */
@@ -517,6 +527,12 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
       return this.#lease(req, waitUntil);
     }
     this.#releasedFrom.delete(free.username.toLowerCase());
+    // One that cannot serve anybody goes back, and the next spare is looked at (HB-2139).
+    if (await this.#cannotServe(free.secret_ref)) {
+      this.opts.log?.('pool.dead_spare_skipped', { agentId: req.agentId, username: free.username });
+      this.returnUnused(free.username, req.agentId, free.secret_ref);
+      return this.#lease({ ...req, exclude: [...excluded, free.username] }, waitUntil);
+    }
 
     // Pool bots are OURS, serving one agent after another — on lease, point
     // the bot's DISPLAY name at the agent it now serves so a recycled bot's
@@ -540,6 +556,22 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
     await this.#resetBotSurface(free.secret_ref);
 
     return this.#toChannel(free.username, free.secret_ref);
+  }
+
+  /**
+   * A spare no agent can be set up on: Telegram refuses its token (deleted at
+   * BotFather, or its token reset there), or this server has the token no
+   * more. Leased first (it sorts by name), it left a new agent, or one that
+   * changed its bot, deaf, with a working spare beside it (HB-2139). An
+   * outage, a rate limit or a read that failed just now says nothing of the
+   * bot: leased as ever.
+   */
+  async #cannotServe(secretRef: string): Promise<boolean> {
+    try {
+      const token = await this.secrets.get(secretRef);
+      const res = await (this.opts.fetchImpl ?? fetch)(`https://api.telegram.org/bot${token}/getMe`, { signal: AbortSignal.timeout(5000) });
+      return telegramRefusedToken(res.status, (await res.json()) as { ok?: boolean });
+    } catch (err) { return err instanceof SecretNotFoundError; }
   }
 
   /**

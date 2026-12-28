@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -6,6 +7,8 @@ import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
 import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { createImageInstalls, type ImageInstalls } from '../src/orchestrator/machines/imageInstalls.js';
+import { formatBuildInputs } from '../src/orchestrator/machines/buildInputs.js';
+import { createImagePromotion } from '../src/orchestrator/machines/runtimeImages.js';
 import { imageTagsOf, type TagKey } from '../src/orchestrator/machines/imageTagTurns.js';
 import type { Host } from '../src/domain/types.js';
 import type { RuntimeProvider } from '../src/providers/provider.js';
@@ -178,7 +181,15 @@ function daemonOf(state: string, side: 'here' | 'there', daemonId: string, defau
       try { const f = facts(ref ?? defaultBase); return { imageId: f.id, openclawVersion: f.labels[VERSION_LABEL], platform: `linux/${f.arch}`, buildInputs: f.labels['org.hatchabot.build-inputs'] }; } catch { return {}; }
     },
     daemonPlatform: async () => { hooks.platform?.(side); return `linux/${read().daemons[side].arch}`; },
-    listImageTags: async () => Object.entries(read().daemons[side].tags).map(([tag, at]) => ({ tag, imageId: at.slice(7, 19), fullImageId: at, size: '2GB' })),
+    // Its layers stand for its content: a copy's are the same whatever id a daemon gives it, another build's are others.
+    listImageTags: async () => {
+      const d = read().daemons[side];
+      return Object.entries(d.tags).map(([tag, at]) => ({
+        tag, imageId: at.slice(7, 19), fullImageId: at, size: '2GB', openclawVersion: d.images[at]!.labels[VERSION_LABEL], extraPackages: (d.images[at]!.labels['org.hatchabot.extra-packages'] ?? '').split(' ').filter(Boolean),
+        buildInputs: d.images[at]!.labels['org.hatchabot.build-inputs'],
+        layers: [`sha256:${createHash('sha256').update(JSON.stringify(d.images[at])).digest('hex')}`],
+      }));
+    },
     tagImage: async (from: string, to: string) => {
       await hooks.tag?.(side, from, to);
       const s = read(); const d = s.daemons[side]; const at = find(d, from);
@@ -625,5 +636,36 @@ describe('Install image copies the image checked, by its id (HB-2032, design S91
     const job = await w.installs.start(w.runner, 'ssh://runner@10.0.0.9', OWNER).finished;
     expect(job).toMatchObject({ ok: false, error: `This machine's default image is named by its digest (${digest}), and a copy cannot be given that name on Laptop runner: a digest names only an image pulled from its registry. Nothing was installed. Laptop runner pulls that image itself when an agent there is made; or pull it there by hand (docker pull ${digest}).` });
     expect(w.calls()).toEqual([]);
+  });
+
+  /** The same OpenClaw as two releases built it: the runner has the older one's before the Install. */
+  const builtFor = (release: string, arch = 'amd64') => img('2026.9.8', { arch, labels: {
+    [VERSION_LABEL]: '2026.9.8',
+    'org.hatchabot.build-inputs': formatBuildInputs({
+      openclaw: '2026.9.8', engine: 'none', packages: [], node: 'node:24', channels: ['discord', 'slack'], channelPlugins: '2026.9.8',
+      plugins: [], pluginInstall: 'npm', embedPlugin: '', claudeCode: '', byHand: [], release,
+    }),
+  } });
+  it.each([
+    ['whose Docker gives the copy an id of its own', 'amd64', (s: State) => { s.loadAs = { [NEW]: id('4') }; }],
+    ['on another CPU, which pulls the published image', 'arm64', (s: State) => { s.registry = { [`registry.example.org/runtime@${id('f')}`]: builtFor('2.211.1') }; }],
+  ])("a runner %s reads as having this machine's default once Install image is done, and not before (HB-2130)", async (_which, arch, sets) => {
+    const w = world({
+      here: { arch: 'amd64', tags: { [BASE]: NEW }, images: { [NEW]: builtFor('2.211.1') } },
+      there: { arch, tags: { [BASE]: RUNNER }, images: { [RUNNER]: builtFor('2.207.0', arch) } },
+    });
+    manifest.answer = { ref: `registry.example.org/runtime@${id('f')}`, openclawVersion: '2026.9.8', pinned: true };
+    const s = w.read(); sets(s); w.write(s);
+    // What the Runtime images page and `hatchabot image tags` ask, over the same two Dockers.
+    const promotion = createImagePromotion(w.store, (hostId) => (hostId === 'h1' ? w.here : w.there), BASE, w.installs);
+    const shown = async () => {
+      const row = (await w.here.listImageTags()).find((t) => t.tag === BASE)!;
+      return promotion.runnerDefaults({ ...row, platform: (await w.here.currentImageInfo(NEW)).platform });
+    };
+    expect(await shown()).toEqual([{ id: 'h2', name: 'Laptop runner', status: 'behind' }]);
+    const job = await w.installs.start(w.runner, 'ssh://runner@10.0.0.9', OWNER).finished;
+    expect(job, job.error).toMatchObject({ done: true, ok: true });
+    expect(w.read().daemons.there.tags[BASE]).not.toBe(NEW);
+    expect(await shown()).toEqual([{ id: 'h2', name: 'Laptop runner', status: 'current' }]);
   });
 });

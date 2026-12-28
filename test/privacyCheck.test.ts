@@ -805,6 +805,17 @@ describe('names, refs and identities, not only contents (audit issue #41)', () =
     expect(r.stderr).toMatch(/\[agent slug\] 'ma…\(16\)' file name/);
   });
 
+  it('a file name with an accent, which git escapes unless it is told not to; a find inside the file names it as it is (HB-2125)', () => {
+    const d = new Database(db); d.prepare('insert into agents values (?, ?)').run('Crème Larder', 'larder-notes'); d.close();
+    const named = run(['--pre-push', 'origin', 'x'], commit('Crème Larder.md', 'nothing private\n'));
+    expect(named.status, named.stderr).toBe(1);
+    expect(named.stderr).toMatch(/\[agent name\] 'Cr…\(12\)' file name/);
+    sh('push', '-q', 'origin', 'main');
+    const inside = run(['--pre-push', 'origin', 'x'], commit('entrée.md', 'Ask the Mapleford Helper.\n'));
+    expect(inside.status, inside.stderr).toBe(1);
+    expect(inside.stderr).toMatch(/\[agent name\] 'Ma…\(16\)' entrée\.md \(commit/);
+  });
+
   it('a branch name being pushed', () => {
     commit('a.md', 'nothing private\n');
     const r = run(['--pre-push', 'origin', 'x'], `refs/heads/main ${sh('rev-parse', 'HEAD')} refs/heads/mapleford-helper ${'0'.repeat(40)}\n`);
@@ -931,6 +942,10 @@ describe('--public and the hook check (audit issues #40, #41)', () => {
     const named = publicRun({}, ['--accepted-history', g('rev-parse', 'HEAD~1')]);
     expect(named.status).toBe(1);
     expect(named.stdout).toContain('file/folder names');
+    // One with an accent, whose text another file has too: git's list of objects names only the first (HB-2125).
+    const d = new Database(db); d.prepare('insert into agents values (?, ?)').run('Crème Larder', 'larder-notes'); d.close();
+    put('A plain note.md', 'the same words\n'); put('Crème Larder.md', 'the same words\n');
+    expect(publicRun().stdout).toMatch(/\[agent name\] 'Cr…\(12\)' file\/folder names/);
   });
 
   it('the owner\'s identity in a squash merge\'s Co-authored-by trailer is not a finding (2026-10-10)', () => {

@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
+import { noteUse, useIsDue } from './lastUse.js';
 import { hashToken } from './tokenHash.js';
 
 /** A fresh A2A call token, not yet anyone's: the caller stores it as a
@@ -99,20 +100,23 @@ export class AgentCallStore {
   }
 
   /**
-   * Resolve an A2A caller token to its agent, or undefined. Records the use.
+   * Resolve an A2A caller token to its agent, or undefined. Notes the use, once that is due (lastUse.ts).
    * Only an agent that is still here: deleted, being deleted, archived or
    * moved away, its token calls no one, whatever row a race left (HB-0965).
    */
   agentForCallToken(token: string): { agentId: string; ownerId: string } | undefined {
+    const now = Date.now();
     const row = this.db
       .prepare(
-        `SELECT t.id, t.owner_id, t.agent_id FROM cli_tokens t JOIN agents a ON a.id = t.agent_id
+        `SELECT t.id, t.owner_id, t.agent_id, t.last_used_at FROM cli_tokens t JOIN agents a ON a.id = t.agent_id
          WHERE t.token_hash = ? AND t.agent_id IS NOT NULL AND (t.expires_at IS NULL OR t.expires_at > ?)
            AND a.state NOT IN ('DELETED', 'DELETING', 'ARCHIVED') AND a.migrated_to IS NULL`,
       )
-      .get(hashToken(token), new Date().toISOString()) as { id: string; owner_id: string; agent_id: string } | undefined;
+      .get(hashToken(token), new Date(now).toISOString()) as { id: string; owner_id: string; agent_id: string; last_used_at: string | null } | undefined;
     if (!row) return undefined;
-    this.db.prepare(`UPDATE cli_tokens SET last_used_at = ? WHERE id = ?`).run(new Date().toISOString(), row.id);
+    if (useIsDue(row.last_used_at, now)) {
+      noteUse(this.db, () => { this.db.prepare(`UPDATE cli_tokens SET last_used_at = ? WHERE id = ?`).run(new Date(now).toISOString(), row.id); });
+    }
     return { agentId: row.agent_id, ownerId: row.owner_id };
   }
 

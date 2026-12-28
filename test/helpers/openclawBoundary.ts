@@ -92,8 +92,15 @@ function releaseParsers(source: string, openclawContext: boolean): string[] {
 }
 
 // A release supplied to a boundary question is data. A literal used as a
-// comparison threshold, or assigned to a version pin, is local policy.
-const minimum = /["'`]2026\.(?:8(?:\.0)?|9(?:\.(?:0|6|8))?)["'`]|\[\s*2026\s*,\s*(?:8(?:\s*,\s*0)?|9(?:\s*,\s*[068])?)\s*,?\s*\]|\b2026\.(?:8(?:\.0)?|9(?:\.(?:0|6|8))?)(?![\w.])|\b2026\b/g;
+// comparison threshold, or assigned to a version pin, is local policy. Known
+// by its shape: a list of releases saw no minimum of a month not in it yet
+// (HB-2127). The year is one OpenClaw can have, so 2000 ms or 2048 MB is none.
+const YEAR = String.raw`20(?:2[6-9]|3\d)`;
+const minimum = new RegExp([
+  String.raw`["'\x60]${YEAR}\.\d+(?:\.\d+)?(?:-[\w.]+)?["'\x60]`,
+  String.raw`\[\s*${YEAR}\s*,\s*\d+(?:\s*,\s*\d+)?\s*,?\s*\]`,
+  String.raw`\b${YEAR}(?:\.\d+(?:\.\d+)?(?![\w.]))?\b`,
+].join('|'), 'g');
 function minimumCopies(code: string, shell: boolean): string[] {
   const hits: string[] = [];
   for (const m of code.matchAll(minimum)) {

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Readable } from 'node:stream';
@@ -75,6 +76,9 @@ function world(opts: { files?: boolean } = {}): World {
   return w;
 }
 
+/** A file's revision: the hash of its bytes, which the editor's next save names (HB-2111). */
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+
 /** A promise and the function that settles it, to hold a turn open. */
 const gate = () => { let open!: () => void; const p = new Promise<void>((r) => { open = r; }); return { p, open }; };
 
@@ -135,7 +139,7 @@ describe('core files', () => {
   it('reads one, tells a missing file from an empty one, and words a failed read', async () => {
     const w = world();
     const a = w.agent('a1');
-    expect(await w.files.core.read(a, 'SOUL.md')).toEqual({ ok: true, body: { name: 'SOUL.md', content: 'notes\n' } });
+    expect(await w.files.core.read(a, 'SOUL.md')).toEqual({ ok: true, body: { name: 'SOUL.md', content: 'notes\n', revision: sha256('notes\n') } });
     w.shell = () => ({ code: 3, stdout: '', stderr: 'boom' });
     const failed = await w.files.core.read(a, 'SOUL.md');
     expect(failed.ok).toBe(false);
@@ -148,7 +152,7 @@ describe('core files', () => {
     const a = w.agent('a1');
     w.store.setAgentParamFile('a1', 'soul', 'old {{x}}');
     const r = await w.files.core.save(a, 'SOUL.md', 'new text');
-    expect(r).toEqual({ ok: true, body: { saved: true } });
+    expect(r).toEqual({ ok: true, body: { saved: true, revision: sha256('new text') } });
     expect(w.shells.some((s) => s.includes('base64'))).toBe(true);
     expect(w.store.getAgent('a1')!.paramFiles?.soul).toBe('new text');
   });

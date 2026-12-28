@@ -13,7 +13,7 @@ import type { ProblemReportStore } from '../../store/problemReportStore.js';
 import type { Store } from '../../store/store.js';
 import { backupsDir } from '../backups/backupFiles.js';
 import {
-  boundInput, buildReport, endpointIdentity, issueUrl, knownProblems, lastPass, localContext, matchKnownProblems, readSource, redactForPublic, redactForView, redactReportSecrets, searchSource,
+  boundInput, buildReport, endpointIdentity, issueUrl, knownProblems, lastPass, localContext, matchKnownProblems, newestLines, readSource, redactForPublic, redactForView, redactReportSecrets, searchSource,
   type PublicRedactContext, type ReportFacts, type ReportInput,
 } from './problemReport.js';
 
@@ -156,26 +156,32 @@ export function createProblemReports(deps: ProblemReportsDeps): ProblemReports {
     const names = new Map(agents.map((a) => [a.id, a.name]));
     const since = Date.now() - 3 * 86_400_000;
     // The same failure again and again is one line with a count, not fifteen.
-    const seen = new Map<string, NonNullable<ReportFacts['failures']>[number] & { n: number }>();
+    const seen = new Map<string, NonNullable<ReportFacts['failures']>[number] & { n: number }>(), more = new Set<string>();
     for (const e of store.listEvents(agents.map((a) => a.id), 400, { eventLike: FAILURE_LIKE })) {
       if (!FAILURE_EVENT.test(e.event) || Date.parse(e.at) < since) continue;
-      const detail = e.detail ? Object.fromEntries(Object.entries(e.detail).filter(([k]) => !PERSON_KEYS.has(k))) : undefined;
+      // Nor its agent's id, which the row has by name: it took a quarter of what a report shows of the failure (HB-2164).
+      const detail = e.detail ? Object.fromEntries(Object.entries(e.detail).filter(([k, v]) => !PERSON_KEYS.has(k) && v !== e.agentId)) : undefined;
       // Bounded, not clipped to show: a report masks it whole, then clips it (#210).
       const text = detail && Object.keys(detail).length ? boundInput(redactReportSecrets(redactConsoleIdentities(JSON.stringify(detail))), 1000) : undefined;
       const key = `${e.agentId} ${e.event} ${text ?? ''}`;
       const had = seen.get(key);
       if (had) { had.n++; continue; }
-      if (seen.size >= 15) continue;
+      if (seen.size >= 15) { more.add(key); continue; }
       seen.set(key, { at: e.at, event: e.event, agent: names.get(e.agentId), ...(text ? { detail: text } : {}), n: 1 });
     }
     facts.failures = [...seen.values()].map(({ n, ...f }) => (n > 1 ? { ...f, event: `${f.event} ×${n}` } : f));
+    if (more.size) facts.moreFailures = more.size;
     if (agentRef) {
       const a = caller.owned(agentRef) ?? (owner ? store.getAgent(agentRef) : undefined);
       if (a && a.state !== 'DELETED') {
         const host = store.getHost(a.hostId);
         let logs: string | undefined;
         if (a.runtimeRef && a.state !== 'ARCHIVED') {
-          try { logs = await waitAtMost(() => providerFor(a.hostId).logs(a.runtimeRef!, 60), 15_000); } catch { /* no logs */ }
+          // Sixty lines can be megabytes, and what masks them takes everybody's time: held to a size first (HB-2007).
+          try {
+            const read = await waitAtMost(() => providerFor(a.hostId).logs(a.runtimeRef!, 60), 15_000);
+            if (read) logs = newestLines(read, 32_000);
+          } catch { /* no logs */ }
         }
         facts.agent = { name: a.name, state: a.state, ...(a.stateReason ? { reason: a.stateReason } : {}), ...(a.model ? { model: a.model } : {}),
           ...(a.image ? { image: a.image } : {}), ...(host && host.kind !== 'local' ? { onRunner: true } : {}), ...(logs ? { logs: redactReportSecrets(redactConsoleIdentities(logs)) } : {}) };
@@ -279,7 +285,12 @@ export function createProblemReports(deps: ProblemReportsDeps): ProblemReports {
       if (!had) return undefined;
       // A person's edit is masked like the rest before it is kept (2026-10-09); what comes back is what goes out, for them to read.
       const ctx = await reportRedaction(caller, had.agentId);
-      const patch = { ...(typeof b.title === 'string' && b.title.trim() ? { title: redactForPublic(boundInput(b.title, 200), ctx) } : {}), ...(typeof b.body === 'string' ? { body: redactForPublic(boundInput(b.body, 60_000), ctx) } : {}) };
+      const body = typeof b.body === 'string' ? boundInput(b.body, 60_000) : undefined;
+      const patch = {
+        ...(typeof b.title === 'string' && b.title.trim() ? { title: redactForPublic(boundInput(b.title, 200), ctx) } : {}),
+        // An edit past what a report holds loses its end, and says so there (HB-2164).
+        ...(body !== undefined ? { body: `${redactForPublic(body, ctx)}${body.length < b.body!.length ? '\n\n(The rest is left out: a report holds 60,000 characters.)' : ''}` } : {}),
+      };
       // A draft deleted meanwhile (Delete in another tab, before the write or
       // just after it) is not found, as the route's 404 says (HB-1738).
       if (!drafts.updateProblemReport(caller.ownerId, id, patch)) return undefined;

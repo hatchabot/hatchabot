@@ -115,10 +115,11 @@ fi
 # stand-ins, and said. Whose a set is cannot be told then, so the drill takes
 # the newest complete set, as an install with no key does, and its record
 # names no install.
-if ! { [ -r scripts/backup-owner.sh ] && . scripts/backup-owner.sh && declare -F key_owner set_owner >/dev/null; }; then
+if ! { [ -r scripts/backup-owner.sh ] && . scripts/backup-owner.sh && declare -F key_owner set_owner holds_set >/dev/null; }; then
   echo "  ⚠ Could not read $PWD/scripts/backup-owner.sh: this drill cannot tell whose sets are whose, so it takes the newest complete set and its record names no install." >&2
   key_owner() { :; }
   set_owner() { :; }
+  holds_set() { :; }
 fi
 DRILL_BY="$(key_owner)"
 # The record's owner: this install's mark; the drilled set's own when it is
@@ -369,15 +370,19 @@ else
   # Its run record first, its owner only for a set it would take, newest
   # first, and it stops at the first one kept: the owner of every set was read
   # before, a node for each one from before the owner file (second review).
+  # -H: a backups folder that is a link is looked through; every drill of one
+  # said there was no complete set (HB-2175). A folder there that holds no
+  # backup is somebody's own (holds_set): with no record it read as a set.
   BACKUP=""
   while IFS= read -r d; do
     [ -n "$d" ] || continue
+    if ! holds_set "$d"; then echo "  • $(basename "$d") holds no backup — passing over it" >&2; continue; fi
     st="$(set_state "$d")"
     if [ -n "$st" ] && [ "$st" != complete ]; then echo "  • $(basename "$d") is not a complete set (its run says \"$st\") — passing over it" >&2; continue; fi
     so="$(set_owner "$d")"
     if foreign_owner "$so"; then echo "  • $(basename "$d") is another Hatchabot install's set — passing over it" >&2; continue; fi
     BACKUP="$(cd "$d" && pwd)"; SET_OWNER="$so"; break
-  done < <(find "$BASE" -mindepth 1 -maxdepth 1 -type d -name '20??-??-??' | sort -r)
+  done < <(find -H "$BASE" -mindepth 1 -maxdepth 1 -type d -name '20??-??-??' | sort -r)
   [ -n "$BACKUP" ] || { REASON=no-complete-set; echo "✗ No complete backup set under $BASE" >&2; exit 1; }
 fi
 # What this drill's throwaway containers and volumes are labelled with: its
@@ -604,6 +609,14 @@ if [ -n "$order" ]; then
     # its start, and the time its restores begin, taken once here, not as
     # each is made (a drill's 180 minutes count from this).
     MADE_LABELS=(--label "hatchabot.restore-drill.started=$(proc_start "$$")" --label "hatchabot.restore-drill.at=$(date +%s)")
+    # Its databases are checked where they were restored, by the runtime
+    # image's Node (scripts/volume-databases.cjs, HB-2134): one can be damaged
+    # in an archive that reads whole. An image without it checks none. The
+    # set's record names the volumes whose copy may be what damaged one
+    # (UNSURE): in any other the agent's own file is damaged, and the copy is
+    # as it should be. A record from before that says neither: all may be.
+    DATABASES="$(cat scripts/volume-databases.cjs 2>/dev/null || true)"; export DATABASES
+    UNSURE="$(sed -n 's/.*"liveDatabases":\[\([^]]*\)\],"damaged":\[\([^]]*\)\].*/ \1 \2 /p' "$BACKUP/backup-status.json" 2>/dev/null | tr '",' '  ' || true)"
     n=0
     for i in $order; do
       name="${VOL_NAMES[$i]}"
@@ -617,7 +630,7 @@ if [ -n "$order" ]; then
       DRILL_CT="hatchabot-restore-drill-$$-$n"
       rc=0; made=0
       dk volume create --label "hatchabot.restore-drill=$DRILL_OWNER" "${MADE_LABELS[@]}" "$DRILL_VOL" >/dev/null || made=$?
-      files=""
+      files=""; bad=""
       if [ "$made" -eq 0 ]; then
         # As root, then chown — the same rules as the provider's importState:
         # a FRESH volume is root-owned, so extracting as the image's uid-1000
@@ -630,15 +643,16 @@ if [ -n "$order" ]; then
         files="$(${T:+$T $PER_RESTORE_SEC} docker run --rm --name "$DRILL_CT" --label "hatchabot.restore-drill=$DRILL_OWNER" "${MADE_LABELS[@]}" --sig-proxy=false \
           --network none --memory "$LIM_MEMORY" --memory-swap "$LIM_MEMORY" --cpus "$LIM_CPUS" --pids-limit 256 \
           --security-opt no-new-privileges --user root --entrypoint bash \
-          -v "$DRILL_VOL:/data" -v "${VOL_TGZ[$i]}:/in/vol.tgz:ro" "$IMAGE" \
-          -c 'cd /data && tar xzf /in/vol.tgz --no-same-owner && chown -R 1000:1000 /data && { find /data/.openclaw/agents /data/agents -type f 2>/dev/null | wc -l; }' \
+          -v "$DRILL_VOL:/data" -v "${VOL_TGZ[$i]}:/in/vol.tgz:ro" -e DATABASES "$IMAGE" \
+          -c 'cd /data && tar xzf /in/vol.tgz --no-same-owner && chown -R 1000:1000 /data && { find /data/.openclaw/agents /data/agents -type f 2>/dev/null | wc -l; } && { [ -z "$DATABASES" ] || node --no-warnings -e "$DATABASES" check /data 2>&1 || true; }' \
           </dev/null)" || rc=$?
       else rc="$made"
       fi
       dk rm -f "$DRILL_CT" >/dev/null 2>&1 || true
       dk volume rm -f "$DRILL_VOL" >/dev/null 2>&1 || true
       DRILL_CT=""; DRILL_VOL=""
-      files="$(printf '%s' "$files" | tr -dc '0-9')"
+      bad="$(awk '/^@db damaged / && n++ < 3 { print substr($0, 13) }' <<<"$files")"
+      files="$(sed 1q <<<"$files" | tr -dc '0-9')"
       # Its throwaway volume not made in its minute (124, or 137 when the
       # client had to be killed): docker's, not the restore's 15 minutes,
       # nor the archive's.
@@ -654,9 +668,13 @@ if [ -n "$order" ]; then
       elif [ -z "$files" ] || [ "$files" -eq 0 ]; then
         VOL_REST[$i]=0; VOL_NOTE[$i]=layout; fail=1
         echo "  ✗ $name: restored, but the OpenClaw layout is missing" >&2
+      elif [ -n "$bad" ] && { [ -z "$UNSURE" ] || [[ "$UNSURE" == *" $name "* ]]; }; then
+        VOL_REST[$i]=0; VOL_NOTE[$i]=database; fail=1
+        echo "  ✗ $name: restored, but a database in it is damaged: ${bad//$'\n'/; }" >&2
       else
         VOL_REST[$i]=1
         echo "  ✓ $name restores: $files files under agents/"
+        [ -z "$bad" ] || echo "    ⚠ a database in it is damaged, as it is in the agent itself: ${bad//$'\n'/; }"
       fi
     done
   fi

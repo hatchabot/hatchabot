@@ -14,6 +14,12 @@ cd "$(dirname "$0")/.."
 ME="${USER:-$(id -un)}"
 
 if [ ! -f .env ]; then
+  # With a database here, "any passphrase" would lose what it stores (HB-2190).
+  if [ -e data/hatchabot.sqlite ] || [ -e data/agentclaw.sqlite ]; then
+    lost=0; HATCHABOT_SECRET_KEY='' ./node_modules/.bin/tsx scripts/lost-key.ts || lost=$?
+    [ "$lost" = 0 ] || [ "$lost" = 3 ] || echo "✗ No .env here, and it could not be told whether the database in data/ holds stored credentials (above): a new key would lose them. Look again once $PWD/scripts/ensure-deps.sh has run." >&2
+    [ "$lost" = 0 ] || exit 1
+  fi
   echo "No .env found. Create one first (chmod 600) containing:"
   echo "  HATCHABOT_SECRET_KEY=<your passphrase>"
   echo "  PORT=8080"

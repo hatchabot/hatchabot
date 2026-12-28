@@ -1,8 +1,9 @@
 import { provisionRunning } from './helpers/provisionRunning.js';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
+import { fullDisk } from './helpers/fullDisk.js';
 import { testWorld } from './helpers/testWorld.js';
 import { listCrons, setCronEnabled, runCronNow, deleteCron, CronSystemOwnedError, cronShapeOk } from '../src/orchestrator/schedules/crons.js';
 import { msToEvery } from '../src/domain/newTask.js';
@@ -463,6 +464,23 @@ describe('POST /v1/agents/:id/ask', () => {
     expect(provider.execLog).toContainEqual(['agent', '--agent', 'kitchen', '-m', 'What is for dinner?']);
   });
 
+  it('gives the answer of its one turn on a full disk too, though the agent cannot be marked as read (HB-2167)', async () => {
+    const { store, provider, f } = await world();
+    provider.execResponses.set('agent --agent kitchen', { code: 0, stdout: 'Pasta tonight.\n', stderr: '' });
+    const said = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    onTestFinished(() => { said.mockRestore(); });
+    const freeDisk = fullDisk(store.rawDb());
+    const ask = () => f.inject({ method: 'POST', url: '/v1/agents/a1/ask', headers: as, payload: { text: 'What is for dinner?' } });
+    const res = await ask();
+    expect([res.statusCode, res.json()]).toEqual([200, { reply: 'Pasta tonight.' }]);
+    expect(provider.execLog.filter(([command]) => command === 'agent')).toHaveLength(1);
+    expect(said.mock.calls).toEqual([[expect.stringMatching(/marked as read: database or disk is full$/)]]);
+    expect(store.getAgentSeen(OWNER, 'a1')).toBeUndefined();
+    freeDisk();
+    expect((await ask()).statusCode).toBe(200);
+    expect(store.getAgentSeen(OWNER, 'a1')).toBeGreaterThan(0);
+  });
+
   it('is the owner\'s alone, needs a running agent and a message, and reports a failed turn', async () => {
     const { provider, f } = await world();
     expect((await f.inject({ method: 'POST', url: '/v1/agents/a1/ask', headers: { 'x-hatchabot-owner': 'someone-else' }, payload: { text: 'hi' } })).statusCode).toBe(404);
@@ -875,7 +893,7 @@ describe('a task aimed at a chat app the agent is no longer in (HB-0401)', () =>
   it('the last chat app gone: re-pointed at the console conversation, its old recipient cleared', async () => {
     const { retargetImplicitCrons } = await import('../src/orchestrator/schedules/crons.js');
     const { p, ref, edits } = await runtime([job()]);
-    const r = await retargetImplicitCrons(p, ref, 'kitchen', CONSOLE, [], []);
+    const r = await retargetImplicitCrons(p, ref, 'kitchen', CONSOLE, [], {});
     expect(r).toEqual({ changed: 1, failed: 0, held: [] });
     expect(edits()).toEqual([['cron', 'edit', 'j1', '--session', 'current', '--session-key', 'agent:kitchen:main', '--announce', '--best-effort-deliver',
       '--clear-channel', '--clear-to', '--clear-thread-id', '--clear-account']]);
@@ -884,7 +902,7 @@ describe('a task aimed at a chat app the agent is no longer in (HB-0401)', () =>
   it('one of several gone: re-pointed at the app that is left', async () => {
     const { retargetImplicitCrons } = await import('../src/orchestrator/schedules/crons.js');
     const { p, ref, edits } = await runtime([job()]);
-    const r = await retargetImplicitCrons(p, ref, 'kitchen', { channel: 'discord', to: 'user:abc123' }, [], ['discord']);
+    const r = await retargetImplicitCrons(p, ref, 'kitchen', { channel: 'discord', to: 'user:abc123' }, [], { discord: 'hatchabot' });
     expect(r.changed).toBe(1);
     expect(edits()).toEqual([['cron', 'edit', 'j1', '--announce', '--best-effort-deliver', '--channel', 'discord', '--to', 'user:abc123', '--clear-thread-id', '--clear-account']]);
   });
@@ -892,7 +910,7 @@ describe('a task aimed at a chat app the agent is no longer in (HB-0401)', () =>
   it('nobody to post to yet: quiet and remembered, as a task with no recipient is', async () => {
     const { retargetImplicitCrons } = await import('../src/orchestrator/schedules/crons.js');
     const { p, ref, edits } = await runtime([job()]);
-    const r = await retargetImplicitCrons(p, ref, 'kitchen', undefined, [], ['discord']);
+    const r = await retargetImplicitCrons(p, ref, 'kitchen', undefined, [], { discord: 'hatchabot' });
     expect(r).toEqual({ changed: 1, failed: 0, held: ['j1'] });
     expect(edits()).toEqual([['cron', 'edit', 'j1', '--no-deliver']]);
   });
@@ -900,7 +918,7 @@ describe('a task aimed at a chat app the agent is no longer in (HB-0401)', () =>
   it('a task quiet and held with its old channel still on it loses that channel when it goes to the console', async () => {
     const { retargetImplicitCrons } = await import('../src/orchestrator/schedules/crons.js');
     const { p, ref, edits } = await runtime([job({ delivery: { mode: 'none', channel: 'telegram', to: TG_ID } })]);
-    const r = await retargetImplicitCrons(p, ref, 'kitchen', CONSOLE, ['j1'], []);
+    const r = await retargetImplicitCrons(p, ref, 'kitchen', CONSOLE, ['j1'], {});
     expect(r).toEqual({ changed: 1, failed: 0, held: [] });
     expect(edits()[0]).toEqual(expect.arrayContaining(['--clear-channel', '--clear-to']));
   });
@@ -908,7 +926,7 @@ describe('a task aimed at a chat app the agent is no longer in (HB-0401)', () =>
   it('a task bound to a conversation of its own stays there, without the app it named', async () => {
     const { retargetImplicitCrons } = await import('../src/orchestrator/schedules/crons.js');
     const { p, ref, edits } = await runtime([job({ sessionTarget: 'current', sessionKey: 'agent:kitchen:other' })]);
-    await retargetImplicitCrons(p, ref, 'kitchen', CONSOLE, [], []);
+    await retargetImplicitCrons(p, ref, 'kitchen', CONSOLE, [], {});
     expect(edits()).toEqual([['cron', 'edit', 'j1', '--session', 'current', '--session-key', 'agent:kitchen:other', '--announce', '--best-effort-deliver',
       '--clear-channel', '--clear-to', '--clear-thread-id', '--clear-account']]);
   });
@@ -923,17 +941,59 @@ describe('a task aimed at a chat app the agent is no longer in (HB-0401)', () =>
     ];
     const { p, ref, edits } = await runtime(jobs);
     const target = { channel: 'telegram' as const, to: TG_ID };
-    expect(await retargetImplicitCrons(p, ref, 'kitchen', target, [], ['telegram'])).toEqual({ changed: 0, failed: 0, held: [] });
+    expect(await retargetImplicitCrons(p, ref, 'kitchen', target, [], { telegram: 'kitchen_bot' })).toEqual({ changed: 0, failed: 0, held: [] });
     expect(edits()).toEqual([]);
     p.shellAnswers.set('readCronStore', { code: 0, stderr: '', stdout: JSON.stringify({ jobs }) });
-    expect((await pendingRetarget(p, ref, 'kitchen', target, [], ['telegram']))!.ids).toEqual([]);
+    expect((await pendingRetarget(p, ref, 'kitchen', target, [], { telegram: 'kitchen_bot' }))!.ids).toEqual([]);
+  });
+
+  it('a task naming a bot the agent no longer has drops only the bot, whoever it is for, also with nobody else to post to (HB-2141)', async () => {
+    const { retargetImplicitCrons, pendingRetarget } = await import('../src/orchestrator/schedules/crons.js');
+    const asked = job({ delivery: { mode: 'announce', channel: 'telegram', to: 'telegram:10002', accountId: 'old_bot' } });
+    const { p, ref, edits } = await runtime([asked]);
+    p.shellAnswers.set('readCronStore', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [asked] }) });
+    for (const target of [{ channel: 'telegram' as const, to: TG_ID }, undefined]) {
+      expect((await pendingRetarget(p, ref, 'kitchen', target, [], { telegram: 'New_Bot' }))!.ids).toEqual(['j1']);
+      p.execLog.length = 0;
+      const remembered: unknown[] = [];
+      expect(await retargetImplicitCrons(p, ref, 'kitchen', target, [], { telegram: 'New_Bot' }, () => true, () => {}, (j) => { remembered.push(j.deliveryAccountId, edits().length); }))
+        .toEqual({ changed: 1, failed: 0, held: [] });
+      expect(edits()).toEqual([['cron', 'edit', 'j1', '--clear-account']]);
+      expect(remembered).toEqual(['old_bot', 0]); // as it was, before the edit: a later adopt knows its copy by it
+    }
+    // Refused: counted, and the task is left as it was. No longer the agent this pass is for: nothing is sent.
+    p.execResponses.set('cron edit', { code: 1, stdout: '', stderr: 'no' });
+    expect(await retargetImplicitCrons(p, ref, 'kitchen', undefined, [], { telegram: 'New_Bot' })).toEqual({ changed: 0, failed: 1, held: [] });
+    p.execLog.length = 0;
+    let looks = 0;
+    await retargetImplicitCrons(p, ref, 'kitchen', undefined, [], { telegram: 'New_Bot' }, () => ++looks < 4);
+    expect(edits()).toEqual([]);
+  });
+
+  it('a bot the agent still has is left in a task, in any case, and so is any bot while the agent\'s own are not known', async () => {
+    const { retargetImplicitCrons, tasksToRetarget } = await import('../src/orchestrator/schedules/crons.js');
+    const via = (id: string, delivery: object, more: object = {}) => job({ id, delivery: { mode: 'announce', to: TG_ID, ...delivery }, ...more });
+    const jobs = [
+      via('own', { channel: 'telegram', accountId: 'kitchen_bot' }),
+      via('discord', { channel: 'discord', to: 'user:abc123', accountId: 'hatchabot' }),
+      via('quiet', { mode: 'none', channel: 'telegram', accountId: 'old_bot' }),
+      via('theirs', { channel: 'whatsapp', to: '+15550100', accountId: 'old_bot' }),
+      via('system', { channel: 'telegram', accountId: 'old_bot' }, { declarationKey: 'openclaw.dreaming' }),
+    ];
+    const { p, ref, edits } = await runtime(jobs);
+    const target = { channel: 'telegram' as const, to: TG_ID };
+    expect(await retargetImplicitCrons(p, ref, 'kitchen', target, [], { telegram: 'Kitchen_Bot', discord: 'hatchabot' })).toEqual({ changed: 0, failed: 0, held: [] });
+    expect(edits()).toEqual([]);
+    const { listCrons } = await import('../src/orchestrator/schedules/crons.js');
+    p.execResponses.set('cron list', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [via('old', { channel: 'telegram', accountId: 'old_bot' })] }) });
+    expect(tasksToRetarget(await listCrons(p, ref, 'kitchen'), target, [], undefined)).toEqual([]); // tasks still being adopted
   });
 
   it('the quick check finds it, so a removal reaches the task within minutes', async () => {
     const { pendingRetarget } = await import('../src/orchestrator/schedules/crons.js');
     const { p, ref } = await runtime([]);
     p.shellAnswers.set('readCronStore', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [job()] }) });
-    expect(await pendingRetarget(p, ref, 'kitchen', CONSOLE, [], [])).toEqual({ ids: ['j1'], sig: 'j1@1000' });
+    expect(await pendingRetarget(p, ref, 'kitchen', CONSOLE, [], {})).toEqual({ ids: ['j1'], sig: 'j1@1000' });
   });
 
   it('the quick pass, end to end: a web-only agent\'s task for the bot it just lost lands in its console', async () => {

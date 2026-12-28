@@ -80,7 +80,7 @@ function typedHandle(raw: string | null | undefined): string | undefined {
 /** POST /v1/agents/:id/members/known: one of the people known from another agent. */
 const AddKnown = z.object({ userId: z.string().min(1) });
 
-const NO_ACCOUNTS_HERE = 'Chat on the web needs people to sign in to this Hatchabot — switch it to accounts or Google sign-in first (⚙ Settings → Access).';
+const NO_ACCOUNTS_HERE = 'Chat on the web needs people to sign in to this Hatchabot — switch it to accounts or Google sign-in first (⚙ Settings → You).';
 
 /** A refusal of the service, in its status and words. */
 function refuse(reply: FastifyReply, r: MemberRefusal): FastifyReply {

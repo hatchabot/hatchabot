@@ -881,7 +881,7 @@ describe("the words and the page name the machine of a derived image's own build
       };
       const raced = await del();
       expect(raced.statusCode, raced.body).toBe(409);
-      expect(raced.json().error).toBe('"media" is a derived image: delete it under Settings → Derived images, which also forgets its Dockerfile.');
+      expect(raced.json().error).toBe('"media" is a derived image: delete it under Settings → Advanced → Derived images, which also forgets its Dockerfile.');
       expect(dst.provider.tags.some((t) => t.tag === TAG)).toBe(true);
       dst.provider.tags = dst.provider.tags.filter((t) => t.tag !== TAG);
       // This machine's own, and one whose machine is not known: Derived images, as before.
@@ -891,7 +891,7 @@ describe("the words and the page name the machine of a derived image's own build
         expect((await row()).derived).toMatchObject({ name: 'media', status: 'READY', base: BASE });
         const refused = await del();
         expect(refused.statusCode, refused.body).toBe(400);
-        expect(refused.json().error).toContain('delete it under Settings → Derived images');
+        expect(refused.json().error).toContain('delete it under Settings → Advanced → Derived images');
         dst.provider.tags = dst.provider.tags.filter((t) => t.tag !== TAG);
       }
     } finally { await f.close(); }

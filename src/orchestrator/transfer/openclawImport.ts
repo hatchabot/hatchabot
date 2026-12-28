@@ -31,10 +31,14 @@ interface Cfg {
   bindings?: Array<{ agentId?: string; match?: { channel?: string; accountId?: string } }>;
   channels?: {
     telegram?: {
-      accounts?: Record<string, { botToken?: string; allowFrom?: string[]; enabled?: boolean }>;
+      accounts?: Record<string, { botToken?: string; allowFrom?: Array<string | number>; enabled?: boolean }>;
     };
   };
 }
+
+/** The people on an account's allowFrom, their ids as text: OpenClaw takes one written as a number too (HB-2142). */
+export const telegramIdsIn = (allowFrom: Array<string | number> | undefined): string[] =>
+  (allowFrom ?? []).map(String).filter((id) => /^\d{1,32}$/.test(id));
 
 export interface DiscoveredBot {
   accountId: string;
@@ -114,7 +118,7 @@ export async function discoverOpenclawAgents(
         ? {
             accountId,
             enabledInSource: account.enabled !== false,
-            allowFrom: (account.allowFrom ?? []).filter((id) => /^\d{1,32}$/.test(id)),
+            allowFrom: telegramIdsIn(account.allowFrom),
           }
         : undefined;
     const botId = botIdOf(account?.botToken);

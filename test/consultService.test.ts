@@ -1,10 +1,11 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { consultLimitsFromEnv, createConsults, type Consults } from '../src/orchestrator/consult/consults.js';
 import { askTimeoutFromEnv } from '../src/orchestrator/memory/agentMemory.js';
 import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import type { Agent } from '../src/domain/types.js';
+import { fullDisk } from './helpers/fullDisk.js';
 import { MemSecrets } from './helpers/memSecrets.js';
 
 /**
@@ -142,6 +143,25 @@ describe('a consult', () => {
     expect(await first).toMatchObject({ ok: true });
     expect(w.c.turns.inFlight('a')).toBe(false);
     expect(w.c.turns.inFlight('b')).toBe(false);
+  });
+
+  it('hands on the answer of a turn during which the disk filled, though the peer cannot be marked as read (HB-2167)', async () => {
+    const w = world();
+    w.agent('a'); w.agent('b');
+    w.store.setAgentPeers('a', ['b']);
+    const said = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    onTestFinished(() => { said.mockRestore(); });
+    let freeDisk = () => {};
+    w.answer = async () => { freeDisk = fullDisk(w.db); return { code: 0, stdout: 'soup\n', stderr: '' }; };
+    const consult = () => w.c.consult(w.tokenOf('a'), 'b', 'what is for dinner?');
+    expect(await consult()).toEqual({ ok: true, body: { reply: 'soup' } });
+    expect(said.mock.calls).toEqual([[expect.stringMatching(/marked as read: database or disk is full$/)]]);
+    expect(w.store.getAgentSeen(OWNER, 'b')).toBeUndefined();
+    freeDisk();
+    // Any other error is not the disk's: a stop that is out of time ends the consult.
+    w.answer = async () => ({ code: 0, stdout: 'soup\n', stderr: '' });
+    vi.spyOn(w.store, 'setAgentSeen').mockImplementation(() => { throw new Error('out of time'); });
+    expect(await consult()).toMatchObject({ status: 502, error: 'Consult failed: out of time' });
   });
 
   it('holds a caller waiting on two consults until the second is over', async () => {

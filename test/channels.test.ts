@@ -435,8 +435,9 @@ describe('a rename that never reached Telegram is retried, then remembered', () 
   it('parks a failed rename and finishes it on the next sweep', async () => {
     // The live failure: the bot stayed "Hatchabot (unassigned)" after a restore
     // and nothing remembered it should have changed.
-    // getMe + three setMyName attempts must all fail for the rename to be parked.
-    const { state, fetchImpl } = flaky(4);
+    // The lease's look at the bot (HB-2139), the rename's getMe and its three
+    // setMyName attempts must all fail for the rename to be parked.
+    const { state, fetchImpl } = flaky(5);
     const db = new Database(':memory:');
     const pool = new TelegramPoolProvisioner(db, new MemSecrets(), { fetchImpl, renameBackoffMs: [0, 0] });
     await pool.addToPool('bot', 'tok');
@@ -587,7 +588,7 @@ describe('Change bot and moves: the pool (night review, 2026-09-27)', () => {
 describe('a re-leased pool bot and its farewells (HB-0051, HB-0039)', () => {
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
-  it('the lease confirms every update waiting for the previous agent before anything else', async () => {
+  it('the lease confirms every update waiting for the previous agent before it changes or sends anything', async () => {
     const urls: string[] = [];
     const fetchImpl = (async (url: any) => {
       const u = String(url);
@@ -599,7 +600,8 @@ describe('a re-leased pool bot and its farewells (HB-0051, HB-0039)', () => {
     const pool = new TelegramPoolProvisioner(new Database(':memory:'), new MemSecrets(), { fetchImpl, log: (e) => events.push(e) });
     await pool.addToPool('recycled', 'tok');
     await pool.provision(REQ);
-    expect(urls.slice(0, 2)).toEqual(['getUpdates?offset=-1&limit=1&timeout=0', 'getUpdates?offset=7341&limit=1&timeout=0']);
+    // getMe: that there is a bot to lease (HB-2139).
+    expect(urls.slice(0, 3)).toEqual(['getMe', 'getUpdates?offset=-1&limit=1&timeout=0', 'getUpdates?offset=7341&limit=1&timeout=0']);
     expect(events).toContain('pool.updates_dropped');
     // The idempotent re-lease of the same agent drops nothing.
     urls.length = 0;

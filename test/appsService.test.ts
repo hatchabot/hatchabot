@@ -123,8 +123,11 @@ describe('the apps', () => {
     const plain = await w.svc.installed.inspect(w.repo, 'HEAD', undefined);
     expect(plain).toMatchObject({ sha: SHA, ask: [expect.objectContaining({ key: 'mailbox' }), expect.objectContaining({ key: 'mode' })] });
     expect(plain.chat).toBeUndefined();
-    const named = await w.svc.installed.inspect(w.repo, 'HEAD', 'Kitchen Helper');
+    const named = await w.svc.installed.inspect(w.repo, 'HEAD', { ownerId: OWNER, name: 'Kitchen Helper' });
     expect(named.chat).toContain('kitchen-helper');
+    // One that will have a numbered slug: the folder and name it will really have (HB-2185).
+    w.store.insertAgent({ ...w.store.getAgent(agent(w, 'agent').id)!, id: 'other', name: 'Сад', slug: 'agent-2' });
+    expect((await w.svc.installed.inspect(w.repo, 'HEAD', { ownerId: OWNER, name: 'Кухня' })).chat).toContain('agent-3');
     await expect(w.svc.installed.inspect('not a source', 'HEAD', undefined)).rejects.toBeInstanceOf(AppError);
   });
 
@@ -274,7 +277,7 @@ describe('the apps', () => {
     w.manifest = { ...MANIFEST, chat: '{env}', description: '  Record the harvest.  ', env: {} };
     const first = { agentId: a.id, app: 'demoapp', source: w.repo, ref: 'HEAD', sha: SHA, manifest: w.manifest, installedAt: 'now' };
     const literal = { ...first, sha: 'b'.repeat(40), manifest: { ...MANIFEST, chat: 'Record the harvest. ', env: { MODE: 'first' } } };
-    expect((await w.svc.installed.inspect(w.repo, 'HEAD', a.name)).chat).toBe('Record the harvest.');
+    expect((await w.svc.installed.inspect(w.repo, 'HEAD', { ownerId: OWNER, name: 'Garden notes' })).chat).toBe('Record the harvest.');
     w.store.setAgentApp({ ...first, guidanceNotice: 'current' });
     expect(w.svc.installed.appView(a)?.guidance?.text).toBe('Record the harvest.');
     expect(guidanceAfterChange(first, literal, a.slug, 'app-update')).toBeUndefined();

@@ -8,6 +8,7 @@ import Database from 'better-sqlite3';
 import { InspectReadError, listInspectableFiles, readInspectableFile, readTranscript, utf8Prefix } from '../src/orchestrator/diagnostics/inspect.js';
 import type { RuntimeProvider } from '../src/providers/provider.js';
 import { pathEntry } from './helpers/scriptEnv.js';
+import { ScriptAgent } from './helpers/scriptAgent.js';
 
 /**
  * Read-only volume inspection for archived agents. A script-aware fake
@@ -16,11 +17,7 @@ import { pathEntry } from './helpers/scriptEnv.js';
  */
 
 function fakeProvider(respond: (script: string) => string, code = 0): RuntimeProvider {
-  return {
-    async execShellOnVolume(_ref: string, script: string) {
-      return { code, stdout: respond(script), stderr: '' };
-    },
-  } as unknown as RuntimeProvider;
+  return new ScriptAgent((script) => ({ code, stdout: respond(script), stderr: '' }));
 }
 
 describe('a read that fails is not an empty one (#151)', () => {
@@ -112,13 +109,11 @@ describe('readTranscript', () => {
     mkdirSync(join(base, 'sessions'), { recursive: true });
     mkdirSync(join(base, 'agent'));
     const scripts: string[] = [];
-    const provider = {
-      async execShellOnVolume(_ref: string, script: string) {
-        scripts.push(script);
-        const r = spawnSync('/bin/bash', ['-c', script.replace(/T=\/tmp\//, `T=${root}/`)], { env: { HOME: root, PATH: binEntry, AGENTS_DIR: agents, TMPDIR: root }, encoding: 'utf8' });
-        return { code: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
-      },
-    } as unknown as RuntimeProvider;
+    const provider = new ScriptAgent((script) => {
+      scripts.push(script);
+      const r = spawnSync('/bin/bash', ['-c', script.replace(/T=\/tmp\//, `T=${root}/`)], { env: { HOME: root, PATH: binEntry, AGENTS_DIR: agents, TMPDIR: root }, encoding: 'utf8' });
+      return { code: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+    });
     // `wal`: written as 2026.9 does (WAL), closed cleanly ('clean', no -wal
     // left) or with its last writes still in a -wal beside it ('left').
     const db = (sessions: Record<string, object[]>, main?: string, wal?: 'clean' | 'left') => {
@@ -173,7 +168,7 @@ describe('readTranscript', () => {
         expect(t.totalTurns).toBe(5);
         expect(t.turns.at(-1)!.text).toContain('Boston DevConf');
         expect(readdirSync(join(v.base, 'agent')).sort()).toEqual(wal === 'left' ? ['openclaw-agent.sqlite', 'openclaw-agent.sqlite-wal'] : ['openclaw-agent.sqlite']);
-        expect(readdirSync(v.root).filter((f) => f.startsWith('hatchabot-inspect'))).toEqual([]); // its copy is gone
+        expect(readdirSync(v.root).filter((f) => f.startsWith('hatchabot-'))).toEqual([]); // its copy is gone
       } finally { chmodSync(join(v.base, 'agent'), 0o755); }
       v.rmRoot();
     }

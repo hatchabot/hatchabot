@@ -23,20 +23,22 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { mockPortableState } from './mockPortableState.js';
 import { createGunzip, gzipSync } from 'node:zlib';
 import { dockerNames } from '../domain/dockerNames.js';
+import { imageToRunOk } from './dockerImages.js';
 import { createHash } from 'node:crypto';
 import { ProviderError, VOLUME_GONE, VolumeGoneError, VolumeUntouchedError, type ImageFacts } from './provider.js';
 import type { CompressedSwap } from '../domain/swap.js';
 import { PassThrough, Readable } from 'node:stream';
 
 import { findShellOperation, type MockShellOperation, type MockWebChatTurn } from './mockShellOperations.js';
-export { importsTook } from './mockShellOperations.js';
+export { importsTook, noSendTook } from './mockShellOperations.js';
 
 const EMPTY_VOLUME = gzipSync(Buffer.alloc(1024));
 
 interface MockRuntime {
   instanceRef?: string;
   spec: RuntimeSpec;
-  phase: 'absent' | 'stopped' | 'running';
+  /** Docker's own states: `restarting` is a gateway that keeps quitting, which Docker starts again and again. */
+  phase: 'absent' | 'stopped' | 'running' | 'restarting' | 'paused' | 'dead';
   purged: boolean;
   runningGateway?: { mode: 'password' | 'token'; value?: string };
 }
@@ -114,6 +116,9 @@ export class MockProvider implements RuntimeProvider {
 
   async provision(spec: RuntimeSpec): Promise<{ runtimeRef: string; instanceRef?: string }> {
     this.lastSpec = spec;
+    // As the real one: a name Docker could not run is refused before anything is made.
+    const image = spec.image ?? this.image;
+    if (!imageToRunOk(image)) throw new ProviderError(`bad image ref ${image}`, 'That image name is not valid.');
     const runtimeRef = spec.previousRef ?? this.runtimeRefFor(spec);
     if (spec.memory) {
       const b = (v: string | undefined) => { const m = /^(\d+(?:\.\d+)?)([mg])$/.exec(v ?? ''); return m ? Math.round(Number(m[1]) * (m[2] === 'g' ? 1024 ** 3 : 1024 ** 2)) : 0; };
@@ -151,7 +156,10 @@ export class MockProvider implements RuntimeProvider {
   }
 
   async stop(runtimeRef: string): Promise<void> {
-    this.#require(runtimeRef).phase = 'stopped';
+    const rt = this.#require(runtimeRef);
+    // As Docker: it refuses a paused one, and a dead one has nothing to stop and stays dead.
+    if (rt.phase === 'paused') throw new ProviderError('cannot stop container: container is paused, unpause it first', 'The agent could not be stopped.');
+    if (rt.phase !== 'dead') rt.phase = 'stopped';
     this.#closeKept(runtimeRef.split('#')[0]!.replace(/^mock:\/\//, ''));
   }
   /** As the real one: a browser that keeps logins is closed (it writes its profile), then it is not running. */
@@ -192,6 +200,8 @@ export class MockProvider implements RuntimeProvider {
     if (!rt || rt.phase === 'absent') return { phase: 'absent' };
     const identity = { ...(identify && rt.instanceRef ? { instanceRef: rt.instanceRef } : {}), ...(rt.spec?.buildRevision ? { buildRevision: rt.spec.buildRevision } : {}) };
     if (rt.phase === 'stopped') return { phase: 'stopped', ...identity };
+    if (rt.phase === 'restarting') return { phase: 'starting', ...identity };
+    if (rt.phase !== 'running') return { phase: 'error', message: `container state: ${rt.phase}`, ...identity };
     const threshold = this.opts.healthyAfter ?? 0;
     const healthy = this.#healthChecks++ >= threshold;
     if (credential) {
@@ -234,7 +244,7 @@ export class MockProvider implements RuntimeProvider {
   #execUnavailable(runtimeRef: string): ExecResult | undefined {
     const phase = this.#runtime(runtimeRef)?.phase;
     if (phase === 'running') return undefined;
-    return { code: 1, stdout: '', stderr: phase === 'stopped' ? 'container is not running' : 'No such container' };
+    return { code: 1, stdout: '', stderr: !phase || phase === 'absent' ? 'No such container' : phase === 'restarting' || phase === 'paused' ? `container is ${phase}` : 'container is not running' };
   }
 
   /** Per-call exec options seen, in order (tests assert the timeouts long turns ask for). */
@@ -389,7 +399,8 @@ export class MockProvider implements RuntimeProvider {
 
   infoOverride = new Map<string, Partial<RuntimeInfo>>();
   async info(runtimeRef?: string): Promise<RuntimeInfo> {
-    return { imageId: 'mock-image', openclawVersion: 'mock', ...(runtimeRef && (!runtimeRef.includes('#') || this.#runtime(runtimeRef)) ? this.infoOverride.get(runtimeRef.split('#')[0]!) : {}) };
+    const timeZone = runtimeRef && this.runtimes.get(runtimeRef)?.spec.env?.TZ;
+    return { imageId: 'mock-image', openclawVersion: 'mock', ...(timeZone ? { timeZone } : {}), ...(runtimeRef && (!runtimeRef.includes('#') || this.#runtime(runtimeRef)) ? this.infoOverride.get(runtimeRef.split('#')[0]!) : {}) };
   }
   /** One listing for many: counted, so a test can see a menu load did not inspect each. */
   versionListings = 0;
@@ -408,13 +419,15 @@ export class MockProvider implements RuntimeProvider {
   imagePluginInstall: 'link' | 'npm' = 'link';
   /** What the mock image claims to run; tests set a 2026.8+ version to see the port paths. */
   imageOpenclawVersion = 'mock';
-  async daemonPlatform() { return 'linux/amd64'; }
+  /** The CPU its Docker runs on and its images are built for; tests set another for a runner. */
+  platform = 'linux/amd64';
+  async daemonPlatform() { return this.platform; }
   async currentImageInfo(image?: string): Promise<RuntimeInfo> {
     // A named tag answers with that tag's id from `tags` (tests set them), and none named is
     // the provider's image, as the real providers read it (HB-1557); one not in `tags` answers 'mock-image'.
     const ref = image ?? this.image;
     const known = this.tags.find((t) => t.tag === ref) ?? this.tags.find((t) => t.imageId === ref && t.openclawVersion) ?? this.tags.find((t) => t.imageId === ref);
-    return { platform: 'linux/amd64', imageId: known?.imageId ?? 'mock-image', buildInputs: known?.buildInputs, openclawVersion: known?.openclawVersion ?? this.imageOpenclawVersion, channels: this.imageChannels, embedEngine: this.imageEmbedEngine, plugins: this.imagePlugins, pluginInstall: this.imagePluginInstall };
+    return { platform: this.platform, imageId: known?.imageId ?? 'mock-image', buildInputs: known?.buildInputs, openclawVersion: known?.openclawVersion ?? this.imageOpenclawVersion, channels: this.imageChannels, embedEngine: this.imageEmbedEngine, plugins: this.imagePlugins, pluginInstall: this.imagePluginInstall };
   }
 
   tags: ImageTagInfo[] = [{ tag: 'hatchabot-runtime:latest', imageId: 'mock-image' }];

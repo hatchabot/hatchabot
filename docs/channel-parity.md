@@ -52,7 +52,7 @@ exists because BotFather caps an account at about 20 bots; Discord has no cap.
 | Bot renamed | a DM from the bot | a DM from the bot | — (no rename) |
 | Agent moved to another bot | "moving to @X", then the old bot stops | "moving to the bot X", then the old bot is parked | same as Discord |
 | App removed from the agent | goodbye DM | goodbye DM | goodbye DM |
-| Agent archived | goodbye DM; bot back to the pool | goodbye DM; bot parked, kept for the agent (restore takes it back unless another agent took it) | same as Discord |
+| Agent archived | goodbye DM; bot back to the pool | goodbye DM; bot parked, kept for the agent (restore takes it back unless another agent took it), its people still linked | same as Discord |
 | Agent deleted | goodbye DM; bot back to the pool | goodbye DM; bot parked | same as Discord |
 | A pool bot reused by a new agent | "this bot is now X" to its previous regulars | same | same |
 | Password recovery link | via a Telegram bot the person talks to | via a Discord bot they are linked on, when no Telegram can carry it | — |

@@ -119,7 +119,7 @@ export function formatBuildInputs(i: BuildInputs): string {
 }
 
 const union = (a: readonly string[], b: readonly string[]): string[] => [...new Set([...a, ...b])];
-const sameSet = (a: readonly string[], b: readonly string[]): boolean => {
+export const sameSet = (a: readonly string[], b: readonly string[]): boolean => {
   const s = new Set(a);
   return s.size === new Set(b).size && b.every((x) => s.has(x));
 };
@@ -324,14 +324,17 @@ export function buildWay(w: BuildInputs, settings: SettingsBuild | undefined): '
  * runner's row offers it after a Check, only when the runner's image is
  * missing or runs another OpenClaw: said, HB-1515 re-review). "Build … on <runner> (Settings
  * → Advanced → Runtime images)" pointed its owner at a build that never runs
- * there. `here`: `where` is this machine, by its host's kind, never by its
- * name: the local host's name is "This machine (<hostname>)", and a move back
- * here was told to install it on itself (HB-1515 review).
+ * there. Nor has that page had a build button since v2.155.0: it promotes
+ * what is built, and the Hatchabot agent builds (build_base_candidate, the
+ * same route), so it is who to ask (HB-2107). `here`: `where` is this
+ * machine, by its host's kind, never by its name: the local host's name is
+ * "This machine (<hostname>)", and a move back here was told to install it on
+ * itself (HB-1515 review).
  */
 export function settingsBuildOn(what: string, where: string, here: boolean): string {
   return here
-    ? `${what} on this machine (Settings → Advanced → Runtime images)`
-    : `${what} on this machine (Settings → Advanced → Runtime images), make it this machine's default and copy it to ${where} (Settings → Hosts → Check, then Install image or Update image, offered when its image is missing or runs another OpenClaw)`;
+    ? `${what} on this machine (ask the Hatchabot agent)`
+    : `${what} on this machine (ask the Hatchabot agent), make it this machine's default (Settings → Advanced → Runtime images) and copy it to ${where} (Settings → Hosts → Check, then Install image or Update image, offered when its image is missing or runs another OpenClaw)`;
 }
 
 /**

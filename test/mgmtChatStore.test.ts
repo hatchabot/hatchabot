@@ -38,7 +38,7 @@ const RECOMMENDATION_READS = [
   'localAccount', 'emailForOwner',
   // summarizeSourceUsage
   'listAllActiveAgents', 'listAIProfiles', 'usageCursor', 'practiceUsageFor', 'modelCallHoursFor', 'modelCallSlotsFor',
-  'tokenIncreases', 'tokenIncreasesByAgent', 'limitHitsFor', 'firstTokenSampleAt',
+  'tokenIncreases', 'limitHitsFor', 'firstTokenSampleAt',
   // buildScorecard, assessModelChange and buildTokenHealth (runningModelOf: a deleted source's record too)
   'formerAIProfile', 'listAgentClasses', 'modelCallHoursForAgents', 'loopMarks', 'consultEvents', 'listTokenActions',
   'getContextCap', 'lastMainCompactions',

@@ -22,6 +22,19 @@
 
   /** The phone runs (the page opened 360 and 390 px wide): what has to fit a phone screen. The desktop suite is skipped there. */
   const P = {
+    // What was not shared as an agent came in may be many folders (HB-2152): in a toast its start was above the screen.
+    aLongNoticeCanBeReadToItsStart: async () => {
+      window.__confirmByHand = true;
+      try {
+        void askNotice(Array.from({ length: 40 }, (_, i) => 'Folder ' + (i + 1) + ': /home/tester/garden/plans/of/another/year/' + (i + 1)).join('\n'));
+        await until(() => $('confirmDlg').open);
+        const dlg = $('confirmDlg'), box = dlg.getBoundingClientRect(), text = $('confirmText');
+        ok('all of it on the screen: ' + Math.round(box.top) + ' to ' + Math.round(box.bottom) + ' of ' + innerHeight, box.top >= 0 && box.bottom <= innerHeight);
+        dlg.scrollTop = 0;
+        const r = text.getBoundingClientRect();
+        ok('its start can be scrolled to', r.top >= box.top && text.contains(document.elementFromPoint(r.left + 20, r.top + 8)));
+      } finally { window.__confirmByHand = false; if ($('confirmDlg').open) $('confirmYes').click(); }
+    },
     phoneConsoleSafeArea: async () => {
       seenReply('a1');
       const root = document.documentElement, names = ['--safe-top', '--safe-bottom', '--safe-left', '--safe-right'];

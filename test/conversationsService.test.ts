@@ -45,6 +45,39 @@ function world(): World {
 }
 const at = (ms: number) => JSON.stringify({ 'agent:main:main': { updatedAt: ms, lastChannel: 'webchat' } });
 
+describe('a session time an agent wrote that is not a real time (HB-2222)', () => {
+  // An agent is not trusted and writes its own sessions file. A time past the
+  // range of a Date (> 8.64e15 ms) once threw inside newestActivity, so the
+  // agent list's uncaught `newestActivity(sessions)` (src/orchestrator/lifecycle/
+  // agentList.ts) threw and GET /v1/agents answered 500 — one bad session record
+  // in one agent blanked the home screen for the whole household. Each odd shape
+  // must now read as no activity.
+  for (const [shape, stdout] of [
+    ['a time past the Date range', '{"agent:main:main":{"updatedAt":9e15}}'],
+    ['a negative time', '{"agent:main:main":{"updatedAt":-1000}}'],
+    ['a non-numeric string', '{"agent:main:main":{"updatedAt":"whenever"}}'],
+    ['a value that is not a number', '{"agent:main:main":{"updatedAt":null}}'],
+  ] as const) {
+    it(`reads ${shape} as no activity, so the list does not throw`, async () => {
+      const w = world();
+      const a = w.agent('a1');
+      w.sessions = () => ({ code: 0, stdout, stderr: '' });
+      expect(w.c.newestActivity(await w.c.sessionsFor(a))).toBeUndefined(); // the agent list's uncaught call
+      expect(await w.c.lastActiveFor(a)).toBeUndefined();
+    });
+  }
+
+  it('a real time alongside an out-of-range one still shows, so activity is not lost', async () => {
+    const w = world();
+    const a = w.agent('a1');
+    w.sessions = () => ({ code: 0, stdout: JSON.stringify({
+      'agent:main:main': { updatedAt: 9e15 },
+      'agent:main:chat': { updatedAt: 1_700_000_000_000 },
+    }), stderr: '' });
+    expect(w.c.newestActivity(await w.c.sessionsFor(a))).toBe(new Date(1_700_000_000_000).toISOString());
+  });
+});
+
 describe('the sessions read', () => {
   it('is read once, cached, then answered at once and refreshed behind the answer after a minute', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });

@@ -611,6 +611,26 @@ export type OthersElsewhere = 'a copy was downloaded' | 'held' | false;
 export const copyElsewhere = (agent: { exportedAt?: string; state: string }): boolean => !!agent.exportedAt && agent.state !== 'RUNNING';
 
 /**
+ * A copy to run elsewhere, a move's too, was made at `at`, with its Telegram
+ * bot in it or without (HB-2132). A shared house bot goes only with a copy
+ * the machine's owner makes (transfer.ts `mayCopyBot`): left out of a
+ * member's, it was still given up here, its token deleted, as if the copy had
+ * it. So the times of the copies without it are kept. One not among them, an
+ * older release's or any that took the bot, counts as having it, and so does
+ * a later one without it: what the earlier one took may be answering still.
+ */
+export function noteCopy(store: Pick<Store, 'agentHold' | 'getAgent' | 'setAgentExportedAt' | 'setAgentHold'>, agentId: string, at: string, tookBot: boolean): void {
+  const before = store.getAgent(agentId)?.exportedAt;
+  store.setAgentExportedAt(agentId, at);
+  if (tookBot || (before && !withoutBot(store, agentId, before))) return;
+  store.setAgentHold(agentId, 'copy-without-bot', before ? `${before} ${at}` : at);
+}
+const withoutBot = (store: Pick<Store, 'agentHold'>, agentId: string, at: string): boolean => (store.agentHold(agentId, 'copy-without-bot') ?? '').split(' ').includes(at);
+
+/** No copy made since it last ran, nor the move it left by, took its Telegram bot (`noteCopy`): the bot is still this machine's to give to another agent. */
+export const botStayed = (store: Pick<Store, 'agentHold'>, agent: { id: string; exportedAt?: string }): boolean => !!agent.exportedAt && withoutBot(store, agent.id, agent.exportedAt);
+
+/**
  * Its bot may still be answering from the other Docker: an agent held there,
  * whose container on the Docker that has its volume comes back at that
  * Docker's start and polls its bot. Archive and Delete do not give such a

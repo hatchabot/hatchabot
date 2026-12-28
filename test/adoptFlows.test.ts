@@ -23,6 +23,7 @@ import { markBusy } from '../src/orchestrator/coordination/busy.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import { quietOperations } from './helpers/quietOperations.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
+import { MAX_DATA_SOURCES } from '../src/orchestrator/apps/dataSourceLimits.js';
 
 const tmp = mkdtempSync(join(tmpdir(), 'acl-adopt-'));
 const cfgPath = join(tmp, 'openclaw.json');
@@ -73,7 +74,7 @@ beforeAll(() => {
         telegram: {
           accounts: {
             techbot: { botToken: '111:aaa', enabled: true, allowFrom: ['999'] },
-            freshbot: { botToken: '222:bbb', enabled: true },
+            freshbot: { botToken: '222:bbb', enabled: true, allowFrom: [10001] }, // a number, which OpenClaw takes too
           },
         },
       },
@@ -108,6 +109,16 @@ describe('Discovery — GET /v1/openclaw/agents', () => {
     expect(by['tech'].bot).toMatchObject({ accountId: 'techbot', enabledInSource: true });
     expect(by['tech'].alreadyAdoptedAs).toBe('Garden Advisor'); // matched by bot id 111
     expect(by['fresh'].alreadyAdoptedAs).toBeUndefined(); // not imported
+  });
+
+  it('lists the people of a bot so that the new agent takes them, an id written as a number too (HB-2142)', async () => {
+    const w = await makeWorld();
+    const { agents } = (await w.f.inject({ method: 'GET', url: '/v1/openclaw/agents', headers: as() })).json();
+    const { bot } = agents.find((a: { id: string }) => a.id === 'fresh');
+    // As the page sends it (doAdopt in web/app/create.js): the ids it was given, back.
+    const made = await w.f.inject({ method: 'POST', url: '/v1/agents', headers: as(), payload: { name: 'Fresh Start', aiProfileId: 'p1', hostId: 'h1', skipPool: true, seedMembers: bot.allowFrom } });
+    expect([made.statusCode, made.json().error]).toEqual([202, undefined]);
+    expect(w.store.listAllowedChannelUserIds(made.json().id)).toEqual(['10001']);
   });
 
   it('is refused to a non-host-owner (403)', async () => {
@@ -430,6 +441,20 @@ describe('Data-folder scan — POST /v1/workspaces/scan-paths', () => {
     const res = await w.f.inject({ method: 'POST', url: '/v1/workspaces/scan-paths', headers: as(), payload: { path: wsTech } });
     expect(res.statusCode).toBe(200);
     expect(res.json().candidates).toContain(dataDir);
+  });
+
+  it('offers as many as one agent can hold, and says how many more there are (HB-2152)', async () => {
+    const w = await makeWorld();
+    const ws = join(tmp, 'workspace-many');
+    const dirs = Array.from({ length: MAX_DATA_SOURCES + 8 }, (_, i) => join(repoTmp, 'many', `year-${i}`));
+    for (const d of [ws, ...dirs]) mkdirSync(d, { recursive: true });
+    const scan = async (named: string[]) => {
+      writeFileSync(join(ws, 'AGENTS.md'), named.map((d) => `Read ${d}.`).join('\n'));
+      const { candidates, more } = (await w.f.inject({ method: 'POST', url: '/v1/workspaces/scan-paths', headers: as(), payload: { path: ws } })).json();
+      return [candidates.length, more];
+    };
+    expect(await scan(dirs)).toEqual([MAX_DATA_SOURCES, 8]);
+    expect(await scan(dirs.slice(8))).toEqual([MAX_DATA_SOURCES, 0]);
   });
 
   it('is refused to a non-host-owner (403)', async () => {

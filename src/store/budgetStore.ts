@@ -39,6 +39,20 @@ export class BudgetStore {
     return r ? { at: r.at, ...(r.told_at ? { toldAt: r.told_at } : {}) } : undefined;
   }
 
+  /**
+   * The month's figure was corrected downwards (HB-2170): a mark at more than `spent` was not
+   * reached after all, and is told when it is. What its owner did about the 100% one since (a
+   * Start, a model of their own) was an answer to the wrong figure: at the real limit the
+   * budget acts again, where it left the agent alone until the 1st.
+   */
+  dropBudgetMarks(scope: string, month: string, spent: number, usd: number): void {
+    this.db.transaction(() => {
+      this.db.prepare(`UPDATE budget_pauses SET resumed_by = 'corrected' WHERE scope = ? AND month = ? AND resumed_by = 'owner' AND resumed_at >=
+        (SELECT at FROM budget_marks WHERE scope = budget_pauses.scope AND month = budget_pauses.month AND level = 100 AND usd = ? AND usd > ?)`).run(scope, month, usd, spent);
+      this.db.prepare(`DELETE FROM budget_marks WHERE scope = ? AND month = ? AND usd = ? AND usd * MIN(level, 100) / 100 > ?`).run(scope, month, usd, spent);
+    })();
+  }
+
   pruneBudgetMarks(beforeMonth: string): number {
     return this.db.prepare(`DELETE FROM budget_marks WHERE month < ?`).run(beforeMonth).changes
       + this.db.prepare(`DELETE FROM budget_pauses WHERE month < ? AND resumed_at IS NOT NULL`).run(beforeMonth).changes;

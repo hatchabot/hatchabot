@@ -4,6 +4,7 @@ import { request, type ClientRequest, type IncomingMessage } from 'node:http';
 import Fastify, { type FastifyReply } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { consoleRedirect, consoleRelayType, consoleRelayBody, decodeConsoleSettings, readConsoleGateway, readConsoleSettings, setConsoleRelayHeaders } from '../src/api/console/consoleRelay.js';
+import { redactConsoleJsonText } from '../src/domain/consoleIdentityShape.js';
 import { cpuMs } from './helpers/cpuTime.js';
 
 vi.mock('node:http', async importOriginal => {
@@ -31,6 +32,55 @@ describe('the HTTP relay supplies one browser MIME type', () => {
     const header = 'text/html' + piece.repeat(4000) + ';!!';
     expect(consoleRelayType(header)).toBe('application/octet-stream');
     expect(cpuMs(() => consoleRelayType(header), 50)).toBeLessThan(50);
+  });
+});
+
+describe('masking a gateway answer stays linear (HB-2092)', () => {
+  const identity = ['owner-' + 'a'.repeat(24), 'hatchabot.invalid'].join('@');
+  // redactConsoleJsonText runs on the gateway's bytes before anything parses
+  // them (the HTTP relay here, and the owner's websocket). Its literal pattern
+  // used to retry from every quote inside an unclosed string, so one string
+  // that never closed held the whole process for minutes (80 KB ≈ 4 s, each
+  // doubling four times longer). It must stay linear whatever the gateway sends.
+  it('a JSON string the gateway never closes is masked in linear time', () => {
+    const hostile = (n: number) => '{"type":"event","x":"\\u0041' + '\\"'.repeat(n);
+    expect(cpuMs(() => redactConsoleJsonText(hostile(40_000)), 100)).toBeLessThan(100);
+    // Twice the escaped quotes is about twice the work, not four times.
+    expect(cpuMs(() => redactConsoleJsonText(hostile(80_000)), 200)).toBeLessThan(200);
+    // A lone trailing backslash takes the close's `\\?$` branch; without that
+    // branch the same text backtracks from every quote again (3.6 s at 80 KB).
+    expect(cpuMs(() => redactConsoleJsonText(hostile(80_000) + '\\'), 200)).toBeLessThan(200);
+  });
+  it('an answer of many tiny "\\u" literals costs no thrown parse apiece', () => {
+    // Each "\u" literal is four characters — too short to hold a 48-character
+    // identity — so the length guard returns it without JSON.parse. Without the
+    // guard every one threw: 8 MB of them held the process about 6.5 s (HB-2092).
+    const tiny = (n: number) => '"\\u"'.repeat(n);
+    expect(cpuMs(() => redactConsoleJsonText(tiny(100_000)), 100)).toBeLessThan(100);
+    expect(cpuMs(() => redactConsoleJsonText(tiny(200_000)), 200)).toBeLessThan(200);
+  });
+  it('literals just long enough to try parsing, and broken, stay linear (the worst that remains)', () => {
+    // >= 50 characters with \u but invalid JSON still reach JSON.parse and
+    // throw, which the length guard cannot skip, so this is the worst case left
+    // and must at least stay linear (8 MB ≈ 0.4 s in the review). HB-2092.
+    const broken = (n: number) => ('"\\u' + 'z'.repeat(49) + '"').repeat(n); // 53-character literals
+    expect(cpuMs(() => redactConsoleJsonText(broken(20_000)), 300)).toBeLessThan(300);
+    expect(cpuMs(() => redactConsoleJsonText(broken(40_000)), 600)).toBeLessThan(600);
+  });
+  it('still decodes a \\u-escaped identity in a closed string and masks it', () => {
+    const body = JSON.stringify({ message: 'refused ' + identity }).replace('@', '\\u0040');
+    expect(redactConsoleJsonText(body)).toBe('{"message":"refused <redacted>"}');
+  });
+  it('leaves valid JSON that holds no identity byte-for-byte', () => {
+    const plain = '{"a":"\\u0041 plain","n":12,"k":"a\\"b\\\\c"}';
+    expect(redactConsoleJsonText(plain)).toBe(plain);
+  });
+  it('the HTTP relay returns, masked, for an unclosed JSON answer rather than hanging', async () => {
+    // A plain identity before the never-closing string: the final pass still masks it.
+    const hostile = Buffer.from('{"who":"' + identity + '","x":"\\u0041' + '\\"'.repeat(80_000));
+    const safe = await consoleRelayBody({ status: 200, headers: { 'content-type': 'application/json' }, body: hostile });
+    expect(safe.status).toBe(200);
+    expect(safe.body.toString()).not.toContain(identity);
   });
 });
 

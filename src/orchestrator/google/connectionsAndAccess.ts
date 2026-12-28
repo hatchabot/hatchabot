@@ -12,11 +12,12 @@ import { createAccessChecks, type AccessChecks } from './accessChecks.js';
 import { createClientSecretDelivery, type ClientSecretDelivery } from './clientSecretDelivery.js';
 import { createConnectionVault, type ConnectionVault } from './connectionVault.js';
 import { createGoogleClient, type GoogleClient } from './googleClient.js';
+import { createNoSendPass, type NoSendPass } from './noSendPass.js';
 
 /**
  * The Google connections and access service (HB-0808): the Google
  * accounts connected here, which agent holds which, and what each
- * agent can reach. Four parts:
+ * agent can reach. Five parts:
  *
  *  - `client` (googleClient.ts): the installation's OAuth client (read,
  *    saved, removed), the consent round-trip's single-use states, and an
@@ -24,6 +25,8 @@ import { createGoogleClient, type GoogleClient } from './googleClient.js';
  *  - `delivery` (clientSecretDelivery.ts): a new client secret reaching the
  *    agents that hold the old one, and the pass every ten minutes for those
  *    that were busy or failed;
+ *  - `noSend` (noSendPass.ts): "no send" reaching the running agents that do
+ *    not have it, soon after the start and every ten minutes;
  *  - `vault` (connectionVault.ts): the caller's connections, a connection
  *    deleted, attached to an agent and detached, an agent's Disconnect, the
  *    accounts an agent's own gog lists, and the pass every ten minutes for
@@ -35,7 +38,7 @@ import { createGoogleClient, type GoogleClient } from './googleClient.js';
  * it too: a start or wake syncs the agent's accounts and looks at what it
  * can reach (`connSyncDeps`). Nothing here knows about HTTP: who is asking,
  * the consent's cookie, the redirect address and the reply's words are the
- * route file's (src/api/data/googleRoutes.ts). `stop()` ends the two passes'
+ * route file's (src/api/data/googleRoutes.ts). `stop()` ends the passes'
  * timers.
  *
  * The rules themselves are their own modules, used beyond this feature:
@@ -45,11 +48,12 @@ import { createGoogleClient, type GoogleClient } from './googleClient.js';
 export interface ConnectionsAndAccess {
   client: GoogleClient;
   delivery: ClientSecretDelivery;
+  noSend: NoSendPass;
   vault: ConnectionVault;
   access: AccessChecks;
   /** What googleConnections.ts and accessOverview.ts need to reach an agent on a host. */
   connSyncDeps(hostId: string): ConnectionSyncDeps & VerifyDeps;
-  /** End the client-secret pass's timer and the vault's: at shutdown. */
+  /** End the passes' timers: at shutdown. */
   stop(): void;
 }
 
@@ -73,7 +77,7 @@ export interface GoogleDeps {
   syncDocsHeld: (agent: Agent, provider: RuntimeProvider) => Promise<void>;
   /** A log line for a pass that failed. */
   warn: (detail: Record<string, unknown>, msg: string) => void;
-  /** How often the client-secret pass and the vault's pass run: 0, never (tests). */
+  /** How often the client-secret pass, the "no send" pass and the vault's pass run: 0, never (tests). */
   sweepEveryMs: number;
   /**
    * Tell an owner something to act on, on their chat app (the routes'
@@ -100,13 +104,15 @@ export function createConnectionsAndAccess(deps: GoogleDeps): ConnectionsAndAcce
   const helpers = { getOAuthClient, connSyncDeps, syncGoogleDocs };
   const connectionDeps = { ...deps, store: store.connections };
   const delivery = createClientSecretDelivery({ ...connectionDeps, getAgent: id => store.getAgent(id) }, helpers);
+  const noSend = createNoSendPass({ ...connectionDeps, getAgent: id => store.getAgent(id) }, helpers);
   const vault = createConnectionVault({ ...connectionDeps, reads: store }, helpers);
   return {
     client: createGoogleClient(connectionDeps, helpers, delivery),
     delivery,
+    noSend,
     vault,
     access: createAccessChecks(deps, helpers),
     connSyncDeps,
-    stop: () => { stopEach(() => delivery.stop(), () => vault.stop()); },
+    stop: () => { stopEach(() => delivery.stop(), () => noSend.stop(), () => vault.stop()); },
   };
 }

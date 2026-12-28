@@ -821,7 +821,7 @@
         await until(() => tile(hw.name) && tile(hw.name).classList.contains('v2st-note'));
         openV2Agent('a1', 'overview');
         const why = await until(() => byText('#v2AgentDlg .v2why li', 'No Telegram bot was free'));
-        ok('it names where to attach one: ' + why.textContent, why.textContent.includes('Messaging → Telegram'));
+        ok('it names where to attach one: ' + why.textContent, why.textContent.includes('(its Telegram tab)'));
         v2Close();
         // The restore question no longer promises a BotFather prompt.
         window.__confirmAnswer = false;
@@ -1254,7 +1254,7 @@
           eq('both requests are live', [readSignal?.aborted, saveSignal?.aborted], [false, false]);
           if (leave === 'agent') await v2SwitchAgent('a2');
           if (leave === 'panel') $('v2tab-files').click();
-          if (leave === 'close') $('v2AgentBar').querySelector('.v2sclose').click();
+          if (leave === 'close') { $('v2AgentBar').querySelector('.v2sclose').click(); await until(() => !v2AgentDlg.open); } // asked first, its edit not being saved yet (HB-2151)
           if (leave === 'native close') {
             const closed = new Promise(resolve => v2AgentDlg.addEventListener('close', resolve, { once: true }));
             v2AgentDlg.close();

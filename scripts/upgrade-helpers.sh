@@ -757,6 +757,15 @@ unmark_rolled_back() {
 # for good (HB-1431). REPAIR_FAILED, which finish reads, is each script's.
 repair_failed() { REPAIR_FAILED=1; exit 7; }
 
+# A stop often comes twice: a terminal that closes hangs up what runs in it
+# twice, milliseconds apart, and a person presses Ctrl-C again. The second one
+# ended the script while its finish put the old release back, and left the tree
+# half-changed (HB-2176). So from the first on, and in every rollback, none of
+# the three ends it, nor what it runs (but for what sets its own: rollback).
+# Nor does a reader that has gone (`| tee log`, ended by the same Ctrl-C): the
+# next word written would end it as surely (its review).
+hold_signals() { trap '' INT TERM HUP PIPE; }
+
 # ---- The last definition here ----
 # A script that has it has every one above: each checks for it once this
 # file is read, and stops before it changes anything when it has not.

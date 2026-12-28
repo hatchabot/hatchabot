@@ -25,7 +25,8 @@ export interface Shim {
   /** Make `funnel --bg …` change the configuration and then fail with this output (a command that timed out after tailscaled applied it). */
   failFunnelAfterApplying(message: string | null): void;
   /** Make `serve --bg …` fail with this output (a Linux user who is not Tailscale's operator: access denied). */
-  failServe(message: string | null): void;
+  /** `once`: the next one only, as when another program is changing the configuration. */
+  failServe(message: string | null, once?: boolean): void;
   cleanup(): void;
 }
 
@@ -80,7 +81,7 @@ if (args[0] === 'serve' && args[1] === 'status') {
 }
 // serve --bg [--https=N | --http=N] [--set-path=P] <target>: one handler set, Funnel off on that port (as the CLI's applyFunnel(false)).
 if (args[0] === 'serve' && args.includes('--bg')) {
-  if (fs.existsSync(path.join(dir, 'fail-serve'))) { console.error(fs.readFileSync(path.join(dir, 'fail-serve'), 'utf8')); process.exit(1); }
+  for (const f of ['fail-serve', 'fail-serve-once'].map((n) => path.join(dir, n))) if (fs.existsSync(f)) { console.error(fs.readFileSync(f, 'utf8')); if (f.endsWith('once')) fs.rmSync(f); process.exit(1); }
   const flag = (n) => (args.find((a) => a.startsWith('--' + n + '=')) || '').split('=')[1];
   const http = flag('http'), port = flag('https') || http || '443';
   const mount = flag('set-path') || '/';
@@ -89,7 +90,7 @@ if (args[0] === 'serve' && args.includes('--bg')) {
   const target = args[args.length - 1];
   const cfg = read('serve.json', {});
   cfg.TCP = { ...(cfg.TCP || {}), [port]: http ? { HTTP: true } : { HTTPS: true } };
-  cfg.Web = { ...(cfg.Web || {}), [hp]: { Handlers: { ...(((cfg.Web || {})[hp] || {}).Handlers || {}), [mount]: { Proxy: /^\d+$/.test(target) ? 'http://127.0.0.1:' + target : target } } } };
+  cfg.Web = { ...(cfg.Web || {}), [hp]: { Handlers: { ...(((cfg.Web || {})[hp] || {}).Handlers || {}), [mount]: target.startsWith('text:') ? { Text: target.slice(5) } : target.startsWith('/') ? { Path: target } : { Proxy: /^\d+$/.test(target) ? 'http://127.0.0.1:' + target : target } } } };
   if (cfg.AllowFunnel) delete cfg.AllowFunnel[hp];
   write('serve.json', cfg);
   console.log('Available within your tailnet:\nhttps://' + hp + mount);
@@ -124,7 +125,8 @@ if (args[0] === 'funnel') {
   if (fs.existsSync(path.join(dir, 'fail-funnel'))) { console.error(fs.readFileSync(path.join(dir, 'fail-funnel'), 'utf8')); process.exit(1); }
   const target = args[args.length - 1];
   cfg.TCP = { ...(cfg.TCP || {}), [https]: { HTTPS: true } };
-  cfg.Web = { ...(cfg.Web || {}), [hp]: { Handlers: { '/': { Proxy: target } } } };
+  // The port's other paths stay (as the CLI's SetWebHandler), and are on the internet with it: Funnel is let in per host:port.
+  cfg.Web = { ...(cfg.Web || {}), [hp]: { Handlers: { ...(((cfg.Web || {})[hp] || {}).Handlers || {}), '/': { Proxy: target } } } };
   cfg.AllowFunnel = { ...(cfg.AllowFunnel || {}), [hp]: true };
   write('serve.json', cfg);
   if (fs.existsSync(path.join(dir, 'fail-funnel-after'))) { console.error(fs.readFileSync(path.join(dir, 'fail-funnel-after'), 'utf8')); process.exit(1); }
@@ -158,7 +160,7 @@ export function tailscaleShim(): Shim {
     failFunnel: (message) => { if (message === null) rmSync(join(dir, 'fail-funnel'), { force: true }); else writeFileSync(join(dir, 'fail-funnel'), message); },
     failOff: (on) => { if (on !== false) writeFileSync(join(dir, 'fail-off'), on === true ? '1' : String(on)); else rmSync(join(dir, 'fail-off'), { force: true }); },
     failFunnelAfterApplying: (message) => { if (message === null) rmSync(join(dir, 'fail-funnel-after'), { force: true }); else writeFileSync(join(dir, 'fail-funnel-after'), message); },
-    failServe: (message) => { if (message === null) rmSync(join(dir, 'fail-serve'), { force: true }); else writeFileSync(join(dir, 'fail-serve'), message); },
+    failServe: (message, once) => { if (message === null) rmSync(join(dir, 'fail-serve'), { force: true }); else writeFileSync(join(dir, once ? 'fail-serve-once' : 'fail-serve'), message); },
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }

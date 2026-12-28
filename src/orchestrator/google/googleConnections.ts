@@ -252,7 +252,7 @@ export class OAuthStateJar {
 type AttachedConnections = Pick<Store, 'listAgentConnections'> & Pick<ConnectionStore, 'getConnection'>;
 
 export interface ConnectionSyncDeps {
-  store: Pick<ConnectionStore, 'getConnection' | 'markConnectionMaterialized' | 'recordAccessCheck'
+  store: Pick<ConnectionStore, 'getConnection' | 'markConnectionMaterialized' | 'markNoSend' | 'attachmentsWithNoSend' | 'recordAccessCheck'
     | 'noteConnectionRemoved' | 'addConnectionRemoval' | 'clearConnectionRemoval'>
     & Pick<Store, 'listAgentConnections' | 'listAccessChecks' | 'connectionRemovals' | 'getAgent' | 'listConnections'>;
   secrets: SecretStore;
@@ -443,18 +443,120 @@ function credentialsScript(client: OAuthClient): string[] {
 }
 
 /**
+ * "No send" for one account, in gog's own settings on the volume: there it
+ * holds for every later command. The flag `--gmail-no-send`, which the import
+ * was given before, holds only for the command it is given to, so nothing
+ * was ever switched off (HB-2116).
+ */
+const noSendCommand = (email: string, on: boolean): string => `gog config no-send ${on ? 'set' : 'remove'} "${email}"`;
+
+/**
+ * "No send" put in place in an agent for every account attached with it,
+ * with no import: an account attached before HB-2116 was fixed is there
+ * already, and so may one be that cannot be imported now (made with another
+ * OAuth client, its token gone). One recorded as in place is asked for too:
+ * the agent can switch it off itself, and a volume put back by hand holds
+ * that copy's. One gog does not take is recorded as not in place. In the
+ * agent's connection turn. `onVolume`: the agent is stopped and its volume
+ * was just put back from a copy, which holds that night's "no send" or none;
+ * run there as removeQueuedOnVolume is, so it starts with it in place.
+ * Answers why some could not be, undefined when all are.
+ */
+export async function putNoSendInPlace(
+  deps: Pick<ConnectionSyncDeps, 'store' | 'provider' | 'log'>,
+  agent: { id: string; runtimeRef: string; image?: string | null },
+  opts: { onVolume?: boolean } = {},
+): Promise<string | undefined> {
+  const { store, provider } = deps;
+  const all = store.attachmentsWithNoSend(agent.id).filter((o) => isAccountEmail(o.email));
+  if (!all.length) return undefined;
+  const at = new Date().toISOString();
+  const script = [
+    // First, as in removeQueuedOnVolume. A volume from before its first account has none to keep from sending: the import brings both.
+    ...(opts.onVolume ? [`export GOG_HOME='${GOG_HOME}'`, `[ -f "$GOG_HOME/keyring_password" ] || { echo 'NO ACCOUNTS'; exit 0; }`] : []),
+    ...all.map((o, i) => `{ ~/.local/bin/${noSendCommand(o.email, true)} || ${noSendCommand(o.email, true)}; } >/dev/null && echo "NO SEND ${i}" || echo "NOT TAKEN ${i}"`),
+  ].join('\n');
+  const res = opts.onVolume
+    ? await provider.execShellOnVolume(agent.runtimeRef, script, { image: agent.image ?? undefined })
+    : await provider.execShell(agent.runtimeRef, script);
+  const said = (re: RegExp) => new Set([...res.stdout.matchAll(re)].map((m) => Number(m[1])));
+  const done = said(/^NO SEND (\d+)$/gm), refused = said(/^NOT TAKEN (\d+)$/gm);
+  all.forEach((o, i) => {
+    // Neither said: it was never asked (its machine stopped answering), and what is known stays.
+    if (refused.has(i) && o.inPlace) store.markNoSend(agent.id, o.connectionId, null);
+    if (!done.has(i) || o.inPlace) return;
+    store.markNoSend(agent.id, o.connectionId, at);
+    deps.log?.('connection.no_send_in_place', { agentId: agent.id, email: o.email, ...(opts.onVolume ? { beforeStart: true } : {}) });
+  });
+  if (done.size === all.length || /^NO ACCOUNTS$/m.test(res.stdout)) return undefined;
+  return (res.stderr.trim() || 'gog did not take it').slice(0, 300);
+}
+
+/**
+ * The connections recorded as having "no send" in place in an agent that
+ * gog's own settings do not name: the agent can switch it off itself, when
+ * asked to in its chat. The caller records them as not in place, so the app
+ * says so at once and the pass puts it back (noSendPass.ts). None when gog's
+ * list cannot be read: only a list it gave is an answer (as gogList).
+ */
+export async function noSendGone(
+  deps: Pick<ConnectionSyncDeps, 'provider'> & { store: Pick<ConnectionStore, 'attachmentsWithNoSend'> },
+  agentId: string, runtimeRef: string,
+): Promise<string[]> {
+  const known = deps.store.attachmentsWithNoSend(agentId).filter((a) => a.inPlace);
+  if (!known.length) return [];
+  let named: unknown;
+  try {
+    const res = await deps.provider.execShell(runtimeRef, '~/.local/bin/gog config no-send list --json 2>/dev/null || gog config no-send list --json 2>/dev/null');
+    named = (JSON.parse(res.stdout) as { accounts?: unknown } | null)?.accounts;
+  } catch { return []; }
+  if (!Array.isArray(named) || !named.every((e) => typeof e === 'string')) return [];
+  // It keeps an address trimmed and in small letters.
+  return known.filter((a) => !named.includes(a.email.trim().toLowerCase())).map((a) => a.connectionId);
+}
+
+/**
+ * After a restore, while the agent is stopped: what was known of its "no
+ * send" is forgotten, as its volume is a copy's now, and it is put in place
+ * there, so the agent does not start with sending on for the seconds before
+ * the start's sync (HB-2116; as HB-1207 for a removed account). What this
+ * could not do that sync does first.
+ */
+export async function noSendOnRestoredVolume(
+  deps: Pick<ConnectionSyncDeps, 'store' | 'provider' | 'log'>,
+  agent: { id: string; runtimeRef: string; image?: string | null },
+): Promise<void> {
+  await withConnectionLock(agent.id, async () => {
+    for (const a of deps.store.listAgentConnections(agent.id)) deps.store.markNoSend(agent.id, a.connectionId, null);
+    const why = await putNoSendInPlace(deps, agent, { onVolume: true }).catch((err: unknown) => {
+      rethrowIfCrash(err);
+      return String((err as Error)?.message ?? err).slice(0, 300);
+    });
+    if (why) deps.log?.('connection.no_send_failed', { agentId: agent.id, error: why, beforeStart: true });
+  });
+}
+
+/**
  * One account's import. --force: the vault's token is the authority, and gog
  * refuses an email it already holds ("entry already exists … use --force") —
  * every rebuild and wake logged a false failure and a re-consented token never
  * landed (review, 2026-09-29).
+ *
+ * "No send" goes in first, and without it nothing is imported: at no moment
+ * is the account there with sending on. With sending allowed, one left from
+ * before is taken out (gog keeps it past a detach); that failing stops
+ * nothing: sending stays off, the safe way round.
  */
 function importCommand(one: AccountImport): string {
-  return `echo ${JSON.stringify(one.b64Token)} | base64 -d | ~/.local/bin/gog auth import --email "${one.email}" --refresh-token-stdin --no-input --force${one.noSend ? ' --gmail-no-send' : ''}`;
+  const put = `echo ${JSON.stringify(one.b64Token)} | base64 -d | ~/.local/bin/gog auth import --email "${one.email}" --refresh-token-stdin --no-input --force`;
+  if (!one.noSend) return `{ ~/.local/bin/${noSendCommand(one.email, false)} >/dev/null 2>&1 || true; }; ${put}`;
+  return `{ why=$(~/.local/bin/${noSendCommand(one.email, true)} 2>&1 >/dev/null) || { echo "'no send' could not be put in place, so the account was not imported: $why" >&2; false; }; } && ${put}`;
 }
 
 /** An import that exited 0: stamped as of when the client and token were read, and gog holds it now (the access overview's last check). */
 function imported(deps: ConnectionSyncDeps, agentId: string, one: AccountImport, readAt: string): void {
   deps.store.markConnectionMaterialized(agentId, one.connectionId, readAt);
+  deps.store.markNoSend(agentId, one.connectionId, one.noSend ? readAt : null);
   deps.store.recordAccessCheck(agentId, 'google', one.email.toLowerCase(), true);
   deps.log?.('connection.materialized', { agentId, email: one.email });
 }
@@ -572,7 +674,7 @@ export async function testGmail(
     ok: true,
     messages: label.messagesTotal,
     ...(unread !== undefined ? { unread } : {}),
-    detail: `Gmail works: the sign-in is good, and the inbox answered (${n(label.messagesTotal)} messages${unread !== undefined ? `, ${n(unread)} unread` : ''}). ${attached?.gmailNoSend ? 'Sending is switched off here, and was not tried.' : 'Sending was not tried.'}`,
+    detail: `Gmail works: the sign-in is good, and the inbox answered (${n(label.messagesTotal)} messages${unread !== undefined ? `, ${n(unread)} unread` : ''}). ${attached?.noSendInPlace ? 'Sending is switched off here, and was not tried.' : 'Sending was not tried.'}`,
   };
 }
 
@@ -893,6 +995,10 @@ async function syncConnectionsNow(
     deps.store.listAgentConnections(agentId).map((a) => deps.store.getConnection(a.connectionId)?.email).filter((e): e is string => !!e),
   );
   const stillAttached = (connectionId: string) => deps.store.listAgentConnections(agentId).some((x) => x.connectionId === connectionId);
+  // "No send" before all else: an account already there is not left able to
+  // send while the rest is synced, nor one no import reaches (HB-2116).
+  const noSendFailed = await putNoSendInPlace(deps, { id: agentId, runtimeRef }).catch((err: unknown) => String((err as Error)?.message ?? err).slice(0, 300));
+  if (noSendFailed) deps.log?.('connection.no_send_failed', { agentId, error: noSendFailed });
   // Reconcile FIRST: pull off any platform account this agent still has
   // materialized but is no longer attached to — e.g. it was detached while the
   // agent was STOPPED, so the live detach never ran and the credential would
@@ -946,4 +1052,5 @@ async function syncConnectionsNow(
       ...deps.store.listAccessChecks(agentId).filter((c) => c.kind === 'google').map((c) => c.subject),
     ]);
   }
+  for (const connectionId of await noSendGone(deps, agentId, runtimeRef)) deps.store.markNoSend(agentId, connectionId, null);
 }

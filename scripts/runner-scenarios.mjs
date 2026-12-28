@@ -43,7 +43,8 @@
  * under that very name is this machine's image by id, or the same build by
  * its labels (OpenClaw, extra packages, build inputs, user; on another CPU
  * the published image of that OpenClaw with the same extra packages, run as
- * node), which it says; otherwise it prints SKIP I and installs nothing.
+ * node), which it says; otherwise it prints Skipped I and installs nothing
+ * (never SKIP: live.mjs would record the whole run as a skip, HB-2124).
  * --no-image skips I, not I0. The summary's "Install image check:" line
  * says what was checked, and live.mjs records it in docs/live-test-runs.md
  * (a pass without it is not one). --install-image is accepted and changes
@@ -475,7 +476,7 @@ async function main() {
     await installImage(local, runner, hereImg, 'the runner behind');
   } else if (defaultName.includes('@')) {
     installNotes.push('Install image not run: the default is named by its digest');
-    log(`SKIP I: this machine's default is named by its digest (${defaultName}), which Install image refuses (a runner pulls it from its registry). Nothing was installed.`);
+    log(`Skipped I: this machine's default is named by its digest (${defaultName}), which Install image refuses (a runner pulls it from its registry). Nothing was installed.`);
   } else {
     // Installed only when the runner's image under the name Install publishes
     // is this machine's already, by id or as the same build by its labels:
@@ -489,7 +490,7 @@ async function main() {
       await installImage(local, runner, hereImg, how);
     } else {
       installNotes.push(`Install image not run: the runner's ${defaultName} is another build`);
-      log(`SKIP I: ${runner.name}'s ${defaultName} (${described(runnerImg)}) is not this machine's image (${described(hereImg)}), by id or as the same build by its labels, and installing it would change what the agents there that follow their default are rebuilt onto. ` +
+      log(`Skipped I: ${runner.name}'s ${defaultName} (${described(runnerImg)}) is not this machine's image (${described(hereImg)}), by id or as the same build by its labels, and installing it would change what the agents there that follow their default are rebuilt onto. ` +
         'Nothing was installed. The copy check (I0) changed no name; check Install itself once the two match, or Install image from the app when that change is wanted.');
     }
   }

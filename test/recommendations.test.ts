@@ -266,7 +266,8 @@ describe('the list: each check becomes an item, ranked', () => {
     const items = w.list().items;
     const lim = items.find((x) => x.id === 'budget:a1')!;
     expect(lim).toMatchObject({ kind: 'budget-limit', alert: true, title: 'Garden Notes passed its $50 budget' });
-    expect(lim.action).toMatchObject({ kind: 'set-budget', path: '/v1/agents/a1/budget', body: { atLimit: 'pause' } });
+    expect(lim.action).toMatchObject({ kind: 'set-budget', path: '/v1/agents/a1/budget' });
+    expect(lim.action!.body).toEqual({ usd: expect.any(Number) }); // the amount alone: what happens at the limit stays, changed since or not (HB-2206)
     const pace = items.find((x) => x.id === 'budget-pace:a2')!;
     expect(pace.kind).toBe('budget-pace');
     expect(pace.alert).toBeUndefined();
@@ -289,7 +290,8 @@ describe('the list: each check becomes an item, ranked', () => {
     const card = w.list({ machineOwner: true }).items.find((x) => x.id === 'budget:machine')!;
     expect(card.concern).toContain('Most of it ($960) is one agent\'s: "Theirs" (owned by Second Account), whose usage is read from its own container.');
     // Warn stays until it is set back: the button promises no month, and the effect says to set it back (release review B).
-    expect(card.action).toMatchObject({ kind: 'set-budget', label: 'Set it to warn', method: 'PUT', path: '/v1/budgets/machine', body: { usd: 50, atLimit: 'warn' } });
+    expect(card.action).toMatchObject({ kind: 'set-budget', label: 'Set it to warn', method: 'PUT', path: '/v1/budgets/machine' });
+    expect(card.action!.body).toEqual({ atLimit: 'warn' }); // not the amount: one raised since stays (HB-2206)
     expect(card.secondary![0]).toMatchObject({ kind: 'set-budget', label: expect.stringMatching(/^Raise it to \$/), path: '/v1/budgets/machine' });
     // Every agent but the manager is paused: not "it keeps working".
     expect(card.effect!.text).toMatch(/^Left as it is, the agents it paused stay paused until November 1 \(about \d+ days\)\. /);
@@ -298,7 +300,7 @@ describe('the list: each check becomes an item, ranked', () => {
     // A cheaper-model budget: the effect names the setting warn replaces.
     w.store.setBudget('machine', OWNER, 50, 'cheaper', iso(NOW));
     const cheaper = w.list({ machineOwner: true }).items.find((x) => x.id === 'budget:machine')!;
-    expect(cheaper.action).toMatchObject({ label: 'Set it to warn', body: { usd: 50, atLimit: 'warn' } });
+    expect(cheaper.action).toMatchObject({ label: 'Set it to warn', body: { atLimit: 'warn' } });
     expect(cheaper.effect!.text).toMatch(/^Left as it is, the agents it moved run on a cheaper model until November 1\. Set to warn, in place of "cheaper model", it starts what only it paused, and puts back what only it moved, now, and stays at warn until you set it back \(to "cheaper model" on November 1\); raising it to \$\d+ switches them back now$/);
     w.store.setBudget('machine', OWNER, 50, 'pause', iso(NOW));
     // Spread: nobody named, and the raise is its button, as before.
@@ -450,11 +452,16 @@ describe('one cause, one item', () => {
     expect(items.find((x) => x.id === 'card:c_remove')).toMatchObject({ kind: 'proposal', action: { label: 'Remove its budget' } });
     expect(items.find((x) => x.id === 'card:c_cap')).toMatchObject({ kind: 'proposal', action: { label: 'Remove its cap' } });
     expect(items.find((x) => x.id === 'conversation:a1')!.action).toMatchObject({ kind: 'context-cap', body: { tokens: 150_000 } });
-    // The same raise, proposed by the Hatchabot agent: one item, its click.
-    card('c_raise', 'set_budget', '/v1/agents/a1/budget', { ...raise.body });
+    // The same raise, proposed by the Hatchabot agent: one item, its click. Its card says what happens at the limit too (set_budget
+    // in mgmt/restTools.ts), which the item leaves as it is: the budget's own is the same raise (HB-2206), another is not.
+    const usd = raise.body!.usd;
+    expect(raise.body).toEqual({ usd });
+    card('c_warn', 'set_budget', '/v1/agents/a1/budget', { usd, atLimit: 'warn' });
+    card('c_raise', 'set_budget', '/v1/agents/a1/budget', { usd, atLimit: 'pause' });
     items = w.list().items;
     expect(items.find((x) => x.id === 'budget:a1')).toMatchObject({ proposalId: 'c_raise', action: { kind: 'confirm-card' } });
     expect(items.some((x) => x.id === 'card:c_raise')).toBe(false);
+    expect(items.find((x) => x.id === 'card:c_warn')).toMatchObject({ kind: 'proposal' });
   });
 
   it('the quality guard\'s switch-back card is the switch-back item', () => {

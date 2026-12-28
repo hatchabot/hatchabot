@@ -64,6 +64,30 @@ dir_state() {
 ENV_VALUE_SED='s/[\\"$`]/\\&/g'
 env_value() { printf '"%s"' "$(printf '%s' "$1" | sed "$ENV_VALUE_SED")"; }
 
+# With sudo this is root, and Hatchabot is a service of the user the checkout
+# belongs to. Root's home folder has none of its units, so each was passed
+# over, a purge took the data from under the running service, and the last
+# line said Hatchabot was gone (HB-2225). On a Mac sudo keeps the home folder,
+# but root's launchd does not list the user's jobs, so each read as stopped.
+# Refused while that user has a unit of it: with none, root may run it itself.
+# The checkout's owner by what is in it ("/."), as root may reach it by a link.
+user_home() { # user_home NAME: by the machine's list of users, not this shell's HOME
+  if have getent; then getent passwd "$1" 2>/dev/null | cut -d: -f6
+  elif have dscl; then dscl . -read "/Users/$1" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: *//p'; fi
+}
+if [ "$(id -u)" = 0 ]; then
+  read -r _ _ CHECKOUT_OWNER _ <<<"$(ls -ld "$REPO/." 2>/dev/null)"
+  OWNER_HOME="$(user_home "${CHECKOUT_OWNER:-root}")"
+  if [ "${CHECKOUT_OWNER:-root}" != root ] && [ -n "$OWNER_HOME" ]; then
+    for file in "$OWNER_HOME"/.config/systemd/user/hatchabot*.service "$OWNER_HOME"/.config/systemd/user/hatchabot*.timer "$OWNER_HOME"/.config/systemd/user/agentclaw*.service \
+                "$OWNER_HOME"/Library/LaunchAgents/com.hatchabot.*.plist "$OWNER_HOME"/Library/LaunchAgents/com.agentclaw.*.plist; do
+      { [ -e "$file" ] || [ -L "$file" ]; } || continue
+      echo "✗ This is root, and Hatchabot runs as $CHECKOUT_OWNER, whose checkout this is ($file): from here it cannot see or stop the service. Nothing was stopped or removed. Log in as $CHECKOUT_OWNER and run it again without sudo." >&2
+      exit 2
+    done
+  fi
+fi
+
 # HATCHABOT_ENV_FILE is for tests only (HB-1906): this script reads the .env in
 # the install folder. Set in this shell, it may name another install's
 # settings, and a purge of the wrong database cannot be undone.
@@ -1535,16 +1559,16 @@ say "Stopping the service…"
 # database and .env were deleted under the running service, and the last line
 # said Hatchabot was no longer running (audit #027). Now a unit or job that
 # cannot be seen stopped stays, and nothing else is touched.
-STILL_RUNNING=""
+STILL_RUNNING=""; NO_BUS=0; NO_SYSTEMD=0
 if [ "$(uname -s)" = "Darwin" ]; then
   # Both spellings: a host set up before the 2026-09 rename still runs
   # com.agentclaw.* jobs, and looking only for the new names uninstalled
   # nothing at all on it.
-  found=0
+  UNITS_FOUND=0
   for p in com.hatchabot.control-plane com.hatchabot.backup com.agentclaw.control-plane com.agentclaw.backup; do
     PLIST="$HOME/Library/LaunchAgents/$p.plist"
     [ -f "$PLIST" ] || continue
-    found=1
+    UNITS_FOUND=1
     # Loaded before this run, by launchd's own word: only that one is named
     # to load again. Not found is not loaded (a job unloaded on purpose);
     # any other answer is one it could not tell (review of HB-1964).
@@ -1565,13 +1589,25 @@ if [ "$(uname -s)" = "Darwin" ]; then
     STOPPED_FILES+=("$PLIST")
     case "$was" in loaded) RESTART_FILES+=("$PLIST") ;; unknown) UNSURE_FILES+=("$PLIST") ;; esac
   done
-  [ "$found" = 1 ] || echo "  no launchd jobs found (nothing was installed, or it runs under a different user)"
+  [ "$UNITS_FOUND" = 1 ] || echo "  no launchd jobs found (nothing was installed, or it runs under a different user)"
 else
+  # Where systemd does not run the machine (WSL without it, a container: no
+  # systemctl, or it says "offline", its word for another program as PID 1)
+  # no unit can be running, and refusing until one is seen stopped would
+  # never let Hatchabot be uninstalled: the unit files go, and what cannot be
+  # known from here, a server started by hand, is said.
+  no_systemd() { ! have systemctl || [ "$(systemctl is-system-running 2>/dev/null)" = offline ]; }
+  UNITS_FOUND=0
   for unit in hatchabot.service hatchabot-backup.timer hatchabot-backup.service hatchabot-mgmt-bot.service \
               hatchabot-follow-channel.timer hatchabot-follow-channel.service hatchabot-follow-latest.timer hatchabot-follow-latest.service \
               hatchabot-privacy-sync.timer hatchabot-privacy-sync.service \
               agentclaw.service agentclaw-backup.timer agentclaw-backup.service; do
-    if systemctl --user list-unit-files "$unit" >/dev/null 2>&1 && [ -f "$HOME/.config/systemd/user/$unit" ]; then
+    # By its file alone. systemd was asked for it first, and in a shell that
+    # cannot reach the user's systemd (su -, sudo -iu: no user bus) that
+    # fails as every call does: each unit was passed over, the data went
+    # under the running service, and the last line said it was gone (HB-2174).
+    if [ -f "$HOME/.config/systemd/user/$unit" ]; then
+      UNITS_FOUND=1
       # What it was before the stop: only one systemd said ran is named to
       # start again (restart_commands); one it gave no state for is named
       # apart (unsure_commands), never as one that ran (review of HB-1964).
@@ -1579,7 +1615,11 @@ else
       if ! systemctl --user stop "$unit" >/dev/null 2>&1; then
         # Stopped after all, or not: only inactive
         # or failed counts, not a systemd that could not be asked.
+        # One it never loaded is inactive too.
         state="$(systemctl --user is-active "$unit" 2>/dev/null)"
+        if [ -n "$state" ]; then :
+        elif [ "$NO_SYSTEMD" = 1 ] || no_systemd; then NO_SYSTEMD=1; was=inactive; state=inactive
+        else NO_BUS=1; fi
         case "$state" in inactive|failed) ;; *)
           echo "  could NOT stop $unit (systemd says ${state:-nothing}) — kept"
           STILL_RUNNING="$STILL_RUNNING $unit"; continue ;;
@@ -1593,6 +1633,7 @@ else
       esac
     fi
   done
+  [ "$UNITS_FOUND" = 1 ] || echo "  no systemd units found (nothing was installed, or it runs under a different user)"
 fi
 # The units stopped before the one that would not stay stopped, stopped
 # still: "nothing else was touched" said, and no word of how to start them
@@ -1609,9 +1650,15 @@ if [ -n "$STILL_RUNNING" ]; then
     echo "It also stopped these, which it could not tell were running before (systemd or launchd gave no state). Start each only if it was:"
     printf '%s\n' "$UNSURE" | sed 's/^/  /'
   fi
-  echo "See why (journalctl --user -u <unit>; on a Mac, the job's log), stop it, and run this again."
+  if [ "$NO_BUS" = 1 ]; then
+    echo "systemd gave no answer: this shell cannot reach the user's own systemd (no user bus), as after su or sudo -u, and Hatchabot may be running there. Log in as the user Hatchabot runs as and run this again, or run this first, here:"
+    echo '  export XDG_RUNTIME_DIR=/run/user/$(id -u)'
+  else
+    echo "See why (journalctl --user -u <unit>; on a Mac, the job's log), stop it, and run this again."
+  fi
   exit 1
 fi
+[ "$NO_SYSTEMD" = 0 ] || echo "  systemd does not run on this machine, so it runs none of Hatchabot's units: only their files are removed"
 check_database
 KRC=0; key_unmoved || KRC=$?
 [ "$KRC" = 0 ] || key_moved "$KRC"
@@ -1635,7 +1682,7 @@ for file in ${STOPPED_FILES[@]+"${STOPPED_FILES[@]}"}; do
   else echo "  could NOT remove the unit file $file (stopped, but still installed)"; DELETE_FAILED=1; fi
 done
 if [ "$(uname -s)" != "Darwin" ]; then
-  systemctl --user daemon-reload
+  [ "$NO_SYSTEMD" = 1 ] || systemctl --user daemon-reload
   [ -n "$(ls -1 "$HOME/.config/systemd/user" 2>/dev/null | grep -E '^(hatchabot|agentclaw)')" ] \
     && echo "  note: other units remain: $(ls -1 "$HOME/.config/systemd/user" | grep -E '^(hatchabot|agentclaw)' | tr '\n' ' ')"
 fi
@@ -2177,6 +2224,10 @@ if [ -n "$AGENTS_UP" ]; then
   echo "Hatchabot's service is removed, but these agents of this install are still running ($AGENTS_UP_HOW):"
   for n in $AGENTS_UP; do echo "  · $n"; done
   echo "See why (docker inspect <name>, and the Docker daemon's log), then: docker stop <name>"
+elif [ "$NO_SYSTEMD" = 1 ]; then
+  echo "Hatchabot is no longer installed on this machine. With no systemd here, this stopped no server: one started by hand runs until you stop it."
+elif [ "$UNITS_FOUND" = 0 ]; then
+  echo "This found no service of Hatchabot's to stop, so it stopped none: one that another user of this machine runs, or that was started by hand, is still running. If there is none, Hatchabot is no longer installed on this machine."
 else
   echo "Hatchabot is no longer running or installed on this machine."
 fi

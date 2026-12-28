@@ -43,7 +43,7 @@
       if (out.length) throw new Error(what + ': ' + out.join('; '));
     };
     const opened = async (id, tab) => {
-      openV2Agent(id, tab);
+      switchTo(id, tab);
       await until(() => v2AgentId === id && sheetSession?.id === id && (tab === 'overview' || $('v2Pane').contains($('editErr'))) && settled());
       await calm();
     };
@@ -67,7 +67,7 @@
       { fn: 'saveEditFile', answer: { saved: true }, tab: 'personality', prep: async () => { await until(() => sheetSession.editLoaded && sheetSession.editLoaded.agentId === 'a1'); type('editContent', 'A made-up soul'); },
         req: ['PUT', '/v1/agents/a1/files/SOUL.md'], press: () => saveEditFile(), draft: 'editContent', btn: 'editSaveBtn' },
       { fn: 'saveSetupFields', answer: body => ({ ...v2Find('a1'), ...body }), tab: 'personality', req: ['PATCH', '/v1/agents/a1'], press: () => saveSetupFields(), draft: 'spv-team', btn: 'paramSaveBtn' },
-      { fn: 'saveSetupValues', answer: { applied: true, values: { city: 'Made-up town' } }, tab: 'personality', prep: () => type('spv-city', 'Made-up town'), req: ['PUT', '/v1/agents/a1/params'], sent: { values: { city: 'Made-up town' } }, press: () => saveSetupValues(), draft: 'spv-team' },
+      { fn: 'saveSetupValues', answer: { applied: true, values: { city: 'Made-up town' } }, tab: 'personality', prep: () => type('spv-city', 'Made-up town'), req: ['PUT', '/v1/agents/a1/params'], sent: { values: { city: 'Made-up town' }, was: { city: 'Rivergate' } }, press: () => saveSetupValues(), draft: 'spv-team' },
       { fn: 'resetSetupValues', answer: { applied: true, values: { city: '' } }, tab: 'personality', req: ['PUT', '/v1/agents/a1/params'], press: () => resetSetupValues(), draft: 'spv-team' },
       // HB-1948: a confirm of A's saved instruction, answered once B's sheet is open, draws nothing in B's look.
       { fn: 'confirmSavedOriginal', tab: 'personality', req: ['POST', '/v1/agents/a1/params/originals'], sent: { confirm: { soul: 'a'.repeat(64) } },
@@ -412,7 +412,9 @@
         ['sharing', [get(agent + '/peers'), loadPeers],
           ['DELETE ' + agent + '/members/u-made-up', () => kick('a1', 'u-made-up', 'Sam Example')]],
         ['schedule', [get(agent + '/crons'), () => loadCrons(scheduleSession)], ['PATCH ' + agent, () => saveCronTriggers(true)]],
-        ['usage', [get('/v1/budgets'), () => v2LoadBudgetRow('a1')], ['PUT ' + agent + '/budget', () => saveBudget('a1', budget())]],
+        ['usage', [get('/v1/budgets'), () => v2LoadBudgetRow('a1')], ['PUT ' + agent + '/budget', () => {
+          budget().parentElement.querySelector('input').value = '20'; return saveBudget('a1', budget());
+        }]],
         ['advanced', [get('/v1/runtime/images'), () => populateImagePicker('')], ['PATCH ' + agent, () => v2SetFilesCap('a1', '10')]],
       ];
       const real = window.__reply;
@@ -436,7 +438,7 @@
             const label = tab + ', ' + op[0] + ', ' + leave;
             const signal = await Promise.race([started, Promise.resolve(done).then(() => { throw new Error(label + ': request did not start'); })]);
             window.__reply = real;
-            if (leave === 'switch') openV2Agent('a2', tab); else v2Close();
+            if (leave === 'switch') switchTo('a2', tab); else v2Close();
             ok(label + ': request cancelled and controls removed', signal?.aborted && !before.isConnected);
             const next = $('v2Pane'), draft = next.querySelector('#editDesc, #envName, #pathNew, #editBotToken, #cronName');
             if (draft) draft.value = 'Only on the second agent';

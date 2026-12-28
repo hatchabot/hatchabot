@@ -133,7 +133,7 @@ export const envSettings = {
     positiveNumber,
   ),
   timeZone: readable(
-    s('agents', 'HATCHABOT_TIMEZONE', null, 'The time zone agents live in (an IANA name like America/Toronto): their message timestamps, schedules, dated files and what they are told the time is, and their shell clock. Unset: this machine\'s own zone. Running agents take it within a day (at once after a restart of Hatchabot); the shell clock at the next rebuild.'),
+    s('agents', 'HATCHABOT_TIMEZONE', null, 'The time zone agents live in (an IANA name like America/Toronto): their message timestamps, schedules, dated files and what they are told the time is, and their shell clock. Unset: this machine\'s own zone. Running agents take it within a day (at once after a restart of Hatchabot); the shell clock, and the hour of a task with no zone of its own, at the next rebuild.'),
     trimmedOverride,
   ),
   consultMaxConcurrent: readable(
@@ -380,7 +380,7 @@ export const ENV_SETTINGS: EnvSetting[] = [
   envSettings.newAgentAlertEvery,
   s('agents', 'HATCHABOT_HIBERNATE_AFTER', null, 'Put agents to sleep after this long without use, e.g. 36h (90m, 6h, 2d). Unset: they never sleep.'),
   s('agents', 'HATCHABOT_REBUILD_POLICY', 'required-only', 'What the machine rebuilds on its own: required-only, auto (also recommended ones, in the quiet hours) or manual.'),
-  s('agents', 'HATCHABOT_REBUILD_QUIET_HOURS', '3-5', 'Local hours for automatic rebuilds, "from-to" (wraps midnight).'),
+  s('agents', 'HATCHABOT_REBUILD_QUIET_HOURS', '3-5', 'Hours for automatic rebuilds, "from-to" (wraps midnight), by the clocks of the agents\' time zone (HATCHABOT_TIMEZONE, else this machine\'s).'),
   s('agents', 'HATCHABOT_REBUILD_MAX_AGE_DAYS', '30', 'Days after which an agent is rebuilt on its own, in the quiet hours; 0 for never (also Settings → Hosts → Automatic rebuilds).'),
   envSettings.rebuildConcurrency,
   envSettings.checkpointConcurrency,
@@ -439,7 +439,6 @@ export const ENV_SETTINGS: EnvSetting[] = [
   s('manager', 'HATCHABOT_OPS_TUNNEL_IDLE_MS', '600000', 'Close such a connection after this long idle.'),
   s('manager', 'HATCHABOT_OPS_DRIFT_MS', '600000', 'How often its setup is checked for drift.'),
   envSettings.modelReview,
-  s('manager', 'HATCHABOT_MGMT_ANTHROPIC_KEY', null, 'An Anthropic key or setup token for the management chat when no AI source is chosen for it.'),
 
   // Managed installs
   envSettings.managedBy,
@@ -491,7 +490,7 @@ export const ENV_INTERNAL: string[] = [
   'HATCHABOT_URL', 'HATCHABOT_TOKEN', 'HATCHABOT_REFRESH_TOKEN', 'HATCHABOT_BOT_TOKEN', 'HATCHABOT_CWD', 'HATCHABOT_DEV_DIR', 'HATCHABOT_CLI',
   // installer, upgrade and release scripts
   'HATCHABOT_CHANNEL', 'HATCHABOT_DIR', 'HATCHABOT_DRY_RUN', 'HATCHABOT_YES', 'HATCHABOT_SETUP_ENV', 'HATCHABOT_SETUP_PASSWORD',
-  'HATCHABOT_SETUP_PORT', 'HATCHABOT_SETUP_SIGNIN', 'HATCHABOT_UPGRADE_COPY', 'HATCHABOT_UPGRADE_DIR', 'HATCHABOT_UPGRADE_IMAGE', 'HATCHABOT_UPGRADE_DOCKER_WAIT_SECS', 'HATCHABOT_UPGRADE_BY_TIMER', 'HATCHABOT_UPGRADE_TARGET', 'HATCHABOT_UPGRADE_REPAIR_ONLY', 'HATCHABOT_RELEASE_CHECKOUT', 'HATCHABOT_FOLLOW_KNOWS_5', 'HATCHABOT_FOLLOW_KNOWS_6', 'HATCHABOT_FOLLOW_KNOWS_7',
+  'HATCHABOT_SETUP_PORT', 'HATCHABOT_SETUP_SIGNIN', 'HATCHABOT_SETUP_NEW_KEY', 'HATCHABOT_UPGRADE_COPY', 'HATCHABOT_UPGRADE_DIR', 'HATCHABOT_UPGRADE_IMAGE', 'HATCHABOT_UPGRADE_DOCKER_WAIT_SECS', 'HATCHABOT_UPGRADE_BY_TIMER', 'HATCHABOT_UPGRADE_TARGET', 'HATCHABOT_UPGRADE_REPAIR_ONLY', 'HATCHABOT_RELEASE_CHECKOUT', 'HATCHABOT_FOLLOW_KNOWS_5', 'HATCHABOT_FOLLOW_KNOWS_6', 'HATCHABOT_FOLLOW_KNOWS_7',
   'HATCHABOT_INSTALL_CMD', 'HATCHABOT_RESTART_CMD', 'HATCHABOT_RESTART_RECORD', 'HATCHABOT_RESTART_BACK', 'HATCHABOT_RESTART_PROBE', 'HATCHABOT_RESTART_COPY_WAIT_SECS', 'HATCHABOT_DEPS_WAIT_SECS', 'HATCHABOT_PROD_DIR', 'HATCHABOT_SERVICE', 'HATCHABOT_HEALTH_URL',
   'HATCHABOT_REPO', 'HATCHABOT_IMAGE_REPO', 'HATCHABOT_PROMOTE_TRAILERS', 'HATCHABOT_PROMOTE_BACK', 'HATCHABOT_LAND_DIRECT', 'HATCHABOT_PROMOTE_IGNORE_CI', 'HATCHABOT_PROMOTE_IGNORE_LIVE', 'HATCHABOT_PROMOTE_REASON', 'HATCHABOT_PROMOTE_IGNORE_PENDING', 'HATCHABOT_PROMOTE_IGNORE_WAITING', 'HATCHABOT_PROMOTE_PUBLISHER_COPY_MATCHES', 'HATCHABOT_DISPATCH_POLL', 'HATCHABOT_CI_APPEAR_SECS', 'HATCHABOT_CI_WAIT_SECS', 'HATCHABOT_DEV_SLUG', 'HATCHABOT_PUBLIC_REMOTE', 'HATCHABOT_SECRETS_TOKEN_FILE', 'HATCHABOT_LAND_POLL_SECS', 'HATCHABOT_DRILL_DB', 'HATCHABOT_DRILL_KEYFILE', 'HATCHABOT_DRILL_TRIGGER', 'HATCHABOT_ENV_FILE',
   // the app's own run of a script (backup-volumes.sh: "Back up now")

@@ -31,15 +31,15 @@ function drillWorld() {
   const root = tmp('hb-drillrec-');
   const install = join(root, 'install');
   mkdirSync(join(install, 'scripts'), { recursive: true });
-  for (const f of ['restore-drill.sh', 'backup-owner.sh', 'service-env.sh']) writeFileSync(join(install, 'scripts', f), readFileSync(join(repo, 'scripts', f)), { mode: 0o755 });
+  for (const f of ['restore-drill.sh', 'backup-owner.sh', 'service-env.sh', 'volume-databases.cjs']) writeFileSync(join(install, 'scripts', f), readFileSync(join(repo, 'scripts', f)), { mode: 0o755 });
   symlinkSync(join(repo, 'node_modules'), join(install, 'node_modules'));
   symlinkSync(join(repo, 'src'), join(install, 'src'));
   const home = join(root, 'home'); mkdirSync(home);
   const backups = join(root, 'backups'); mkdirSync(backups);
   const bin = fixtureBin(root, dirs);
   const log = join(root, 'docker.log');
-  // docker: logs every call; `run` extracts the one archive it was given into
-  // a temp dir and counts the files under agents/, as the real command does.
+  // docker: logs every call; `run` runs the script's own command on the one
+  // archive it was given, in a temp dir (only root could give its files away).
   // A volume named *broken* fails to extract. DRILL_CTS and DRILL_VOLS are
 // drills' containers and volumes already there, "<name>|<label value>" each,
 // or "<name>|<label value>|<started>|<at>" with the times a drill labels them
@@ -82,14 +82,15 @@ case "$1" in
     tgz=""
     for a in "$@"; do case "$a" in *:/in/vol.tgz:ro) tgz="\${a%%:/in/vol.tgz:ro}";; esac; done
     case "$tgz" in *broken*) exit 2;; esac
-    out="$(mktemp -d)"; tar xzf "$tgz" -C "$out" || exit 2
-    find "$out/.openclaw/agents" "$out/agents" -type f 2>/dev/null | wc -l
-    rm -rf "$out"; exit 0 ;;
+    out="$(mktemp -d)"; chown() { :; }; export -f chown
+    cmd="\${@: -1}"; cmd="\${cmd//\\/data/$out}"; cmd="\${cmd//\\/in\\/vol.tgz/$tgz}"
+    rc=0; bash -c "$cmd" || rc=$?
+    rm -rf "$out"; exit $rc ;;
 esac
 exit 0
 `, { mode: 0o755 });
   /** A set: its database (with the tables the drill counts), its key, its archives. */
-  const set = (date: string, vols: Record<string, string[] | 'torn'>, opts: { state?: string; key?: boolean; db?: boolean; captured?: string[] } = {}) => {
+  const set = (date: string, vols: Record<string, string[] | 'torn'>, opts: { state?: string; key?: boolean; db?: boolean; captured?: string[]; databases?: { liveDatabases: readonly string[]; damaged: readonly string[] } } = {}) => {
     const d = join(backups, date); mkdirSync(d, { recursive: true });
     if (opts.db !== false) {
       const db = new Database(join(d, 'hatchabot.sqlite'));
@@ -97,7 +98,7 @@ exit 0
       db.close();
     }
     if (opts.key !== false) writeFileSync(join(d, 'secret-key.env'), 'HATCHABOT_SECRET_KEY=not-a-real-key-for-tests\n');
-    if (opts.state) writeFileSync(join(d, 'backup-status.json'), JSON.stringify({ state: opts.state, startedAt: `${date}T03:30:00Z`, ...(opts.captured ? { captured: opts.captured } : {}) }));
+    if (opts.state) writeFileSync(join(d, 'backup-status.json'), JSON.stringify({ state: opts.state, startedAt: `${date}T03:30:00Z`, ...(opts.captured ? { captured: opts.captured } : {}), ...opts.databases }));
     for (const [vol, files] of Object.entries(vols)) {
       if (files === 'torn') { writeFileSync(join(d, `${vol}.tgz`), 'not gzip'); continue; }
       const tree = join(root, 'trees', vol);
@@ -189,6 +190,43 @@ describe('the drill writes a record of every run', () => {
     const made = [...w.dockerLog().matchAll(new RegExp(`^volume create --label hatchabot.restore-drill=${w.owner()} .* (\\S+)$`, 'gm'))].map((m) => m[1]);
     expect(made).toHaveLength(2);
     for (const v of made) expect(w.dockerLog()).toContain(`volume rm -f ${v}`);
+  });
+
+  it('an archive that reads whole with a damaged database in it fails, and names it; one whose databases are whole passes (HB-2134)', () => {
+    const w = drillWorld();
+    const talks = (vol: string) => {
+      const file = join(w.root, 'trees', vol, '.openclaw/agents/main/agent/openclaw-agent.sqlite');
+      mkdirSync(dirname(file), { recursive: true });
+      const db = new Database(file);
+      db.exec('CREATE TABLE events (id INTEGER PRIMARY KEY, body TEXT)');
+      for (let i = 0; i < 60; i++) db.prepare('INSERT INTO events (body) VALUES (?)').run('Good morning '.repeat(200));
+      db.close();
+      return file;
+    };
+    talks('hatchabot-kitchen-1-vol');
+    const file = talks('hatchabot-notes-2-vol');
+    writeFileSync(file, readFileSync(file).fill(0, 5 * 4096, 9 * 4096)); // four of its pages never written
+    w.set('2026-10-08', { 'hatchabot-kitchen-1-vol': LAYOUT, 'hatchabot-notes-2-vol': LAYOUT }, { state: 'complete' });
+    const r = w.run();
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stderr).toMatch(/✗ hatchabot-notes-2-vol: restored, but a database in it is damaged: \.\/\.openclaw\/agents\/main\/agent\/openclaw-agent\.sqlite: \S/);
+    expect(r.stdout).toContain('✓ hatchabot-kitchen-1-vol restores: 2 files under agents/');
+    expect(w.lastRecord().volumes).toEqual([
+      { volume: 'hatchabot-kitchen-1-vol', readable: true, layout: true, restored: true, note: '', result: 'passed' },
+      { volume: 'hatchabot-notes-2-vol', readable: true, layout: true, restored: false, note: 'database', result: 'failed' },
+    ]);
+    // Of a set whose record says how each database went in: this one as a snapshot, so it is the agent's own file that is damaged.
+    const VOLS = { 'hatchabot-kitchen-1-vol': LAYOUT, 'hatchabot-notes-2-vol': LAYOUT };
+    w.set('2026-10-09', VOLS, { state: 'complete', databases: { liveDatabases: ['hatchabot-kitchen-1-vol'], damaged: [] } });
+    const own = w.run();
+    expect(own.status, own.stdout + own.stderr).toBe(0);
+    expect(own.stdout).toMatch(/✓ hatchabot-notes-2-vol restores: .*\n {4}⚠ a database in it is damaged, as it is in the agent itself: \S+openclaw-agent\.sqlite: /);
+    // Copied as it was, or said to be damaged in the copy: the copy's.
+    for (const [day, databases] of [['2026-10-10', { liveDatabases: ['hatchabot-kitchen-1-vol', 'hatchabot-notes-2-vol'], damaged: [] }], ['2026-10-11', { liveDatabases: [], damaged: ['hatchabot-notes-2-vol'] }]] as const) {
+      w.set(day, VOLS, { state: 'complete', databases });
+      expect(w.run().status).toBe(1);
+      expect(w.lastRecord().volumes[1]).toMatchObject({ volume: 'hatchabot-notes-2-vol', note: 'database' });
+    }
   });
 
   it('a drill stopped by a signal (the app\'s time limit, a restart) is recorded failed, not passed (HB-0368)', async () => {
@@ -448,6 +486,30 @@ exec ${shellWord(realTimeout)} "\${o[@]}" "\${k[@]}" "$d" "$@"
     expect(r.status).toBe(1);
     expect(w.lastRecord()).toMatchObject({ set: '', result: 'failed', reason: 'no-complete-set', volumes: [] });
     expect(w.dockerLog()).toBe('');
+  });
+
+  it('a backups folder that is a link (moved to a bigger disk, the link left in its place): the newest complete set in it is drilled, not "No complete backup set" (HB-2175)', () => {
+    const w = drillWorld();
+    const disk = join(w.root, 'bigger disk'); renameSync(w.backups, disk); symlinkSync(disk, w.backups);
+    w.set('2026-10-07', { 'hatchabot-kitchen-1-vol': LAYOUT }, { state: 'complete' });
+    w.set('2026-10-08', { 'hatchabot-kitchen-1-vol': LAYOUT }, { state: 'complete' });
+    // A dated link in the folder leads elsewhere: no set of this folder's (HB-0328).
+    const elsewhere = join(w.root, 'elsewhere'); mkdirSync(elsewhere); symlinkSync(elsewhere, join(disk, '2026-10-09'));
+    mkdirSync(join(disk, '2026-10-10')); writeFileSync(join(disk, '2026-10-10', 'IMG_0001.jpg'), 'x'); // photos filed by day
+    const r = w.run();
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(w.lastRecord()).toMatchObject({ set: '2026-10-08', result: 'passed', volumes: [{ volume: 'hatchabot-kitchen-1-vol', restored: true }] });
+    expect(existsSync(join(disk, 'drills'))).toBe(true); // its record beside the sets, as in a plain folder
+  });
+
+  it('a newer folder named like a day that holds no backup is passed over, not drilled as the newest set (review of HB-2175)', () => {
+    const w = drillWorld();
+    w.set('2026-10-08', { 'hatchabot-kitchen-1-vol': LAYOUT }, { state: 'complete' });
+    mkdirSync(join(w.backups, '2026-10-10')); writeFileSync(join(w.backups, '2026-10-10', 'IMG_0001.jpg'), 'x');
+    const r = w.run();
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stderr).toContain('2026-10-10 holds no backup — passing over it');
+    expect(w.lastRecord()).toMatchObject({ set: '2026-10-08', result: 'passed' });
   });
 
   it('another install\'s newer set in a shared folder is passed over: the drill proves this install\'s own (HB-0540)', () => {

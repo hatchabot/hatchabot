@@ -79,10 +79,14 @@ function sandbox({ keeps = 'state', runs = '2026.10.1', label = runs, engine = '
     own.transaction(() => { for (let i = 0; i < 100_000; i++) put.run('old', i + 1, Date.now() - 120_000, `{"type":"message","id":"h${i}","timestamp":"${at}","message":{"role":"assistant","model":"claude-opus-4-8","usage":{"input":1,"output":0,"cacheRead":0,"cacheWrite":0}}}`); })();
   }
   own.close();
-  // The gate's ask, answered: its call in the agent's own transcripts, as a real turn leaves one.
-  const askLands = join(root, 'ask-lands.js');
-  writeFileSync(askLands, `const db=new (require('node:sqlite').DatabaseSync)(${JSON.stringify(join(agentDir, 'openclaw-agent.sqlite'))});
-db.prepare('INSERT INTO transcript_events VALUES (?, ?, ?, ?, NULL)').run('main',2,Date.now(),JSON.stringify({type:'message',id:'a1',timestamp:new Date().toISOString(),message:{role:'assistant',model:'claude-opus-4-8',usage:{input:300,output:5,cacheRead:0,cacheWrite:0}}}));db.close();`);
+  // The gate's ask, answered: its call in the agent's own transcripts, as a real turn leaves one. Dated no
+  // earlier than what the gate was told the time is (askedAt): on a machine whose clock is set back between
+  // the two, the call read as one from before the ask. What stops it is kept (askTrouble) and fails the
+  // test by name: it was thrown away, and all that was left of a red public CI was a turn nobody saw (HB-2235).
+  const askLands = join(root, 'ask-lands.js'), askedAt = join(root, 'asked-at'), askTrouble = join(root, 'ask-trouble.log');
+  writeFileSync(askLands, `const fs=require('node:fs'),at=Math.max(Date.now(),Number(fs.readFileSync(${JSON.stringify(askedAt)},'utf8')));
+const db=new (require('node:sqlite').DatabaseSync)(${JSON.stringify(join(agentDir, 'openclaw-agent.sqlite'))});db.exec('PRAGMA busy_timeout=5000');
+db.prepare('INSERT INTO transcript_events VALUES (?, ?, ?, ?, NULL)').run('main',2,at,JSON.stringify({type:'message',id:'a1',timestamp:new Date(at).toISOString(),message:{role:'assistant',model:'claude-opus-4-8',usage:{input:300,output:5,cacheRead:0,cacheWrite:0}}}));db.close();`);
   // later: what a release does in the agent's own store a moment after the run ends, after the read just
   // after it and before the read once the run has settled (the third): a copy of the run (its ids, or
   // other ones), the agent's call from before taken out ('drop'), or that call given another id ('rename').
@@ -119,6 +123,7 @@ if(a[0]==='exec'){
   if(payload)fs.appendFileSync(${JSON.stringify(timing)},JSON.stringify({practiceExpiresAt:JSON.parse(Buffer.from(payload[1],'base64').toString()).expiresAt})+'\\n');
   const r=cp.spawnSync(cmd[0],cmd.slice(1),{cwd:${JSON.stringify(home)},input:sub(input),env:{HOME:${JSON.stringify(home)},PATH:${JSON.stringify(bin)},TMPDIR:${JSON.stringify(inside)}},encoding:'utf8',maxBuffer:16*1024*1024});
   if(reader)fs.appendFileSync(${JSON.stringify(timing)},JSON.stringify({readEnded:Date.now()})+'\\n');
+  if(a[i+1]==='date')fs.writeFileSync(${JSON.stringify(askedAt)},r.stdout||'0');
   // Written whole before the exit: a write to a pipe left pending is cut off by it (a usage read is near 1 MB with many calls).
   fs.writeSync(1,r.stdout||'');fs.writeSync(2,r.stderr||'');process.exit(r.status??1);
 }
@@ -183,7 +188,7 @@ case "$1" in
   create) echo 'created-id fixture-id'; printf '%s' "$2" > ${shellWord(join(root, 'name'))}; printf '"%s" is RUNNING.\\n' "$2" ;;
   list) printf '[{"name":"%s","id":"fixture-id","slug":"${SLUG}","state":"RUNNING","busy":false}]\\n' "$(cat ${shellWord(join(root, 'name'))})" ;;
   image) echo "$2 already runs that image" ;;
-  ask) ${seen === 'ask' ? `node ${shellWord(askLands)} 2>/dev/null; ` : ''}printf '%s\\n' "$3" | grep -o 'PING-[0-9a-f]*' ;;
+  ask) ${seen === 'ask' ? `node --no-warnings ${shellWord(askLands)} 2>> ${shellWord(askTrouble)} || echo "ask-lands.js: exit $?" >> ${shellWord(askTrouble)}; ` : ''}printf '%s\\n' "$3" | grep -o 'PING-[0-9a-f]*' ;;
   console) exit 0 ;;
   delete) [ ! -f ${shellWord(join(root, 'refuse-delete'))} ] ;;
   *) exit 1 ;;
@@ -219,6 +224,8 @@ esac
       }
     }
     const r = bounded('candidate-gate.sh', GATE_MS, spawnSync('bash', [sandboxedScript(join(from, 'scripts', 'candidate-gate.sh')), `hatchabot-runtime:${runs}`], { cwd: root, env, encoding: 'utf8', timeout: GATE_MS }));
+    const trouble = existsSync(askTrouble) ? readFileSync(askTrouble, 'utf8').trim() : '';
+    if (trouble) throw new Error(`the stand-in for the agent's answer could not leave its call: ${trouble}`);
     return { code: r.status, out: r.stdout + r.stderr, from };
   };
   const calls = () => readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]);

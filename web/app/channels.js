@@ -511,7 +511,7 @@ function v2SkillsPaintAvailability(ctx) {
     jira_access: { unchecked: 'Jira connector or browser sign-in was not checked; open this skill’s preview for setup.' },
     image_generation: {
       present: 'The runtime reports a configured image-generation provider; no image was generated. Provider access and quota were not tested.',
-      missing: 'Photo and painting generation is unavailable with this runtime’s current tools and provider configuration. Open this skill’s preview for setup. The machine owner can save a shared Gemini key in Settings → Connections → Voice & media; it applies on Rebuild.',
+      missing: 'Photo and painting generation is unavailable with this runtime’s current tools and provider configuration. Open this skill’s preview for setup. The machine owner can save a shared Gemini key in Settings → AI → Voice & media; it applies on Rebuild.',
       unchecked: 'Photo and painting generation was not checked; open this skill’s preview for setup.',
     },
   };
@@ -604,12 +604,10 @@ async function v2SkillsRead(ctx = skillsOpening) {
     const r = v2SkillsResult(await api(`/v1/agents/${ctx.id}/skills`));
     if (!v2SkillsCurrent(ctx) || !read.ok()) return;
     if ((skillsWriteVersions.get(ctx.id) || 0) !== version) throw new Error('The selection changed while reading. Recheck before saving.');
+    // Not saved yet: what was ticked or cleared here stays, over the rest as it is now (HB-2211).
+    const was = ctx.data?.selected ?? [], mine = (id) => ctx.choices.has(id) !== was.includes(id);
+    ctx.choices = new Set(!ctx.dirty ? r.selected : r.skills.map(s => s.id).filter(id => mine(id) ? ctx.choices.has(id) : r.selected.includes(id)));
     ctx.data = r; ctx.readFailed = false;
-    if (!ctx.dirty) ctx.choices = new Set(r.selected);
-    else {
-      const known = new Set(r.skills.map(s => s.id));
-      ctx.choices = new Set([...ctx.choices].filter(id => known.has(id)));
-    }
     ctx.dirty = r.managed === false || ctx.choices.size !== r.selected.length || r.selected.some(id => !ctx.choices.has(id));
   } catch (e) {
     if (!v2SkillsCurrent(ctx) || !read.ok()) return;
@@ -627,7 +625,7 @@ async function v2SkillsSave() {
   skillsWriteVersions.set(ctx.id, (skillsWriteVersions.get(ctx.id) || 0) + 1);
   skillsWrites.set(ctx.id, token); ctx.saving = true; $('skillsErr').textContent = ''; v2SkillsPaint(ctx);
   try {
-    const r = v2SkillsResult(await api(`/v1/agents/${ctx.id}/skills`, { method: 'PUT', body: { selected } }));
+    const r = v2SkillsResult(await api(`/v1/agents/${ctx.id}/skills`, { method: 'PUT', body: { selected, selectedWas: ctx.data.selected } }));
     if (!v2SkillsCurrent(ctx)) return;
     ctx.data = r; ctx.choices = new Set(r.selected); ctx.dirty = false;
     saved = true;
@@ -708,14 +706,14 @@ async function v2LoadVoice(id) {
     </div>
     <p class="sub">Try voice opens this agent's conversation. Press the microphone there to start; opening this card does not record audio.</p>
     <p class="sub">Switching agents ends the voice call. Text chat tabs stay open.</p>
-    ${r?.reason === 'credentials' ? html`<p class="sub">For a shared Gemini key, open Settings → Connections → Voice &amp; media, save the key, then Rebuild the agent so it receives it. Google and OpenAI AI sources can supply their own credentials. Recheck afterward.</p>` : ''}
+    ${r?.reason === 'credentials' ? html`<p class="sub">For a shared Gemini key, open Settings → AI → Voice &amp; media, save the key, then Rebuild the agent so it receives it. Google and OpenAI AI sources can supply their own credentials. Recheck afterward.</p>` : ''}
     <p class="sub">Telegram voice-note transcription is separate. Its shared Gemini key is under Settings → Connections.</p>`;
 }
-function v2VoiceKeySettings(id) {
+async function v2VoiceKeySettings(id) {
   const a = v2Find(id);
   if (!a || !v2Mine(a) || !$('v2AgentDlg').open || v2AgentId !== id || $('v2Voice')?.dataset.agent !== id
     || voiceWrites.has(id) || pagePersonAway || pageSignedOut) return;
-  v2Close();
+  if (!await v2Leave()) return;
   void openAiDlg('conn').catch(() => toast('Could not load Connections. Open Settings and try again.', 8000));
   $('mediaKeyDrawer').open = true;
   $('mediaKey').focus();
@@ -762,7 +760,7 @@ async function v2VoiceOpen(id, view) {
     : ['configured', 'unconfigured', 'unavailable'].includes(el.dataset.status));
   if (!allowed) return;
   const epoch = latest.now('voice');
-  v2Close();
+  if (!await v2Leave()) return;
   await openGateway(a.id, a.slug, view);
   if (view === 'chat' && epoch.ok() && $('consoleDlg').open && consoleAgentId === id) toast('Press the microphone in this conversation, then make a short call to check hearing and playback.', 12000);
 }

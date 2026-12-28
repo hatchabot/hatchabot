@@ -2,6 +2,7 @@ import { envSettings } from '../../config/envCatalog.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { AgentCallStore } from '../../store/agentCallStore.js';
+import { noteSeen } from '../../store/lastUse.js';
 import type { Store } from '../../store/store.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { refused, said, type Answer } from './answers.js';
@@ -294,7 +295,7 @@ export function createConsults(deps: ConsultsDeps): Consults {
       countTurn();
       const res = await provider.exec(targetRef, ['agent', '--agent', target.slug, '-m', framed], { timeoutMs: A2A_TIMEOUT_MS });
       deps.forgetSessions(target.id);
-      if (!hadUnread) store.setAgentSeen(target.ownerId, target.id, Date.now());
+      if (!hadUnread) noteSeen(() => { store.setAgentSeen(target.ownerId, target.id, Date.now()); });
       trace(target.id)('a2a.consulted', { from: caller.agentId, ok: res.code === 0 && !res.timedOut, timedOut: !!res.timedOut });
       if (res.code !== 0 || res.timedOut) {
         // Never hand the caller a docker/openclaw error as if it were the peer's

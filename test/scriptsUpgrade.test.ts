@@ -354,6 +354,65 @@ describe('scripts/upgrade.sh cut off part-way through the install (HB-0043)', ()
     });
   }
 
+  /**
+   * A stop that comes twice, as it does: a terminal that closes hangs up what
+   * runs in it twice, milliseconds apart, and a person presses Ctrl-C again.
+   * The first signal in the install (`first` false: none, the install fails by
+   * itself), the second while the rollback puts `what` back, held there until
+   * it was sent. Both to the process group, so what the script runs hears
+   * them too.
+   */
+  function stoppedAgain(w: World, signal: NodeJS.Signals, what: 'checkout' | 'dependencies', first = true) {
+    const [started, rolling, go] = ['started', 'rolling', 'go'].map((f) => join(w.root, f)) as [string, string, string];
+    const hold = `: > ${shellWord(rolling)}; n=0; while [ ! -e ${shellWord(go)} ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n + 1)); done`;
+    if (what === 'dependencies') writeFileSync(join(w.bin, 'mv'), `#!/usr/bin/env bash\nif [ "$*" = "node_modules.prev node_modules" ]; then ${hold}; fi\nexec ${shellWord(systemTool('mv'))} "$@"\n`, { mode: 0o755 });
+    else {
+      // git itself at work: a filter it runs for the one file that differs, held in the rollback's first checkout.
+      writeFileSync(join(w.bin, 'held-filter'), `#!/usr/bin/env bash\nif [ -e ${shellWord(started)} ] && [ ! -e ${shellWord(rolling)} ]; then ${hold}; fi\nexec cat\n`, { mode: 0o755 });
+      w.git(w.install, 'config', 'filter.held.smudge', 'held-filter');
+      writeFileSync(join(w.install, '.git', 'info', 'attributes'), 'package.json filter=held\n');
+    }
+    writeFileSync(join(w.bin, 'hanging-step'), hangingStep(started), { mode: 0o755 });
+    const p = spawn('bash', [join(w.install, 'scripts', 'upgrade.sh'), 'stable'], {
+      detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...w.env, HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: first ? 'hanging-step' : 'false', HATCHABOT_RESTART_CMD: 'fake-restart' },
+    });
+    let out = '', sent = first ? 0 : 1;
+    p.stdout!.on('data', (c) => (out += c)); p.stderr!.on('data', (c) => (out += c));
+    return new Promise<{ code: number | null; out: string }>((resolve, reject) => {
+      const t0 = Date.now();
+      const poll = setInterval(() => {
+        if (sent === 0 && existsSync(started)) { sent = 1; process.kill(-p.pid!, signal); }
+        else if (sent === 1 && existsSync(rolling)) { sent = 2; process.kill(-p.pid!, signal); writeFileSync(go, ''); }
+        else if (Date.now() - t0 > 20_000) { clearInterval(poll); process.kill(-p.pid!, 'SIGKILL'); reject(new Error(`stuck after signal ${sent}: ${out}`)); }
+      }, 20);
+      p.on('close', (code) => { clearInterval(poll); resolve({ code, out }); });
+    });
+  }
+  /** On the old release, whole: its files, its dependencies, nothing owed to a next run and no lock left. */
+  const backWhole = (w: World, r: { code: number | null; out: string }) => {
+    expect(r.code, r.out).toBe(3);
+    expect(w.git(w.install, 'describe', '--tags', '--exact-match')).toBe('v1.0.0');
+    expect(w.git(w.install, 'status', '--porcelain')).toBe('');
+    expect(readFileSync(join(w.install, 'node_modules', 'marker'), 'utf8')).toBe('deps');
+    expect(existsSync(join(w.install, 'node_modules.prev'))).toBe(false);
+    expect(existsSync(lockOf(w))).toBe(false);
+    expect(run(w, { HATCHABOT_INSTALL_CMD: 'false' }, ['stable']).stdout).not.toMatch(/cut off part-way/);
+  };
+
+  it.each([['SIGHUP', 'checkout'], ['SIGHUP', 'dependencies'], ['SIGINT', 'dependencies'], ['SIGTERM', 'dependencies']] as const)(
+    '%s twice, the second as the rollback puts the %s back: the old release is back whole all the same, and it said it could not be stopped (HB-2176)', async (signal, what) => {
+      const w = world();
+      const r = await stoppedAgain(w, signal, what);
+      backWhole(w, r);
+      expect(r.out).toContain('The upgrade stopped part-way — putting v1.0.0 back. Let it finish: it cannot be stopped now.');
+    });
+
+  it('a signal in the rollback of an install that failed by itself does not cut that short either (HB-2176)', async () => {
+    const w = world();
+    backWhole(w, await stoppedAgain(w, 'SIGHUP', 'dependencies', false));
+  });
+
   it('killed in the install (SIGKILL, a power cut): the next run puts the old release back first, not "Already on" the new one', async () => {
     const w = world();
     const r = await cutOff(w, 'SIGKILL');

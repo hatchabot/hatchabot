@@ -228,6 +228,9 @@ API: `POST /v1/apps/inspect`, `GET|POST|DELETE /v1/agents/:id/app`,
 `POST /v1/apps/shared-check` (`{app, connectionId, agentId?}`: the agents whose
 copy of the app runs on that account, as the install's own check reads them;
 the install dialog asks it before "Install it here anyway?").
+`…/app/rollback` takes an optional `from` and `to`, the release that runs and
+the one before it as the caller knows them: when they are others by now it
+changes nothing and answers 409.
 `POST /v1/agents/:id/app` and `…/app/pending` take an optional `commit` (a
 full commit id, as Inspect's `sha`): that commit is installed whatever the ref
 points to by then, a waiting install's **Try again** included, and the ref is
@@ -241,7 +244,9 @@ and says so; left out, the ref is looked up when the install runs.
   folder or git address, read it, pick the Google account it needs (the
   mailbox follows the account), fill in what it asks for, Create. The account
   is attached before the agent first runs; into a running agent, an account
-  that cannot be set up in it stops the install. The agent
+  that cannot be set up in it stops the install. The dialog says whether the
+  app can send mail from it: an account the agent has already keeps its "no
+  send", one attached here for the first time may send. The agent
   is made with the app's name, chat and model (the ⭐ default AI source unless
   another is picked), and Hatchabot installs the app
   as soon as the agent is running (`POST /v1/agents/:id/app/pending`, run when

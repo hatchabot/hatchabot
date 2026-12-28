@@ -185,6 +185,12 @@ function v2MachineAlerts() {
   for (const h of v2MachineInfo.hosts) if (h.kind !== 'local' && h.reachable === false && (h.agentCount ?? 0) > 0) {
     out.push({ key: 'runner-down:' + h.id, icon: '💻', why: `${h.name} isn't answering (asleep or offline?) — its ${h.agentCount} agent${h.agentCount === 1 ? '' : 's'} can't be reached until it is back${kept('hosts')}` });
   }
+  // Docker is not running there: one line for the machine, not one for each of its agents (HB-2148). Keyed on the day: a
+  // cleared one is back the next day, and the next outage is news again.
+  for (const id of new Set(agents.filter(a => a.dockerDown && a.hostId).map(a => a.hostId))) {
+    const where = agents.find(a => a.dockerDown && a.hostId === id).hostName;
+    out.push({ key: `docker-down:${id}:${localDay(new Date())}`, icon: '🐳', sev: 97, why: `Docker on ${where} isn't answering, so none of its agents can. Start Docker there (Docker Desktop, or: sudo systemctl start docker) and they come back by themselves; if it runs, hatchabot doctor says what is wrong` });
+  }
   const bk = v2MachineInfo.backup;
   // The fold (recovery readiness): an agent whose own tile carries its
   // "left out" alert is not named here again; the machine's alert stays for
@@ -198,7 +204,7 @@ function v2MachineAlerts() {
   if (pa) out.push({ key: 'proxy-on-app-port:' + pa.at, icon: '🔀', why: `a proxy on this machine sends visitors to port ${pa.port}, where they all share one sign-in limit: one person's wrong passwords lock out everyone. Point it at 127.0.0.1:${pa.proxyPort} instead (in a Caddyfile: reverse_proxy 127.0.0.1:${pa.proxyPort})` });
   // A restore drill that failed is the machine's: its backups may not bring an agent back.
   const ld = v2Readiness?.drill?.last;
-  if (ld && !ld.passed) out.push({ key: 'drill:' + ld.at, icon: '💾', why: `the last restore drill (${String(ld.at).slice(0, 10)}) failed — its backups may not bring every agent back (⚙ Settings → Backups)` });
+  if (ld && !ld.passed) out.push({ key: 'drill:' + ld.at, icon: '💾', why: `the last restore drill${ld.day ? ` (${ld.day})` : ''} failed — its backups may not bring every agent back (⚙ Settings → Backups)` });
   return out;
 }
 
@@ -353,6 +359,8 @@ const bgSpentCost = (a) => bgCost(a.spent, !!a.unpriced && (a.unpriced.month > 0
 const bgLastCost = (a) => bgCost(a.lastMonth, !!a.unpriced && a.unpriced.last > 0);
 const bgRateCost = (a) => bgCost(a.monthlyNow, !!a.unpriced?.rate);
 const bgMonthName = (m) => new Date(Date.UTC(+m.slice(0, 4), +m.slice(5, 7) - 1, 15)).toLocaleDateString(undefined, { month: 'long', timeZone: 'UTC' });
+/** Whether a budget box or menu holds another value than the one it was drawn with. */
+const bgChanged = (f) => f.value !== (f.tagName === 'SELECT' ? ([...f.options].find(o => o.defaultSelected) ?? f.options[0])?.value : f.defaultValue);
 /**
  * What is typed in the budget controls of `el` and not saved yet: each box or menu whose value is not the one it
  * was drawn with. Saving one row drew every row again from the server, and the others' drafts went (HB-1051). The
@@ -363,8 +371,7 @@ function bgDrafts(el, saved = []) {
   const typed = new Map();
   for (const f of el?.querySelectorAll('input[id^="bgUsd_"], input[id^="bgStep_"], select[id^="bgAt_"]') ?? []) {
     if (saved.includes(f.id) || f.disabled) continue;
-    const drawn = f.tagName === 'SELECT' ? ([...f.options].find(o => o.defaultSelected) ?? f.options[0])?.value : f.defaultValue;
-    if (f.value !== drawn) typed.set(f.id, f.value);
+    if (bgChanged(f)) typed.set(f.id, f.value);
   }
   const focus = el?.contains(document.activeElement) && !saved.includes(document.activeElement.id) ? document.activeElement.id : '';
   return (into) => {
@@ -462,19 +469,29 @@ function renderBudgets(d) {
 async function saveBudget(key, btn) {
   const session = btn?.closest?.('#v2Pane') ? sheetSession : null;
   const request = session ? session.request.bind(session) : api;
-  const raw = bgInput(btn, 'bgUsd_' + key)?.value.trim();
+  const box = bgInput(btn, 'bgUsd_' + key), menu = bgInput(btn, 'bgAt_' + key);
+  const raw = box?.value.trim();
   const usd = raw === '' ? null : Number(raw);
   if (usd !== null && !(usd >= 1 && usd <= 100000)) return toast('A budget is from $1 to $100,000 a month — or empty the box to remove it.');
-  const at = bgInput(btn, 'bgAt_' + key)?.value;
-  const atLimit = ['pause', 'cheaper'].includes(at) ? at : 'warn';
+  // Only what was changed in the row: sent whole, a row drawn before the limit was raised on another page put the old one back,
+  // and an agent over it was stopped (HB-2206). The row is read again either way.
+  const body = { ...(bgChanged(box) && { usd }), ...(bgChanged(menu) && { atLimit: menu.value }) };
+  const readAgain = (saved) => {
+    if ($('budgetsBody') && $('budgetsDrawer')?.open) void loadBudgets(saved);
+    if ($('v2BudgetRow')) void v2LoadBudgetRow($('v2BudgetRow').dataset.agent, saved);
+  };
   try {
-    const r = await request(key === 'machine' ? '/v1/budgets/machine' : `/v1/agents/${key}/budget`, { method: 'PUT', body: { usd, atLimit } });
+    const r = !Object.keys(body).length ? { message: 'Nothing was changed.' }
+      : await request(key === 'machine' ? '/v1/budgets/machine' : `/v1/agents/${key}/budget`, { method: 'PUT', body });
     toast(r.message || 'Saved.', 6000);
-    const row = ['bgUsd_' + key, 'bgAt_' + key];
-    if ($('budgetsBody') && $('budgetsDrawer')?.open) void loadBudgets(row);
-    if ($('v2BudgetRow')) void v2LoadBudgetRow($('v2BudgetRow').dataset.agent, row);
+    readAgain(['bgUsd_' + key, 'bgAt_' + key]);
     await refresh(false);
-  } catch (e) { if (session?.lifetime.signal.aborted) return; toast(e.message, 8000); }
+  } catch (e) {
+    if (session?.lifetime.signal.aborted) return;
+    toast(e.message, 8000);
+    // Removed on another page: the box still held its old amount, so the same one given again was no change and never went.
+    if (e.code === 'no-budget') readAgain([]);
+  }
 }
 /**
  * The agent sheet's Usage tab: its budget, editable in place. `saved`: as loadBudgets. Its reads are turns as

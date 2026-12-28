@@ -49,6 +49,19 @@ describe('connection storage', () => {
     });
   });
 
+  it('sending allowed again: "no send" is no longer known to be in place, chosen again later or not (HB-2116)', () => {
+    withConnection(store => {
+      const known = () => store.listAgentConnections('agent').map(({ gmailNoSend, noSendInPlace }) => [gmailNoSend, noSendInPlace]);
+      store.markNoSend('agent', connection.id, '2026-12-01T10:00:00.000Z');
+      store.attachConnection('agent', connection.id, true);
+      expect(known()).toEqual([[true, true]]);
+      store.attachConnection('agent', connection.id, false);
+      expect(known()).toEqual([[false, false]]);
+      store.attachConnection('agent', connection.id, true);
+      expect(known()).toEqual([[true, false]]);
+    });
+  });
+
   it('rolls back retirement together with a write from another feature', () => {
     withConnection(store => {
       expect(() => store.transact(() => {

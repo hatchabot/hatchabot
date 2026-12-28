@@ -68,5 +68,5 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the agent is already changing and the Voice status request reports a server error reading operations. A reserved agent should report busy immediately.
 - **Cause:** Voice queried the operations table before checking the agent’s reservation.
 - **Fix:** wait for the change to finish and reopen Voice. Upgrade to the release containing HB-1663 to restore the busy response during a reservation.
-- **Fixed in:** — (pending release, S13 review).
+- **Fixed in:** `v2.205.0` (S13 review).
 - **Code:** `src/orchestrator/voice/agentVoice.ts` — `voiceWaiting`; `src/orchestrator/coordination/agentWork.ts` — `agentWorkRefusal`

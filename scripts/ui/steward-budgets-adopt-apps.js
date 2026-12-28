@@ -137,8 +137,9 @@
         ok('a suggestion as the placeholder', document.getElementById('bgUsd_zz').placeholder === 'e.g. 5');
         document.getElementById('bgUsd_zz').value = '';
         const mark2 = window.__calls.length;
+        document.getElementById('bgUsd_machine').value = '400';
         document.getElementById('bgUsd_machine').closest('.bg-form').querySelector('button').click();
-        await until(() => window.__calls.slice(mark2).some((c) => c.method === 'PUT' && c.path === '/v1/budgets/machine'));
+        await until(() => window.__calls.slice(mark2).some((c) => c.method === 'PUT' && c.path === '/v1/budgets/machine' && c.body.usd === 400));
         ok('the machine has a step too', !!document.getElementById('bgStep_machine'));
         // The same agent, edited here after its Usage tab was open: its row is
         // on the page twice, and Save must take this row's values, not the
@@ -1374,8 +1375,8 @@
         eq('confirmed: asked again with confirm', puts.map((c) => c.body.confirm ?? null), [null, true]);
         ok('the toast says how many to reconnect: ' + document.getElementById('toastBox').textContent, document.getElementById('toastBox').textContent.includes('1 connection must be connected again'));
         // A new secret for the same client: the toast says who gets it, and an agent still on the old one is not a check mark (HB-0427).
-        window.__override['/v1/connections'] = { connections: [{ id: 'c1', kind: 'google', email: 'mara@example.org', services: ['gmail'], createdAt: '2026-10-01T00:00:00Z', secretPendingCount: 1, needsReconnect: false,
-          attachedTo: [{ id: 'a1', name: 'Mailer', state: 'STOPPED', attachedAt: '2026-10-01T00:00:00Z', materializedAt: '2026-10-02T00:00:00Z', stale: false, secretPending: true },
+        window.__override['/v1/connections'] = { connections: [{ id: 'c1', kind: 'google', email: 'mara@example.org', services: ['gmail'], createdAt: '2026-10-01T00:00:00Z', secretPendingCount: 1, staleCount: 1, needsReconnect: false,
+          attachedTo: [{ id: 'a3', name: 'Diary', state: 'RUNNING', attachedAt: '2026-09-01T00:00:00Z', materializedAt: '2026-09-02T00:00:00Z', stale: true, secretPending: false }, { id: 'a1', name: 'Mailer', state: 'STOPPED', attachedAt: '2026-10-01T00:00:00Z', materializedAt: '2026-10-02T00:00:00Z', stale: false, secretPending: true },
             { id: 'a2', name: 'Letters', state: 'RUNNING', attachedAt: '2026-10-01T00:00:00Z', materializedAt: '2026-10-03T00:00:00Z', stale: false, secretPending: false }] }] };
         await loadConnections();
         document.getElementById('connClientId').value = 'new-cid.apps.example.org';
@@ -1388,6 +1389,9 @@
         ok('the account says one is waiting', vault.includes('1 waiting for the new secret'));
         const rowOf = (name) => [...document.querySelectorAll('#connVault .sub')].find((d) => d.textContent.includes(name) && d.textContent.includes('token pulled'));
         ok('the agent on the old secret is marked', rowOf('Mailer').textContent.includes('⚠') && rowOf('Mailer').textContent.includes('still has the old client secret'));
+        // The account was connected again: its agents get the new sign-in by themselves (HB-1574).
+        ok('the account says one is waiting for its new sign-in', vault.includes('1 waiting for the new sign-in'));
+        ok('the agent on the earlier sign-in is marked, and told to do nothing', rowOf('Diary').textContent.includes('⚠') && /it gets the new one within about ten minutes while it runs, or at its next start/.test(rowOf('Diary').textContent) && !/re-attach/.test(vault));
         ok('the agent that has it keeps its check mark', rowOf('Letters').textContent.includes('✓') && !rowOf('Letters').textContent.includes('old client secret'));
       } finally {
         window.__confirmAnswer = true;
@@ -1423,6 +1427,30 @@
         if (window.__answer) delete window.__answer['DELETE /v1/connections/c1'];
         delete window.__override['/v1/google-oauth/client'];
         delete window.__override['/v1/connections'];
+      }
+    },
+    // Connect again, on an account's row, asks Google for the services that account has; Connect asks for
+    // the ones ticked. A sign-in takes the old one's place, services and all (HB-2113).
+    connectAgainAsksForItsServices: async () => {
+      const row = { id: 'c1', kind: 'google', email: 'mara@example.org', services: ['gmail', 'sheets', 'docs'], createdAt: '2026-10-05T00:00:00Z', attachedTo: [], needsReconnect: true };
+      const asked = () => window.__calls.filter((c) => c.method === 'POST' && c.path === '/v1/connections/google/start').map((c) => c.body.services);
+      const open = window.open, opened = [];
+      try {
+        window.open = (url) => { opened.push(url); };
+        window.__override['/v1/google-oauth/client'] = { configured: true, clientId: 'cid.apps.example.org' };
+        window.__override['/v1/connections'] = { connections: [row] };
+        scenarioReply('POST /v1/connections/google/start', { url: 'https://accounts.example.org/consent' });
+        openAiDlg('conn');
+        const press = async (find) => { const n = opened.length; (await until(find)).click(); await until(() => opened.length > n); };
+        await press(() => byText('#connVault button', 'Connect again'));
+        eq('its row asks for the services it has', asked().at(-1), ['gmail', 'sheets', 'docs']);
+        await press(() => $('connGoBtn'));
+        eq('Connect asks for those ticked', asked().at(-1), ['gmail', 'calendar', 'drive']);
+      } finally {
+        window.open = open;
+        delete window.__override['/v1/google-oauth/client'];
+        delete window.__override['/v1/connections'];
+        if ($('aiDlg').open) $('aiDlg').close();
       }
     },
     // A removed account whose access Google has not confirmed ended is listed under the

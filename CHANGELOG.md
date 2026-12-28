@@ -2,6 +2,97 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.212.0] — 2026-12-28
+
+### Upgrading
+
+- **"No send" on a Google account now holds. Look through those accounts' Sent folders.** Since v1.0.0 the box was ticked by default and the app said the agent could not send mail, but the switch was never put in place, so an agent with such an account could send. After the upgrade it is put in place by itself: in a running agent within a few minutes, in a stopped or sleeping one seconds after its next start. The agent's Data tab says so until it is. An agent that sent from such an account on purpose stops: allow sending for that account there. It is a switch in the agent's mail tool, not a Google permission: calendar invitations and share notices are not stopped by it.
+- One database step (162) adds a column. It is additive, so a rollback to v2.211.1 runs on the database as it is; the switches put in place stay in the agents, and an account attached while rolled back is not held until the upgrade back.
+- No new settings are needed. Agents run on without a rebuild, but an agent's own scripts find the Python libraries it installed only from its next rebuild on. **An agent built before the household's time zone was set now says "rebuild recommended"**, as its scheduled tasks still run on the old clock; with automatic rebuilds on, it is rebuilt in the quiet hours. A tab left open asks you to **Reload**, and the Hatchabot agent restarts once.
+- **The quiet hours of automatic rebuilds are in the household's time zone** (`HATCHABOT_TIMEZONE`), no longer the machine's. If you set `HATCHABOT_REBUILD_QUIET_HOURS` to the machine's hours to get round that, write the household's hours again.
+- **If your backups folder is reached through a link**, the first complete backup after the upgrade removes at once every set older than the keep days that had piled up there. Each agent's newest copy stays, and so do your own files. To keep more, raise `HATCHABOT_BACKUP_KEEP_DAYS` or move those sets away first.
+- An agent on Discord or Slack that was archived by an older release comes back with nobody linked, and people who were approved outside Hatchabot have to ask again.
+- **If your home folder is reached through a link** (`/home` on another disk, say), a folder of keys such as `~/.ssh`, or the whole home folder, could be given to an agent. It is refused now, so such an agent's next rebuild stops until the folder is taken off it on its Data tab. If an agent had your keys, make new ones.
+- **Turn on public access** is refused while another program is served at the same Tailscale port, and neither it nor **Turn on HTTPS** takes an address another program has. An old entry of Hatchabot's own, from before one of its ports was changed, looks the same; the refusal gives the command for it.
+- If a stray file blocks your upgrades of a git install today, move it out by hand once: this upgrade is still run by the old script. `hatchabot doctor` names the file.
+- An agent's AGENTS.md over 512 KB is no longer kept up to date with Hatchabot's sections. The agent's timeline says so once.
+- For scripts: `hatchabot health` exits 1 for an agent that does not answer; `retry` and `unarchive` wait with `--wait`, and exit 1 when the agent failed or waits for you; `hatchabot data` is `folders` again; the command line shows times by this machine's clock, not in UTC. `uninstall.sh` stops with exit 1 when it cannot reach the user's own systemd (from cron or `su -`), and with exit 2 under `sudo` on another user's install. Setup stops when the database holds credentials and there is no key; `HATCHABOT_SETUP_NEW_KEY=1` goes on without them. `HATCHABOT_MGMT_ANTHROPIC_KEY`, which nothing read since v2.0.0, is out of the list of settings.
+
+### Added
+
+- **Not answering.** An agent whose container runs but which has stopped answering no longer says Ready: its tile says "Not answering since …", Alerts says what to do, and `hatchabot list` and the Hatchabot agent say it too. It goes by itself once the agent answers.
+- **Docker not running.** While Docker on a machine does not answer, every tile there says so, and one alert says to start it. Nothing offers a rebuild meanwhile.
+- **Connect again** beside each Google account under Settings → Connections asks Google for the services that account has. When an account comes back with fewer than it had, the page names the ones it lost.
+- The app and `hatchabot env` say when OpenClaw keeps a saved variable (`DATABASE_URL`, `REDIS_URL` and others) from the commands an agent runs.
+- `hatchabot doctor` warns when the agents' Docker network lets agents reach each other, and says how to have it made again.
+- Settings → Messaging → Telegram lists a pool bot left by a deleted agent, with **Delete**.
+
+### Changed
+
+- **A page left open no longer undoes what was changed on another page.** Saving a file on the Personality tab, or "About you", is refused when it changed since you opened it (an agent writes to its own MEMORY.md); what you typed stays, with **Open the newer one** or **Save over it**. Budgets, setup values, setup fields and skills send only what you changed, and an App's **Roll back** does what its button says or nothing.
+- **Leaving an agent's settings with something unsaved asks first** and names the tabs. Selecting text and letting go outside the panel no longer closes them.
+- **An invitation or reset link opened where someone is signed in** says whom it is for and asks whether to sign out and use it.
+- **A Google account connected again reaches the agents that use it by itself**: a running agent at once, a busy one within about ten minutes, a stopped one at its next start.
+- **An agent may be called what no other agent of yours is, in any alphabet** or in emoji only. Cloning, making a child, importing and accepting a share now refuse a name one of your agents already has, as creating does.
+- Saving a text that no longer uses one of its setup fields names the field and how to keep it, and **Push to children** does not go out when it would replace a child's own value with the master's.
+- An agent's **Restore…** offers every night that was kept, not only the newest 14.
+- When Tailscale refuses Funnel, the page, `hatchabot reach on` and the log say why.
+- The Hatchabot agent's cards name the task, snapshot or member they are about, say when they restart an agent, and change nothing when an agent's instructions changed while the card waited. It is told when an answer it reads is not whole.
+- Messages, docs and the playbook name the tabs and buttons the app has now; a playbook entry lists the old names. **Merge + Push to children** says which child it left out, and why.
+
+### Fixed
+
+Keeping Hatchabot answering:
+
+- **An agent could stop Hatchabot answering everyone** with text it writes: in its console, the home screen's Recent lines, its log, its health check, its AGENTS.md, or an impossible time in its session list. Each is now read at once or held to a size.
+- With the disk full, people with family accounts or Google sign-in can still sign in and free some room, an image build that fills the disk no longer takes Hatchabot down, and on a Mac the service goes on and can be stopped.
+- A backup folder on a NAS or an external disk that is slow to answer no longer stops every page, and neither do many agents on several AI sources. With the internet down, the home screen opens at once.
+
+Agents, rebuilds and moves:
+
+- **Rebuild** works on an agent whose gateway keeps quitting, or whose container is paused or dead. One that fails that way is stopped, and one whose gateway is away for a moment as the rebuild ends is waited for.
+- After a power cut, a move that had just ended is no longer undone, which could delete the only copy of the agent. Undoing a move never deletes a copy it cannot replace.
+- **An agent's databases are whole in a backup taken while it writes.** Before, a copy could be damaged in a set that said it was complete. The restore drill checks the databases too.
+- A shared Telegram bot that stays behind after a move or a copy goes back to the household's bots instead of being thrown away. A spare bot that is dead is not given to an agent.
+- "Runs here again" works when the bot went with the agent. An agent's own copy brought back here keeps its web chat people, and an OpenClaw agent whose list holds ids as numbers can be brought in. Bringing in an agent offers only folders that can be shared.
+- A default image pinned by its digest can run agents, and a runner with this machine's image is no longer "behind" for ever.
+- An agent with very many conversations keeps its red dot, and is still rebuilt by itself.
+- Copies of the OpenClaw console from images that are gone (about 60 MB each) are removed.
+- A clone of an agent with a long name gets a name that fits, and leaves out a hard link. A MEMORY.md that is a pipe no longer holds up a rebuild.
+
+People and messages:
+
+- After an Unarchive or a change of bot, only the people the app lists are answered, on Telegram, Discord and Slack. A Telegram agent's groups follow who is let in with no Rebuild.
+- A daily task still arrives after the agent's bot has changed. A restore no longer shuts out a person who was removed and let back in.
+- The chat history of an agent that is stopped, asleep or archived can be read again. In it, and in what Recover context gives an agent, a line typed in a chat can no longer read as the agent's own.
+- An App install no longer takes "no send" off a Google account.
+
+Usage, times and Alerts:
+
+- A conversation OpenClaw writes again counts once, and shows once: tokens and cost no longer double, so a budget no longer stops an agent at about half. An agent that came from a copy counts from when it came.
+- A budget judges an agent's day by the source the agent ran on, and Usage's spend chart no longer shows a deleted agent's $0.00 as "All agents".
+- The Hatchabot agent's morning check, chat histories, restore drills and next runs show the household's day and hour, and `HATCHABOT_TIMEZONE` works in any capitals.
+- An agent cleared from Alerts is back there when it needs a rebuild again, or when its repo stops syncing again.
+
+Setup, upgrades and the doctor:
+
+- **The doctor no longer advises `docker system prune` when the disk fills up**: it removed the containers of stopped and sleeping agents.
+- With the secret key missing and the database still there, the doctor, the service and setup name the backup set that has the key and print the command that puts it back, instead of saying how to make a new one, which loses every stored token and sign-in.
+- `uninstall.sh` never says Hatchabot is gone when it could not stop it. An upgrade that is stopped twice still puts the old release back whole. A `.DS_Store` or an editor's `~` copy no longer blocks an upgrade.
+- The doctor reaches an install whose certificate a local authority signed, and names a Mac's own logs and commands.
+- A local model server added without `/v1` answers its agents, from each agent's next build. Practice waits for a slow runtime instead of calling it unsupported.
+
+The web app and reports:
+
+- A group's name is no longer cut off while you type it, one failed read no longer empties the Planned group, the Files tab opens the home folder when its last folder is gone, and a change card whose Confirm failed can still be confirmed or cancelled.
+- A report holds the newest lines of an agent's log and Docker's own reason. It masks a key written after "API key:" and a Telegram bot's token inside its web address.
+
+### For developers
+
+- A live test counts for a release only on the OpenClaw that release ships, or a newer one; `due` and `gate` say which. A runner test that left only Install image out is a pass.
+- The privacy check knows bots whose token was pasted into an agent, and finds a name with an accent in a file's name. The public history up to v2.211.1 is accepted as it is (docs/releasing.md, "Retained history").
+- A candidate gate that is stopped leaves no agent behind and exits 130, 143 or 129. A promote that went on past a waiting release says so in its commit.
+
 ## [2.211.1] — 2026-12-27
 
 ### Upgrading

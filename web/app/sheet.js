@@ -3,8 +3,8 @@
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
 /* offers: chanApplyNote, closeSheetFor, forgetUsageCache, openV2Agent, openWebChat, restorePaneFields,
-   scheduleSession, sheetSession, V2_SHEET_FORMS, V2_TAB_FOR_EDIT, v2AgentId, v2Close, v2KeepsChoice,
-   v2RefreshSheet, v2RemoveTelegram, v2SheetBaseline, v2SheetSaving */
+   scheduleSession, sheetSession, V2_SHEET_FORMS, V2_TAB_FOR_EDIT, v2AgentId, v2KeepsChoice, v2Leave,
+   v2RefreshSheet, v2RemoveTelegram, v2SheetBaseline, v2SheetSaving, v2SheetSay, v2UnsavedTabs */
 
 // ---- the settings sheet ----------------------------------------------------------------
 let v2AgentId = null, v2Tab = 'overview';
@@ -61,6 +61,8 @@ function mountSheetForms(a, tab) {
 
 function openV2Agent(id, tab) {
   const a = v2Find(id); if (!a) return;
+  // Another agent's, asked for over settings with something unsaved (the ⚙ of a console opened over them): asked first, as in their header's menu.
+  if (id !== v2AgentId && $('v2AgentDlg').open && v2UnsavedTabs().length) { void v2SwitchAgent(id, tab || 'overview'); return; }
   if (skillsOpening && (skillsOpening.id !== id || (tab && tab !== 'advanced') || !v2Mine(a) || a.ops)) v2SkillsClose();
   const open = $('v2AgentDlg').open;
   if (!open || v2AgentId !== id) latest('agentSheet');
@@ -90,12 +92,23 @@ function v2SwitchRefusal(a, chosen) {
 }
 /** A line in the open sheet, under its header (a status region): seen where a toast is covered by the sheet, as on a phone. '' clears it. */
 function v2SheetSay(text) { const note = $('v2SheetNote'); note.textContent = text; note.hidden = !text; }
-/** Switch settings without losing the tab or silently discarding edits. */
-async function v2SwitchAgent(id) {
-  if (id === v2AgentId) return;
+/** Nothing to lose in it: which file is looked at, and the link that is there already, picked or opened by its Edit (pickPeer). */
+const v2OnlyOpened = (field, value, opened) => field === 'editFile' || opened?.[field] === value;
+/** The open settings' tabs that hold something typed or chosen and not saved, by their labels: the one shown, what is still being put back in it, and those left (rememberPaneDraft, leaveSchedule). */
+function v2UnsavedTabs() {
+  if (!sheetSession) return [];
+  const loses = ({ fields, params, opened }) => !!params || Object.entries(fields ?? {}).some(([k, v]) => !v2OnlyOpened(k, v, opened));
+  const held = new Set(Object.keys(sheetSession.drafts).filter(tab => loses(sheetSession.drafts[tab])));
+  if (scheduleDraft && JSON.stringify(scheduleDraft.draft) !== JSON.stringify(scheduleDraft.baseline)) held.add('schedule');
+  if (v2SheetUnsaved(true) || loses({ fields: sheetSession.restoring, opened: sheetSession.opened })) held.add(sheetSession.tab);
+  return V2_TABS.filter(([k]) => held.has(k)).map(([, label]) => label);
+}
+/** Switch settings without losing the tab (or to the one named, `to`) or silently discarding edits. */
+async function v2SwitchAgent(id, to) {
+  if (id === v2AgentId) { if (to) openV2Agent(id, to); return; }
   const session = sheetSession; if (!session) return;
   const tab = session.tab, here = session.id, chosen = v2Find(id)?.name;
-  const unsaved = () => !!scheduleDraft || Object.keys(session.drafts).length > 0 || v2SheetUnsaved();
+  const unsaved = () => v2UnsavedTabs().length > 0;
   // One it no longer offers: the selection goes back to the agent shown, and the sheet says why.
   const refused = (a) => {
     const why = v2SwitchRefusal(a, chosen);
@@ -113,8 +126,9 @@ async function v2SwitchAgent(id) {
     if (!discard) { $('v2AgentSwitch').value = session.id; return; }
     // Read again: a refresh while the question was open can have found it moved, archived or gone (HB-2017).
     if (refused(v2Find(id))) return;
+    leaveSheet(); // let go: openV2Agent does not ask again
   }
-  openV2Agent(id, tab);
+  openV2Agent(id, to || tab);
   $('v2AgentSwitch')?.focus();
 }
 function leaveSheet() {
@@ -130,6 +144,19 @@ function leaveSheet() {
 /** An archived agent may still be open in the sheet when its archive completes. */
 function closeSheetFor(id) { if (sheetSession?.id === id) v2Close(); }
 function v2Close() { leaveSheet(); v2SkillsClose(); if ($('v2AgentDlg').open) $('v2AgentDlg').close(); }
+/**
+ * The person leaves these settings (Back, ✕, Esc, a click outside, a button that goes elsewhere): with something in them
+ * not saved, asked first, since closing drops it (HB-2151). v2Close() itself never asks: it is for a sheet that has to go.
+ * True once closed, at once when there is nothing to ask; a promise of the answer when there is. A press names it before
+ * the action it goes on to, which false stops (runActions).
+ */
+function v2Leave() {
+  const session = sheetSession, tabs = v2UnsavedTabs();
+  if (!tabs.length) { v2Close(); return true; }
+  const where = tabs.length > 1 ? `${tabs.slice(0, -1).join(', ')} and ${tabs.at(-1)}` : tabs[0];
+  return session.confirm(`What you changed on ${where} is not saved yet. Close these settings and lose it?`, { yes: 'Discard changes', no: 'Keep editing', danger: true })
+    .then((lose) => { if (!lose || !session.active) return false; v2Close(); return true; });
+}
 function v2RenderSheetBar() {
   const a = v2Find(v2AgentId);
   if (!a) { v2Close(); return; }
@@ -147,9 +174,9 @@ function v2RenderSheetBar() {
   bar.className = `v2sbar v2st-${st.cls}`;
   // Back and Close belong to this opening. Updating a sibling during a press must leave them mounted.
   if (sheetSession?.id !== a.id) {
-    bar.innerHTML = html`<button type="button" class="v2pback v2sback" ${onAction('click', 'v2Close')} aria-label="Back to all agents" title="Back to all agents">${V2_BACK_SVG}</button>
+    bar.innerHTML = html`<button type="button" class="v2pback v2sback" ${onAction('click', 'v2Leave')} aria-label="Back to all agents" title="Back to all agents">${V2_BACK_SVG}</button>
       <div id="v2BarIdentity"></div><div id="v2BarStatus"></div><div id="v2BarActions"></div>
-      <button class="v2sclose" ${onAction('click', 'v2Close')} aria-label="Close">✕</button>`;
+      <button class="v2sclose" ${onAction('click', 'v2Leave')} aria-label="Close">✕</button>`;
   }
   const identity = html`${v2Mine(a) ? html`<button type="button" class="v2iconbtn" title="Change its icon" aria-label="Change its icon" ${onAction('click', 'openV2Icon', [`${a.id ?? ''}`])}>${v2IconHTML(a, st)}</button>` : v2IconHTML(a, st)}
     <div class="v2ttl"><div id="v2AgentName"><select id="v2AgentSwitch" aria-label="Agent settings" ${onAction('change', 'v2SwitchAgent', [{ $: 'value' }])}>${choices.map(x => html`<option value="${x.id}"${x.id === a.id ? ' selected' : ''}>${x.name}${!v2Mine(x) ? ' — shared with you' : ''}</option>`)}</select></div>${!v2Mine(a) ? html`<span>shared with you</span>` : ''}</div>`;
@@ -159,8 +186,8 @@ function v2RenderSheetBar() {
     ${v2Mine(a) && a.state === 'STOPPED' && !a.hibernatedAt && !v2DockerHeld(a) ? html`<button ${onAction('click', 'act', [`${a.id ?? ''}`, "start"])}>Start</button>` : ''}
     ${a.state === 'RUNNING' && v2Mine(a) && !a.ops && !v2ChannelKinds(a).some(k => k !== 'telegram') ? html`<button ${onAction('click', 'act', [`${a.id ?? ''}`, "hibernate"])} aria-label="Sleep" title="Stop it with its volume kept; it wakes on a Telegram message, its console or an ask">💤<span class="v2bw"> Sleep</span></button>` : ''}
     ${v2Mine(a) && a.state === 'FAILED' && !v2DockerHeld(a) ? html`<button class="primary" ${onAction('click', 'act', [`${a.id ?? ''}`, "provision"])}>Retry</button>` : ''}
-    ${v2Mine(a) && a.state === 'ARCHIVED' ? html`<button ${onAction('click', 'openInspect', [`${a.id ?? ''}`, `${a.name ?? ''}`])} aria-label="Inspect">🔍<span class="v2bw"> Inspect</span></button><button ${onAction('click', 'v2Close restoreAgent', [[], [`${a.id ?? ''}`, `${a.name ?? ''}`]])} aria-label="Restore…" title="Bring it back from the archive">📤<span class="v2bw"> Restore…</span></button>` : ''}
-    ${chat ? html`<button class="primary" ${onAction('click', 'v2Close openGateway', [[], [`${a.id ?? ''}`, `${a.slug ?? ''}`]])} aria-label="Chat" title="Talk to it here">💬<span class="v2bw"> Chat</span></button>` : ''}
+    ${v2Mine(a) && a.state === 'ARCHIVED' ? html`<button ${onAction('click', 'openInspect', [`${a.id ?? ''}`, `${a.name ?? ''}`])} aria-label="Inspect">🔍<span class="v2bw"> Inspect</span></button><button ${onAction('click', 'v2Leave restoreAgent', [[], [`${a.id ?? ''}`, `${a.name ?? ''}`]])} aria-label="Restore…" title="Bring it back from the archive">📤<span class="v2bw"> Restore…</span></button>` : ''}
+    ${chat ? html`<button class="primary" ${onAction('click', 'v2Leave openGateway', [[], [`${a.id ?? ''}`, `${a.slug ?? ''}`]])} aria-label="Chat" title="Talk to it here">💬<span class="v2bw"> Chat</span></button>` : ''}
     ${!v2Mine(a) && a.webChat && a.state !== 'ARCHIVED' ? html`<button class="primary" ${onAction('click', 'v2Close openWebChat', [[], [`${a.id ?? ''}`]])} aria-label="Chat" title="Talk to it here — no chat app needed">💬<span class="v2bw"> Chat</span></button>` : ''}`;
   for (const [id, markup] of [['v2BarIdentity', identity], ['v2BarStatus', status], ['v2BarActions', actions]]) {
     const part = $(id);
@@ -211,7 +238,8 @@ function v2RenderSheet() {
   texts.fill(pane);
   if (v2Mine(a)) mountSheetForms(a, v2Tab);
   if (kept) {
-    if (kept.params) { sheetSession.editParams = kept.params; renderParamList(); }
+    // With the list it was edited from, not the one just read (HB-2210).
+    if (kept.params) { sheetSession.editParams = kept.params; sheetSession.editParamsSaved = kept.paramsWas; renderParamList(); }
     if (kept.file && $('editFile') && $('editFile').value !== kept.file) {
       $('editFile').value = kept.file;
       void loadEditFile();
@@ -221,7 +249,9 @@ function v2RenderSheet() {
       onEditProfileChange();
     }
     sheetSession.restoringFile = kept.file;
+    sheetSession.restoringRevision = kept.revision;
     sheetSession.restoring = kept.fields;
+    sheetSession.opened = kept.opened;
     restorePaneFields(sheetSession);
     if ($('repoPublic')) onRepoPublic();
   }
@@ -303,19 +333,19 @@ function v2SheetSaving(...where) {
 /** Keep values across tabs within the same sheet. Nodes and requests belong only to their opening. */
 function rememberPaneDraft(session) {
   const fields = { ...session.restoring };
-  let file = session.restoringFile;
+  let file = session.restoringFile, revision = session.restoringRevision;
   for (const el of v2SheetControlsOf([session.root])) {
     const value = v2CtlValue(el);
     const key = draftFieldKey(el);
     if (key === 'editContent' && !session.editLoaded) continue;
     if (key && value !== (session.baselines.get(el) ?? v2CtlDrawn(el))) {
       fields[key] = value;
-      if (key === 'editContent') file = session.editLoaded.file;
+      if (key === 'editContent') ({ file, revision } = session.editLoaded);
     }
   }
   const params = session.tab === 'personality' && JSON.stringify(session.editParams) !== session.editParamsSaved ? session.editParams : null;
   if (Object.keys(fields).length || params) session.drafts[session.tab] = {
-    fields, params, file: Object.hasOwn(fields, 'editContent') ? file : null,
+    fields, params, paramsWas: session.editParamsSaved, file: Object.hasOwn(fields, 'editContent') ? file : null, revision, opened: session.opened,
   };
 }
 function draftFieldKey(el) {
@@ -341,6 +371,9 @@ function restorePaneFields(session) {
       }
     }
     if (el.dataset.loading || (id === 'editContent' && (!session.editLoaded || session.editLoaded.file !== session.restoringFile))) continue;
+    // Typed over the file as it was then, not as it was just read again: its Save asks about that one (HB-2111).
+    // One that reads as typed is what this person saved, its answer cut off by leaving the tab.
+    if (id === 'editContent' && el.value !== value) session.editLoaded.revision = session.restoringRevision;
     if (el.type === 'checkbox' || el.type === 'radio') el.checked = value === 'true';
     else if (el.multiple) { for (const option of el.options) option.selected = value.split('\n').includes(option.value); }
     else el.value = value;
@@ -348,17 +381,21 @@ function restorePaneFields(session) {
     delete session.restoring[id];
   }
 }
-function v2SheetUnsaved() {
+/** Whether a redraw of the pane shown would take something away; with `toLose`, only what a question on leaving is about (v2UnsavedTabs). */
+function v2SheetUnsaved(toLose = false) {
   // Controls drawn over since (their tab's HTML replaced) are gone: their notes go with them. The
   // one place they go while the sheet is open (not at each fill); closing it lets all of them go.
   if (!sheetSession) return false;
   // Edit on a task fills its form with a press: its Save is armed until saved or cancelled. A
   // redraw of the Schedule tab starts the form afresh, so it counts while the form is in the sheet.
-  if (scheduleSession?.dirty) return true;
+  if (toLose ? scheduleSession?.edited : scheduleSession?.dirty) return true;
   // Setup fields added or removed with a press, not saved yet, in the forms filled for this sheet
   // (not left from an agent shown before, which its next fill replaces).
   if (sheetSession?.tab === 'personality' && JSON.stringify(sheetSession.editParams) !== sheetSession.editParamsSaved) return true;
-  for (const el of v2SheetControlsOf([sheetSession.root])) if (v2CtlValue(el) !== (sheetSession.baselines.get(el) ?? v2CtlDrawn(el))) return true;
+  for (const el of v2SheetControlsOf([sheetSession.root])) {
+    const value = v2CtlValue(el);
+    if (value !== (sheetSession.baselines.get(el) ?? v2CtlDrawn(el)) && !(toLose && v2OnlyOpened(el.id, value, sheetSession.opened))) return true;
+  }
   return false;
 }
 const v2SheetSigOf = (a) => JSON.stringify(v2Tab === 'overview' ? [a, pairings[a.id], profiles, hosts, agents.map(x => [x.id, x.group, x.sortOrder])] :
@@ -411,8 +448,19 @@ function v2RefreshSheet() {
   }
   $('v2Pane').scrollTop = top;
 }
-// Escape and the backdrop dispatch cancel before closing. Abort body reads in that same task.
-$('v2AgentDlg').addEventListener('cancel', leaveSheet);
+// Escape and the backdrop dispatch cancel before closing. Abort body reads in that same task, or ask first (v2Leave).
+$('v2AgentDlg').addEventListener('cancel', (e) => {
+  if (e.target !== e.currentTarget) return; // up from the Files tab's Upload: its file picker closed with nothing chosen
+  if (!v2UnsavedTabs().length) { leaveSheet(); return; }
+  e.preventDefault();
+  void v2Leave();
+});
+// Esc is stopped at the key as well while something is not saved: a browser lets a second Esc past a refused 'cancel'.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || !$('v2AgentDlg').open || document.querySelectorAll('dialog[open]').length > 1 || !v2UnsavedTabs().length) return;
+  e.preventDefault();
+  void v2Leave();
+});
 // The close event arrives a task later: reopened by then (close one agent,
 // open the next), it must not clear the agent now showing — that left the
 // sheet deaf to updates and its Usage tab on "Loading…" (2026-09-29).
@@ -458,7 +506,7 @@ async function v2LoadApp(id, fresh = false, session = sheetSession) {
         <span class="sub">from ${p.source}${p.ref && p.ref !== 'HEAD' ? ` (${p.ref})` : ''}${test ? ` · ${test}` : ''} · installed ${ago(p.installedAt)}</span></span>
       ${can && run && p.hasFilledSettings ? html`<span id="v2AppSettings" hidden></span>` : ''}
       ${can && run ? B('⬆ Update', onAction('click', 'v2AppUpdate', [`${id}`, { $: 'el' }]), html`class="primary" id="v2AppUpdateBtn" title="Install the newest commit from where it came; its tests run first, and the running version stays if they fail"`) : ''}
-      ${can && run && p.previousSha ? B('↩ Roll back', onAction('click', 'v2AppRollback', [`${id}`, { $: 'el' }]), html`title="Back to ${String(p.previousSha).slice(0, 12)}"`) : ''}
+      ${can && run && p.previousSha ? B('↩ Roll back', onAction('click', 'v2AppRollback', [`${id}`, { $: 'el' }, p.sha, p.previousSha]), html`title="Back to ${String(p.previousSha).slice(0, 12)}"`) : ''}
       ${can && run ? B('Stop app', onAction('click', 'v2AppRemove', [`${id}`, `${p.name ?? ''}`, { $: 'el' }]), html`title="Remove its scheduled commands; its code and data stay in the agent"`) : ''}
       <span class="sub">Runs on a schedule inside this agent: ${p.tasks.join(', ') || 'no tasks'}.</span>`;
     if (can && p.guidance) {
@@ -579,12 +627,13 @@ function v2AppUpdateWith(id, btn) {
   if (empty.length) { $('v2AppValErr').textContent = `Fill in: ${empty.join(', ')}.`; return; }
   return v2AppUpdate(id, btn, values);
 }
-async function v2AppRollback(id, btn) {
+/** `from` and `to`: the release its row shows as running and the one the button names. Not so any more, the server changes nothing (HB-2209). */
+async function v2AppRollback(id, btn, from, to) {
   const session = sheetSession;
   if (!session || session.id !== id) return;
   if (!await session.confirm('Go back to the release before the last install or update?')) return;
   btn.disabled = true;
-  try { const r = await session.request(`/v1/agents/${id}/app/rollback`, { method: 'POST', body: {} }); toast(`Back on ${String(r.app.sha).slice(0, 12)}.`); }
+  try { const r = await session.request(`/v1/agents/${id}/app/rollback`, { method: 'POST', body: { from, to } }); toast(`Back on ${String(r.app.sha).slice(0, 12)}.`); }
   catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 10000); }
   void v2LoadApp(id, true, session);
 }
@@ -658,7 +707,7 @@ async function appRead() {
       $('appInfo').innerHTML = html`<div style="margin-top:10px"><b>${m.name}</b> <code>${String(r.sha).slice(0, 12)}</code>
         ${m.description ? html`<div class="sub" ${texts.slot(m.description)}></div>` : ''}
         <div class="sub">Runs on a schedule: <span ${texts.slot((m.tasks || []).map(t => `${t.name} (every ${t.every || t.cron})`).join(', ') || 'nothing')}></span>${m.test ? ' · its tests run in the agent before it goes live' : ''}${m.model ? ` · chat model ${m.model}` : ''}</div>
-        ${(r.connections || []).filter(c => c.kind !== 'google').map(c => html`<div class="sub" style="color:var(--warn)">Needs a ${c.kind} connection for ${c.purpose}: attach it in the agent's settings (Knowledge → Connections).</div>`)}</div>`;
+        ${(r.connections || []).filter(c => c.kind !== 'google').map(c => html`<div class="sub" style="color:var(--warn)">Needs a ${c.kind} connection for ${c.purpose}: attach it on the agent's Data tab, under Connections.</div>`)}</div>`;
       texts.fill($('appInfo'));
       const field = (f) => {
         const id = 'appF_' + f.key; // a manifest's key is the app author's text (review, 2026-10-09)
@@ -705,13 +754,18 @@ function appConnPicked() {
   // the agent was attached to B while the app read A).
   if (c && f) f.value = c.email;
   const others = c ? (c.attachedTo || []).filter(x => x.id !== appDlgAgent && x.state !== 'ARCHIVED' && x.state !== 'DELETED') : [];
+  // Whether the app can send mail from it: "no send" where it is attached here stays, and a first attach may send (HB-2205).
+  const here = (c?.attachedTo || []).find(x => x.id === appDlgAgent);
+  const sends = !c || (c.services && !c.services.includes('gmail')) ? ''
+    : here?.gmailNoSend ? 'It cannot send mail in this agent: it is attached there with “no send”, and that stays. To let the app send, disconnect it in the agent’s Data tab (Connections) and attach it again there without “no send”.'
+    : here ? '' : 'The app will be able to send mail from it. If it should not, leave this at “None yet” and attach the account in the agent’s Data tab (Connections), with “no send”.';
   const el = $('appConnWarn'); if (!el) return;
   const say = (same) => {
-    el.hidden = !others.length && !same.length;
+    el.hidden = !others.length && !same.length && !sends;
     el.style.color = same.length ? 'var(--warn)' : '';
-    el.innerHTML = same.length
+    el.innerHTML = html`${same.length
       ? html`⚠ ${same.join(' and ')} already run${same.length > 1 ? '' : 's'} ${appInspected.manifest.name} on this account. Two copies both answer every email: stop the app there first (its page → App → Stop app), or pick another account.`
-      : others.length ? html`Also used by ${others.map(x => x.name).join(', ')}.` : '';
+      : others.length ? html`Also used by ${others.map(x => x.name).join(', ')}.` : ''} ${sends}`;
   };
   // Who uses the account, at once; the copies of this app on it once the server has read them (HB-0268).
   say([]);
@@ -801,7 +855,9 @@ async function appGo() {
   if (mismatch) { $('appErr').textContent = mismatch; return; }
   const m = insp.manifest;
   const connId = $('appConn')?.value || '';
-  const connEmail = appConns.find(c => c.id === connId)?.email;
+  const conn = appConns.find(c => c.id === connId), connEmail = conn?.email;
+  // "It cannot send mail in this agent", as said beside the account: so also when it was disconnected on another page since (HB-2205).
+  const noSend = (conn?.attachedTo || []).some(x => x.id === agentId && x.gmailNoSend);
   const form = mode === 'create' ? { name: $('appName').value.trim() || m.name, profile: ($('appProfile') && $('appProfile').value) || profiles[0]?.id, telegram: $('appTelegram').checked } : null;
   // The account, the name and the rest are the press's, read above; the button is held from the press, through the
   // question that an account another agent runs this app on asks (the page's own dialog, HB-1626), and given back on a No.
@@ -831,7 +887,7 @@ async function appGo() {
         await refresh(false);
       } else {
         toast(`Installing ${m.name}: copying it in, running its tests, scheduling it…`, 120000, 'progress');
-        if (connId) { const problem = appAttachProblem(await api(`/v1/agents/${agentId}/connections/attach`, { method: 'POST', body: { connectionId: connId } }), true, connEmail); if (problem) throw new Error(problem); }
+        if (connId) { const problem = appAttachProblem(await api(`/v1/agents/${agentId}/connections/attach`, { method: 'POST', body: { connectionId: connId, ...(noSend && { gmailNoSend: true }) } }), true, connEmail); if (problem) throw new Error(problem); }
         await api(`/v1/agents/${agentId}/app`, { method: 'POST', body: { source: insp.source, values, ...(shared.allowShared ? { allowShared: true } : {}) } });
         if (here()) $('appDlg').close();
         toast(`${m.name} is installed and running.`);
@@ -1002,7 +1058,17 @@ async function v2LoadFiles(id, path) {
   const ws = a ? `.openclaw/agents/${a.slug}/agent` : '';
   let r;
   try { r = await session.request(`/v1/agents/${id}/fs?path=${encodeURIComponent(path)}`); }
-  catch (e) { if (session.lifetime.signal.aborted) return; if (v2FilesGen.get(id) === gen && box.dataset.agent === id) box.innerHTML = html`<div class="sub" style="color:var(--bad)">${e.message}</div>`; return; }
+  catch (e) {
+    if (session.lifetime.signal.aborted || v2FilesGen.get(id) !== gen || box.dataset.agent !== id) return;
+    box.innerHTML = html`<div class="sub" style="color:var(--bad)">${e.message}</div>`;
+    if (e.status !== 404 || !path) return;
+    // The folder it was left in is gone (the agent tidied up): its home folder instead, and said. It was asked for at every
+    // opening of the tab, and "No such file or folder." alone left no way to the others (HB-2157).
+    await v2LoadFiles(id, '');
+    const note = $('v2UploadNote');
+    if (note && !session.lifetime.signal.aborted && !v2FilesPath.get(id)) { note.hidden = false; note.textContent = `“${path}” is not there any more. This is its home folder.`; }
+    return;
+  }
   if (box.dataset.agent !== id || v2FilesGen.get(id) !== gen) return;
   const segs = (r.path || '').split('/').filter(Boolean);
   const crumb = [html`<a href="#" ${onAction('click', 'v2LoadFiles', [`${id ?? ''}`, ""], 'prevent')}>home</a>`]
@@ -1045,7 +1111,7 @@ async function v2UploadFiles(id, path, files) {
   const note = $('v2UploadNote'); if (note) { note.hidden = false; }
   const say = (t) => { if (note) note.textContent = t; };
   let done = 0;
-  const failed = [];
+  const failed = [], notes = [];
   for (const f of list) {
     if (session.lifetime.signal.aborted) return;
     say(`Uploading ${f.name} (${fmtBytes(f.size)})…`);
@@ -1059,7 +1125,9 @@ async function v2UploadFiles(id, path, files) {
         if (session.lifetime.signal.aborted) return;
         res = await put(true);
       }
-      if (!res.ok) { const e = await res.json().catch(() => ({})); failed.push(`${f.name}: ${e.error || res.statusText}`); continue; }
+      const answer = await res.json().catch(() => ({}));
+      if (!res.ok) { failed.push(`${f.name}: ${answer.error || res.statusText}`); continue; }
+      if (answer.warning) notes.push(`⚠ ${answer.warning}`); // the setup fields a SOUL.md no longer uses (HB-2110)
       done++;
     } catch (e) { if (session.lifetime.signal.aborted) return; failed.push(`${f.name}: ${e.message}`); }
   }
@@ -1070,7 +1138,7 @@ async function v2UploadFiles(id, path, files) {
   await v2LoadFiles(id, path);
   const after = $('v2UploadNote'); if (session.lifetime.signal.aborted || !after || $('v2Files')?.dataset.agent !== id || v2FilesPath.get(id) !== path) return;
   after.hidden = false;
-  after.innerHTML = html`${[`${done} of ${list.length} uploaded.`, ...failed].map((line, i) => i ? html`<br>${line}` : line)}`;
+  after.innerHTML = html`${[`${done} of ${list.length} uploaded.`, ...failed, ...notes].map((line, i) => i ? html`<br>${line}` : line)}`;
   if (failed.length) after.style.color = 'var(--bad)';
 }
 
@@ -1533,8 +1601,8 @@ function renderV2Pane(a, tab, texts) {
         <span class="sub">Takes about a minute. Do this after changing its image, its data folders, or the agents it can ask — and whenever Hatchabot says an update is waiting.</span>`) : ''}
       <div class="v2danger"><h4>Archive or delete</h4><div class="v2v">
         ${a.archiving ? html`<span class="sub">Archiving…</span>` : ''}
-        ${['RUNNING', 'STOPPED', 'FAILED'].includes(a.state) && !a.archiving ? B('📥 Archive', onAction('click', 'v2Close archiveAgent', [[], [`${a.id}`, `${a.name}`, `${a.state}`]]), html`title="Keep it and its memory${a.botUsername ? '; hand its Telegram bot back' : ''}"`) : ''}
-        ${B('Delete…', onAction('click', 'v2Close del', [[], [`${a.id}`, `${a.name}`]]), html`class="danger"`)}
+        ${['RUNNING', 'STOPPED', 'FAILED'].includes(a.state) && !a.archiving ? B('📥 Archive', onAction('click', 'v2Leave archiveAgent', [[], [`${a.id}`, `${a.name}`, `${a.state}`]]), html`title="Keep it and its memory${a.botUsername ? '; hand its Telegram bot back' : ''}"`) : ''}
+        ${B('Delete…', onAction('click', 'v2Leave del', [[], [`${a.id}`, `${a.name}`]]), html`class="danger"`)}
         <span class="sub" style="flex-basis:100%">${a.state === 'DELETING'
           // A delete the process was stopped in stays DELETING: Delete again finishes it (HB-0265); the server turns one away while a delete still runs.
           ? 'It is being deleted. If it stays here (Hatchabot restarted during the delete), Delete… finishes it.'
@@ -1586,7 +1654,7 @@ function renderV2Pane(a, tab, texts) {
       ${row('Machine', html`<span>${host ? (host.kind === 'local' ? (host.hostname || host.name) : host.name) : '—'}</span>
         ${(run || a.state === 'STOPPED') && built && hosts.length > 1 && !v2DockerHeld(a) ? B('Move…', onAction('click', 'moveHostAgent', [`${a.id}`, `${a.name}`])) : ''}`)}
       ${built ? row('Runtime', html`${(run || a.state === 'STOPPED') && !v2DockerHeld(a) ? B('Rebuild', onAction('click', 'rebuild', [`${a.id}`, { $: 'el' }]), html`title="New container, memory kept"`) : ''}
-        ${run && a.hasGateway ? B('OpenClaw console', onAction('click', 'v2Close openGateway', [[], [`${a.id}`, `${a.slug ?? ''}`]])) : ''}
+        ${run && a.hasGateway ? B('OpenClaw console', onAction('click', 'v2Leave openGateway', [[], [`${a.id}`, `${a.slug ?? ''}`]])) : ''}
         <div data-v2slot="imagePinRow" style="flex-basis:100%"></div>
         <div data-v2slot="embedModeRow" style="flex-basis:100%"></div>
         <div data-v2slot="memoryCapRow" style="flex-basis:100%"></div>`) : ''}
@@ -1663,6 +1731,6 @@ registerPageHooks('sheet', {
 
 registerActions({
   appConnPicked, appGo, appRead, openAppDlg, openV2Agent, openWebChat, v2AddTelegram, v2AppDismissGuidance, v2AppRemove,
-  v2AppRetry, v2AppRollback, v2AppUpdate, v2AppUpdateWith, v2Close, v2FilesSortBy, v2LoadApp,
+  v2AppRetry, v2AppRollback, v2AppUpdate, v2AppUpdateWith, v2Close, v2FilesSortBy, v2Leave, v2LoadApp,
   v2LoadFiles, v2OpenFile, v2SwitchAgent, v2UploadFiles, webChatSend,
 });

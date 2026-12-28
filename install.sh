@@ -508,8 +508,10 @@ install_native() {
     if [ -n "$(git -C "$DIR" status --porcelain)" ]; then
       echo; echo "   These files differ from the release:"; git -C "$DIR" status --porcelain | sed 's/^/     /'; echo
       die "$DIR has local changes, so it is still on $cur and will NOT be upgraded to $TAG.
-  Keep them:     cd $DIR && git stash
-  Discard them:  cd $DIR && git checkout -- .
+  ?? is a file that is not the release's. Move it out:  mv -i $DIR/<file> ~/
+  Any other is a file of the release that was edited.
+    Keep the edits:     cd $DIR && git stash
+    Discard the edits:  cd $DIR && git checkout -- .
 Then re-run this installer. (Your .env, data/ and backups are untouched either way.)"
     fi
     git -C "$DIR" checkout --quiet "$TAG"

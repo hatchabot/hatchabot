@@ -62,6 +62,8 @@ function v2Status(a) {
   else if (a.operation?.status === 'held' && v2Mine(a)) st = { cls: 'waiting', glyph: '⏸', label: `${a.operation.kindLabel || 'An operation'} was interrupted — waiting for your choice` };
   else if (a.operation && (a.operation.status === 'interrupted' || a.operation.status === 'running')) st = { cls: 'working', glyph: '↻', label: a.operation.kindLabel || 'Working on it' };
   else if (a.pendingAction) st = { cls: 'waiting', glyph: '✋', label: 'Waiting on you' };
+  // Its container runs and OpenClaw in it hangs: three of the server's sweeps in a row had no answer (HB-2147).
+  else if (a.notAnsweringSince) st = { cls: 'blocked', glyph: '!', label: `Not answering since ${clock(a.notAnsweringSince)}` };
   else if (waiting && v2Mine(a)) st = { cls: 'waiting', glyph: '👤', label: 'Someone wants to join' };
   else if ((a.stuck || []).length && v2Mine(a) && a.state === 'RUNNING' && !attentionCleared(a)) st = { cls: 'blocked', glyph: '🔁', label: 'Stuck in a loop — using tokens' };
   else if (limited) st = { cls: 'blocked', glyph: '⏳', label: 'AI source rate-limited' };
@@ -69,6 +71,8 @@ function v2Status(a) {
   else if (a.state === 'STOPPED' && a.hibernatedAt) st = { cls: 'stopped', glyph: '💤', label: 'Asleep — wakes when someone writes to it, or when you open it' };
   else if (a.state === 'STOPPED' && !(a.budget?.paused?.staysStopped ?? a.budgetPaused?.staysStopped) && (a.budget?.paused || a.budgetPaused)) st = { cls: 'stopped', glyph: '⏸', label: (a.budget?.paused ?? a.budgetPaused).ended ? "Paused — its budget's pause has ended, but it could not be started yet" : `Paused — ${a.budget?.paused ? 'its' : "this Hatchabot's"} monthly budget is used up` };
   else if (a.state === 'STOPPED') st = { cls: 'stopped', glyph: '⏸', label: 'Stopped' };
+  // Docker there is not running (HB-2148), or this machine's does not answer: it serves this page, so it is not asleep.
+  else if (a.dockerDown || (a.hostUnreachable && a.hostName === 'this machine')) st = { cls: 'stopped', glyph: '⚠', label: `Docker on ${a.hostName || 'its machine'} isn't answering` };
   else if (a.hostUnreachable) st = { cls: 'stopped', glyph: '⚠', label: `Its machine${a.hostName ? ` (${a.hostName})` : ''} isn't answering — asleep or offline` };
   else if (why.length && v2Mine(a) && !attentionCleared(a)) st = { cls: 'note', glyph: '⚑', label: 'Worth a look' };
   else st = { cls: 'ok', glyph: '', label: a.state === 'RUNNING' ? 'Ready' : a.state };
@@ -258,7 +262,7 @@ function v2ViewKey(a, view = v2View) {
       if (v2Unread(a)) return ['n:3', '💬 To read'];
       // Cleared means gone (Chris, 2026-10-04): back with the fine ones until something new happens.
       if (attentionCleared(a)) return ['n:9', 'Fine'];
-      if (a.state === 'FAILED' || a.opsDrift || (a.state === 'STOPPED' && a.stateReason && v2Mine(a))) return ['n:1', '❌ Failed or changed by hand'];
+      if (a.state === 'FAILED' || a.notAnsweringSince || a.opsDrift || (a.state === 'STOPPED' && a.stateReason && v2Mine(a))) return ['n:1', '❌ Failed or changed by hand'];
       if (a.rebuild) return ['n:4', a.rebuild.level === 'required' ? '🔄 To rebuild (required)' : '🔄 To rebuild'];
       if (agentAttention(a).length) return ['n:5', '⚠ Alerts'];
       return ['n:9', 'Fine'];
@@ -583,6 +587,9 @@ function renderV2() {
   // touch the DOM when something changed, and put focus back if it did.
   const root = $('v2groups');
   if (root.__html === String(markup)) return;
+  // Nor under a group name being typed: its heading replaced, the half of it typed so far was sent as the new name, and the
+  // rest went nowhere (HB-2155). What changed meanwhile is drawn by the next poll.
+  if (v2GroupEditEnd) return;
   const was = document.activeElement;
   const focused = was?.closest?.('.v2agent')?.dataset.v2id;
   // A control with an id (a view tab, a sort, "Plan an agent…") gets focus back too, and a draft keeps its text.
@@ -614,7 +621,7 @@ function v2PlannedHTML() {
     </section>`;
 }
 
-let agentTodos = null, todosBusy = false;
+let agentTodos = null, todosBusy = false, todosUnread = false; // unread: the last read of them failed
 /**
  * A plan is done when one of your own agents with its name was made after it. An
  * older agent, or one shared with you, says nothing about the plan: every plan
@@ -626,7 +633,9 @@ async function loadTodos() {
   if (todosBusy) return;
   todosBusy = true;
   try {
-    try { agentTodos = (await api('/v1/agent-todos')).todos || []; } catch { agentTodos = []; }
+    // A failed read keeps the plans the last one found, and is made again with the next read of the agents (retireMadeTodos). It was
+    // taken for "no plans", and nothing read them again until one was added or removed by hand (HB-2156).
+    try { agentTodos = (await api('/v1/agent-todos')).todos || []; todosUnread = false; } catch { agentTodos ??= []; todosUnread = true; }
     // Created since? An agent now carrying a planned name retires the plan.
     for (const t of agentTodos.filter(todoIsMade)) {
       try { await api(`/v1/agent-todos/${t.id}`, { method: 'DELETE' }); } catch {}
@@ -635,10 +644,9 @@ async function loadTodos() {
   } finally { todosBusy = false; }
   renderV2(); // the home screen's Planned group
 }
-/** A planned agent was made (from its ghost tile, or by hand) since the plans were read: retire it. */
+/** A planned agent was made (from its ghost tile, or by hand) since the plans were read: retire it. And read them, when the last read failed. */
 function retireMadeTodos() {
-  if (!agentTodos?.length || todosBusy) return;
-  if (agentTodos.some(todoIsMade)) void loadTodos();
+  if (!todosBusy && (todosUnread || agentTodos?.some(todoIsMade))) void loadTodos();
 }
 async function addTodo(boxId = 'v2TodoNew') {
   const name = ($(boxId)?.value || '').trim();
@@ -977,6 +985,8 @@ async function sortGroup(g, mode = 'name') {
 }
 
 /** Rename a group where it stands: the name becomes editable; Enter saves, Escape puts it back. */
+/** While a group's name is being typed: ends that without sending it. */
+let v2GroupEditEnd = null;
 function editGroupName(el) {
   if (!el || el.isContentEditable) return;
   const from = el.textContent.trim();
@@ -985,7 +995,7 @@ function editGroupName(el) {
   const range = document.createRange(); range.selectNodeContents(el); getSelection().removeAllRanges(); getSelection().addRange(range);
   let done = false;
   const finish = async (save) => {
-    if (done) return; done = true;
+    if (done) return; done = true; v2GroupEditEnd = null;
     el.contentEditable = 'false'; el.classList.remove('editing');
     const to = el.textContent.replace(/\s+/g, ' ').trim().slice(0, 48);
     if (!save || !to || to === from) { el.textContent = from; return; }
@@ -1000,6 +1010,7 @@ function editGroupName(el) {
     else if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }
   };
   el.onblur = () => finish(true);
+  v2GroupEditEnd = () => finish(false);
 }
 
 async function moveGroup(name, dir) {
@@ -1128,7 +1139,7 @@ function v2Open(id) {
     toast(`Waking ${a.name} up — about a minute…`, 8000);
     api(`/v1/agents/${a.id}/wake`, { method: 'POST', body: {} }).then(() => refresh(false)).catch(e => toast(`Could not wake it: ${e.message}`, 10000));
   }
-  if (st.cls === 'waiting' || a.state === 'FAILED' || a.opsDrift || !v2CanChat(a) || !window.isSecureContext) return openV2Agent(id, a.opsDrift ? 'advanced' : undefined);
+  if (st.cls === 'waiting' || a.state === 'FAILED' || a.notAnsweringSince || a.opsDrift || !v2CanChat(a) || !window.isSecureContext) return openV2Agent(id, a.opsDrift ? 'advanced' : undefined);
   openGateway(a.id, a.slug);
 }
 
@@ -1224,7 +1235,9 @@ async function askOpsSuggest(el) {
       toast('The suggestions are ready in your Hatchabot agent’s console. Finish signing in, then open it.', 8000);
       return;
     }
-    v2Close();
+    // Settings opened and typed in meanwhile stay, and say so themselves: a question that opened by itself would take the next key typed.
+    if (v2UnsavedTabs().length) { v2SheetSay('The suggestions are ready in your Hatchabot agent’s console.'); return; }
+    v2Leave();
     openGateway(r.agentId, r.slug);
   } catch (e) { if (current()) toast(e.message, 9000); }
   finally { if (el) { delete el.dataset.busy; el.textContent = "Ask Hatchabot what you're missing"; } }
@@ -1241,10 +1254,11 @@ async function v2SetupOps(btn) {
 }
 
 function editGroupNameOf(el) { return editGroupName(el.closest('.v2ghead').querySelector('h3')); }
-function editGroupNameOnEnter(ev, el) { if (ev.key === 'Enter' && !el.isContentEditable) { ev.preventDefault(); editGroupName(el); } }
+// Not the Enter that ended a rename (its default is prevented): it comes here next, and began another.
+function editGroupNameOnEnter(ev, el) { if (ev.key === 'Enter' && !ev.defaultPrevented && !el.isContentEditable) { ev.preventDefault(); editGroupName(el); } }
 
 registerPageHooks('home', {
-  accountLeaving() { if (v2drag.st) v2DragEnd(); },
+  accountLeaving() { if (v2drag.st) v2DragEnd(); v2GroupEditEnd?.(); },
   fleetReceived() { retireMadeTodos(); void v2LoadRecent(); void v2LoadCosts(); },
   fleetDrawing() { renderV2(); },
 });

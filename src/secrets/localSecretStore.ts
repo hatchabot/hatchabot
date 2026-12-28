@@ -42,7 +42,8 @@ export class LocalSecretStore implements SecretStore {
     const value = envSettings.secretKey.read(env);
     if (!value) {
       throw new Error(
-        'HATCHABOT_SECRET_KEY is not set. Use any passphrase, or generate a key with:\n' +
+        'HATCHABOT_SECRET_KEY is not set. A database with stored credentials needs the key they were stored with ' +
+          '(a backup set from then has it, in secret-key.env): no other reads them. For a new install, use any passphrase, or generate a key with:\n' +
           "  node -e \"console.log(require('crypto').randomBytes(32).toString('hex'))\"",
       );
     }

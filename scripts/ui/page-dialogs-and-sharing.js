@@ -427,12 +427,17 @@
       const now = Date.now();
       window.__override['/v1/agents/a1/crons'] = { crons: [
         { id: 'c9', name: 'Daily lunch', scheduleExpr: '0 12 * * *', enabled: true, payloadKind: 'agentTurn', message: 'lunch', lastStatus: 'error', consecutiveErrors: 5, lastRunAtMs: now - 3600e3, nextRunAtMs: now + 3600e3 },
-        { id: 'c8', name: 'Morning brief', scheduleExpr: '0 8 * * *', enabled: true, payloadKind: 'agentTurn', message: 'hi', lastStatus: 'ok', consecutiveErrors: 0, lastRunAtMs: now - 7200e3, nextRunAtMs: now + 7200e3, lastDelivered: true }] };
+        { id: 'c8', name: 'Morning brief', scheduleExpr: '0 8 * * *', enabled: true, payloadKind: 'agentTurn', message: 'hi', lastStatus: 'ok', consecutiveErrors: 0, lastRunAtMs: now - 7200e3, nextRunAtMs: now + 7200e3, lastDelivered: true },
+        { id: 'c7', name: 'Rent reminder', scheduleExpr: '0 9 1 * *', enabled: true, payloadKind: 'agentTurn', message: 'rent', lastStatus: 'ok', consecutiveErrors: 0, nextRunAtMs: now + 20 * 86400e3 }] };
       openV2Agent('a1', 'schedule');
       await until(() => scheduleSession?.tasks.some((c) => c.id === 'c9'));
-      const rows = await until(() => { const r = [...document.querySelectorAll('#cronList .pair')]; return r.length === 2 ? r : null; });
+      const rows = await until(() => { const r = [...document.querySelectorAll('#cronList .pair')]; return r.length === 3 ? r : null; });
       ok('the failing one says so: ' + rows[0].textContent.replace(/\s+/g, ' ').slice(0, 200), rows[0].querySelector('.chip.FAILED') && rows[0].textContent.includes('5 in a row') && rows[0].textContent.includes('next'));
       ok('the healthy one is ok: ' + rows[1].textContent.replace(/\s+/g, ' ').slice(0, 200), !rows[1].querySelector('.chip.FAILED') && rows[1].textContent.includes('last run ok'));
+      // A next run weeks away says its date, not only its weekday (HB-2196).
+      const day = (at) => new Date(at).toLocaleString([], { month: 'short', day: 'numeric' });
+      ok('one weeks away says its date: ' + rows[2].textContent.replace(/\s+/g, ' ').slice(0, 200), rows[2].textContent.includes(day(now + 20 * 86400e3)));
+      ok('one within hours does not', !rows[1].textContent.includes(day(now + 7200e3)));
       v2Close(); delete window.__override['/v1/agents/a1/crons'];
     },
     waitingTemplateTasks: async () => {

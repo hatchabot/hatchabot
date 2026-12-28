@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, expectTypeOf, it, onTestFinished } from 'vitest';
+import { expect, expectTypeOf, it, onTestFinished, vi } from 'vitest';
 import type { Agent } from '../src/domain/types.js';
 import { createConsults, type ConsultsStore } from '../src/orchestrator/consult/consults.js';
 import { createPeers, type PeersStore } from '../src/orchestrator/consult/peers.js';
@@ -13,6 +13,7 @@ import type { SecretStore } from '../src/secrets/secretStore.js';
 import type { AgentCallStore } from '../src/store/agentCallStore.js';
 import { Store } from '../src/store/store.js';
 import { hashToken } from '../src/store/tokenHash.js';
+import { fullDisk } from './helpers/fullDisk.js';
 import { MemSecrets } from './helpers/testWorld.js';
 
 /**
@@ -105,6 +106,24 @@ it('a link is written whole or not at all: a refused removal of the reverse gran
   expect(() => first.setAgentPeerLink('maint', 'garden', true, false)).toThrow('refused part-way');
   expect(grants(second, 'maint')).toEqual([{ peer_id: 'garden', allow_actions: 0 }]);
   expect(grants(second, 'garden')).toEqual([{ peer_id: 'maint', allow_actions: 0 }]);
+});
+
+it('a call token goes on calling on a full disk; its last use is written every five minutes at most (HB-2167)', () => {
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-10-02T08:00:00Z') });
+  const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  onTestFinished(() => { vi.useRealTimers(); warned.mockRestore(); });
+  const { first } = twoStores();
+  const token = first.createAgentCallToken('maint', OWNER);
+  const used = (time: string) => {
+    vi.setSystemTime(Date.parse(`2026-10-02T${time}Z`));
+    expect(first.agentForCallToken(token)).toEqual({ agentId: 'maint', ownerId: OWNER });
+    return (first.rawDb().prepare(`SELECT last_used_at FROM cli_tokens WHERE agent_id = 'maint'`).pluck().get() as string).slice(11, 19);
+  };
+  expect(['08:00:00', '08:04:59', '08:05:00'].map(used)).toEqual(['08:00:00', '08:00:00', '08:05:00']);
+  const freeDisk = fullDisk(first.rawDb());
+  expect(used('09:00:00')).toBe('08:05:00');
+  freeDisk();
+  expect(used('09:00:01')).toBe('09:00:01');
 });
 
 it('a mint is written whole or not at all: a refused new token leaves the old one calling, for this connection and the other', () => {

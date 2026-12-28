@@ -90,14 +90,14 @@ it('uses the catalogue port at startup and reads it again in the reach callbacks
     vi.spyOn(gate, 'syncListener').mockResolvedValue({ listening: true });
     vi.spyOn(publicIntent, 'writePublicIntent').mockImplementation(() => {});
     vi.spyOn(tailnet, 'unsetEnvVar').mockResolvedValue({ ok: true });
-    vi.spyOn(tailnet, 'funnelPreflight').mockResolvedValue({ ok: true, missing: [] });
+    vi.spyOn(tailnet, 'funnelPreflight').mockResolvedValue({ ok: true, dns: 'box.example.com', missing: [] });
     const funnelOn = vi.spyOn(tailnet, 'funnelOn').mockResolvedValue({ ok: false, error: 'Stopped by the test stub' });
     for (const [input, port] of [['9143', 9143], ['0', 9141]] as const) {
       vi.stubEnv('PORT', input);
       const reply = await app.inject({ method: 'POST', url: '/v1/public-access/on', payload: { confirm: true } });
       expect(reply.statusCode, reply.body).toBe(409);
       expect(reply.json()).toMatchObject({ error: 'Turn on Funnel (EIO)' });
-      expect(funnelOn).toHaveBeenLastCalledWith(9141, 8443, port, 8094, expect.any(Function));
+      expect(funnelOn).toHaveBeenLastCalledWith(9141, 8443, port, 8094, expect.any(Function), { dns: 'box.example.com', own: expect.any(Array) });
     }
   } finally {
     try { await running?.stop(); } finally {

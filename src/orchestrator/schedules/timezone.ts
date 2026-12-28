@@ -9,6 +9,8 @@
  */
 
 import { envSettings } from '../../config/envCatalog.js';
+import { spelledZone } from '../../domain/zoneName.js';
+import type { Store } from '../../store/store.js';
 
 /** True for a zone name this runtime knows (IANA, e.g. "America/Toronto"). */
 export function validTimeZone(tz: string): boolean {
@@ -53,5 +55,10 @@ export function machineTimeZone(): string {
 /** The zone every agent is given: HATCHABOT_TIMEZONE when valid, else the machine's. */
 export function agentTimeZone(env?: NodeJS.ProcessEnv): string {
   const set = envSettings.timeZone.read(env);
-  return set && validTimeZone(set) ? set : machineTimeZone();
+  return set && validTimeZone(set) ? spelledZone(set) : machineTimeZone();
+}
+
+/** The zone a build gives this agent's clock; undefined for one with a TZ of its own in its Environment, which wins there (runtimeSpec.ts). */
+export function givenTimeZone(store: Pick<Store, 'listAgentEnv'>, agentId: string): string | undefined {
+  return store.listAgentEnv(agentId).some((e) => e.name === 'TZ') ? undefined : agentTimeZone();
 }

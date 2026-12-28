@@ -6,7 +6,7 @@ import { Worker } from 'node:worker_threads';
 import { testWorld } from './helpers/testWorld.js';
 import { cpuMs } from './helpers/cpuTime.js';
 import { until } from './helpers/until.js';
-import { boundInput, buildReport, endpointIdentity, issueUrl, knownProblems, lastPass, maskCredentialLayouts, matchKnownProblems, newerRelease, readSource, redactForPublic, redactForView, redactReportSecrets, searchSource, searchesRunning, sourcePath, type ReportFacts } from '../src/orchestrator/diagnostics/problemReport.js';
+import { boundInput, buildReport, endpointIdentity, issueUrl, knownProblems, lastPass, maskCredentialLayouts, matchKnownProblems, newestLines, newerRelease, readSource, redactForPublic, redactForView, redactReportSecrets, searchSource, searchesRunning, sourcePath, type ReportFacts } from '../src/orchestrator/diagnostics/problemReport.js';
 import { playbookText } from '../src/orchestrator/diagnostics/playbook.js';
 import { redactSecrets } from '../src/domain/redact.js';
 import { entryChunks } from '../src/orchestrator/diagnostics/headings.mjs';
@@ -289,6 +289,15 @@ describe('redactForPublic', () => {
       ] as const) expect(redactForPublic(a, {}), a).toBe(b);
       const keep = ['--password-stdin', '--password $DB_PASSWORD', '--token --verbose', 'the password is wrong', 'password reset failed', 'token expired', 'max token 4096', 'tests pass=12 fail=0', 'pass: ok', 'pass=true', 'docker run -u 1000:1000 x', ['docker', 'run', '-u', 'node:node', 'x'].join(' '), 'monkey=abc', 'key: name', 'passport=x'].join('\n');
       expect(redactForPublic(keep, {})).toBe(keep);
+    });
+    it('masks a key after a name of two words and a colon, as after the bare name (HB-2165)', () => {
+      for (const [a, b] of [
+        ['API key: plum7tart9pie', 'API key: ***'], ['api key = plum7tart9pie, then', 'api key = ***, then'], ['The API key is: "plum tart 9 pie".', 'The API key is: ***.'], ['API key=k9', 'API key=***'],
+        ['Secret access key: plum7/plum9+pie', 'Secret access key: ***'], ['Private key\uFF1Aplum7tart9pie', 'Private key\uFF1A***'], ['{"error":"bad API key: plum7tart9pie"}', '{"error":"bad API key: ***"}'],
+        // A path there is masked as a path, with what follows its space.
+        ['private key: /srv/smith2 family/garden key.pem', 'private key: {path}'], ['private key: [/srv/smith2 family/key.pem]', 'private key: [{path}]'], ['encryption key: "C:\\smith2 family\\key.pem"', 'encryption key: "{path}"'],
+      ] as const) expect(redactForPublic(a, {}), a).toBe(b);
+      for (const keep of ['API key: not set, see Settings', 'invalid API key: HTTP 401', 'API key: 404', 'API key: ${BRAVE_KEY}', 'API keys: 3 of 5 used', 'API key == x9y', 'API key: ***', 'the key: a9b']) expect(redactForPublic(keep, {}), keep).toBe(keep);
     });
     it('masks the code in an invite or reset link (finding 8)', () => {
       const host = ['hatch', 'example', 'org'].join('.');
@@ -1892,6 +1901,10 @@ describe('each scan stays linear (HB-1997, HB-1998, HB-2004)', () => {
     // One long line of keys whose rest is a comment: each reads 256 characters of it at most, and its line's start once.
     'name keys in one long comment line': [make('surname: # x: surname: # ROSE: '), 'surname: # x: surname: # ROSE: ', 'surname: # x: surname: # {name}: '],
     'name fields in one long comment line': [make('displayName: # status=WILL '), 'displayName: # status=WILL ', 'displayName: # status=WILL ', null],
+    // Any program in an agent's container can write these to the log a report carries (HB-2163).
+    'a value of backticks that ends in something else': [(n) => `password=${'`'.repeat(n)}x`, 'password=```x', 'password=***', null],
+    'addresses whose bracket never closes': [make('ssh://['), 'ssh://[ssh://[', 'ssh://[ssh://[', null],
+    'escaped folders in a run that ends as a regex does': [(n) => `${make('Smith \\/')(n)}/mnt/`, 'Smith \\/Smith \\//mnt/', 'Smith \\/Smith \\//mnt/', null],
     'path fields with an apostrophe': [make('{"path":"/a/b\'s c"} '), '{"path":"/a/b\'s c"} ', '{"path":"{path}"} '],
     'path fields across spaces': [make('"path":     "/a/b c: failed d.e" '), '"path":     "/a/b c: failed d.e" ', '"path":     "{path}" '],
     'escaped path fields': [make('{"path":"\\/a\\/b: failed c.d"} '), '{"path":"\\/a\\/b: failed c.d"} ', '{"path":"{path}"} '],
@@ -1918,6 +1931,124 @@ describe('each scan stays linear (HB-1997, HB-1998, HB-2004)', () => {
       scales((n) => redactForPublic(text(n), c), 15_000);
     });
   }
+});
+
+describe('what a mask passes over is judged as before (HB-2163)', () => {
+  const c = { home: '/home/pat', user: 'will' };
+  it.each([
+    ['an address in brackets', 'over ssh://[fe80::1%en0]:22/srv/x now', 'over ssh://{host}:22{path} now'],
+    ['the backticks of inline code', 'set `password=plum7tart` and `token: abc9def8```', 'set `password=***` and `token: ***```'],
+    ['a home folder inside a run that ends as a regex does', 'x \\/a \\/b?path=~/Smith Family/x.pdf', 'x \\/a \\/b?path=~/{path}'],
+    ['an escaped folder after such a run', 'rm \\/a \\/b\\d then "\\/srv\\/Roe\\/x.pdf"', 'rm \\/a \\/b\\d then "{path}"'],
+  ])('%s', (_what, text, masked) => {
+    expect(redactForPublic(text, c)).toBe(masked);
+  });
+});
+
+describe('what a report keeps of a text too long for it (HB-2164)', () => {
+  const told = { title: 'It stopped', whatHappened: 'Nothing came back.', by: 'person' as const };
+  const about = (logs: string) => buildReport(told, { ...facts, doctor: undefined, failures: undefined, agent: { name: 'Recipe Box', state: 'FAILED', logs } }, ctx).body;
+  const failed = (...details: string[]) => buildReport(told, { ...facts, doctor: undefined, agent: undefined, failures: details.map((detail) => ({ at: '2026-10-06T10:00:00Z', event: 'rebuild.failed', detail })) }, ctx).body;
+  const line = (i: number) => `2026-12-27T10:00:${String(i).padStart(2, '0')}.114-05:00 [model-fetch] response provider=anthropic model=claude-sonnet-5 status=200 elapsedMs=${1000 + i} contentType=text/event-stream`;
+  const fault = '2026-12-27T10:01:00.114-05:00 [gateway] uncaught exception: SQLITE_CORRUPT: database disk image is malformed';
+
+  it('the newest lines of an agent\'s log, where the fault is, and how many older ones are not there', () => {
+    const lines = [...Array.from({ length: 59 }, (_, i) => line(i)), fault], body = about(lines.join('\n'));
+    const kept = lines.filter((l) => body.includes(l));
+    expect(kept).toEqual(lines.slice(-kept.length));
+    expect(kept.length).toBeGreaterThan(30);
+    expect(body).toContain(`### Agent log (last lines)\n\n\`\`\`\n(${60 - kept.length} older lines left out)\n${kept[0]}\n`);
+    // A log that fits is whole, and says nothing.
+    expect(about(lines.slice(-20).join('\n'))).toContain(`\`\`\`\n${lines.slice(-20).join('\n')}\n\`\`\``);
+  });
+
+  it('one long line in the log does not push the others out', () => {
+    const lines = [...Array.from({ length: 10 }, (_, i) => line(i)), `[tools] ${'a result of many words '.repeat(400)}`, fault], body = about(lines.join('\n'));
+    for (const l of [...lines.slice(0, 10), `${lines[10]!.slice(0, 999)}…`, fault]) expect(body).toContain(l);
+  });
+
+  it('a password in the log is not left without the line that names it, wherever the cut falls', () => {
+    for (let after = 5900; after < 6000; after += 7) {
+      const log = ['config read:', 'password: |', '  plum tart', '  and garden pie', ...Array.from({ length: 10 }, (_, i) => `${i} ${'w'.repeat(after / 10 - 3)}`)].join('\n');
+      expect(redactForView(about(log), ctx), String(after)).not.toMatch(/plum|garden/);
+    }
+  });
+
+  it('nor the second line of one in quotes without its first, and what the masks touch elsewhere takes no line with it', () => {
+    const at = (after: number, ...rest: string[]) => about([...rest, ...Array.from({ length: 10 }, (_, i) => `${i} ${'w'.repeat(after / 10 - 3)}`)].join('\n'));
+    for (let after = 5900; after < 6000; after += 7) {
+      expect(redactForView(at(after, 'read:', 'password: "plum tart', 'and garden pie"'), ctx), String(after)).not.toMatch(/plum|garden/);
+    }
+    // A stack trace longer than what is kept, all of it indented, under a line that has something for the last masks.
+    const trace = Array.from({ length: 90 }, (_, i) => `    at step${i} (/app/dist/${'x'.repeat(60)}.js:${i}:1)`);
+    const body = about(['Uid=garden;PWD= plum;', 'Error: it stopped', ...trace].join('\n'));
+    expect(redactForView(body, ctx)).not.toContain('plum');
+    expect(body.split('\n').filter((l) => l.startsWith('    at step')).length).toBeGreaterThan(40);
+    expect(body).toContain('at step89 ');
+  });
+
+  it('a line too long to show is said in its place, and the newer ones are read without it', () => {
+    const body = about(['Uid=garden;PWD= plum;', 'before', `password: "${'plum '.repeat(1300)}`, 'and garden pie"', 'it stopped'].join('\n'));
+    expect(redactForView(body, ctx)).not.toMatch(/plum|garden pie/);
+    expect(body).toMatch(/older lines? left out\)\n\(a line of \d+ characters left out\)\nit stopped\n/);
+  });
+
+  it('both ends of a failure: what was tried, and why docker refused', () => {
+    const why = 'Bind for 127.0.0.1:19101 failed: port is already allocated';
+    const detail = JSON.stringify({ reason: 'The agent could not start. Try again?', error: `docker start failed: Error response from daemon: ${'driver failed programming external connectivity on the endpoint, '.repeat(9)}${why}` });
+    const shown = failed(detail).split('\n').find((l) => l.includes('rebuild.failed'))!;
+    expect(shown).toContain('The agent could not start. Try again?","error":"docker start failed');
+    expect(shown).toContain('port is already allocated"}');
+    expect(shown.length).toBeLessThan(450);
+  });
+
+  it('no more of it than the last masks can read: a password whose closing quote the cut took stays masked', () => {
+    for (let before = 100; before < 400; before += 9) {
+      const detail = JSON.stringify({ error: `${'w '.repeat(before / 2)}docker run --password "plum pie" --name garden ${'x '.repeat(150)}` });
+      expect(redactForView(failed(detail), ctx), String(before)).not.toMatch(/plum|pie/);
+    }
+    // The same cut, in a title.
+    for (let before = 60; before < 120; before += 5) {
+      const title = `${'w '.repeat(before / 2)}{"cmd":"run --password \\"plum pie\\" now"} ${'x '.repeat(60)}`;
+      expect(redactForView(buildReport({ ...told, title }, facts, ctx).title, ctx), String(before)).not.toMatch(/plum|pie/);
+    }
+  });
+
+  it('how many more failures there were', () => {
+    const three = { ...facts, failures: [1, 2, 3].map((n) => ({ at: '2026-10-06T10:00:00Z', event: 'rebuild.failed', detail: `{"error":"try ${n}"}` })) };
+    expect(buildReport(told, { ...three, moreFailures: 4 }, ctx).body).toContain('{"error":"try 3"}\n(4 more left out)\n```');
+    expect(buildReport(told, three, ctx).body).not.toContain('left out');
+  });
+});
+
+describe('newestLines: a log held to a size before it is masked (HB-2007)', () => {
+  it('keeps the newest whole lines, and says how many older ones it left out', () => {
+    expect(newestLines('one\ntwo\nthree', 100)).toBe('one\ntwo\nthree');
+    expect(newestLines('one\ntwo\nthree', 9)).toBe('(1 older line left out)\ntwo\nthree');
+    expect(newestLines('one\ntwo\nthree', 8)).toBe('(2 older lines left out)\nthree');
+    expect(newestLines('', 5)).toBe('');
+  });
+  it('leaves a line that is longer than all of it out whole, never cut, and the lines around it stay', () => {
+    expect(newestLines(`one\n${'x'.repeat(41)}\nthree`, 40)).toBe('(1 older line left out)\n(a line of 41 characters left out)\nthree');
+    expect(newestLines('x'.repeat(41), 40)).toBe('(a line of 41 characters left out)');
+    expect(newestLines('x'.repeat(40), 40)).toBe('x'.repeat(40));
+  });
+  it('a value goes with the line that names it: what is indented under a line left out is left out too', () => {
+    const log = ['password: |', '  plum tart', '', '  and pie', 'the gateway is ready', '  as before'];
+    // Wherever the cut falls in the block, none of it is there for the masks to pass over.
+    for (const max of [32, 43, 44, 55, 66]) expect(newestLines(log.join('\n'), max), String(max)).toBe('(4 older lines left out)\nthe gateway is ready\n  as before');
+    expect(newestLines(log.join('\n'), 67)).toBe(log.join('\n'));
+    expect(newestLines(log.join('\n'), 31)).toBe('(6 older lines left out)');
+    expect(newestLines([`secret: ${'x'.repeat(60)} |`, '  plum tart', 'ready'].join('\n'), 60)).toBe('(1 older line left out)\n(a line of 70 characters left out)\nready');
+    // Lines all indented alike are under none of the others.
+    expect(newestLines('  one\n  two\n  three', 13)).toBe('(1 older line left out)\n  two\n  three');
+  });
+  it('cut again, it adds the two counts', () => {
+    const once = newestLines('one\ntwo\nthree\nfour', 14);
+    expect(once).toBe('(1 older line left out)\ntwo\nthree\nfour');
+    expect(newestLines(once, 10)).toBe('(2 older lines left out)\nthree\nfour');
+    expect(newestLines(once, 100)).toBe(once);
+  });
 });
 
 describe('the masks and GitHub markdown (HB-0405)', () => {
@@ -2895,8 +3026,8 @@ describe('the last pass, on what the rules give, which only adds masks (HB-1996,
   });
 
   it("is not in the kept draft: buildReport and redactForPublic give the rules' text, so a clip's window and a later read are theirs", () => {
-    // A value the last pass masks early in a failure's detail pulls no later word into its 200-character window.
-    const detail = JSON.stringify({ error: `config read:\npassword: |\n${'  plum pie tart garden\n'.repeat(8)}MODE=dev`, cmd: 'unlock --passphrase\tzqtart' });
+    // A value the last pass masks early in a failure's detail pulls no later word into its window, which is its start alone.
+    const detail = JSON.stringify({ error: `config read:\npassword: |\n${'  plum pie tart garden\n'.repeat(16)}MODE=dev`, cmd: 'unlock --passphrase\tzqtart' });
     const built = buildReport({ title: 'PASSWORD= plum', whatHappened: 'It failed.', by: 'person' },
       { ...facts, failures: [{ at: '2026-10-06T10:00:00Z', event: 'runtime.failed', detail }] }, ctx);
     expect(built.title).toBe('PASSWORD= plum');

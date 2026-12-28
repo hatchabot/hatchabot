@@ -1192,7 +1192,8 @@
         <dt>Wake, Start, Retry, Sleep, Restore</dt><dd>the bar at the top of its page</dd>
         <dt>Rebuild, 🏷 Group, its place in the group</dt><dd><b>Overview</b> (sort by <b>My order</b> to see your order)</dd>
         <dt>Stop, 💲 Usage, ❤️ Health, Logs</dt><dd><b>Overview → Checks</b>, and <b>Usage</b></dd>
-        <dt>Move, Download copy, 📥 Archive, Delete</dt><dd><b>Advanced</b></dd>
+        <dt>Move, Download copy</dt><dd><b>Advanced</b></dd>
+        <dt>📥 Archive, Delete</dt><dd>the foot of <b>Overview</b></dd>
         <dt>OpenClaw (debug)</dt><dd>click the icon, or 💬 Chat</dd>
         <dt>Import, 📋 Templates</dt><dd><b>New</b> → open a .hatchabot file / start from a template</dd>
         <dt>📊 Health (all agents)</dt><dd><b>Bulk actions → ❤️ Check all</b></dd>
@@ -1506,7 +1507,7 @@
     <span>Use Telegram — reach it from your phone, and invite people
       <div class="sub" style="margin-top:2px">Left off, you talk to it here in Hatchabot and it uses no bot; you can add one
         later from its Telegram tab. Without a chat app, its scheduled tasks' results arrive in its console conversation
-        (the red dot on its icon), not on your phone.</div>
+        (the blue dot on its icon), not on your phone.</div>
       <div class="sub" id="agentPoolEmptyNote" hidden style="margin-top:4px;color:var(--warn)">Your bot pool is empty, so it waits for a token from @BotFather before it can start.</div></span>
   </label>
   <label id="agentPoolRow" style="display:none;align-items:center;gap:8px;cursor:pointer;margin-top:10px">
@@ -1666,6 +1667,9 @@
       <option>SOUL.md</option><option>AGENTS.md</option><option>MEMORY.md</option>
     </select>
     <textarea id="editContent" style="min-height:260px;font-family:ui-monospace,monospace;font-size:13px;margin-top:10px"></textarea>
+    <div class="pair" id="editChangedRow" role="alert" hidden><span class="grow" id="editChangedText"></span>
+      <button data-on-click="openNewerFile">Open the newer one</button>
+      <button data-on-click="saveEditFile" data-on-click-args="[true]">Save over it</button></div>
     <div class="actions" style="justify-content:flex-end;margin-top:8px">
       <button class="primary" id="editSaveBtn" data-on-click="saveEditFile">Save file</button>
     </div>
@@ -1688,7 +1692,7 @@
 
   <section id="paneEditAi" role="tabpanel">
     <div class="sub" style="margin-bottom:10px">
-      The AI behind this agent. Changes apply on the agent's next <b>Rebuild</b>.
+      The AI behind this agent. Another source applies on the agent's next <b>Rebuild</b>; another model, from its next message.
     </div>
     <label>AI source <span style="color:var(--dim)">— the AI account behind this agent</span></label>
     <div class="phone-wrap" style="display:flex;gap:8px;align-items:center">
@@ -2032,7 +2036,7 @@
   <section id="paneClasses" role="tabpanel" hidden>
     <div class="sub">
       A reusable tier — a model, an AI source, a runtime image — that you assign
-      to agents (⚡ Bulk actions → Set class, or an agent's ⚙ → AI). Editing one
+      to agents (⚡ Bulk actions → Set class, or an agent's Overview → Class). Editing one
       re-applies to every agent in it: the model live, a source on its rebuild.
     </div>
       <div id="classList" style="margin-bottom:10px"></div>
@@ -2242,7 +2246,7 @@
   <section id="paneConn" role="tabpanel" hidden>
     <div class="sub">
       Google accounts this server holds a token for. Connect one here, then
-      attach it to an agent under its ⚙ Settings → Connections.
+      attach it to an agent on its Data tab.
     </div>
 
     <div id="connClientBox" style="margin-top:12px"></div>
@@ -2487,6 +2491,9 @@
     <textarea id="operatorText" rows="10" maxlength="8000" data-on-input="syncOperatorBtn" style="width:100%;box-sizing:border-box;font:inherit"
       placeholder="e.g. I'm Sam, 42, in Lisbon. Two kids (9 and 13). Prefer concise answers and metric units. Partner: Alex."></textarea>
     <div class="sub" id="operatorErr" style="color:var(--bad);margin-top:6px"></div>
+    <div class="pair" id="operatorChangedRow" role="alert" hidden><span class="grow" id="operatorChangedText"></span>
+      <button data-on-click="openNewerOperator">Open the newer one</button>
+      <button data-on-click="saveOperator" data-on-click-args="[true]">Save over it</button></div>
     <div style="margin-top:8px"><button class="primary" id="operatorSaveBtn" data-on-click="saveOperator">Save &amp; apply to all my agents</button></div>
     <div class="sub" style="margin-top:6px">Private to your account — other household members have their own operator profile.</div>
   </section>
@@ -2715,7 +2722,7 @@
     <div>
       <b>Google connections</b>
       <ul style="margin:6px 0 0;padding-left:20px;line-height:1.5">
-        <li><b>Reconnecting an account detaches its agents</b> — always reconnect, then re-attach it.</li>
+        <li><b>Connecting an account again reaches its agents by itself</b> — a running one within minutes, any other at its next start. There is nothing to attach again.</li>
         <li>Each Google service (Sheets, Docs, Contacts…) must be <b>enabled once in your Cloud project</b> — separate from approving the scope.</li>
       </ul>
     </div>

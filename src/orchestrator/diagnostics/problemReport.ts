@@ -360,6 +360,7 @@ const WINDOWS_RUN = /[^\s"`<>|;*:]+/uy;
 // ends it (\", \n), and so does a plain slash, which a writer that escapes them never leaves (a regex's /\/x\/y/).
 const ESCAPED_RUN = /(?:\\+\/|\\u[0-9A-Fa-f]{4}|[^\s"`<>|;*:\\/]+|:(?=[\p{L}_]|\d+\\*\/))+/uy;
 const ESCAPED_SLASH = /\\+\//g;
+const ESCAPED_LEAD = /^\\+\/$/;
 const FILE_END = new RegExp(String.raw`\.(?=[${LETTERS}]*\p{L})[${LETTERS}]{2,8}$`, 'u');
 // Kept folders that hold libraries and data, where a folder can have a space in it and a word after one can be more of it:
 // /opt/homebrew/Cellar/Jane Roe/x. Not bin or a route: `/usr/bin/docker pull a/b` and `POST /v1/x from y/z` are a command and a route.
@@ -753,7 +754,7 @@ function maskedCore(lead: string, body: string, view: { folder?: string }): stri
  * it could not read is there: maskSkippedPaths reads the lead that colon is part of).
  */
 function readPath(text: string, start: number, lead: string, prose = false, quoteEscapes = false): { bodyAt: number; stop: number; end: number; body: string; flat: string; named: boolean; escaped: boolean; joinedTo?: number } {
-  const escaped = /^\\+\/$/.test(lead);
+  const escaped = ESCAPED_LEAD.test(lead);
   const slashLead = lead === '/' || lead === '//' || escaped;
   const viewLead = escaped ? '/' : lead;
   const flatten = (s: string) => (escaped ? s.replace(ESCAPED_SLASH, '/') : s);
@@ -820,10 +821,13 @@ function joinedLead(text: string, runAt: number, end: number): number {
 
 /** Every path in the text masked, as a scan: one pass, however the text is made. */
 function maskPaths(text: string): string {
-  let out = '', last = 0, m: RegExpExecArray | null;
+  let out = '', last = 0, passedTo = 0, m: RegExpExecArray | null;
   PATH_START.lastIndex = 0;
   while ((m = PATH_START.exec(text))) {
     const start = m.index, lead = m[0];
+    // Another escaped one in a run passed over (a regex's, below) reads on to the same end, and is judged the same:
+    // read again from each, a line of them took time by the square of its length (HB-2163).
+    if (start < passedTo && ESCAPED_LEAD.test(lead)) { PATH_START.lastIndex = start + lead.length; continue; }
     const quote = text[start - 1] ?? '';
     if (lead === '/' && (quote === "'" || quote === '"' || quote === '`')) {
       const close = text.indexOf(quote, start);
@@ -837,7 +841,11 @@ function maskPaths(text: string): string {
       continue;
     }
     // Two names at least from a bare slash: a lone "/login" is more often a chat command than a folder.
-    if (!path.named) { PATH_START.lastIndex = start + lead.length; continue; }
+    if (!path.named) {
+      if (path.escaped) passedTo = path.end;
+      PATH_START.lastIndex = start + lead.length;
+      continue;
+    }
     // An escaped one shows as it was written, its kept folders' slashes escaped the same way.
     let shown = path.escaped ? escapedMask(lead, path.body, maskedPath('/', path.flat)) : maskedPath(lead, path.body);
     // One kept whole that a joiner parts from a second path (joinedLead) is kept only when what main read, on to that
@@ -1478,6 +1486,10 @@ function maskCredentialForms(text: string): string {
         const secret = hasLetterAndDigit(value) || (manyDigits(value) && !/^(?:token|api)/i.test(word));
         return secret && !isMask(v) ? `${word}${gap}***${v.slice(end)}` : m;
       })
+    // API key: abc123, Secret key = "abc 123": a name of two words, which the field rules take only joined (HB-2165).
+    // One with a path in it is left to the path masks: this would end it at a space and leave its rest.
+    .replace(new RegExp(String.raw`(?<![\w-])((?:api|access|private|secret|signing|client|encryption|master)[ _-]?key(?:[ \t]+is)?[ \t]*[:=\uFF1A][ \t]*)(${FIELD_VALUE})`, 'gi'),
+      (m, name: string, v: string) => (hasLetterAndDigit(v) && !isMask(v) && !isSettingRef(v) && v.search(PATH_START) < 0 ? `${name}***` : m))
     // pass=hunter2, pass=123456, db_pass: x, PASS: x. Not a test run's pass=12, pass: ok or test_pass=12, nor pass: x in a sentence.
     // db_pw=x and pw=x the same way; a fullwidth colon is a colon.
     .replace(new RegExp(String.raw`(?<![\w.-])((?:[\w.-]*[_.-])?(?:pass|pw))(=(?![=>])|[:\uFF1A][ \t]*)(${FIELD_VALUE})`, 'gi'), (m, key: string, sep: string, v: string) => {
@@ -3404,8 +3416,9 @@ function maskOnce(text: string, ctx: PublicRedactContext): string {
     .replace(/(?:\{path\})+/g, '{path}')
     .replace(ADDRESS_RUN, maskAddress)     // an email, in any script or as %40; ssh's user@host with no dot in the name
     .replace(NAME_RUN, maskName)           // Tailscale and LAN names, and a name carrying an address
-    // A machine a runner's address names, whether or not this app still knows it, and any folder after it.
-    .replace(/\b(ssh|tcp):\/\/(?![{*])(?:\[[^\]\s]*\]|[^\s/:@'"<>(){}[\]]*[^\s/:@'"<>(){}[\].,;!?])/g, '$1://{host}')
+    // A machine a runner's address names, whether or not this app still knows it, and any folder after it. In brackets
+    // it is a name or an IPv6 address, 255 characters at most: with no closer each `ssh://[` read on to the end of the word (HB-2163).
+    .replace(/\b(ssh|tcp):\/\/(?![{*])(?:\[[^\]\s]{0,255}\]|[^\s/:@'"<>(){}[\]]*[^\s/:@'"<>(){}[\].,;!?])/g, '$1://{host}')
     .replace(/\b((?:ssh|tcp):\/\/(?:\*\*\*:\*\*\*@|\{[\w-]+\}@)?\{[\w-]+\}(?::\d+)?)(\/[^\s'"`<>)]*)/g, (m, at: string, p: string) => (/^\/[^/]+\/./.test(p) ? `${at}{path}` : m))
     .replace(/(?<![\w:-])[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}(?![\w:-])/gi, '{mac}')
     // Whole addresses only ("00:23:10.123" in a timestamp is not one). A home's public
@@ -3466,6 +3479,8 @@ export interface ReportFacts {
   doctor?: Array<{ level: string; text: string; fix?: string }>;
   /** `agent` is for the manager agent (diagnostics); a public report leaves names out. */
   failures?: Array<{ at: string; event: string; agent?: string; detail?: string }>;
+  /** How many other failures of these days are not in `failures`, which holds the newest. */
+  moreFailures?: number;
   agent?: { name: string; state: string; reason?: string; model?: string; image?: string; onRunner?: boolean; logs?: string };
 }
 
@@ -3475,6 +3490,22 @@ const cut = (s: string, n: number) => {
   return s.slice(0, c >= 0xd800 && c <= 0xdbff ? n - 1 : n);
 };
 const clip = (s: string, n: number) => (s.length > n ? `${cut(s, n - 1)}…` : s);
+/**
+ * The start of a masked text, `n` characters at most, as far as the last pass (lastPass) reads it as it reads the
+ * whole: that pass runs on what is kept, as the draft leaves, and a cut can take what it needs, such as the quote
+ * that closes a password.
+ */
+const start = (s: string, n: number): string => {
+  if (s.length <= n) return s;
+  const whole = lastPass(s);
+  for (let k = n; k > 20; k = Math.floor(k * 0.8)) {
+    const kept = clip(s, k);
+    if (whole === s || whole.startsWith(lastPass(kept).slice(0, -1))) return kept;
+  }
+  return '…';
+};
+/** Both ends of a masked line: what was tried is at its start, why it failed at its end. Only its start where the last pass has something to mask in it: the end alone would not say so. */
+const ends = (s: string, n: number) => (s.length > n && lastPass(s) === s ? `${cut(s, n / 2)} … ${s.slice(-n / 2).replace(/^[\uDC00-\uDFFF]/, '')}` : start(s, n));
 /**
  * Input held to `max` before it is masked: past the bound, the cut word goes
  * too. A credential cut in two no longer matches the value it is masked by,
@@ -3491,6 +3522,53 @@ export function boundInput(s: string, max: number): string {
   while (wordStart > 0 && !/\s/.test(c[wordStart - 1]!)) wordStart--;
   return c.slice(0, wordStart);
 }
+const LEFT_OUT = /^\((\d+) older lines? left out\)(?:\n|$)/;
+/** How far a line is indented; a blank one goes with the lines above it. */
+const indent = (line: string) => { const n = line.search(/\S/); return n < 0 ? Infinity : n; };
+/**
+ * The newest whole lines of a text, `max` characters of them at most; above them, how many older ones were left out
+ * (made again of its own answer, the two counts are added). For a log before it is masked: it has no size limit, and
+ * masking takes everybody's time by its length (HB-2007). A line longer than `max` is left out whole too and said in
+ * its place, never cut: half a credential no longer matches what masks it (#210). Nor does a YAML block's value
+ * without the line that names it, so the lines indented under one that is left out go with it.
+ *
+ * `read`, for a text that is masked already: what the last pass (lastPass) makes of all of it. That pass runs on what
+ * is kept, as the draft leaves, so the oldest of the kept lines go too while it reads them otherwise there than in the
+ * whole (start's rule, from the other end): the second line of a password in quotes, say (HB-2164). No line goes by
+ * its indent then, and nothing older than a line too long to show is kept.
+ */
+export function newestLines(text: string, max: number, read?: string): string {
+  const before = LEFT_OUT.exec(text);
+  const lines = text.slice(before?.[0].length ?? 0).split('\n');
+  const shown = (line: string) => (line.length > max ? `(a line of ${line.length} characters left out)` : line);
+  let oldest = lines.length;
+  for (let size = 0; oldest > 0; oldest--) {
+    size += shown(lines[oldest - 1]!).length + 1;
+    if (size > max + 1) break;
+  }
+  let older = oldest;
+  const newest: string[] = [];
+  if (read !== undefined) {
+    // The last one there is no room for, or too long to show: what is newer may be kept.
+    const past = lines.findLastIndex((line, i) => i < oldest || line.length > max);
+    const kept = lines.slice(past + 1);
+    const same = kept.findIndex((_, i) => read.endsWith(lastPass(kept.slice(i).join('\n'))));
+    const gone = same < 0 ? kept.length : same;
+    if (past >= oldest) newest.push(shown(lines[past]!));
+    newest.push(...kept.slice(gone));
+    older = Math.max(past, oldest) + gone;
+  } else {
+    let under = Infinity;
+    for (const line of lines.slice(0, oldest)) under = Math.min(under, indent(line));
+    for (const line of lines.slice(oldest)) {
+      if (indent(line) > under) { older++; continue; }
+      under = line.length > max ? indent(line) : Infinity;
+      newest.push(shown(line));
+    }
+  }
+  older += Number(before?.[1] ?? 0);
+  return (older ? [`(${older} older line${older === 1 ? '' : 's'} left out)`, ...newest] : newest).join('\n');
+}
 /** A lone surrogate (pasted text can carry one) made U+FFFD: encodeURIComponent throws on one. */
 const wellFormed = (s: string) => s.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
 const fence = (s: string, lang = '') => `\`\`\`${lang}\n${s.replace(/```/g, "'''")}\n\`\`\``;
@@ -3503,18 +3581,18 @@ export function buildReport(input: ReportInput, facts: ReportFacts, ctx: PublicR
   const r = (s: string) => redactForPublic(s, own);
   const parts: string[] = [];
   parts.push(`<!-- ${REPORT_FORMAT} version=${facts.version} install=${facts.install.replace(/\s+/g, '-')} -->`);
-  parts.push('### What happened', clip(r(input.whatHappened.trim()), 4000));
-  if (input.steps?.trim()) parts.push('### Steps to reproduce', clip(r(input.steps.trim()), 2000));
+  parts.push('### What happened', start(r(input.whatHappened.trim()), 4000));
+  if (input.steps?.trim()) parts.push('### Steps to reproduce', start(r(input.steps.trim()), 2000));
   if (input.diagnosis?.trim()) {
-    parts.push(`### Diagnosis${input.by === 'agent' ? ' (by the Hatchabot agent on this machine' + (input.confidence ? ` — confidence: ${input.confidence}` : '') + ')' : ''}`, clip(r(input.diagnosis.trim()), 5000));
+    parts.push(`### Diagnosis${input.by === 'agent' ? ' (by the Hatchabot agent on this machine' + (input.confidence ? ` — confidence: ${input.confidence}` : '') + ')' : ''}`, start(r(input.diagnosis.trim()), 5000));
   }
   if (input.suggestedPatch?.trim()) {
-    parts.push(`### Suggested fix (against ${facts.version})`, fence(clip(r(input.suggestedPatch.trim()), 12000), 'diff'));
+    parts.push(`### Suggested fix (against ${facts.version})`, fence(start(r(input.suggestedPatch.trim()), 12000), 'diff'));
   }
   const env = [`- Hatchabot ${facts.version} (${facts.install}) · ${facts.platform} · Node ${facts.node}${facts.openclaw ? ` · OpenClaw ${facts.openclaw}` : ''}`];
   if (facts.agent) {
     const a = facts.agent;
-    env.push(`- Agent: ${a.state}${a.reason ? ` — ${clip(r(a.reason), 300)}` : ''}${a.model ? ` · ${a.model}` : ''}${a.image ? ` · image ${a.image}` : ''}${a.onRunner ? ' · on a runner' : ''}`);
+    env.push(`- Agent: ${a.state}${a.reason ? ` — ${start(r(a.reason), 300)}` : ''}${a.model ? ` · ${a.model}` : ''}${a.image ? ` · image ${a.image}` : ''}${a.onRunner ? ' · on a runner' : ''}`);
   }
   parts.push('### Environment', r(env.join('\n')));
   if (facts.doctor?.length) {
@@ -3522,11 +3600,18 @@ export function buildReport(input: ReportInput, facts: ReportFacts, ctx: PublicR
     parts.push('### hatchabot doctor', fence(r(facts.doctor.map((d) => `${mark(d.level)} ${d.text}${d.fix && d.level !== 'ok' ? `\n    → ${d.fix}` : ''}`).join('\n'))));
   }
   if (facts.failures?.length) {
-    parts.push('### Recent failures (last 3 days)', fence(r(facts.failures.slice(0, 15).map((f) => `${f.at.slice(0, 16).replace('T', ' ')}  ${f.event}${f.detail ? `  ${clip(r(f.detail), 200)}` : ''}`).join('\n'))));
+    const failed = facts.failures.slice(0, 15).map((f) => `${f.at.slice(0, 16).replace('T', ' ')}  ${f.event}${f.detail ? `  ${ends(r(f.detail), 400)}` : ''}`);
+    if (facts.moreFailures) failed.push(`(${facts.moreFailures} more left out)`);
+    parts.push('### Recent failures (last 3 days)', fence(r(failed.join('\n'))));
   }
-  if (facts.agent?.logs?.trim()) parts.push('### Agent log (last lines)', fence(clip(r(facts.agent.logs.trim()), 6000)));
+  if (facts.agent?.logs?.trim()) {
+    // Its end, where the fault is, and one long line does not push the others out (HB-2164). Where the last pass has
+    // something left to mask, no line is cut short.
+    const log = r(facts.agent.logs.trim()), read = lastPass(log), short = read === log ? log.split('\n').map((l) => clip(l, 1000)).join('\n') : log;
+    parts.push('### Agent log (last lines)', fence(newestLines(short, 6000, read === log ? short : read)));
+  }
   parts.push(`<sub>Prepared with Hatchabot's Report a problem${input.by === 'agent' ? ' by the Hatchabot agent' : ''}, and reviewed by the person who sent it.</sub>`);
-  return { title: clip(r(input.title.trim()), 120), body: parts.join('\n\n') };
+  return { title: start(r(input.title.trim()), 120), body: parts.join('\n\n') };
 }
 
 /**

@@ -265,10 +265,20 @@ export type RuntimeStatus =
   /** The runtime host itself could not be reached — say nothing about the agent. */
   | { phase: 'unknown' }
   | { phase: 'absent' }
-  | { phase: 'starting' }
+  /** Its process quit and Docker starts it again, over and over while it keeps quitting: between two tries. */
+  | { phase: 'starting'; buildRevision?: string; instanceRef?: string }
   | { phase: 'running'; healthy: boolean; gatewayAuthenticated?: true; buildRevision?: string; instanceRef?: string }
   | { phase: 'stopped'; buildRevision?: string; instanceRef?: string }
-  | { phase: 'error'; message: string };
+  /** Paused, dead or being removed. */
+  | { phase: 'error'; message: string; buildRevision?: string; instanceRef?: string };
+
+/**
+ * The container an answer that was asked to identify it names, whatever it
+ * is doing: none where there is none, or where its machine did not answer.
+ */
+export function containerIn(status: RuntimeStatus): string | undefined {
+  return status.phase === 'unknown' || status.phase === 'absent' ? undefined : status.instanceRef;
+}
 
 /** The provider positively knows it never dispatched the command. */
 export class CommandNotStartedError extends ProviderError {}
@@ -470,7 +480,7 @@ export interface RuntimeProvider {
   logs(runtimeRef: string, lines: number): Promise<string>;
 
   /** Only the model-call lines ("[model-fetch] response …") logged since `sinceIso`, each prefixed with its timestamp,
-   *  plus the loop lines token health counts (tokenHealth.ts LOOP_LINE: retried channel messages, failed compactions). */
+   *  plus the loop lines token health counts (domain/loopLines.ts: retried channel messages, failed compactions). */
   modelCallLog(runtimeRef: string, sinceIso: string): Promise<string>;
 
   /** Measure the portable archive and identify channel environment references before stopping the source. */
@@ -770,6 +780,10 @@ export function parseByteSize(s: string): number {
 }
 
 export interface RuntimeInfo {
+  /** Nothing below was read: the machine's Docker could not be reached (it is not running, say). */
+  dockerDown?: boolean;
+  /** Nothing below was read: the way to the runner failed (its key refused, no route to it), which says nothing of its Docker. */
+  runnerAway?: boolean;
   platform?: string;
   /** The inspected image’s org.hatchabot.build-inputs label, when present. */
   buildInputs?: string;
@@ -791,6 +805,8 @@ export interface RuntimeInfo {
   pluginInstall?: 'link' | 'npm';
   /** A container's: the setup generation it was made at (label hatchabot.gen; absent = 0). */
   containerGen?: number;
+  /** A container's: its clock's zone (its TZ, as it was built), which its tasks with no zone of their own run by. `UTC` for one given none (built before 2.143.0); absent when it was not read. */
+  timeZone?: string;
   /** A container's: when it was created (ISO) — i.e. the last rebuild. */
   containerCreatedAt?: string;
   /** A container's: on the isolated agents network (false = still on a shared one;

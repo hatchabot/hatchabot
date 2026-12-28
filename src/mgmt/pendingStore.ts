@@ -23,6 +23,8 @@ export interface AuthorSpec {
   hostId?: string;
   /** update_definition: precomputed change-size line, shown on the card. */
   diff?: string;
+  /** update_definition: marks of each file it replaces, as it was then: a changed one is not replaced (definitionCard.ts). */
+  from?: Record<string, string>;
   /** build_image / rebuild_image: the Dockerfile snippet and base tag. */
   dockerfile?: string;
   base?: string;
@@ -42,7 +44,7 @@ export interface Resolved {
   rest?: { call: { method: string; path: string; body?: unknown }; card: string; rebuild?: boolean };
   /** set_model */ model?: string;
   /** approve_member */ code?: string;
-  /** approve_member: the waiting person's name and @handle, for the card */ who?: string;
+  /** approve_member: the waiting person's name and @handle, for the card; remove_member: the member's name */ who?: string;
   /** remove_member */ userId?: string;
   /** set_model: what the scorecard says, and the risks of a downgrade (modelLedger.ts assessModelChange). */
   check?: { from: string; evidence: string; warnings: string[]; downgrade: boolean };

@@ -16,7 +16,7 @@
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { execFileSync } from 'node:child_process';
-import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -96,9 +96,9 @@ describe('the editor never opens a core file through a link (HB-2033)', () => {
         expect(res.body).not.toContain('unshared notes');
       }
       // A plain file still opens through the same read, and one not there opens empty.
-      expect((await get('AGENTS.md')).json()).toEqual({ name: 'AGENTS.md', content: '# How the kitchen agent works\n' });
+      expect((await get('AGENTS.md')).json()).toMatchObject({ name: 'AGENTS.md', content: '# How the kitchen agent works\n' });
       rmSync(h.path('MEMORY.md'));
-      expect((await get('MEMORY.md')).json()).toEqual({ name: 'MEMORY.md', content: '', missing: true });
+      expect((await get('MEMORY.md')).json()).toEqual({ name: 'MEMORY.md', content: '', revision: null, missing: true });
       // A link that leads nowhere is a link too; a hard link (a second name of the settings file) is refused as well.
       rmSync(h.path('SOUL.md'));
       symlinkSync('gone.md', h.path('SOUL.md'));
@@ -129,7 +129,7 @@ describe('the editor never opens a core file through a link (HB-2033)', () => {
       expect(lstatSync(h.path('SOUL.md')).isSymbolicLink()).toBe(false);
       expect(readFileSync(h.path('SOUL.md'), 'utf8')).toBe('A calm cook.\n');
       h.settingsUntouched();
-      expect((await get('SOUL.md')).json()).toEqual({ name: 'SOUL.md', content: 'A calm cook.\n' });
+      expect((await get('SOUL.md')).json()).toMatchObject({ name: 'SOUL.md', content: 'A calm cook.\n' });
       const [before] = w.store.listSnapshots(id);
       expect(before).toMatchObject({ reason: 'pre-edit', label: 'before an edit — SOUL.md was a link, not kept' });
       expect(w.store.getSnapshot(id, before!.id)!.files).toEqual({ 'AGENTS.md': '# How the kitchen agent works\n', 'MEMORY.md': '# Memory\n' });
@@ -148,7 +148,7 @@ describe('the editor never opens a core file through a link (HB-2033)', () => {
       expect(replaced.statusCode, replaced.body).toBe(200);
       expect(lstatSync(h.path('SOUL.md')).isSymbolicLink()).toBe(false);
       h.settingsUntouched();
-      expect((await get('SOUL.md')).json()).toEqual({ name: 'SOUL.md', content: 'A cook from Springfield.\n' });
+      expect((await get('SOUL.md')).json()).toMatchObject({ name: 'SOUL.md', content: 'A cook from Springfield.\n' });
       expect(w.store.listSnapshots(id).flatMap((s) => Object.values(w.store.getSnapshot(id, s.id)!.files))).not.toContain(ELSEWHERE);
       // A fifo gives way to it the same way, as its refusal says.
       rmSync(h.path('SOUL.md'));
@@ -156,7 +156,7 @@ describe('the editor never opens a core file through a link (HB-2033)', () => {
       const overFifo = await sent(true);
       expect(overFifo.statusCode, overFifo.body).toBe(200);
       expect(lstatSync(h.path('SOUL.md')).isFile()).toBe(true);
-      expect((await get('SOUL.md')).json()).toEqual({ name: 'SOUL.md', content: 'A cook from Springfield.\n' });
+      expect((await get('SOUL.md')).json()).toMatchObject({ name: 'SOUL.md', content: 'A cook from Springfield.\n' });
     } finally { await w.routes?.stop(); await w.f.close(); }
   });
 
@@ -1119,6 +1119,10 @@ describe('the AGENTS.md docs sync never reads through a link, and leaves one as 
     'link to a folder': { make: (w) => { mkdirSync(join(w.ws, 'drafts'), { recursive: true }); symlinkSync('drafts', w.path('AGENTS.md')); }, kind: 'link-folder', words: 'a link to a folder', fix: aside },
     folder: { make: (w) => mkdirSync(w.path('AGENTS.md')), kind: 'folder', words: 'a folder', fix: aside },
     fifo: { make: (w) => execFileSync('mkfifo', [w.path('AGENTS.md')]), kind: 'other', words: 'not a plain file', fix: upload },
+    // Of two-byte characters: counted as characters it is half as long, and would be written back without its end.
+    'file past 512 KB': { make: (w) => writeFileSync(w.path('AGENTS.md'), `${'é'.repeat(256 * 1024)}x`), kind: 'large', words: 'larger than 512 KB', fix: 'ask the agent to shorten it' },
+    // Not read at all: reading it whole first failed for the budget's sync, with nothing said.
+    'file of 3 GB': { make: (w) => { writeFileSync(w.path('AGENTS.md'), ''); truncateSync(w.path('AGENTS.md'), 3 * 1024 ** 3); }, kind: 'large', words: 'larger than 512 KB', fix: 'ask the agent to shorten it' },
   };
 
   it.each(Object.keys(KINDS))('leaves an AGENTS.md that is a %s as it is, reads nothing through it, and says so once', async (what) => {
@@ -1164,6 +1168,11 @@ describe('the AGENTS.md docs sync never reads through a link, and leaves one as 
     await s.docs();
     expect(s.said('agentsmd.sync_skipped')).toHaveLength(3);
     w.settingsUntouched();
+    // What was said is kept for the agent's id, which the next case has too: said of none again.
+    rmSync(w.path('AGENTS.md'), { recursive: true, force: true });
+    writeFileSync(w.path('AGENTS.md'), '# Rules of the kitchen\n');
+    await s.docs();
+    await s.budget();
   });
 
   it('syncs a plain AGENTS.md as before: the sections written once, its own text kept, and the budget keeps every byte', async () => {
@@ -1224,6 +1233,44 @@ describe('the AGENTS.md docs sync never reads through a link, and leaves one as 
     const after = lstatSync(w.path('AGENTS.md'));
     expect([after.ino, after.size, after.mtimeMs]).toEqual([before.ino, 0, before.mtimeMs]);
     expect(s.said('agentsmd.sync_skipped')).toEqual([]);
+  });
+
+  it('an AGENTS.md of 512 KB is still synced, its bytes as counted on disk', async () => {
+    const w = diskWorld();
+    w.deps.provider.writeToVolume = async (_ref, argv, input) => w.run(argv[2]!, input, argv.slice(3));
+    const s = syncs(w);
+    const full = `${'é'.repeat(256 * 1024 - 1)}\n\n`;
+    expect(Buffer.byteLength(full)).toBe(512 * 1024);
+    for (const sync of [() => s.budget(), () => s.docs()]) {
+      writeFileSync(w.path('AGENTS.md'), full);
+      await sync();
+      expect(w.read('AGENTS.md').startsWith(full.trimEnd())).toBe(true);
+      expect(w.read('AGENTS.md')).toContain('## Memory budget');
+    }
+    // Bytes that are not UTF-8 count as one each, not as the three of what stands for them.
+    writeFileSync(w.path('AGENTS.md'), Buffer.alloc(200 * 1024, 0xe9));
+    expect(await s.docs()).toBe(true);
+    expect(s.said('agentsmd.sync_skipped')).toEqual([]);
+  });
+
+  it('lets others in after each section it writes: a long file read for them all in one piece held the server for seconds (HB-2162)', async () => {
+    const w = diskWorld();
+    writeFileSync(w.path('AGENTS.md'), '# Rules of the kitchen\n');
+    let turns = 0, on = true;
+    const turn = () => { turns++; if (on) setImmediate(turn); };
+    setImmediate(turn);
+    onTestFinished(() => { on = false; });
+    const run = w.deps.provider.execShell.bind(w.deps.provider);
+    let read: number | undefined, next: number | undefined;
+    onShell(w.deps.provider, async (ref, script, opts) => {
+      if (read !== undefined) next ??= turns;
+      const res = await run(ref, script, opts);
+      if (script.includes("<<'HB_CORE_TEXT'")) read = turns;
+      return res;
+    });
+    expect(await syncs(w).docs()).toBe(true);
+    // Its data sources, memory policy and budget, operator, install notes and scheduled results, written before the next command.
+    expect(next! - read!).toBeGreaterThanOrEqual(6);
   });
 
   it('an AGENTS.md that is there but cannot be read is read as none, as `cat` read it: nothing owed for ever, nothing written', async () => {
@@ -1290,13 +1337,24 @@ describe('the AGENTS.md docs sync never reads through a link, and leaves one as 
       expect(lstatSync(w.path('TOOLS.md')).isSymbolicLink()).toBe(true);
       expect(readFileSync(elsewhere, 'utf8')).toBe(toolsWithNotes);
       expect(s.said('installdocs.skipped')).toEqual([{ agentId: 'a1', name: 'TOOLS.md', kind: 'link' }]);
-      expect(eventLabel('installdocs.skipped', s.said('installdocs.skipped')[0]!)).toBe('TOOLS.md is a link, which Hatchabot does not read, so the old install notes ' +
+      expect(eventLabel('installdocs.skipped', s.said('installdocs.skipped')[0]!)).toBe('TOOLS.md is a link, which Hatchabot does not read, so any old install notes ' +
         "in it were left as they are — upload a file named TOOLS.md into the agent's workspace from its Files tab to put one in its place");
+      // Once, not at every rebuild.
+      await s.install();
+      expect(s.said('installdocs.skipped')).toHaveLength(1);
       // A fifo: `cat` waited on it until its call timed out, at every rebuild and setup.
       rmSync(w.path('TOOLS.md'));
       execFileSync('mkfifo', [w.path('TOOLS.md')]);
       await s.install();
       expect(s.said('installdocs.skipped')[1]).toEqual({ agentId: 'a1', name: 'TOOLS.md', kind: 'other' });
+      // A plain one read again, and made too large: said again.
+      rmSync(w.path('TOOLS.md'));
+      writeFileSync(w.path('TOOLS.md'), '# Kitchen tools\n');
+      await s.install();
+      writeFileSync(w.path('TOOLS.md'), 'x'.repeat(512 * 1024 + 1));
+      await s.install();
+      await s.install();
+      expect(s.said('installdocs.skipped').slice(2)).toEqual([{ agentId: 'a1', name: 'TOOLS.md', kind: 'large' }]);
       expect(s.said('installdocs.failed')).toEqual([]);
     });
 

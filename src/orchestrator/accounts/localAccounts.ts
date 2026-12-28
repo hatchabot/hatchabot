@@ -101,8 +101,18 @@ export function createLocalAccounts(deps: {
       if (t.scope === 'rehost') continue;
       if (support.revokeCliToken(id, t.id)) n++;
     }
-    if (n) deps.warn({ account: id, revoked: n }, 'account.cli_tokens_revoked');
     return n;
+  };
+  /** `change` and, where it says true, those tokens revoked: both or neither, on a disk that fills between them too (HB-2167). */
+  const andRevoke = (id: string, change: () => boolean): boolean => {
+    let revoked = 0;
+    const done = support.transact(() => {
+      const revoke = change();
+      if (revoke) revoked = revokeCliTokensOf(id);
+      return revoke;
+    });
+    if (revoked) deps.warn({ account: id, revoked }, 'account.cli_tokens_revoked');
+    return done;
   };
   const newCode = (): string => randomBytes(16).toString('base64url');
   return {
@@ -131,19 +141,21 @@ export function createLocalAccounts(deps: {
     add: (a) => {
       const id = `acct-${randomUUID()}`;
       const claimCode = a.password ? undefined : newCode();
-      store.insertLocalAccount({
-        id,
-        username: a.username,
-        displayName: a.displayName,
-        pwHash: a.password?.hash ?? '',
-        pwSalt: a.password?.salt ?? '',
-        hostOwner: false,
-        disabled: false,
-        createdAt: new Date().toISOString(),
-        claimCode,
-        claimExpires: claimCode ? new Date(Date.now() + CLAIM_TTL_MS).toISOString() : undefined,
+      support.transact(() => {
+        store.insertLocalAccount({
+          id,
+          username: a.username,
+          displayName: a.displayName,
+          pwHash: a.password?.hash ?? '',
+          pwSalt: a.password?.salt ?? '',
+          hostOwner: false,
+          disabled: false,
+          createdAt: new Date().toISOString(),
+          claimCode,
+          claimExpires: claimCode ? new Date(Date.now() + CLAIM_TTL_MS).toISOString() : undefined,
+        });
+        store.recordAccount(id, a.username.includes('@') ? a.username : undefined);
       });
-      store.recordAccount(id, a.username.includes('@') ? a.username : undefined);
       return { id, claimCode };
     },
     resetLink: (id) => {
@@ -158,20 +170,14 @@ export function createLocalAccounts(deps: {
       return code;
     },
     claim: (account, pwHash, pwSalt) => {
-      store.claimLocalAccount(account.id, pwHash, pwSalt);
-      if (account.pwHash !== '') revokeCliTokensOf(account.id); // a reset, not a first claim
+      andRevoke(account.id, () => {
+        store.claimLocalAccount(account.id, pwHash, pwSalt);
+        return account.pwHash !== ''; // a reset, not a first claim
+      });
     },
     setRecoveryCode: (id, hash, salt, ifPwHash) => store.setLocalAccountRecovery(id, hash, salt, ifPwHash),
-    recover: (id, spentRecoveryHash, pw, recovery) => {
-      if (!store.recoverLocalAccount(id, spentRecoveryHash, pw, recovery)) return false;
-      revokeCliTokensOf(id);
-      return true;
-    },
-    setPassword: (id, pwHash, pwSalt, ifPwHash) => {
-      if (!store.setLocalAccountPassword(id, pwHash, pwSalt, ifPwHash)) return false;
-      revokeCliTokensOf(id);
-      return true;
-    },
+    recover: (id, spentRecoveryHash, pw, recovery) => andRevoke(id, () => store.recoverLocalAccount(id, spentRecoveryHash, pw, recovery)),
+    setPassword: (id, pwHash, pwSalt, ifPwHash) => andRevoke(id, () => store.setLocalAccountPassword(id, pwHash, pwSalt, ifPwHash)),
     remove: (id) => store.deleteLocalAccount(id),
   };
 }

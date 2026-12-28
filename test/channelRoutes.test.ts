@@ -496,13 +496,12 @@ describe('the Slack manifest', () => {
 describe('the management agent\'s remove_channel tool', () => {
   it('builds the DELETE for Slack or Discord only, with a plain card', async () => {
     const { REST_TOOLS } = await import('../src/mgmt/restTools.js');
-    const { riskOf } = await import('../src/mgmt/broker.js');
     const t = REST_TOOLS.find((x: { name: string }) => x.name === 'remove_channel')!;
     const ctx = (channel: unknown) => ({ agent: { id: 'a1', name: 'Tax' }, input: { channel }, resolve: async () => ({ id: '', name: '' }), get: async () => ({}) });
     expect(await t.call(ctx('discord'))).toEqual({ method: 'DELETE', path: '/v1/agents/a1/channels/discord' });
     expect(t.card!(ctx('slack'))).toMatch(/from Slack/);
     await expect(async () => t.call(ctx('telegram'))).rejects.toThrow(/slack" or "discord/);
-    expect(riskOf('remove_channel')).toBe('disruptive');
+    expect(t).toMatchObject({ risk: 'disruptive' });
   });
 });
 
@@ -697,7 +696,7 @@ describe('a spare of the same app: swap, archive and restore (2026-09-25)', () =
     expect(store.getChannelForAgent(id, 'discord')).toBeUndefined();
     expect(store.getDiscordBot('U0BOT')).toMatchObject({ kind: 'slack', archivedFor: id });
     expect(store.getDiscordBot('1234567890123456789')).toMatchObject({ kind: 'discord', archivedFor: id });
-    expect(store.memberIdentities(id, OWNER).slack).toBeUndefined(); // the row went; the person re-links as any member does
+    expect(store.memberIdentities(id, OWNER).slack).toBe('U0OWNER'); // the row went; the people stay, for the restore (HB-2138)
     // Kept apps are listed apart, and offered to nobody by "first".
     expect((await inject('GET', '/v1/slack-apps')).json().bots[0].archivedFor).toBe(id);
     const other = add();

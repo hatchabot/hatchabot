@@ -61,16 +61,20 @@ An agent that needs libraries installs them into a dir on its own volume:
 pip install --target /home/node/.openclaw/pylibs <packages...>
 ```
 
-The entrypoint (`docker/entrypoint.sh`) prepends `/home/node/.openclaw/pylibs`
-to `PYTHONPATH` when it exists, so `python3 script.py` — how agents and their
-cron jobs invoke scripts — imports them with no venv activation. Because the
-volume is durable, the libraries survive rebuilds; because they're not in the
-image, they don't bloat every other agent.
+Python finds them by itself, in the agent's own commands and in its scheduled
+tasks, with no venv activation: each build writes the folder's path to
+`hatchabot-pylibs.pth` in the user folder of the image's Python
+(`~/.local/lib/python3.x/site-packages`, `src/openclaw/seedScript.ts`), which
+Python reads at every start. Because the volume is durable, the libraries
+survive rebuilds; because they're not in the image, they don't bloat every
+other agent.
 
-Note: `docker exec ... python3` bypasses the entrypoint and so won't see
-`PYTHONPATH`. That's a testing artifact only — the gateway process and the cron
-scripts it spawns as children do have it. To reproduce the real environment in a
-one-off check, set it explicitly: `PYTHONPATH=/home/node/.openclaw/pylibs`.
+The entrypoint (`docker/entrypoint.sh`) also puts the folder on `PYTHONPATH`
+when it is there as the container starts. That reaches the gateway and its
+scheduled shell-command tasks, and not the commands the agent runs: OpenClaw
+takes `PYTHONPATH` out of their environment. Until HB-2201 it was the only way
+the folder was found. A virtual environment does not read that user folder:
+install into it instead.
 
 ## Secrets & environment variables — per agent
 
@@ -90,6 +94,14 @@ key, a webhook secret. Set these per agent in its **⚙ Settings → Advanced** 
   loader/TLS knobs (`LD_*`, `NODE_*`, `SSL_*`) — otherwise a borrower could point
   the shared credential at their own server and steal it. The managed AI env is
   also merged last, so it can never be shadowed.
+- **OpenClaw keeps some names from the commands the agent runs**, without a
+  word: `DATABASE_URL`, `REDIS_URL`, `MONGODB_URI`, `GITLAB_TOKEN`,
+  `NPM_TOKEN`, `PIP_INDEX_URL` and others, and at times `GITHUB_TOKEN` and
+  `GH_TOKEN`. A scheduled shell-command task gets them. Hatchabot saves such a
+  name and, for the ones people save, says so, at the save and beside it in
+  the list: give it another one (`MY_DATABASE_URL`) and have the agent's
+  scripts read that (`hiddenEnvNote` in `src/openclaw/compatibility.ts`,
+  HB-2202).
 - A value with a line break (a PEM, a pretty-printed JSON key) goes in the
   same 0600 env file as the rest, base64-encoded under
   `HATCHABOT_ENV_B64_<NAME>`, and the container turns it back into `NAME`
@@ -114,7 +126,7 @@ names only.
 ## Data — three patterns, chosen per folder
 
 **1. Read-only reference data** — broker exports, tax reports, anything the
-agent only reads. Use an agent folder (⚙ Settings → Data, or `hatchabot folders`):
+agent only reads. Use an agent folder (its **Data** tab, or `hatchabot folders`):
 it mounts the host dir read-only at `/data/<name>`. Read-only is enforced by the
 kernel, and the refused-paths list still applies (see `ai-profiles.md`).
 
@@ -127,7 +139,7 @@ on the volume** and pushes to the remote — host untouched, every change a
 reviewable commit, blast radius contained to the one repo. This is now a
 first-class **git data source**: the app generates the repo-scoped deploy key,
 clones onto the volume, and wires up the SSH command for you — no manual
-`ssh-keygen`/`git clone`. Add one via ⚙ Settings → Data (or
+`ssh-keygen`/`git clone`. Add one on its **Data** tab (or
 `POST /v1/agents/:id/data-sources`); see [docs/data-sources.md](data-sources.md).
 
 **3. Local mutable data with no git** — a writable mount, only as an explicit,
@@ -149,7 +161,7 @@ the in-container `openclaw cron` CLI, never the store directly.
 
 **Crons are carried on adopt.** Scheduled tasks come across from the old
 gateway's store with host paths rewritten to their in-container equivalents,
-arriving **disabled** so you review them in ⏰ Tasks before they fire.
+arriving **disabled** so you review them on its Schedule tab before they fire.
 
 Still manual, and the intended next step for a fully declarative environment
 carried by `adopt`/`migrate`: a per-agent **tool/lib manifest**

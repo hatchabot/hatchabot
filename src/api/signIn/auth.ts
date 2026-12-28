@@ -1,5 +1,4 @@
 import type { OnAuthenticated } from './firstAccount.js';
-import { AdoptionBusyError } from '../../util/adoptionBarrier.js';
 import { createHash, createHmac } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import fastifyCookie from '@fastify/cookie';
@@ -859,18 +858,22 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthDeps, change
     if (!idToken) return reply.code(400).send({ error: 'idToken required' });
     const release = reserve(req);
     if (!release) return reply.code(429).send({ error: 'Too many failed attempts — try again later.' });
+    let admitted = false;
     try {
       const token = await verifier.verify(idToken);
       // Admission refuses an unverified email. It ran AFTER the cookie
       // was set, so the 401 carried a working 14-day session and "verify
       // your email" gated nothing (review, 2026-09-29). Judge first, mint last.
       const principal = admittedPrincipal(token);
+      admitted = true;
       // "Only invited people": at the public address a Google account this
       // installation has never met, and nobody invited, is a stranger. It
       // cannot become an account by signing in there (safeguard c).
       if (isPublic(req) && !(opts.store?.identityIsInvited(token.sub, token.email) ?? false)) {
         opts.guard.noteFailure(req);
-        changes?.security.record('public.signin_refused', undefined, { why: 'not invited', from: publicClientAddress(req) });
+        // Refused in the same words when the record cannot take it (a full disk): a stranger is told nothing of this machine.
+        try { changes?.security.record('public.signin_refused', undefined, { why: 'not invited', from: publicClientAddress(req) }); }
+        catch (err) { req.log.warn({ err: String(err) }, 'public.record_failed'); }
         return reply.code(403).send({ error: 'Only people who were invited can sign in at this address. Ask whoever runs this Hatchabot for an invitation.' });
       }
       const exp = Date.now() + sessionTtlMs();
@@ -879,7 +882,8 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthDeps, change
       return { ok: true, ownerId: principal.ownerId, email: principal.email };
     } catch (err) {
       // Could not check is not a guess: counted, an outage locked people out after it ended (HB-0424).
-      if (err instanceof AdoptionBusyError) throw err;
+      // Nor is what failed after the token was found good: a hand-over under way, an account a full disk could not take (HB-2167).
+      if (admitted) throw err;
       if (err instanceof IdentityUnavailableError) return reply.code(503).header('retry-after', '60').send({ error: err.userMessage });
       if (err instanceof IdentityError && err.statusCode === 403) return reply.code(403).send({ error: err.userMessage });
       opts.guard.noteFailure(req);
@@ -983,13 +987,13 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthDeps, change
       try {
         const token = await verifier.verify(authz.slice(7));
         req.principal = admittedPrincipal(token);
-        await opts.onAuthenticated?.(req.principal);
-        return;
       } catch (err) {
-        if (err instanceof AdoptionBusyError) throw err;
         const msg = err instanceof IdentityError ? err.userMessage : 'auth required';
         return reply.code(err instanceof IdentityError ? err.statusCode : 401).send({ error: msg });
       }
+      // Not in the try: a hand-over under way, or an account that cannot be recorded (a full disk), is no bad token (HB-2167).
+      await opts.onAuthenticated?.(req.principal);
+      return;
     }
 
     // Browser session cookie minted from an already-verified token.

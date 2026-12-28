@@ -11,8 +11,11 @@ import { NO_COMPRESS, takesAFile, type RouteContext } from '../routeContext.js';
  * PUT /v1/agents/:id/files/:name (HB-0814; was a cast of the body read for `content`):
  * the file's new text. Anything else (no `content`, one that is not text, a
  * body that is not an object) keeps its words, "content required".
+ * `expectedRevision` (HB-2111): the `revision` the GET gave with the text this one was written
+ * from, null for a file that was not there. It reaches a shell: a SHA-256 in hex, or refused.
  */
 const SaveCoreFile = z.object({ content: z.string() });
+const SaveRevision = z.object({ expectedRevision: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional() });
 
 /**
  * An agent's files: the routes (HB-0808 step 13).
@@ -33,7 +36,7 @@ export function registerFileRoutes(app: FastifyInstance, ctx: RouteContext): voi
   const { refuseAgentWork } = ctx;
   const ownedAgent = ownerReplyLookup(ctx.ownedAgent);
   const { core, home, fileMaxBytes: FILE_MAX_BYTES } = ctx.files;
-  const refusal = (reply: FastifyReply, r: FileRefusal) => reply.code(r.status).send({ error: r.error });
+  const refusal = (reply: FastifyReply, r: FileRefusal) => reply.code(r.status).send({ error: r.error, ...(r.code && { code: r.code }) });
 
   app.get<{ Params: { id: string; name: string } }>(
     '/v1/agents/:id/files/:name',
@@ -150,6 +153,8 @@ export function registerFileRoutes(app: FastifyInstance, ctx: RouteContext): voi
       const parsed = SaveCoreFile.safeParse(req.body);
       if (!parsed.success) return reply.code(400).send({ error: 'content required' });
       const { content } = parsed.data;
+      const revision = SaveRevision.safeParse(req.body);
+      if (!revision.success) return reply.code(400).send({ error: 'That is not a revision this file was read with.' });
       if (Buffer.byteLength(content, 'utf8') > MAX_FILE_BYTES) {
         return reply.code(413).send({ error: `Too large — core files cap at ${MAX_FILE_BYTES / 1024}KB.` });
       }
@@ -159,7 +164,7 @@ export function registerFileRoutes(app: FastifyInstance, ctx: RouteContext): voi
       // Hold the busy guard for the write: an export/migrate/restore that tars
       // or replaces this same volume must not interleave a torn edit.
       if (refuseAgentWork(agent, reply)) return reply;
-      const r = await core.save(agent, req.params.name, content);
+      const r = await core.save(agent, req.params.name, content, revision.data.expectedRevision);
       return r.ok ? r.body : refusal(reply, r);
     },
   );

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { testWorld } from './helpers/testWorld.js';
+import { as, makeWorld, seedRunningAgent } from './support/world.js';
 
 /**
  * The agent list carries what the tile's tooltip shows about the runtime: the
@@ -52,4 +53,14 @@ describe('GET /v1/agents runtime facts', () => {
     const s = await app({ startedAt: '2026-10-07T19:34:03.000Z', restartCount: 0 }, 'STOPPED');
     expect(s.startedAt).toBeUndefined();
   });
+});
+
+it('asks Telegram for nothing, so the home screen opens at once with the internet down (HB-2143)', async () => {
+  const asked: string[] = [];
+  const w = await makeWorld(undefined, 0, { oauthFetch: (async (url: unknown) => { asked.push(String(url).replace(/bot[^/]+/, 'bot…')); throw new TypeError('fetch failed'); }) as typeof fetch });
+  await seedRunningAgent(w, { id: 'a1', slug: 'garden-adv' });
+  const res = await w.f.inject({ method: 'GET', url: '/v1/agents', headers: as() });
+  const body = res.json();
+  expect((Array.isArray(body) ? body : body.agents)[0]).toMatchObject({ id: 'a1', state: 'RUNNING', botUsername: w.store.getChannelForAgent('a1')!.accountId });
+  expect(asked).toEqual([]);
 });

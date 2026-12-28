@@ -450,8 +450,8 @@ function v2HealthProblems(h) {
 async function v2CheckAllAgents() {
   if (v2CheckRun) { toast('Already checking — the line above your agents shows how far it is.'); return; }
   const mine = liveAgents().filter(v2Mine);
-  const run = mine.filter(a => a.state === 'RUNNING');
-  if (!run.length) { toast('None of your agents is running, so there is nothing to check.'); return; }
+  const run = mine.filter(a => a.state === 'RUNNING' && !a.hostUnreachable); // one out of reach: its tile says so, and a Rebuild would not help
+  if (!run.length) { toast(mine.some(a => a.hostUnreachable) ? "None of your agents can be reached, so there is nothing to check: their tiles say why." : 'None of your agents is running, so there is nothing to check.'); return; }
   v2CheckRun = { done: 0, total: run.length, skipped: mine.length - run.length, stop: false, ids: [] };
   v2PaintCheckAll();
   for (const a of run) {
@@ -488,7 +488,7 @@ function v2PaintCheckAll() {
     const unreadWords = `${unread} agent${unread === 1 ? '\'s' : 's\''} settings could not be checked`;
     el.innerHTML = html`<span>❤️ Health check, ${clock(last.at)}: ${n} running agent${n === 1 ? '' : 's'} checked${last.stopped ? ' (stopped early)' : ''} — ${bad.length
       ? html`<span class="warn">${bad.length} worth a look</span>${bad.length <= 4 ? html`: ${bad.map((a, i) => html`${i ? ', ' : ''}<button type="button" class="linkish" ${onAction('click', 'openV2Agent', [`${a.id ?? ''}`])}>${a.name}</button>`)}` : ''}${unread ? ` · ${unreadWords}` : ''}`
-      : unread ? `all answered, but ${unreadWords}` : 'all answered, and their settings are clean'}${last.skipped ? ` · ${last.skipped} not running, so not checked` : ''}.</span>
+      : unread ? `all answered, but ${unreadWords}` : 'all answered, and their settings are clean'}${last.skipped ? ` · ${last.skipped} not running or out of reach, so not checked` : ''}.</span>
       ${bad.length ? html`<button type="button" ${onAction('click', 'v2SetView', ['attention'])}>Show under Alerts</button>` : ''}
       <button type="button" ${onAction('click', 'v2CheckAllAgents')}>Check again</button>
       <button type="button" ${onAction('click', 'v2ClearChecks')} aria-label="Clear the health check results" title="Clear the results">✕</button>`;
@@ -528,11 +528,13 @@ function agentAttention(a) {
   // all: the agent refuses Start and the rest until it is chosen. Keyed on its id.
   if (a.operation?.status === 'held' && v2Mine(a)) out.push({ key: 'op:' + a.operation.id, icon: '⏸', why: a.operation.outcome || `${a.operation.kindLabel || 'An operation'} is waiting for your choice` });
   if (a.state === 'FAILED') out.push({ key: 'failed', icon: '❗', why: a.stateReason ? 'it failed — the reason is beside its status' : 'it failed', failure: true });
+  // Running, and it does not answer (HB-2147). Keyed on since when, so the next time is news again.
+  if (a.notAnsweringSince && v2Mine(a)) out.push({ key: 'silent:' + a.notAnsweringSince, icon: '❗', why: `it has not answered since ${clock(a.notAnsweringSince)}, though its container is running. Stop it, then Start it; its Logs may say why` });
   // Stopped, and nobody meant it to be: a move undone whose source did not start (HB-0416). Its next run clears it.
   if (a.state === 'STOPPED' && a.stateReason && v2Mine(a)) out.push({ key: 'not-started', icon: '⚠', why: a.stateReason });
   if (a.pendingAction) out.push({ key: 'pending', icon: '✋', why: a.pendingAction.type === 'bot_token' ? 'waiting for a Telegram bot token' : 'a step is waiting on you' });
   // No pool bot was free when it came back (or was cloned/imported): it went on web-only rather than wait.
-  if (a.telegramSkipped) out.push({ key: 'nobot:' + a.telegramSkipped.at, icon: '📵', why: 'No Telegram bot was free — it is running in the web app; attach a bot later (its settings → Messaging → Telegram)' });
+  if (a.telegramSkipped) out.push({ key: 'nobot:' + a.telegramSkipped.at, icon: '📵', why: 'No Telegram bot was free — it is running in the web app; attach a bot later (its Telegram tab)' });
   const rechecking = isRechecking(a);
   const unsynced = rechecking ? [] : (a.dataSources || []).filter(d => d.syncError);
   if (unsynced.length) out.push({ key: 'unsynced:' + unsynced.map(d => d.mountName).join(','), icon: '⚠', why: unsynced.map(d => `${d.mountName} didn't sync — ${d.syncError}`).join('; ') });
@@ -540,14 +542,14 @@ function agentAttention(a) {
   if (a.opsDrift) out.push({ key: 'opsDrift', icon: '🔒', why: `its safety settings were changed (${a.opsDrift}), so its access to Hatchabot is paused — Rebuild it to restore them` });
   if (a.migratedTo) out.push({ key: 'migrated', icon: '📦', why: `moved to ${a.migratedTo} — this is a leftover copy` });
   // A rate-limited source is ONE Recommended item for the source (v2.158.0), not a line on each of its agents; the tile still says so.
-  if (a.imageTrial) out.push({ key: 'trial:' + a.image, icon: '🧪', why: `on trial image ${a.image} (Runtime → ✕ to discard)` });
+  if (a.imageTrial) out.push({ key: 'trial:' + a.image, icon: '🧪', why: `on trial image ${a.image} (⚙ Settings → Advanced → Runtime images → ✕ to discard)` });
   const rebuild = [];
   if (a.pendingModel && a.pendingModel !== a.model) rebuild.push(`switches to ${a.pendingModel} on rebuild`);
   if (a.rebuild) rebuild.push(...a.rebuild.reasons);
   if (a.peersPending) rebuild.push('peer changes need a rebuild');
-  if (rebuild.length && !rechecking) out.push({ key: 'rebuild:' + rebuild.join('|'), icon: a.rebuild?.level === 'required' ? '⚠' : '🔄', why: rebuild.join('; ') });
+  if (rebuild.length && !rechecking && !a.hostUnreachable) out.push({ key: 'rebuild:' + rebuild.join('|'), icon: a.rebuild?.level === 'required' ? '⚠' : '🔄', why: rebuild.join('; ') });
   if (a.botNamePending) out.push({ key: 'botName', icon: '🏷', why: `Telegram rename to "${a.botNamePending.name}" pending (Telegram rate-limits renames)` });
-  if (a.memoryCapHits || a.memoryKills) out.push({ key: 'memory', icon: '🧠', why: `${a.memoryKills ? `${a.memoryKills} of its processes ${a.memoryKills === 1 ? 'was' : 'were'} killed for memory` : `it hit its memory cap ${a.memoryCapHits}×`} (${a.memoryCapEffective ? capLabel(a.memoryCapEffective) : 'default cap'}) — raise it under Runtime → Memory cap, or ask it to run smaller jobs` });
+  if (a.memoryCapHits || a.memoryKills) out.push({ key: 'memory', icon: '🧠', why: `${a.memoryKills ? `${a.memoryKills} of its processes ${a.memoryKills === 1 ? 'was' : 'were'} killed for memory` : `it hit its memory cap ${a.memoryCapHits}×`} (${a.memoryCapEffective ? capLabel(a.memoryCapEffective) : 'default cap'}) — raise it under Advanced → Memory cap, or ask it to run smaller jobs` });
   // Measured once a day by the security sweep (2026-09-30); keyed on the size
   // in whole GB so a cleared warning comes back only if it keeps growing.
   if (a.diskOver) out.push({ key: 'disk:' + Math.floor(a.diskOver.bytes / 1e9), icon: '💾', why: `it uses ${(a.diskOver.bytes / 1e9).toFixed(1)} GB of storage (the warning is at ${(a.diskOver.warnBytes / 1e9).toFixed(0)} GB) — ask it to clear old files, or look under Files` });
@@ -581,7 +583,7 @@ function agentAttention(a) {
   else if (a.budget?.line && a.budget.downgraded?.ended) out.push({ key: `budget-switch-owed:${a.budget.downgraded.ended.month}`, icon: '💵', sev: 85, why: a.budget.line });
   else if (a.budget?.line && (a.budget.level === 100 || a.budget.paused || a.budget.downgraded)) out.push({ key: `budget:${a.budget.month}:${a.budget.level}:${a.budget.usd}${a.budget.paused ? ':p' : ''}${a.budget.classMovedSource ? ':class-' + a.budget.classMovedSource : ''}${a.budget.downgraded?.to ? ':to-' + String(a.budget.downgraded.to).replace(/^.*\//, '') : ''}`, icon: a.budget.paused ? '⏸' : '💵', sev: 85, rec: 'budget:' + a.id, why: a.budget.line + ' (Usage → Recommended)' });
   // Stopped for a change of its chat bot that a restart of Hatchabot cut off (HB-1481): nothing else says why it no longer runs.
-  if (a.handoverCutOff) out.push({ key: 'handover-cut:' + a.id, icon: '⏹', sev: 88, why: 'a change of its chat bot was cut off by a restart of Hatchabot, and it is stopped — look at its chat apps (Settings → Chat apps), repeat the change if it did not go through, then press Start' });
+  if (a.handoverCutOff) out.push({ key: 'handover-cut:' + a.id, icon: '⏹', sev: 88, why: 'a change of its chat bot was cut off by a restart of Hatchabot, and it is stopped — look at its chat apps (its Telegram, Discord and Slack tabs), repeat the change if it did not go through, then press Start' });
   // It can still reach something it should not (access overview: Sharing → Access).
   if (a.accessAlert?.line) out.push({ key: a.accessAlert.key, icon: '🔑', why: a.accessAlert.line });
   // "Tell me every $X" steps are the information the owner asked for: their message, the tooltip and Usage say them, not Alerts (v2.158.0).
@@ -603,7 +605,7 @@ function agentAttention(a) {
   return out.map((x, i) => [x, i]).sort(([x, i], [y, j]) => (y.sev ?? V2_ATTN_SEV[y.key.split(':')[0]] ?? 40) - (x.sev ?? V2_ATTN_SEV[x.key.split(':')[0]] ?? 40) || i - j).map(([x]) => x);
 }
 /** Alerts severity by key: an operation waiting for a choice and a failure first, then a loop, a budget at 100% and a spike (their own sev), then the rest. */
-const V2_ATTN_SEV = { op: 100, failed: 95, 'not-started': 90, pending: 70, opsDrift: 65, nobot: 50, unsynced: 50, template: 45, migrated: 45, rebuild: 42 };
+const V2_ATTN_SEV = { op: 100, failed: 95, silent: 93, 'not-started': 90, pending: 70, opsDrift: 65, nobot: 50, unsynced: 50, template: 45, migrated: 45, rebuild: 42 };
 
 function v2SetSleep(id, value) { return v2SetAgentPolicy(id, { hibernate: value || null }); }
 function v2SetFilesCap(id, value) { return v2SetAgentPolicy(id, { filesMaxMb: value ? Number(value) : null }); }

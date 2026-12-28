@@ -1,5 +1,5 @@
-import { maskSetupDescription, templateFileHashes } from '../../domain/templateParams.js';
-import type { Agent } from '../../domain/types.js';
+import { fieldsLeftOut, maskSetupDescription, namedFields, placeholdersIn, putBack, templateFileHashes } from '../../domain/templateParams.js';
+import type { Agent, TemplateParam } from '../../domain/types.js';
 import { DATA_SOURCES_HEADING, GOOGLE_ACCOUNTS_HEADING, readSection, removeSectionEverywhere, replaceSection } from '../../openclaw/workspace.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
@@ -130,6 +130,28 @@ export function createDefinitionPush(deps: DefinitionPushDeps): DefinitionPush {
     if (layer.soul === undefined && layer.agents === undefined) {
       return refused(400, 'The master has neither a SOUL.md nor an AGENTS.md to push.');
     }
+    // A field the master still declares and this text no longer uses, though a child's does: the text was saved in
+    // the app, which shows a master with a layer the values, not their {{keys}}. Pushed, that child's own value gave
+    // way to the master's (HB-2110). Meant to go, and gone: one another of its texts uses, with its value not in this
+    // one (moved there, or taken out of one of the two), one the master no longer declares (pushedParameters), a text
+    // cleared, and what a master with no layer, whose files show the {{keys}}, left out.
+    const inUse = placeholdersIn([layer.soul, layer.agents, layer.persona].join('\n'));
+    const standsIn = (f: TemplateParam, text: string): boolean => {
+      const value = (master.paramValues?.[f.key] ?? f.default ?? '').trim();
+      return !!value && text.includes(value);
+    };
+    const leavesOut = (child: Agent): Array<{ where: string; fields: TemplateParam[] }> => ([['soul', 'SOUL.md'], ['agents', 'AGENTS.md'], ['persona', 'description']] as const)
+      .map(([key, where]) => ({ where, fields: master.paramFiles && layer[key] ? fieldsLeftOut(master.parameters, child.paramFiles?.[key], layer[key]).filter((f) => !inUse.has(f.key) || standsIn(f, layer[key]!)) : [] }))
+      .filter((l) => l.fields.length);
+    const notPushed = (lost: ReturnType<typeof leavesOut>, whose: string): string => {
+      const fields = [...new Map(lost.flatMap((l) => l.fields).map((f) => [f.key, f])).values()];
+      return `${master.name}'s ${lost.map((l) => `${l.where} no longer uses ${namedFields(l.fields)}`).join(', and its ')}, which ${whose} still has: a push would put ${master.name}'s own text there. ` +
+        `In ${master.name}, ${putBack(fields)}, then push again; or take ${fields.length === 1 ? 'the field' : 'the fields'} out under Setup fields first.`;
+    };
+    for (const child of children) {
+      const lost = child.state === 'RUNNING' ? leavesOut(child) : []; // no other is written to
+      if (lost.length) return refused(409, `Nothing was pushed. ${notPushed(lost, child.name)}`);
+    }
     const masterHashes = master.templateFileHashes ?? templateFileHashes(layer);
     // Which of them are checked (HB-1948): a layer's as its mark says; files
     // read just now by HB-1938's rule (no layer), as read. A mark that names
@@ -168,6 +190,8 @@ export function createDefinitionPush(deps: DefinitionPushDeps): DefinitionPush {
             }
           };
           assertChildCurrent();
+          const lost = leavesOut(fresh); // its text changed since the push was asked (a snapshot restored)
+          if (lost.length) throw new TransferError(notPushed(lost, 'it'));
           // Same split as the /params route: env creds and datasource repo
           // bindings never live in paramValues, so a required one must not
           // fail the resolve and block the push. Resolved against the MASTER's

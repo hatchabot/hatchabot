@@ -16,6 +16,7 @@ import {
   type BackupSet,
   type RestoreResult,
 } from './backupFiles.js';
+import { backupFolder } from './backupFolder.js';
 import { whileBusy } from '../coordination/busy.js';
 import { beginOperation, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import { reapplyCurrentSettings } from '../provisioning/runtimeSpec.js';
@@ -40,9 +41,10 @@ export interface BackupSets {
   /**
    * The sets, each backed-up volume matched to a live agent, and who the
    * newest set leaves out. `latest`: only the newest set's date and flags,
-   * no volume list (what the home screen polls).
+   * no volume list (what the home screen polls). Rejects with
+   * BackupFolderSilentError when the backup folder does not answer.
    */
-  list(opts: { latest: boolean }): BackupList;
+  list(opts: { latest: boolean }): Promise<BackupList>;
   /** Back up now: the run's state, recorded as a machine's operation (Activity) unless one was already running. */
   runNow(requestedBy: string): BackupRunState;
   /**
@@ -88,7 +90,8 @@ export function createBackupSets(deps: BackupSetsDeps): BackupSets {
     log: trace(agent.id),
   });
 
-  const list = ({ latest }: { latest: boolean }): BackupList => {
+  const list = async ({ latest }: { latest: boolean }): Promise<BackupList> => {
+    const io = await backupFolder({ newestOnly: latest });
     // The host an agent missing from a set is on, named when it is not this machine.
     const remoteHost = (hostId: string) => {
       const h = store.getHost(hostId);
@@ -99,7 +102,7 @@ export function createBackupSets(deps: BackupSetsDeps): BackupSets {
       // With who that set does not cover, as the full answer has it: the
       // home screen's machine line reads both (fourteenth review: it fetched
       // every set for them).
-      const [newest] = listBackups(backupsDir(), { limit: 1, unreadable });
+      const [newest] = listBackups(backupsDir(), { limit: 1, unreadable, io });
       const missing = newest && !newest.running ? agentsMissingFromSet(newest, store.listAllActiveAgents(), remoteHost) : [];
       return { backups: newest ? [{ ...newest, volumes: [] }] : [], missing, ...(unreadable.length ? { unreadable } : {}) };
     }
@@ -113,7 +116,7 @@ export function createBackupSets(deps: BackupSetsDeps): BackupSets {
     const byArchive = new Map(all.filter((a) => a.runtimeRef).map((a) => [agentArchiveName(a.runtimeRef!), a]));
     // With the sets made by another install or under an earlier key, labelled
     // (BackupSet.foreign): hidden, an install's own vanished after a key change.
-    const backups = listBackups(backupsDir(), { others: true, unreadable }).map((set) => ({
+    const backups = listBackups(backupsDir(), { others: true, unreadable, io }).map((set) => ({
       ...set,
       volumes: set.volumes.map((v) => {
         const a = byArchive.get(v.file);

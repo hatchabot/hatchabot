@@ -2413,6 +2413,41 @@ it('starts the public listener once on a healthy restart with no pending switch'
   expect(tailnet.funnelOff).not.toHaveBeenCalled();
 });
 
+it('tells the machine\'s owner once, across restarts, of another program public at the public address\'s port, and changes nothing (HB-2109)', async () => {
+  const shim = tailscaleShim();
+  symlinkSync('/bin/cat', join(dir, 'cat')); // The shim reads its fixture JSON with cat on the isolated PATH.
+  onTestFinished(() => shim.cleanup());
+  const at = `${SHIM_DNS}:8443`;
+  const listing = { TCP: { 8443: { HTTPS: true } }, AllowFunnel: { [at]: true }, Web: { [at]: { Handlers: { '/': { Proxy: 'http://127.0.0.1:8092' }, '/photos': { Proxy: 'http://127.0.0.1:2342' } } } } };
+  shim.setConfig(listing);
+  const env = { HATCHABOT_AUTH: 'accounts', HATCHABOT_PUBLIC_ACCESS: 'funnel', HATCHABOT_PUBLIC_ACCESS_URL: `https://${at}`, HATCHABOT_TAILSCALE_BIN: shim.bin };
+  for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
+  Object.assign(deps.env!, env);
+  writeFileSync(deps.env!.HATCHABOT_ENV_FILE!, Object.entries(env).map(([name, value]) => `${name}=${value}\n`).join(''));
+  const db = new Database(dbPath);
+  addLocalOwner(new Store(db));
+  db.close();
+  const register = publicGate.registerPublicAccess;
+  vi.spyOn(publicGate, 'registerPublicAccess').mockImplementation((...args) => Object.assign(register(...args), { syncListener: async () => ({ listening: true }) }));
+  const notices = () => { const d = new Database(dbPath, { readonly: true }); try { return d.prepare("SELECT owner_id, text FROM security_notices WHERE kind = 'public.beside'").all(); } finally { d.close(); } };
+  const said = () => warn.mock.calls.filter(([m]) => typeof m === 'string' && m.startsWith(`public.beside: Tailscale Funnel publishes ${at}/photos → http://127.0.0.1:2342 at the same port`)).length;
+  running = await start(deps);
+  await vi.waitFor(() => expect(said(), JSON.stringify(warn.mock.calls)).toBe(1), { timeout: 10_000 });
+  await vi.waitFor(() => expect(notices()).toEqual([{ owner_id: 'acct-sam', text: expect.stringContaining(`${at}/photos`) }]), { timeout: 10_000 });
+  await running.stop();
+  running = await start(deps);
+  await vi.waitFor(() => expect(said()).toBe(2), { timeout: 10_000 });
+  await running.stop();
+  expect(notices()).toHaveLength(1);
+  expect(shim.config()).toEqual(listing);
+  // More of them than a notice holds: their number and where they are named, never a command cut short.
+  for (const n of [1, 2, 3, 4, 5]) Object.assign(listing.Web[at]!.Handlers, { [`/album-${n}`]: { Proxy: `http://127.0.0.1:234${n}` } });
+  shim.setConfig(listing);
+  running = await start(deps);
+  await vi.waitFor(() => expect(notices().at(-1)).toEqual({ owner_id: 'acct-sam', text: expect.stringMatching(/^6 paths of other programs are on the internet .* hatchabot reach status names them, with the commands that move them\.$/) }), { timeout: 10_000 });
+  await running.stop();
+});
+
 it('uses the bound port for reach and the Funnel safeguard', async () => {
   prepareHttp = (app) => {
     vi.spyOn(app, 'listen').mockImplementation(async () => {
@@ -5452,7 +5487,9 @@ it('settles a persisted row of every operation and hold kind through start, in r
     'ops-tools-listed': true, 'bot-handover': false, 'owner-start': false,
     'docker-elsewhere': false, 'setup-purged': true, 'judged-image': true, 'capability-alerts': true, 'owed-hook-attempt': false, 'app-stop': true,
     'instruction-alert': true, // an observation: the next usage pass reads it (HB-0518)
+    'not-answering': true, // an observation: the next sweep counts on from it, or clears it (HB-2147)
     'pending-image': true, // a guard: inert once its import or move has ended (design S91)
+    'copy-without-bot': true, // a fact: Archive and Delete read it (HB-2132)
   } satisfies Record<import('../src/store/store.js').AgentHoldKind, boolean>;
   const outcomes = {
     'move-host': ['failed', /before it changed anything/], migrate: ['failed', /before anything was sent/],

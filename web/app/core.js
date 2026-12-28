@@ -3,7 +3,7 @@
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
 /* offers: $, actionFor, ago, api, askChoice, askConfirm, askNotice, askText, availableModels, availableSource,
-   CLASSIC_WAS_ON, clock, copyText, DEMO, DEV, fmtBytes, hosts, html, imageTagOf, isPhone, latest, onAction,
+   CLASSIC_WAS_ON, clock, copyText, DEMO, DEV, fmtBytes, hosts, html, imageTagOf, isPhone, latest, localDay, onAction,
    openingRequest, pageRequest, pendingQuestions, renewDialogOpening, setRequestOwner, poll, profiles, raw, readFleetMeta, readHosts, readProfiles, registerActions,
    registerPageHooks, requireRequestSession, runPageHooks, serverAheadMs, setTextAsParsed, sleep, staleModels, toast, trackQuestion, untrustedTexts,
    V2_BACK_SVG, verifyListIdentity, withBusy */
@@ -572,7 +572,10 @@ function ago(iso) {
   if (s < 86400) return `${Math.round(s / 3600)}h ago`;
   return `${Math.round(s / 86400)}d ago`;
 }
-const clock = (iso) => new Date(iso).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+// Six days away or more, either way, it says the date too: "next Fri" for a task a month off read as this week's (HB-2196).
+const clock = (iso) => new Date(iso).toLocaleString([], { weekday: 'short', ...(Math.abs(new Date(iso) - Date.now()) >= 6 * 86_400_000 ? { month: 'short', day: 'numeric' } : {}), hour: 'numeric', minute: '2-digit' });
+/** The day here, "2026-12-28", at a moment; '' for none. The first ten letters of its ISO stamp are UTC's day, often another one (HB-2196). */
+const localDay = (iso) => { const d = new Date(iso || NaN); return Number.isNaN(d.getTime()) ? '' : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 
 /** A phone-wide screen: the width the stylesheet's phone rules start at. */
 const phoneQuery = typeof matchMedia === 'function' ? matchMedia('(max-width: 640px)') : null;

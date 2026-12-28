@@ -109,8 +109,10 @@ distinct from accounts (system login). The lightweight Telegram invite is
 untouched. The full invite becomes: invite link → invitee signs in/up via
 Identity Platform → membership binds their uid → role-scoped API access
 (`user` members: see their agents, chat links, leave; no lifecycle controls).
-Requires per-route role checks — today every authenticated caller is
-effectively the owner.
+Each route checks the caller's role on the agent it is asked about
+(`ownedAgent`, `visibleAgent`, `Store.accessRole`): the owner, a member, or
+nobody. Who may call each one is listed in `test/fixtures/route-callers.txt`,
+which a test asks every route.
 
 ### CLI and phone app
 
@@ -133,8 +135,9 @@ phone app follows the identical flow — that's the point.
    Covered by test/auth.test.ts.
 2. **Identity mode** — ✅ shipped 2026-08-01. `src/api/signIn/identity.ts` verifies
    ID tokens against Google's securetoken certs (no Admin SDK, no service
-   account); `auth.ts` accepts Bearer tokens per call and mints a 12h cookie
-   from `POST /v1/session`. Web login does Google (GIS credential →
+   account); `auth.ts` accepts Bearer tokens per call and mints a session
+   cookie from `POST /v1/session`: 14 days (`HATCHABOT_SESSION_DAYS`), where
+   it ended with Google's own token, about an hour, before v2.98.0. Web login does Google (GIS credential →
    `signInWithIdp`) and email/password via the Identity Toolkit REST API;
    `hatchabot login` stores a refresh token 0600. `/v1/config` (open in both
    modes) tells the login screen which mode to render.

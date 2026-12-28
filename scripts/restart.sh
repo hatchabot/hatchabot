@@ -96,7 +96,7 @@ onto_upgrade_target() {
 # where only NAME=value sets it; a name from before the rename too. Read by
 # sed, a listener set under the AGENTCLAW_ names was asked over plain http on
 # localhost (HB-1529).
-env_named PORT HATCHABOT_TLS_CERT HATCHABOT_BIND
+env_named PORT HATCHABOT_TLS_CERT HATCHABOT_BIND HATCHABOT_PUBLIC_URL
 [ -n "$ENV_READ" ] || [ ! -e .env ] || echo "⚠ Could not read .env as the service reads it (on Linux, with no node on this PATH, only plain NAME=value lines can be), so the service is asked for where it listens with none of its settings: http, port 8080, this machine."
 PORT="$(service_port "$ENV_PORT")"
 # The probe asks the listener itself, as the service is configured: https
@@ -115,8 +115,11 @@ case "$BIND" in
 esac
 LISTENER="${SCHEME}://${PROBE_HOST}:${PORT}"
 # TLS usually terminates in front (e.g. tailscale serve), so the listener is
-# not the front door: report the PUBLIC https URL when configured.
-PUBLIC_URL="$( { sed -n 's/^HATCHABOT_PUBLIC_URL=//p' "$HOME/.config/hatchabot/env" 2>/dev/null; sed -n 's/^[[:space:]]*HATCHABOT_PUBLIC_URL[[:space:]]*=[[:space:]]*//p' .env 2>/dev/null; } \
+# not the front door: report the PUBLIC https URL when configured, the
+# service's own (a sed here cut it at a # and missed its name from before the
+# rename; HB-1542), or else the one in the hatchabot command's settings.
+PUBLIC_URL="$ENV_HATCHABOT_PUBLIC_URL"
+[ -n "$PUBLIC_URL" ] || PUBLIC_URL="$(sed -n 's/^HATCHABOT_PUBLIC_URL=//p' "$HOME/.config/hatchabot/env" 2>/dev/null \
   | sed -e 's/[[:space:]]*#.*$//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//' | tail -n1 || true)"
 # 60s, not 30: the DGX control plane takes ~40s to serve, and the old cap
 # printed a scary failure for a boot that was going fine.

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { describe, expect, it, vi } from 'vitest';
 import { agentTimeZone, machineTimeZone, validTimeZone, zoneIntlTakes } from '../src/orchestrator/schedules/timezone.js';
 import { buildConfigCommands } from '../src/openclaw/configWriter.js';
@@ -15,6 +16,19 @@ describe('agent time zone', () => {
     expect(validTimeZone('UTC')).toBe(true);
     expect(validTimeZone('Asia/Tokyo')).toBe(true);
     expect(validTimeZone('')).toBe(false);
+  });
+
+  it('gives a zone typed in other capitals as a container needs it, whose TZ is a file\'s name (HB-2198)', () => {
+    const given = (typed: string) => agentTimeZone({ HATCHABOT_TIMEZONE: typed });
+    for (const typed of ['america/toronto', 'AMERICA/TORONTO', 'America/toronto']) expect(given(typed)).toBe('America/Toronto');
+    // Another name for a zone, typed as it is written, is not renamed to Intl's.
+    for (const typed of ['Asia/Kolkata', 'Asia/Ho_Chi_Minh', 'Europe/Kyiv', 'US/Eastern', 'EST5EDT', 'UTC', 'America/Port-au-Prince']) expect(given(typed)).toBe(typed);
+    // What a process with that TZ makes of 13:00 UTC in January, as OpenClaw does in its container: never 13:00.
+    const hour = (TZ: string) => execFileSync(process.execPath, ['-p', 'new Date(Date.UTC(2027, 0, 11, 13)).getHours()'], { env: { TZ }, encoding: 'utf8' }).trim();
+    for (const [typed, there] of [['america/toronto', '8'], ['asia/kolkata', '18'], ['ASIA/KOLKATA', '18'], ['Asia/Ho_chi_minh', '20'], ['America/Argentina/Buenos_aires', '10'], ['us/eastern', '8']] as const) {
+      expect(hour(typed), typed).toBe('13'); // as it was given before
+      expect(hour(given(typed)), typed).toBe(there);
+    }
   });
 
   it('reads the current override each time and uses a supplied environment on its own', () => {

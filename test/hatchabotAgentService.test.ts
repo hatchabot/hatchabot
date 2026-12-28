@@ -91,7 +91,7 @@ function world(opts: { store?: Store; jail?: boolean; unjailedOk?: boolean; drif
 const source = (w: World, id: string, vendor: string, extra: Record<string, unknown> = {}) =>
   w.store.insertAIProfile({ id, ownerId: OWNER, name: id, vendor, kind: 'api_key', model: 'm', secretRef: `ai/${id}`, createdAt: 'now', ...extra } as never);
 
-afterEach(() => { vi.useRealTimers(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
 
 describe('a turn in the manager\'s own conversation', () => {
   it('runs one turn and forgets the cached sessions on both sides of it', async () => {
@@ -252,6 +252,16 @@ describe('making the manager', () => {
     expect(w.kicked).toEqual([a.id]);
     expect(w.traced.at(-1)).toEqual({ event: 'ops.created', detail: { agentId: a.id, aiProfileId: 'p1' } });
     expect(w.tagged).toEqual([]);
+  });
+
+  it('its morning check is for 8 in the agents\' zone, not in the machine\'s (HB-2194)', async () => {
+    vi.stubEnv('TZ', 'UTC'); // Ubuntu Server's own zone
+    vi.stubEnv('HATCHABOT_TIMEZONE', 'America/Toronto');
+    const w = world();
+    source(w, 'p1', 'anthropic');
+    const made = await w.svc.create(OWNER, undefined);
+    if ('refusal' in made) throw new Error(made.error);
+    expect(w.store.getPendingSchedules(made.agent.id)).toEqual([expect.objectContaining({ name: 'Morning fleet check', cron: '0 8 * * *', tz: 'America/Toronto' })]);
   });
 
   it('names today\'s image, when it has no other name, in the fleet\'s own repository, a registry\'s port and all (review of HB-1182)', async () => {

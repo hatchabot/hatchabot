@@ -280,6 +280,32 @@
         $('editFile').value = 'SOUL.md'; sheetSession.editLoaded = null;
       }
     },
+    aFolderGoneSinceGivesTheHomeFolder: async () => {
+      // HB-2157: the tab opens in the folder it was left in. Gone since (the agent tidied up), its "No such file or folder." was all
+      // the tab showed, with no way to the other folders, until the page was loaded again.
+      const holds = (path, name) => { window.__override['/v1/agents/a1/fs'] = { path, entries: [{ name, type: 'file', size: 12, mtime: '' }] }; };
+      const gone = () => ({ status: 404, body: { error: 'No such file or folder.' } });
+      const asked = () => calls('GET', /\/v1\/agents\/a1\/fs$/).map((c) => new URLSearchParams(c.url.split('?')[1]).get('path'));
+      const opened = async (name) => { window.__calls.length = 0; openV2Agent('a1', 'files'); await until(() => byText('#v2FilesDrop td', name)); };
+      try {
+        holds('notes/drafts', 'menu.md');
+        openV2Agent('a1', 'files');
+        await v2LoadFiles('a1', 'notes/drafts');
+        v2Close();
+        holds('', 'shopping.md'); window.__answer = { 'GET /v1/agents/a1/fs': [gone()] };
+        await opened('shopping.md');
+        eq('the one it was left in, then its home folder', asked(), ['notes/drafts', '']);
+        await until(() => !$('v2UploadNote').hidden);
+        ok('and it says so: ' + $('v2UploadNote').textContent, $('v2UploadNote').textContent.includes('“notes/drafts” is not there any more'));
+        v2Close();
+        await opened('shopping.md');
+        eq('the next time its home folder at once, with nothing said', [asked(), $('v2UploadNote').hidden], [[''], true]);
+        // Its home folder refused too (the agent is gone): why, and no more reads.
+        window.__calls.length = 0; window.__answer = { 'GET /v1/agents/a1/fs': [gone(), gone()] };
+        await v2LoadFiles('a1', 'notes');
+        eq('nothing to list: why, and asked for no more', [$('v2Files').textContent.trim(), asked()], ['No such file or folder.', ['notes', '']]);
+      } finally { window.__answer = {}; delete window.__override['/v1/agents/a1/fs']; v2FilesPath.delete('a1'); v2Close(); }
+    },
     mediaAtThePublicAddressAsksWhenItFails: async () => {
       // HB-0589: a picture or a player cannot ask for the second factor. It is drawn at once; at the public address, its load
       // failing (here: there is no file behind the stub) asks the file route whether it may be read (check=1, which reads
@@ -388,6 +414,102 @@
         window.__confirmAnswer = true; window.__confirms = [];
         for (const k of ['/v1/agents/a1/files/SOUL.md', '/v1/agents/a1/files/MEMORY.md']) delete window.__override[k];
         sel.value = 'SOUL.md'; sheetSession.editLoaded = null; v2Close();
+      }
+    },
+    editorSaysTheAgentWroteMeanwhile: async () => {
+      // HB-2111: MEMORY.md open, the agent writes to it, Save: nothing is saved, what was typed stays, and the page offers the
+      // newer file or this one over it. Left for another tab and back, the text still counts as typed over the older file.
+      const memory = '/v1/agents/a1/files/MEMORY.md', rev = (c) => c.repeat(64);
+      const puts = () => calls('PUT', /\/v1\/agents\/a1\/files\/MEMORY\.md$/).map((c) => c.body);
+      const changed = { status: 409, body: { error: 'MEMORY.md changed after you opened it, so nothing was saved.', code: 'changed' } };
+      const box = () => $('editChangedRow'), seen = (el) => el.getClientRects().length > 0;
+      const answered = async (n, reply, press) => {
+        window.__answer = { ['PUT ' + memory]: [reply] };
+        press();
+        await until(() => puts().length === n && !$('editSaveBtn').disabled);
+      };
+      const n = puts().length;
+      try {
+        window.__override[memory] = { name: 'MEMORY.md', content: 'Practice is on Tuesday.', revision: rev('a') };
+        openV2Agent('a1', 'personality'); $('editFile').value = 'MEMORY.md'; await loadEditFile();
+        ok('no offer before a Save', !seen(box()));
+        $('editContent').value = 'Practice is on Thursday.';
+        await answered(n + 1, changed, () => $('editSaveBtn').click());
+        eq('the Save names the file it was typed over', puts().at(-1), { content: 'Practice is on Thursday.', expectedRevision: rev('a') });
+        ok('it is said under the editor', seen(box()) && $('editChangedText').textContent.startsWith('MEMORY.md changed after you opened it'));
+        eq('what was typed stays', $('editContent').value, 'Practice is on Thursday.');
+        window.__override[memory] = { name: 'MEMORY.md', content: 'Practice is on Tuesday. No walnuts.', revision: rev('b') };
+        openV2Agent('a1', 'ai'); openV2Agent('a1', 'personality');
+        await until(() => sheetSession.editLoaded && $('editContent').value === 'Practice is on Thursday.');
+        await answered(n + 2, changed, () => $('editSaveBtn').click());
+        eq('after another tab, still over the file it was typed over', puts().at(-1).expectedRevision, rev('a'));
+        await answered(n + 3, { body: { saved: true, revision: rev('c') } }, () => byText('#editChangedRow button', 'Save over it').click());
+        eq('Save over it sends the text alone', puts().at(-1), { content: 'Practice is on Thursday.' });
+        ok('and the offer goes', !seen(box()));
+        $('editContent').value = 'Practice is on Friday.';
+        await answered(n + 4, changed, () => $('editSaveBtn').click());
+        eq('the next Save is over what was saved', puts().at(-1).expectedRevision, rev('c'));
+        window.__confirms = [];
+        window.__answer = { ['GET ' + memory]: [{ status: 502, body: { error: 'Its machine did not answer.' } }] };
+        byText('#editChangedRow button', 'Open the newer one').click();
+        await until(() => $('editErr').textContent === 'Its machine did not answer.');
+        ok('not read: what was typed stays, and both ways on', $('editContent').value === 'Practice is on Friday.' && seen(box()) && !$('editSaveBtn').disabled);
+        byText('#editChangedRow button', 'Open the newer one').click();
+        await until(() => $('editContent').value === 'Practice is on Tuesday. No walnuts.' && !$('editSaveBtn').disabled);
+        eq('asked before what was typed goes', window.__confirms, Array(2).fill('Your changes to MEMORY.md are not saved. Open the newer one and lose them?'));
+        ok('the newer file is open, with nothing to offer', !seen(box()) && sheetSession.editLoaded.revision === rev('b'));
+        // Saved, and left for another tab before the answer: the file reads as typed there, so it is the one typed on over.
+        $('editContent').value = 'Practice is on Saturday.';
+        window.__answer = { ['PUT ' + memory]: [{ body: { saved: true, revision: rev('d') } }] };
+        $('editSaveBtn').click();
+        window.__override[memory] = { name: 'MEMORY.md', content: 'Practice is on Saturday.', revision: rev('d') };
+        openV2Agent('a1', 'ai'); openV2Agent('a1', 'personality');
+        await until(() => sheetSession.editLoaded && $('editContent').value === 'Practice is on Saturday.' && !$('editSaveBtn').disabled);
+        $('editContent').value = 'Practice is on Saturday at 5.';
+        await answered(puts().length + 1, { body: { saved: true, revision: rev('e') } }, () => $('editSaveBtn').click());
+        eq('the next Save is over the file as it is', puts().at(-1), { content: 'Practice is on Saturday at 5.', expectedRevision: rev('d') });
+      } finally {
+        window.__answer = {}; window.__confirms = []; delete window.__override[memory];
+        $('editFile').value = 'SOUL.md'; sheetSession.editLoaded = null; v2Close();
+      }
+    },
+    savesNameTheSetupFieldsLeftOut: async () => {
+      // HB-2110: a text saved without the {{key}} of a setup field says so, from the file editor, the description, the
+      // Files tab's upload; and a "Merge + Push" that merged and did not push says why.
+      const a1 = '/v1/agents/a1', soul = a1 + '/files/SOUL.md';
+      const left = 'no longer uses the setup field {{town}} (The town you shop in): a new value for it will not reach that text.';
+      const said = (text) => until(() => $('toastBox').textContent.includes(text));
+      try {
+        window.__override[soul] = { name: 'SOUL.md', content: 'They shop in Springfield.', revision: 'a'.repeat(64) };
+        openV2Agent('a1', 'personality'); $('editFile').value = 'SOUL.md'; await loadEditFile();
+        window.__answer = { ['PUT ' + soul]: [{ body: { saved: true, revision: 'b'.repeat(64), warning: 'SOUL.md ' + left } }] };
+        $('editContent').value = 'They shop in Springfield. Keep it cheap.';
+        $('editSaveBtn').click();
+        await said('SOUL.md saved, but ⚠ SOUL.md ' + left);
+        window.__answer = { ['PATCH ' + a1]: [{ body: { ...v2Find('a1'), warning: 'The description ' + left } }] };
+        $('editDesc').value = 'Plans meals in Springfield';
+        $('descBtn').click();
+        await said('Description saved, but ⚠ The description ' + left);
+        window.__override[a1 + '/fs'] = { path: '', entries: [] };
+        openV2Agent('a1', 'files');
+        await until(() => $('v2UploadNote'));
+        window.__answer = { ['PUT ' + a1 + '/fs/file']: [{ body: { ok: true, path: '', name: 'SOUL.md', size: 9, warning: 'SOUL.md ' + left } }] };
+        await v2UploadFiles('a1', v2FilesPath.get('a1') ?? '', [new File(['You help.'], 'SOUL.md')]);
+        const note = $('v2UploadNote');
+        ok('the upload says it too: ' + note.textContent, note.textContent.includes('1 of 1 uploaded.') && note.textContent.includes('⚠ SOUL.md ' + left) && !note.hidden);
+        v2Close();
+        window.__override[a1 + '/proposals'] = { proposals: [{ id: 'pr-1', childName: 'Garden Helper', createdAt: new Date().toISOString(), text: 'Buy rice in bulk.' }] };
+        await openProposals('a1', 'Test Agent');
+        const why = 'Nothing was pushed. Its SOUL.md no longer uses {{town}} (The town you shop in).';
+        window.__answer = { ['POST ' + a1 + '/proposals/pr-1/resolve']: [{ body: { merged: true, pushed: 0, pushError: why } }] };
+        (await until(() => byText('#proposalsList button', 'Merge + Push to children'))).click();
+        await said("Merged into the master's AGENTS.md, but not pushed to the children: " + why);
+      } finally {
+        window.__answer = {}; window.__confirms = [];
+        for (const k of [soul, a1 + '/fs', a1 + '/proposals']) delete window.__override[k];
+        if ($('proposalsDlg').open) $('proposalsDlg').close();
+        if (v2AgentDlg.open) v2Close();
+        v2FilesPath.delete('a1');
       }
     },
   });

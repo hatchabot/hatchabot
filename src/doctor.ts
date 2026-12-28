@@ -20,8 +20,9 @@ import { otherInstallsHere, sharedFolderFix, sharedFolderWords } from './store/f
 import { inlineComments, serviceManagerValues } from './config/envFile.js';
 import { UnusablePinError, installAddress, installCertPath, installCertificate, zonedTarget } from './config/installTls.js';
 import { backupDirectories, ownerMark, readSetStatus } from './orchestrator/backups/backupFiles.js';
+import { lostKey, lostKeySteps, lostKeyWords, type LostKey } from './orchestrator/backups/lostKey.js';
 import { setAgeDays } from './orchestrator/backups/recoveryReadiness.js';
-import { handlerOffCommand, handlersTo, mayReachPrivateListener, funnelStatus, otherProgramWords, probeListener, serveElsewhereCommand, serveLeftOnMainPort, serveStatus, tailnetInfo, takesTailnetRoot, targetsPort, type HeldAddress, type ListenerProbe } from './ops/tailnet.js';
+import { besideWords, handlerOffCommand, handlersTo, mayReachPrivateListener, funnelStatus, otherProgramWords, probeListener, publishedBeside, serveElsewhereCommand, serveLeftOnMainPort, serveStatus, tailnetInfo, takesTailnetRoot, targetsPort, type HeldAddress, type ListenerProbe } from './ops/tailnet.js';
 import { opsPort } from './ops/opsServer.js';
 import { forwardsToServe, HELD_PAGE, proxyPort, proxyPortClash, serveCommand } from './api/proxyListener.js';
 import { tailscaleProcesses, trustedUids, type TailscaleProcess } from './ops/peerUser.js';
@@ -36,6 +37,7 @@ import { COMPRESSED_SWAP_FIX, type LimitsCheckSummary, describeCompressedSwap, e
 import { CURRENT_CONTEXT_ARGS, serviceContextEnv, type ServiceContext } from './providers/dockerContext.js';
 import { buildRelease, isPublishedRelease } from './openclaw/releaseLabel.mjs';
 import { RUNTIME_MISSING_REASON } from './orchestrator/lifecycle/reconcile.js';
+import { localTime } from './util/localTime.js';
 
 export interface DoctorFacts {
   nodeVersion: string;
@@ -74,6 +76,8 @@ export interface DoctorFacts {
     inlineComments?: string[];
     /** Lines holding a carriage return (a file saved with Windows line endings), which systemd and a shell read their own ways (HB-1379). */
     carriageReturns?: number };
+  /** The database's stored credentials, when .env (or its key line) is missing, or its key reads none of them (HB-2190). */
+  lostKey?: LostKey;
   db: { path: string; present: boolean; sizeMb?: number;
     /** Its schema number against this release's (store/schemaVersion.ts). undefined: it could not be read. */
     schema?: SchemaStanding;
@@ -125,7 +129,9 @@ export interface DoctorFacts {
   tailscaleUser?: { own: number; trusted: number[]; procs: TailscaleProcess[]; mac?: true };
   containers?: { running: number; total: number;
     /** RUNNING agent containers still on docker's shared bridge network (made before v1.16's isolation). */
-    sharedNetwork?: number };
+    sharedNetwork?: number;
+    /** The agents' own network, named when agents can reach each other on it (openAgentNetwork). */
+    openNetwork?: string };
   /**
    * The agents' own browsers (docs/browser.md) running on this machine: their
    * Chromium, how many still run an image other than this release's, and the
@@ -137,7 +143,9 @@ export interface DoctorFacts {
    * chosen last (data/channel), and the release that channel names as far as
    * this machine has seen. `pinned`: a version named by hand instead of a channel.
    */
-  checkout?: { tag?: string; channel?: string; channelTarget?: string; pinned?: string; dirty?: string[] };
+  checkout?: { tag?: string; channel?: string; channelTarget?: string; pinned?: string; dirty?: string[];
+    /** With local changes: the folder, the files in it the release does not have, and whether one of its own was edited. */
+    dir?: string; strays?: string[]; edited?: boolean };
   /** Compressed swap (domain/swap.ts): what the machine has, and who is set to use it. */
   swap?: {
     state: CompressedSwap;
@@ -177,6 +185,8 @@ export interface DoctorFacts {
      * Hatchabot leaves alone (HB-1862), as the commands that remove each handler.
      */
     publicPortOther?: string[];
+    /** Public access on, and Funnel publishes other programs at the same port (HB-2109): which, and what to do. */
+    beside?: { what: string; fix: string };
     /** Chat-only guests are let in without a second factor (HATCHABOT_PUBLIC_GUESTS_WITHOUT_SECOND_FACTOR=1). */
     guestsExempt?: boolean;
     /** HATCHABOT_PUBLIC_SECOND_FACTOR_FOR_ALL is set to something other than 1: ignored, not a way to weaken. */
@@ -299,15 +309,27 @@ export function doctorReport(f: DoctorFacts): DoctorLine[] {
         fix: 'hatchabot rebuild --outdated — or wait: unless the rebuild policy is manual, this machine does it on its own once each is idle.',
       });
     }
+    if (f.containers?.openNetwork) {
+      const net = f.containers.openNetwork;
+      out.push({
+        level: 'warn',
+        text: `Agents can reach each other on their network, ${net}: it was made by hand, without the option that keeps them apart`,
+        // Rootless Docker refuses the network Hatchabot makes until root has loaded the module (docs/shared-host.md): the old one gone first, no agent would start.
+        fix: `${f.dockerDaemon.rootless ? 'First, as root, once: modprobe br_netfilter && echo br_netfilter > /etc/modules-load.d/br_netfilter.conf (rootless Docker cannot keep agents apart without it). Then stop' : 'Stop'} every running agent (⚡ Bulk actions → Stop, each account its own); docker network rm ${net}; start them again: Hatchabot makes the network itself, with them kept apart${net === 'hatchabot-agents' ? '' : `. If other containers use ${net} on purpose, leave it and name another network for the agents (HATCHABOT_AGENT_NETWORK), then restart Hatchabot and Rebuild them`}`,
+      });
+    }
   }
   // A checkout behind the latest tag, or one the installer will refuse to
   // move because it is dirty, is the quiet cause of "I upgraded but nothing
   // changed" — including a crash-on-boot that was already fixed upstream.
   if (f.checkout?.dirty?.length) {
+    const { dirty, dir = '.', strays = [], edited = true } = f.checkout;
+    // A stash leaves a file the release does not have (a note, an editor's copy) where it is, and that stops an upgrade too (HB-2191).
+    const clear = [...(strays.length ? [`mv -i ${strays.map((name) => shellPath(join(dir, name))).join(' ')} ~/`] : []), ...(edited ? [`git -C ${shellPath(dir)} stash`] : [])];
     out.push({
       level: 'warn',
-      text: `Checkout has local changes (${f.checkout.dirty.slice(0, 3).join(', ')}${f.checkout.dirty.length > 3 ? `, +${f.checkout.dirty.length - 3} more` : ''}) — the installer refuses to upgrade over them`,
-      fix: 'git -C . stash   (or commit them), then re-run the installer',
+      text: `Checkout has local changes (${dirty.slice(0, 3).join(', ')}${dirty.length > 3 ? `, +${dirty.length - 3} more` : ''}) — an upgrade refuses to go over them`,
+      fix: `${clear.join(' && ')} && hatchabot upgrade   (${[...(strays.length ? ["what is not the release's goes to your home folder"] : []), ...(edited ? ["edits of its own files are kept in git's stash"] : [])].join(', ')})`,
     });
   }
   // Against what the channel names, never the newest tag this machine has seen:
@@ -330,7 +352,10 @@ export function doctorReport(f: DoctorFacts): DoctorLine[] {
   } else if (f.checkout?.tag) {
     out.push({ level: 'ok', text: `Release ${f.checkout.tag}` });
   }
-  if (!f.envFile.present) out.push({ level: 'fail', text: '.env is missing', fix: './scripts/setup-host.sh writes it (secret key, password, port)' });
+  // A new key loses every credential the database stores: with some there, the lines on the key say which file has theirs (HB-2190).
+  const lost = f.lostKey && { words: lostKeyWords(f.lostKey), fix: lostKeySteps(f.lostKey, !f.envFile.present ? 'no-file' : f.envFile.secretKey ? 'other-key' : 'no-line') };
+  if (!f.envFile.present) out.push(lost ? { level: 'fail', text: `.env is missing, and ${lost.words}`, fix: lost.fix }
+    : { level: 'fail', text: '.env is missing', fix: './scripts/setup-host.sh writes it (secret key, password, port)' });
   else {
     // The same line is two settings: the Linux service (systemd) keeps the
     // note in the value, and so does restart.sh there, which reads .env as
@@ -343,7 +368,10 @@ export function doctorReport(f: DoctorFacts): DoctorLine[] {
     // keeps it in the value: two readings of one file (HB-1379).
     const cr = f.envFile.carriageReturns ?? 0;
     if (cr) out.push({ level: 'warn', text: `.env has a carriage return on ${cr === 1 ? 'one line' : `${cr} lines`} (saved with Windows line endings): systemd (the service on Linux) and these checks end the value there, but the Mac's service keeps it as part of the value`, fix: `perl -pi -e 's/\\r//g' .env (it takes every carriage return out), then ./scripts/restart.sh` });
-    if (!f.envFile.secretKey) out.push({ level: 'fail', text: '.env has no HATCHABOT_SECRET_KEY — credentials cannot be stored', fix: 'node -e "console.log(require(\'crypto\').randomBytes(32).toString(\'hex\'))" → HATCHABOT_SECRET_KEY=… in .env' });
+    if (!f.envFile.secretKey) out.push(lost ? { level: 'fail', text: `.env has no HATCHABOT_SECRET_KEY, and ${lost.words}`, fix: lost.fix }
+      : { level: 'fail', text: '.env has no HATCHABOT_SECRET_KEY — credentials cannot be stored', fix: 'node -e "console.log(require(\'crypto\').randomBytes(32).toString(\'hex\'))" → HATCHABOT_SECRET_KEY=… in .env' });
+    // Cannot tell is no fault of the key that is there; read by none of it is.
+    else if (lost && f.lostKey && 'stored' in f.lostKey) out.push({ level: 'fail', text: `.env's HATCHABOT_SECRET_KEY reads none of them: ${lost.words}`, fix: lost.fix });
     // Only the shared-password mode needs HATCHABOT_PASSWORD: accounts mode
     // holds a password per person, identity mode uses Google. Warning about it
     // in either would call a locked install an open one.
@@ -354,17 +382,27 @@ export function doctorReport(f: DoctorFacts): DoctorLine[] {
     else if (f.tailscale?.reachable && f.tailscale.url) out.push({ level: 'ok', text: `Public URL not set; links use the tailnet address ${f.tailscale.url} (the setup guide's Turn on HTTPS step makes it explicit)` });
     else out.push({ level: 'warn', text: 'HATCHABOT_PUBLIC_URL not set — invite links and OAuth redirects use localhost', fix: 'Set it to the address others use (with Tailscale: https://<machine>.<tailnet>.ts.net)' });
   }
-  out.push(f.db.present ? { level: 'ok', text: `Database ${f.db.path}${f.db.sizeMb !== undefined ? ` (${f.db.sizeMb.toFixed(1)} MB)` : ''}` } : { level: 'warn', text: `Database not created yet at ${f.db.path}`, fix: 'It appears on first start' });
+  out.push(f.db.present ? { level: 'ok', text: `Database ${f.db.path}${f.db.sizeMb !== undefined ? ` (${f.db.sizeMb.toFixed(1)} MB)` : ''}` } : f.envFile.secretKey && f.backups.lastSet && f.backups.hasDb !== false
+      // This install's own set (its key's mark), so there was one: "it appears on first start" would be an empty one in its place.
+      ? { level: 'warn', text: `No database at ${f.db.path}, though the backup set of ${f.backups.lastSet} has this install's`,
+        fix: 'Restore it before Hatchabot starts again (README.md, "Restoring from backup"): a start without it makes an empty one. Only if you removed it on purpose, start Hatchabot and it is made anew' }
+      : { level: 'warn', text: `Database not created yet at ${f.db.path}`, fix: `It appears on first start${
+        // With no key to tell whose set it is, only a hint.
+        !f.envFile.secretKey && f.backups.lastSet ? `. If this Hatchabot was here before, restore it first (README.md, "Restoring from backup"): ${f.backups.dir} has a set of ${f.backups.lastSet}` : ''}` });
   if (f.db.present && f.db.schema) out.push(schemaLine(f.db.schema));
   if (f.db.sharedWith?.others.length) out.push({ level: 'fail', text: sharedFolderWords(f.db.sharedWith.folder, f.db.sharedWith.others), fix: sharedFolderFix(f.db.path) });
+  // A Mac has neither systemctl nor journalctl: launchd runs both jobs, and they write these files (scripts/launchd-plist.sh) (HB-2199).
+  const mac = f.service.manager === 'launchd';
+  const serviceLog = mac ? 'tail -n 50 data/server.log' : 'journalctl --user -u hatchabot -n 50';
+  const backupLog = mac ? 'tail -n 30 data/backup.log' : 'journalctl --user -u hatchabot-backup -n 30';
   if (f.service.manager === 'none') out.push({ level: 'warn', text: 'No background service installed — Hatchabot will not start with the machine', fix: f.service.definitionAdvice || './scripts/install-service.sh' });
   else if (!f.service.active) out.push({ level: 'fail', text: `Service is installed (${f.service.manager}) but not running`, fix: f.service.manager === 'systemd' ? 'systemctl --user start hatchabot; journalctl --user -u hatchabot -n 50' : f.service.definitionAdvice || './scripts/restart.sh' });
   else if (f.service.dockerDenied) out.push({ level: 'fail', text: 'Service running, but it cannot use Docker — it started before your user joined the docker group, so agents fail to start (your terminal has the group, which is why the rest looks fine)', fix: 'sudo systemctl restart user@$(id -u)   (or reboot)' });
   else out.push({ level: f.service.enabled === false ? 'warn' : 'ok', text: `Service running (${f.service.manager})${f.service.enabled === false ? ' — but not enabled at boot' : ''}`, ...(f.service.enabled === false ? { fix: 'systemctl --user enable hatchabot' } : {}) });
   if (f.service.manager !== 'none' && f.service.definitionAdvice) out.push({ level: 'warn', text: 'Background service definition needs attention', fix: f.service.definitionAdvice });
   const cp = f.controlPlane;
-  const otherFix = 'Another program has the port, or a proxy sends this address elsewhere: see who listens (ss -ltnp on Linux · lsof -nP -iTCP -sTCP:LISTEN on macOS) and check PORT in .env · journalctl --user -u hatchabot -n 50 (Linux)';
-  const logsFix = 'journalctl --user -u hatchabot -n 50 (Linux) · ./scripts/restart.sh';
+  const otherFix = `Another program has the port, or a proxy sends this address elsewhere: see who listens (ss -ltnp on Linux · lsof -nP -iTCP -sTCP:LISTEN on macOS) and check PORT in .env · ${serviceLog}`;
+  const logsFix = `${serviceLog} · ./scripts/restart.sh`;
   out.push(cp.ok ? { level: 'ok', text: `Control plane answering at ${cp.url}${cp.version ? ` (v${cp.version})` : ''}` }
     // The certificate the CLI pins, said as the CLI says it: the CLI sends nothing there until it is put right (HB-1982).
     : cp.unusable ? { level: 'fail', text: `Control plane not checked at ${cp.url}: the install's certificate, HATCHABOT_TLS_CERT=${cp.unusable.file}, cannot be used: ${cp.unusable.why}`,
@@ -375,9 +413,9 @@ export function doctorReport(f: DoctorFacts): DoctorLine[] {
       : { level: 'fail', text: `Something answers ${cp.status} at ${cp.url}, and its page does not name a Hatchabot version`, fix: otherFix })
     : cp.other ? { level: 'fail', text: `Something other than Hatchabot answers at ${cp.url}: its page does not name a Hatchabot version`, fix: otherFix }
     : { level: 'fail', text: `Control plane not answering at ${cp.url}${cp.error ? ` (${cp.error})` : ''}`, fix: logsFix });
-  if (f.diskFreeGb !== undefined) out.push(f.diskFreeGb < 10 ? { level: f.diskFreeGb < 3 ? 'fail' : 'warn', text: `Only ${f.diskFreeGb.toFixed(1)} GB free — each agent volume grows; the image is ~2 GB`, fix: 'docker system prune; remove old backup sets; move backups to a NAS (HATCHABOT_BACKUP_DIR)' } : { level: 'ok', text: `${f.diskFreeGb.toFixed(0)} GB free` });
-  if (!f.backups.lastSet) out.push({ level: 'warn', text: `No backup set in ${f.backups.dir} yet`, fix: 'systemctl --user start hatchabot-backup (or wait for 03:30); scripts/restore-drill.sh proves a set restores' });
-  else if ((f.backups.ageDays ?? 0) > 2) out.push({ level: 'warn', text: `Last backup set is ${f.backups.ageDays} days old (${f.backups.lastSet})`, fix: 'journalctl --user -u hatchabot-backup -n 30' });
+  if (f.diskFreeGb !== undefined) out.push(f.diskFreeGb < 10 ? { level: f.diskFreeGb < 3 ? 'fail' : 'warn', text: `Only ${f.diskFreeGb.toFixed(1)} GB free — each agent volume grows; the image is ~2 GB`, fix: 'docker image prune; docker builder prune (never a system prune: it removes the container of every stopped or sleeping agent too); delete runtime images nothing uses (Settings → Advanced → Runtime images) and old backup sets (Settings → Backups); move backups to a NAS (HATCHABOT_BACKUP_DIR)' } : { level: 'ok', text: `${f.diskFreeGb.toFixed(0)} GB free` });
+  if (!f.backups.lastSet) out.push({ level: 'warn', text: `No backup set in ${f.backups.dir} yet`, fix: `${mac ? 'launchctl start com.hatchabot.backup' : 'systemctl --user start hatchabot-backup'} (or wait for 03:30); scripts/restore-drill.sh proves a set restores` });
+  else if ((f.backups.ageDays ?? 0) > 2) out.push({ level: 'warn', text: `Last backup set is ${f.backups.ageDays} days old (${f.backups.lastSet})`, fix: backupLog });
   // A set can exist and still be partial: judged by its run's own record,
   // not the directory (review, 2026-09-29).
   else if (f.backups.complete === false) {
@@ -388,11 +426,11 @@ export function doctorReport(f: DoctorFacts): DoctorLine[] {
     const why = [failed ? `${failed} volume${failed === 1 ? '' : 's'} failed` : '', replacing ? `${replacing} left out while their files were replaced` : ''].filter(Boolean).join(', ');
     out.push({
       level: 'warn', text: `Last backup set ${f.backups.lastSet} is incomplete${why ? ` (${why})` : ' (the run did not finish)'}`,
-      fix: !failed && replacing ? 'Nothing to repair: the next backup takes it (journalctl --user -u hatchabot-backup -n 30 names the agent)' : 'journalctl --user -u hatchabot-backup -n 30',
+      fix: !failed && replacing ? `Nothing to repair: the next backup takes it (${backupLog} names the agent)` : backupLog,
     });
   }
   else if (f.backups.hasDb !== false) out.push({ level: 'ok', text: `Backups: last set ${f.backups.lastSet}` });
-  if (f.backups.hasDb === false) out.push({ level: 'warn', text: `Backup set ${f.backups.lastSet} has no registry`, fix: 'Check the database copy in journalctl --user -u hatchabot-backup -n 30.' });
+  if (f.backups.hasDb === false) out.push({ level: 'warn', text: `Backup set ${f.backups.lastSet} has no registry`, fix: `Check the database copy in the backup's log: ${backupLog}` });
   const unread = f.backups.unreadable ?? [];
   if (unread.length) {
     out.push({
@@ -542,6 +580,16 @@ export function browserLines(b: NonNullable<DoctorFacts['browsers']>): DoctorLin
 }
 
 /**
+ * The agents' network's name when agents can reach each other on it, or undefined. Hatchabot makes it with traffic
+ * between containers off, and takes one that is there as it is: made by hand (the playbook used to say to, after a
+ * prune), it has Docker's own default, which is on (HB-2131).
+ */
+export function openAgentNetwork(docker: (args: string[]) => string | undefined, name: string): string | undefined {
+  const between = docker(['network', 'inspect', '--format', '{{index .Options "com.docker.network.bridge.enable_icc"}}', name]);
+  return between === undefined || between === 'false' ? undefined : name; // undefined: not there (made as it is needed), or not read
+}
+
+/**
  * This install's running browsers (by its prefix label; one from before the
  * label, by its agent's name), and the Chromium of one per image: `chromium
  * --version` once per image, not once per browser.
@@ -575,7 +623,7 @@ export function swapLine(sw: NonNullable<DoctorFacts['swap']>): DoctorLine {
  * restores those every ten minutes, and says here how many it found.
  */
 export function limitsCheckLine(c: LimitsCheckSummary): DoctorLine {
-  const when = c.at.slice(0, 16).replace('T', ' ');
+  const when = localTime(c.at, { zone: true }); // it goes into a problem report too, read in another zone
   const n = (k: number, one: string, many: string) => `${k} ${k === 1 ? one : many}`;
   const uncovered = c.notCovered ? `; ${n(c.notCovered, 'running agent', 'running agents')} on a runner whose cgroup could not be read (docker's record only)` : '';
   // Agents it could not read at all were not checked: never "none drifted" for them (HB-1106).
@@ -714,6 +762,7 @@ export function publicAccessLines(p: NonNullable<DoctorFacts['publicAccess']>, l
     // An Off nothing could keep leaves the setting on and Funnel off; the service refuses On meanwhile (HB-1722).
     out.push({ level: 'warn', text: `Public access is on, but Tailscale Funnel is not pointed at the public listener (port ${p.port}): nobody can reach it`, fix: 'hatchabot reach on; or, if Off answered "Nothing could keep this decision", free space and run hatchabot reach off' });
   }
+  if (p.beside) out.push({ level: 'warn', text: p.beside.what, fix: p.beside.fix });
   out.push(...settings);
   return out;
 }
@@ -811,6 +860,7 @@ export async function publicAccessFacts(env: Record<string, string>, dbPath: str
     on, unknownProvider: cfg.unknownProvider, url: cfg.url, port: cfg.port, safeguards, funnel, heldPrivateForward, privateFunnelAdvice: fs.privateAdvice,
     ...(privateForwards ? { privateForwards } : {}),
     ...(publicPortOther ? { publicPortOther } : {}),
+    ...(on ? { beside: besideWords(publishedBeside(fs.entries, cfg, bindings)) } : {}),
     ...(cfg.guestsWithoutSecondFactor ? { guestsExempt: true } : {}),
     ...(cfg.forAllIgnored !== undefined ? { forAllIgnored: cfg.forAllIgnored } : {}),
     ...(pending ? { pending } : {}), ...(offHeld ? { offHeld } : {}), ...(offUnkept ? { offUnkept } : {}),
@@ -865,11 +915,12 @@ export function checkoutFacts(dir = process.cwd(), home = homedir()): DoctorFact
   // Porcelain lines are "XY path", but the captured output is trimmed, so the
   // first line may have lost its leading space — strip the status flags by
   // shape, not by a fixed width (that ate a character off the filename).
-  const dirty = (git('status', '--porcelain') ?? '')
-    .split('\n')
-    .map((l) => l.replace(/^\s*[A-Z?!ADMRCU ]{1,2}\s+/, '').trim())
-    .filter(Boolean);
-  return { tag, ...onChannel, ...(channelTarget ? { channelTarget } : {}), dirty };
+  const lines = (git('status', '--porcelain') ?? '').split('\n').filter((l) => l.trim());
+  const dirty = lines.map((l) => l.replace(/^\s*[A-Z?!ADMRCU ]{1,2}\s+/, '').trim()).filter(Boolean);
+  if (!dirty.length) return { tag, ...onChannel, ...(channelTarget ? { channelTarget } : {}), dirty };
+  // By their own names, as a command needs them: the lines above quote one with a space in it.
+  const strays = lines.some((l) => l.startsWith('??')) ? (git('ls-files', '--others', '--exclude-standard', '--directory', '--no-empty-directory', '-z') ?? '').split('\0').filter(Boolean) : [];
+  return { tag, ...onChannel, ...(channelTarget ? { channelTarget } : {}), dirty, dir, strays, edited: lines.some((l) => !l.startsWith('??')) };
 }
 
 function sh(cmd: string, args: string[], timeout = 8000, env?: NodeJS.ProcessEnv): string | undefined {
@@ -1060,9 +1111,9 @@ export async function probeControlPlane(url: string, certFile?: string, bind?: s
     }
     const u = zoned ? undefined : new URL(home);
     const hostname = zoned ? `[${zoned.host}]` : u!.hostname;
-    let cert: string | undefined;
+    let cert: ReturnType<typeof installCertificate> | undefined;
     if (certFile) {
-      try { cert = installCertificate(certFile).text; } catch (err) {
+      try { cert = installCertificate(certFile); } catch (err) {
         if (!(err instanceof UnusablePinError)) throw err;
         // Where the CLI refuses to send until it is put right (its own decision); another is checked like any other, as before.
         if (installAddress(url, { bind, port })) return { url, ok: false, unusable: { file: err.file, why: err.why } };
@@ -1096,7 +1147,10 @@ export async function probeControlPlane(url: string, certFile?: string, bind?: s
       // the bind address) let a later probe elsewhere through unchecked.
       const asked = { method: 'GET', timeout: 5000, agent: false as const };
       const tls = {
-        ...(cert ? { ca: [...rootCertificates, cert.toString()] } : {}),
+        // As the CLI takes it (config/installTls.ts): one a local authority signed (mkcert's) is
+        // trusted as the file names it, the authority not in the file; at the install's own address
+        // the file's first alone, as an authority beside it signed others too (HB-1429).
+        ...(cert ? { ca: [...rootCertificates, loopback ? cert.leaf.toString() : cert.text], allowPartialTrustChain: true } : {}),
         ...(cert && loopback ? { checkServerIdentity: () => undefined } : {}),
       };
       try {
@@ -1466,11 +1520,13 @@ export async function gatherFacts(urlIn?: string, envIn?: Record<string, string>
   const ps = dockerDaemon.ok ? docker(['ps', '-a', '--format', '{{.Names}}|{{.Networks}}|{{.State}}']) : undefined;
   const rows = (ps ?? '').split('\n').filter((l) => l.startsWith(`${prefix}-`) || l.startsWith('agentclaw-'));
   const agentNet = (env.HATCHABOT_AGENT_NETWORK ?? 'hatchabot-agents').trim();
-  const sharedNetwork = agentNet && agentNet !== 'bridge' && agentNet !== 'default'
+  const ownNetwork = agentNet && agentNet !== 'bridge' && agentNet !== 'default';
+  const sharedNetwork = ownNetwork
     // Running ones only: a stopped container is either rebuilt when started, or
     // an archived agent's, which is made anew when restored.
     ? rows.filter((l) => l.split('|')[1] === 'bridge' && l.endsWith('|running')).length
     : 0;
+  const openNetwork = ownNetwork && dockerDaemon.ok ? openAgentNetwork(docker, agentNet) : undefined;
   const service = serviceFacts();
   // The certificate where the service opens it: a relative path from the install folder, as written (installCertPath, the CLI's reading).
   const controlPlane = await probeControlPlane(url, env.HATCHABOT_TLS_CERT ? installCertPath(resolve('.env'), env.HATCHABOT_TLS_CERT) : undefined,
@@ -1494,7 +1550,7 @@ export async function gatherFacts(urlIn?: string, envIn?: Record<string, string>
   const tailscale: DoctorFacts['tailscale'] = { installed: ti.installed, appOnly: ti.appOnly, up: ti.up, dns: ti.dns, serving: ti.serving, reachable: ti.reachable, url: ti.url,
     ...(ti.oldPort ? { oldPort: true, mainPort: port, proxyPort: proxy, repoint } : {}),
     // Said only where it holds the tailnet address itself (443, `/`): with 443 free, Turn on serves Hatchabot as before.
-    ...(ti.others?.some(takesTailnetRoot) && held ? { others: otherProgramWords(ti.others.filter(takesTailnetRoot), held), elsewhere: serveElsewhereCommand(proxy) } : {}),
+    ...(ti.others?.some(takesTailnetRoot) && held ? { others: otherProgramWords(ti.others.filter(takesTailnetRoot), held, proxy), elsewhere: serveElsewhereCommand(proxy) } : {}),
     ...(ti.userspace ? { userspace: true as const, proxyPort: proxy } : {}),
     ...(process.platform === 'darwin' ? { mac: true as const } : {}) };
   // Asked only while the app answers: a stopped service has no listener either, and says so above.
@@ -1508,10 +1564,11 @@ export async function gatherFacts(urlIn?: string, envIn?: Record<string, string>
     envFile: { present: existsSync('.env'), secretKey: !!env.HATCHABOT_SECRET_KEY, password: !!env.HATCHABOT_PASSWORD, authMode: env.HATCHABOT_AUTH ?? 'password', publicUrl: env.HATCHABOT_PUBLIC_URL || undefined,
       inlineComments: (() => { try { return inlineComments(readFileSync('.env', 'utf8')); } catch { return []; } })(),
       carriageReturns: (() => { try { return carriageReturnLines(readFileSync('.env', 'utf8')); } catch { return 0; } })() },
+    lostKey: await lostKey(dbPath, bdir, envSettings.secretKey.read(env) ?? undefined),
     db: { path: dbPath, present: existsSync(dbPath), sizeMb: existsSync(dbPath) ? statSync(dbPath).size / 1e6 : undefined, schema: await schemaFacts(dbPath), sharedWith: dbSharedWith(dbPath) },
     service, controlPlane, diskFreeGb, backups, tailscale, proxyListener, tailscaleUser,
     timeLimit: !!sh('sh', ['-c', 'command -v timeout || command -v gtimeout']),
-    containers: { running: rows.filter((l) => l.endsWith('|running')).length, total: rows.length, sharedNetwork },
+    containers: { running: rows.filter((l) => l.endsWith('|running')).length, total: rows.length, sharedNetwork, ...(openNetwork ? { openNetwork } : {}) },
     // A doctor that cannot read the image file still reports the rest.
     browsers: dockerDaemon.ok ? (() => { try { return browserFacts(docker, prefix); } catch { return undefined; } })() : undefined,
     checkout: checkoutFacts(),

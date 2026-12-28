@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -53,6 +53,25 @@ describe('rebuildNeed', () => {
     expect(rebuildNeed({ containerGen: 1 }, false, CHANGES)?.reasons).toEqual(['its mounts were tightened']);
     expect(rebuildNeed({ containerGen: 2 }, false, CHANGES.slice(0, 2))).toBeUndefined();
   });
+  it('a clock that is not the one the agents are given now is recommended, and names both (HB-2193)', () => {
+    const need = (keeps: string | undefined, given: string | undefined) => rebuildNeed({ timeZone: keeps }, false, [], undefined, given);
+    const told = (keeps: string, given: string) => ({ level: 'recommended', reasons: [`its clock still runs on ${keeps}, not ${given}; a rebuild changes it, and the hour of any task with no zone of its own`] });
+    // As the container's TZ spells it, whatever Intl calls that zone.
+    for (const [keeps, given] of [['UTC', 'America/Toronto'], ['America/New_York', 'Europe/Paris'], ['EST', 'America/Toronto'], ['Europe/Kyiv', 'UTC'], ['Asia/Kolkata', 'Europe/Kyiv']] as const) expect(need(keeps, given)).toEqual(told(keeps, given));
+    // The clocks: an hour off for a few weeks of spring, and the same hour of another day, are other ones.
+    for (const [keeps, given] of [['America/Phoenix', 'America/Denver'], ['Africa/Cairo', 'Europe/Athens'], ['Pacific/Kiritimati', 'Pacific/Honolulu']] as const) expect(need(keeps, given)).toEqual(told(keeps, given));
+    // The same clock, by the same name, another of its names, or another zone's.
+    // (Not Vancouver's and Los Angeles': newer zone data, as of Node 22.24, has them apart.)
+    for (const [keeps, given] of [['America/Toronto', 'America/Toronto'], ['Etc/UTC', 'UTC'], ['US/Eastern', 'America/New_York'], ['Asia/Kolkata', 'Asia/Calcutta'],
+      ['America/New_York', 'America/Toronto'], ['Europe/Berlin', 'Europe/Zurich'], ['Europe/Paris', 'Europe/Brussels'], ['Australia/Melbourne', 'Australia/Sydney']] as const) expect(need(keeps, given), `${keeps} ${given}`).toBeUndefined();
+    // Not read, not a zone's name, or not to be judged (a TZ of its own): nothing is said.
+    expect(need(undefined, 'America/Toronto')).toBeUndefined();
+    expect(need('EST5EDT,M3.2.0,M11.1.0', 'America/Toronto')).toBeUndefined();
+    expect(need('UTC', undefined)).toBeUndefined();
+    // In the wrong capitals it is no zone in a container, whose clock keeps UTC.
+    for (const [typed, given] of [['america/toronto', 'America/Toronto'], ['asia/kolkata', 'Asia/Calcutta'], ['ASIA/KOLKATA', 'Asia/Calcutta'], ['Asia/kolkata', 'Asia/Calcutta']] as const) expect(need(typed, given)).toEqual(told('UTC', given));
+    expect(need('utc', 'UTC')).toBeUndefined();
+  });
 });
 
 describe('policy', () => {
@@ -68,6 +87,17 @@ describe('policy', () => {
     expect(inQuietHours(at(23), '23-5')).toBe(true);
     expect(inQuietHours(at(2), '23-5')).toBe(true);
     expect(inQuietHours(at(12), '23-5')).toBe(false);
+  });
+  it('quiet hours by the household\'s clocks, not the machine\'s: across midnight, and on the two nights the clocks change (HB-2223)', () => {
+    const inThem = (spec: string, ...at: string[]) => at.map((t) => inQuietHours(new Date(t), spec, 'America/Toronto'));
+    // Five hours behind UTC in winter: 22:30 there, 02:59, 03:00, 04:59, 05:00.
+    expect(inThem('3-5', '2026-12-28T03:30:00Z', '2026-12-28T07:59:00Z', '2026-12-28T08:00:00Z', '2026-12-28T09:59:00Z', '2026-12-28T10:00:00Z')).toEqual([false, false, true, true, false]);
+    // 22:59, 23:00, 00:30, 01:00.
+    expect(inThem('23-1', '2026-12-28T03:59:00Z', '2026-12-28T04:00:00Z', '2026-12-28T05:30:00Z', '2026-12-28T06:00:00Z')).toEqual([false, true, true, false]);
+    // 14 March 2027: 01:59 is followed by 03:00. 7 November: 01:00 to 02:00 comes twice.
+    expect(inThem('3-5', '2027-03-14T06:59:00Z', '2027-03-14T07:00:00Z', '2027-03-14T08:59:00Z', '2027-03-14T09:00:00Z')).toEqual([false, true, true, false]);
+    expect(inThem('3-5', '2027-11-07T07:59:00Z', '2027-11-07T08:00:00Z', '2027-11-07T09:59:00Z', '2027-11-07T10:00:00Z')).toEqual([false, true, true, false]);
+    expect(inThem('1-2', '2027-11-07T04:59:00Z', '2027-11-07T05:00:00Z', '2027-11-07T06:59:00Z', '2027-11-07T07:00:00Z')).toEqual([false, true, true, false]);
   });
 });
 
@@ -220,6 +250,23 @@ describe('over the API', () => {
       const said = b.store.listEvents(['aged']).find((e) => e.event === 'rebuild.auto');
       expect(said?.detail).toMatchObject({ level: 'age', reasons: ['its container is 31 days old, and this machine rebuilds each agent every 30 days'] });
     } finally { delete process.env.HATCHABOT_REBUILD_MAX_AGE_DAYS; }
+  });
+
+  it('on a server that keeps UTC the quiet hours are the household\'s: what the sweep does, the night the list gives, and the zone the page names (HB-2223)', async () => {
+    vi.stubEnv('TZ', 'UTC'); // Ubuntu Server's own zone
+    vi.stubEnv('HATCHABOT_TIMEZONE', 'America/Toronto');
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const b = await box();
+    b.agent('aged');
+    b.provider.infoOverride.set('docker://aged', { onAgentNetwork: true, containerCreatedAt: '2026-11-01T12:00:00.000Z' });
+    b.provider.execShell = async () => ({ code: 0, stdout: '', stderr: '' }); // its conversations: none, so idle
+    const listed = (await b.f.inject({ method: 'GET', url: '/v1/agents', headers: H })).json() as { id: string; rebuildDueAt?: string }[];
+    expect(listed.find((a) => a.id === 'aged')!.rebuildDueAt).toBe('2026-12-02T08:00:00.000Z'); // thirty days on, 03:00 there
+    expect((await b.f.inject({ method: 'GET', url: '/v1/rebuild-policy', headers: H })).json()).toMatchObject({ quietHours: '3-5', quietZone: 'America/Toronto' });
+    const sweep = b.routes.services.lifecycle.rebuilds.rebuildSweep;
+    expect(await sweep(new Date('2026-12-28T03:30:00Z'))).toEqual([]); // 22:30 there: people still write to it
+    expect(await sweep(new Date('2026-12-28T08:30:00Z'))).toEqual(['aged']); // 03:30 there
+    await b.rebuildsEnded(['aged'], ['aged']);
   });
 
   it('the age limit is read and set with the policy: alone or together, checked before anything is written (HB-1611)', async () => {
@@ -484,6 +531,15 @@ describe('when a running container is first rebuilt for its age (HB-1611)', () =
     expect(firstQuietAt(at(1, 5), '3-5')).toEqual(at(2, 3));
     expect(firstQuietAt(at(1, 22, 10), '23-5')).toEqual(at(1, 23));
     expect(firstQuietAt(at(2, 1), '23-5')).toEqual(at(2, 1));
+  });
+  it('they start by the household\'s clocks, on the nights they change too (HB-2223)', () => {
+    const next = (from: string, spec = '3-5', zone = 'America/Toronto') => firstQuietAt(new Date(from), spec, zone).toISOString();
+    expect(next('2026-12-27T19:00:00Z')).toBe('2026-12-28T08:00:00.000Z'); // from 14:00 there
+    expect(next('2026-12-28T08:20:00Z')).toBe('2026-12-28T08:20:00.000Z'); // inside them
+    expect(next('2027-03-13T19:00:00Z')).toBe('2027-03-14T07:00:00.000Z'); // spring: an hour sooner
+    expect(next('2027-11-06T19:00:00Z')).toBe('2027-11-07T08:00:00.000Z'); // autumn: an hour later
+    expect(next('2027-03-13T08:00:00Z', '2-3')).toBe('2027-03-15T06:00:00.000Z'); // no 02:00 on the spring night: the night after
+    expect(next('2026-12-27T19:10:00Z', '3-5', 'Asia/Kolkata')).toBe('2026-12-27T21:30:00.000Z'); // half an hour off UTC's hours
   });
   it('is none under the manual policy, with no limit, or when the container\'s age is not known', () => {
     const made = new Date(2026, 9, 1, 14, 0).toISOString();

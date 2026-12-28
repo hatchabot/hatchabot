@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
-import { importsTook } from '../src/providers/mockProvider.js';
+import { importsTook, noSendTook } from '../src/providers/mockProvider.js';
 import type { ExecResult, RuntimeProvider } from '../src/providers/provider.js';
 import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { GOOGLE_CLIENT_REF, withConnectionLock } from '../src/orchestrator/google/googleConnections.js';
@@ -1111,13 +1111,95 @@ describe('the installation\'s OAuth client', () => {
     }) as unknown as typeof fetch;
     const w = world({ oauthFetch });
     const claim = { ownerId: OWNER, services: ['gmail', 'drive'] };
-    expect(await w.google.client.link(claim, CLIENT_A, 'https://example.invalid/cb', 'code-1')).toEqual({ email: SAM, granted: [], refused: ['gmail', 'drive'] });
+    expect(await w.google.client.link(claim, CLIENT_A, 'https://example.invalid/cb', 'code-1')).toEqual({ email: SAM, granted: [], refused: ['gmail', 'drive'], dropped: [] });
     expect(w.store.listConnections(OWNER)).toEqual([]);
     scope = 'https://mail.google.com/';
-    expect(await w.google.client.link(claim, CLIENT_A, 'https://example.invalid/cb', 'code-2')).toEqual({ email: SAM, granted: ['gmail'], refused: ['drive'] });
+    expect(await w.google.client.link(claim, CLIENT_A, 'https://example.invalid/cb', 'code-2')).toEqual({ email: SAM, granted: ['gmail'], refused: ['drive'], dropped: [] });
     const [c] = w.store.listConnections(OWNER);
     expect(c).toMatchObject({ email: SAM, services: ['gmail'], clientId: CLIENT_A.clientId });
     expect(await w.secrets.get(`connection/${c!.id}`)).toBe(refresh);
+  });
+});
+
+describe('"no send" in the agents that run (HB-2116)', () => {
+  const noSends = (w: World) => w.calls.filter((c) => c.script.includes('gog config no-send set'));
+  const took = (script: string) => ok(script.includes('no-send set') ? noSendTook(script) : '');
+
+  it('is put in place half a minute after the start, with no OAuth client set and no token carried, and is not called a new client secret', async () => {
+    vi.useFakeTimers();
+    const w = world({ sweepEveryMs: 10 * 60_000 });
+    w.answer = took;
+    w.agent('a1', { state: 'RUNNING' });
+    w.agent('a2'); // stopped: its own next start brings it
+    w.connection('c1');
+    w.connection('c2', { email: 'kim@example.com' });
+    w.store.attachConnection('a1', 'c1', true);
+    w.store.attachConnection('a1', 'c2', false); // may send: not asked about
+    w.store.attachConnection('a2', 'c1', true);
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(w.calls).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(noSends(w)).toEqual([{ ref: 'rt-a1', secret: false, script: `{ ~/.local/bin/gog config no-send set "${SAM}" || gog config no-send set "${SAM}"; } >/dev/null && echo "NO SEND 0" || echo "NOT TAKEN 0"` }]);
+    expect(w.traced).toEqual([{ event: 'connection.no_send_in_place', detail: { agentId: 'a1', email: SAM } }]);
+    expect(eventLabel(w.traced[0]!.event, w.traced[0]!.detail)).toMatch(/no send/);
+    // In place: asked for again all the same, as the agent can switch it off itself; the timeline says only what changed.
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(noSends(w)).toHaveLength(3);
+    expect(w.traced).toHaveLength(1);
+    w.google.stop();
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a busy agent, and one that does not take it, are asked again ten minutes on; the timeline is not filled with it', async () => {
+    vi.useFakeTimers();
+    const w = world({ sweepEveryMs: 10 * 60_000 });
+    w.agent('a1', { state: 'RUNNING' });
+    w.agent('a2', { state: 'RUNNING' });
+    w.connection('c1');
+    w.store.attachConnection('a1', 'c1', true);
+    w.store.attachConnection('a2', 'c1', true);
+    w.answer = () => ({ code: 0, stdout: '', stderr: 'unknown command' });
+    markBusy('a2');
+    try {
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(noSends(w).map((c) => c.ref)).toEqual(['rt-a1']);
+    } finally { clearBusy('a2'); }
+    expect(w.warned).toEqual(['no send could not be put in place']);
+    expect(w.traced).toEqual([]);
+    const inPlace = () => w.store.attachmentsWithNoSend().map((o) => [o.agentId, o.inPlace]);
+    expect(inPlace()).toEqual([['a1', false], ['a2', false]]);
+    w.answer = took;
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(noSends(w).map((c) => c.ref)).toEqual(['rt-a1', 'rt-a1', 'rt-a2']);
+    expect(inPlace()).toEqual([['a1', true], ['a2', true]]);
+    // Its machine stops answering: nothing new is known of it, and that is logged once while it lasts, and again once it is back and gone again.
+    w.answer = () => { throw new Error('its machine did not answer'); };
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(w.warned).toHaveLength(3);
+    expect(inPlace()).toEqual([['a1', true], ['a2', true]]);
+    w.answer = took;
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    w.answer = () => { throw new Error('its machine did not answer'); };
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(w.warned).toHaveLength(5);
+    w.google.stop();
+  });
+
+  it('waits its turn: an account detached meanwhile is left alone', async () => {
+    const w = world();
+    w.answer = took;
+    const a = w.agent('a1', { state: 'RUNNING' });
+    w.connection('c1');
+    w.store.attachConnection('a1', 'c1', true);
+    const other = gate();
+    const holding = withConnectionLock('a1', () => other.held);
+    const pass = w.google.noSend.run();
+    expect(await w.google.noSend.run()).toBeUndefined(); // one pass at a time
+    w.store.detachConnection(a.id, 'c1');
+    other.open();
+    await Promise.all([holding, pass]);
+    expect(w.calls).toEqual([]);
   });
 });
 

@@ -8,7 +8,7 @@
  */
 export const CREDENTIAL_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/\/\/[^/\s:@]*:[^/\s@]+@/g, '//***:***@'],          // credentials in a URL
-  [/\b\d{8,10}:AA[A-Za-z0-9_-]{30,}/g, '***'],          // a Telegram bot token
+  [/(?<!\d)\d{8,10}:AA[A-Za-z0-9_-]{30,}/g, '***'],     // a Telegram bot token, also right after `bot` in its web address (HB-2166)
   [/\bxox[baprs]-[A-Za-z0-9-]{10,}/gi, '***'],          // a Slack token
   [/\bxapp-[0-9]-[A-Za-z0-9-]{10,}/gi, '***'],          // a Slack app-level token
   [/\bsk-[A-Za-z0-9_-]{16,}/g, '***'],                  // an API key
@@ -203,12 +203,14 @@ function valueWrapping(raw: string, whole: string, at: number, end: number): { o
   const open = (raw[0] === '[' && whole[end] === ']') || (raw[0] === '(' && whole[end] === ')') ? raw[0] : '';
   let value = open ? raw.slice(1) : raw;
   let close = '';
-  const ticks = /\x60+$/.exec(value)?.[0];
-  if (ticks && ticks.length < value.length) {
+  // Walked back from the end: a pattern for the last backticks tried again at each of a run that ends in something else (HB-2163).
+  let ticksAt = value.length;
+  while (ticksAt > 0 && value[ticksAt - 1] === '\x60') ticksAt--;
+  if (ticksAt > 0 && ticksAt < value.length) {
     // Inline code: an odd number of backticks before the setting on its line (looked at no further back than 400).
     let n = 0;
     for (let k = at - 1; k >= 0 && k >= at - 400 && whole[k] !== '\n'; k--) if (whole[k] === '\x60') n++;
-    if (n % 2 === 1) { close = ticks; value = value.slice(0, -ticks.length); }
+    if (n % 2 === 1) { close = value.slice(ticksAt); value = value.slice(0, ticksAt); }
   }
   return { open, value, close };
 }

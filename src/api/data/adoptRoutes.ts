@@ -62,7 +62,7 @@ export function registerAdoptRoutes(app: FastifyInstance, ctx: RouteContext): vo
     if (!ownsLocalHost(req)) return reply.code(403).send({ error: HOST_PATH_DENIED });
     const parsed = WorkspacePath.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: 'path required' });
-    return { candidates: await adopts.scanPaths(parsed.data.path) };
+    return await adopts.scanPaths(parsed.data.path);
   });
 
   /** Look before you leap: what would be adopted from this folder? */

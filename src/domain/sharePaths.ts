@@ -19,6 +19,11 @@ function canonical(path: string): string {
   }
 }
 
+/** Where a protected place really is; by its name alone when that cannot be read. */
+function realPlace(path: string): string {
+  try { return canonical(path); } catch { return path; }
+}
+
 export function overlapsConsoleStorage(source: string, database: string, cacheDir: string): boolean {
   const overlaps = (a: string, b: string) => a === '/' || b === '/' || a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
   const real = canonical(source);
@@ -44,7 +49,7 @@ export function sharePathProblem(p: string, opts: { home?: string } = {}): strin
     if (lstatSync(norm).isSymbolicLink()) return `Refusing ${norm}: it is a symlink — share the real folder instead.`;
     norm = realpathSync(norm);
   } catch { /* not there yet — lexical check below */ }
-  if (norm === home) return 'Sharing your whole home folder is not allowed — pick a folder inside it.';
+  if (norm === home || norm === realPlace(home)) return 'Sharing your whole home folder is not allowed — pick a folder inside it.';
   try {
     const database = databasePath();
     if (overlapsConsoleStorage(resolve(p), database, resolve(dirname(database), 'console-images'))) {
@@ -84,9 +89,14 @@ export function sharePathProblem(p: string, opts: { home?: string } = {}): strin
     [resolve(home, '.kube'), 'cluster credentials'],
     [resolve(home, '.config'), 'application credentials (share a folder inside it, not the whole thing)'],
   ] as const;
-  for (const [bad, why] of forbidden) {
-    // Inside a forbidden path, or an ANCESTOR of one (sharing /var hands over docker.sock).
-    if (norm === bad || norm.startsWith(`${bad}/`) || bad.startsWith(`${norm}/`)) return `Refusing ${norm}: ${why}.`;
+  for (const [named, why] of forbidden) {
+    // By its real place too, as the folder itself is judged: with /home a link
+    // to a bigger disk no rule of the home folder's matched, and ~/.ssh could
+    // be shared (HB-2224).
+    for (const bad of [named, realPlace(named)]) {
+      // Inside a forbidden path, or an ANCESTOR of one (sharing /var hands over docker.sock).
+      if (norm === bad || norm.startsWith(`${bad}/`) || bad.startsWith(`${norm}/`)) return `Refusing ${norm}: ${why}.`;
+    }
   }
   return undefined;
 }

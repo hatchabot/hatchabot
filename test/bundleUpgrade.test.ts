@@ -184,6 +184,40 @@ describe('scripts/upgrade.sh on a bundle install', () => {
     expect(existsSync(join(w.install, 'data', 'hatchabot.sqlite'))).toBe(true);
   });
 
+  // A closing terminal hangs up what runs in it twice, milliseconds apart: once in the swap, and again as the
+  // rollback moves the old files back, held there until it was sent. Or once, in the rollback of a release that did not come up.
+  it.each([['twice, first in the swap', true, 3], ['as a release that did not come up is rolled back', false, 1]] as const)(
+    'hung up %s: the old release is back whole all the same, and nothing is owed to a next run (HB-2176)', async (_when, inSwap, status) => {
+      const w = world();
+      publish(w.base, 'v2.0.1', { restartRc: inSwap ? 0 : 1 });
+      const [started, rolling, go] = ['started', 'rolling', 'go'].map((f) => join(w.root, f)) as [string, string, string];
+      writeFileSync(join(w.bin, 'mv'), `#!/usr/bin/env bash
+case "$1" in
+  */.prev-release/*) if [ ! -e ${shellWord(rolling)} ]; then : > ${shellWord(rolling)}; n=0; while [ ! -e ${shellWord(go)} ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n + 1)); done; fi ;;
+  */node_modules) if [ ${shellWord(String(inSwap))} = true ] && [ ! -e ${shellWord(started)} ]; then : > ${shellWord(started)}; exec sleep 30; fi ;;
+esac
+exec ${shellWord(systemTool('mv'))} "$@"
+`, { mode: 0o755 });
+      const p = spawn('bash', [join(w.install, 'scripts', 'upgrade.sh'), 'v2.0.1'], {
+        detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+        env: { PATH: w.path, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0' },
+      });
+      let out = '';
+      p.stdout!.on('data', (c) => (out += c)); p.stderr!.on('data', (c) => (out += c));
+      const ended = new Promise<number | null>((r) => p.on('close', r));
+      try {
+        if (inSwap) { await until('the swap', () => existsSync(started)); process.kill(-p.pid!, 'SIGHUP'); }
+        await until('the rollback', () => existsSync(rolling));
+        process.kill(-p.pid!, 'SIGHUP'); writeFileSync(go, '');
+        expect(await ended, out).toBe(status);
+      } finally { if (p.exitCode === null && p.signalCode === null) process.kill(-p.pid!, 'SIGKILL'); }
+      expect(read(join(w.install, 'VERSION'))).toBe('v2.0.0');
+      expect(JSON.parse(read(join(w.install, 'BUNDLE.json'))).tag).toBe('v2.0.0');
+      expect(existsSync(join(w.install, 'node_modules'))).toBe(true);
+      expect(readdirSync(w.install).filter((f) => /^\.(swapping|prev-release|rollback)/.test(f) && f !== '.prev-release')).toEqual([]);
+      expect(existsSync(join(w.install, '.prev-release', 'node_modules'))).toBe(false);
+    });
+
   it('a rollback writes its time beside the database before the old release is restarted; an upgrade that comes up writes none (HB-0840)', () => {
     const w = world();
     const mark = join(w.install, 'data', 'hatchabot.sqlite.rolled-back');

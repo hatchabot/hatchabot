@@ -1,14 +1,15 @@
 import type { CoreFileTurns } from '../files/coreFileTurns.js';
 import { AgentBusyError } from '../coordination/busy.js';
 import { existsSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { effectiveMemoryCap } from '../../domain/memoryCap.js';
-import { TemplateParamSchema } from '../../domain/templateParams.js';
-import type { AIProfile, Agent } from '../../domain/types.js';
+import { TemplateParamSchema, fieldsLeftOut, leftOutNote } from '../../domain/templateParams.js';
+import type { AIProfile, Agent, Channel, TemplateParam } from '../../domain/types.js';
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
 import { setTelegramDisplayName } from '../../channels/telegramName.js';
 import { VOLUME_GONE, type RuntimeProvider } from '../../providers/provider.js';
-import type { SecretStore } from '../../secrets/secretStore.js';
+import { SecretNotFoundError, type SecretStore } from '../../secrets/secretStore.js';
 import { SourceGoneError, type Store } from '../../store/store.js';
 import { validIcon, validIconColor } from '../homeScreen/agentIcons.js';
 import type { ChatBots } from '../channels/chatBots.js';
@@ -28,6 +29,22 @@ import type { ModelRuntime } from './modelRuntime.js';
 import { modelLandsOn, type RuntimeRead } from '../../domain/modelOptions.js';
 import { containerRemade, MACHINE_GONE, MODEL_DESTINATION_CHANGED, modelDestinationKey, IMAGE_UNANSWERED, imageMovedOn, keepJudgedImage, keepModelJudgedImage } from '../coordination/judgedImage.js';
 import { MACHINE_LOGIN_NO_RUNNER, machineLoginOnly, modelOverrideProblem } from '../../domain/sourceRules.js';
+
+/** The most setup fields an agent declares: what a template of it takes. */
+const SETUP_FIELDS_MAX = 24;
+
+/**
+ * An agent's setup fields as a page sent them, edited from the list it showed
+ * (`was`), over the list as it is now (HB-2210): a field left as it was shown
+ * is as it is now, or gone; one added on another page since stays, last.
+ */
+function mergeSetupFields(sent: TemplateParam[], was: TemplateParam[], now: TemplateParam[]): TemplateParam[] {
+  const of = (list: TemplateParam[], key: string) => list.find((p) => p.key === key);
+  return [
+    ...sent.flatMap((p) => (isDeepStrictEqual(p, of(was, p.key)) ? of(now, p.key) ?? [] : p)),
+    ...now.filter((p) => !of(was, p.key) && !of(sent, p.key)),
+  ];
+}
 
 /**
  * PATCH /v1/agents/:id's body: an agent's own settings, each optional (HB-0814).
@@ -70,12 +87,14 @@ export const AgentEditBody = z
      */
     parameters: z
       .array(TemplateParamSchema)
-      .max(24)
+      .max(SETUP_FIELDS_MAX)
       .refine((a) => new Set(a.map((p) => p.key)).size === a.length, {
         message: 'parameter keys must be unique',
       })
       .nullable()
       .optional(),
+    /** With `parameters`: the list it was edited from (mergeSetupFields). Left out, the fields are as sent. */
+    parametersWas: z.array(TemplateParamSchema).max(SETUP_FIELDS_MAX).optional(),
     /**
      * Telegram group access: off | members | room (one bound chat id,
      * mention-gated open). Applied on the next rebuild. `null` clears
@@ -126,6 +145,8 @@ export type EditDone = { ok: true; answer: Record<string, unknown> };
 const MACHINE_OWNER_ONLY =
   'Only the account that set up this machine can do that — it touches the machine itself ' +
   '(its runtime images, hosts and runners), not just your own agents.';
+/** "Runs here" with a bot whose token is stored here but cannot be read (another key): not the one that went away. */
+const BOT_UNREAD = 'Its Telegram bot\'s stored token could not be read here, so nothing was changed. "hatchabot doctor" says whether the key in .env is the one it was stored with.';
 /** The agent deleted meanwhile (AGENT_GONE in src/api/routeContext.ts). */
 const AGENT_GONE = 'It was deleted.';
 /** A source switch while a rebuild, a move or a backup holds the agent (HB-0063). */
@@ -160,6 +181,8 @@ export interface AgentEdit {
   sameImage?: boolean;
   /** A source switch strands its pin there (finalModelCheck). */
   dropRuntimePin: boolean;
+  /** "Runs here", and this bot's token went with the agent to the other Hatchabot: it goes on without it. */
+  botGone?: Channel;
   /**
    * What a source switch's runtime check read (finalModelCheck): an image,
    * read again just before the write and kept on the agent for its rebuild
@@ -215,7 +238,7 @@ export interface AgentEdits {
 /** What the service needs from the process it runs in. Functions only, so a test hands it fakes. */
 export interface AgentEditsDeps {
   store: Store;
-  /** A Telegram bot's token, read to see it is still here ("runs here"). */
+  /** A Telegram bot's token, read to see whether it is still here ("runs here"). */
   secrets: SecretStore;
   /** Is this machine's memory search service on, or an external one named (HATCHABOT_EMBED_URL)? */
   searchServiceOn: () => boolean;
@@ -338,13 +361,17 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
       if (problem) return refuse(problem.status, problem.error);
     }
 
-    if (runsHere) {
-      // A rehost took a pool bot's token away with it: "runs here" with no
-      // token would fail every rebuild (use-case audit, 2026-09-27).
+    let botGone: Channel | undefined;
+    if (runsHere && agent.migratedTo) {
+      // A move to another Hatchabot took a pool bot's token away with it, and
+      // "runs here" on that bot would fail every rebuild (use-case audit,
+      // 2026-09-27). Refused with "Detach Telegram first", which a moved copy
+      // refuses (HB-1805), it could never run here again (HB-2192): it goes on
+      // without that bot. Only a token that is gone; one that cannot be read may be read again.
       const ch = store.getChannelForAgent(agent.id, 'telegram');
-      if (ch && !(await secrets.get(ch.secretRef).then(() => true, () => false))) {
-        return refuse(409, 'Its Telegram bot went with it to the other Hatchabot, so it cannot run here on that bot. Detach Telegram first (it keeps everything it knows), then give it another bot.');
-      }
+      const token = ch && await secrets.get(ch.secretRef).then(() => 'here', (err: unknown) => (err instanceof SecretNotFoundError ? 'gone' : 'unread'));
+      if (token === 'unread') return refuse(409, BOT_UNREAD);
+      if (token === 'gone') botGone = ch;
     }
 
     let sameImage: boolean | undefined;
@@ -491,7 +518,7 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
     if (switchingProfile && !store.getAIProfile(aiProfileId!)) return refuse(409, new SourceGoneError().userMessage);
     // Held from this look until the change is stored or refused (`then`
     // takes the hold before it waits for anything).
-    return then({ agent, data, modelDestination, imageUnanswered, sharedPathList, switchingProfile, target, sameImage, dropRuntimePin, ...(switchRead ? { switchRead } : {}), ...(modelRead ? { modelRead } : {}) });
+    return then({ agent, data, modelDestination, imageUnanswered, sharedPathList, switchingProfile, target, sameImage, dropRuntimePin, ...(botGone ? { botGone } : {}), ...(switchRead ? { switchRead } : {}), ...(modelRead ? { modelRead } : {}) });
   };
 
   /** The change `check` passed: made, in the order the route made it. */
@@ -501,6 +528,10 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
     /** The browser switch was stored but no rebuild started to apply it: what the caller is told. */
     let browserPending: string | undefined;
     let triggerRebuildClaim: string | undefined;
+    /** The bot that stayed with the copy on the other Hatchabot ("runs here"). */
+    let botLeft: string | undefined;
+    /** The setup fields the new description no longer uses, said in the answer (HB-2110). */
+    let leftOut: string | undefined;
     // One live apply can fail (the memory cap's docker update, 502). Every
     // refusal is in `check` or here, the cap's docker update next, then every
     // store write in one transaction, and what follows from them last: a
@@ -548,8 +579,8 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
       // first: refused there (the agent or the source deleted meanwhile, or
       // a rebuild or a move begun during the waits above), nothing is stored
       // and nothing that follows is done (HB-0570).
-      let folderRefusal: EditRefusal | undefined;
-      let refused: 'no-agent' | 'no-source' | 'busy' | 'triggers-busy' | 'runner' | 'moving' | 'folder-runner' | 'runtime-moved' | 'model-moved' | 'host-gone' | undefined;
+      let folderRefusal: EditRefusal | undefined, parameters = data.parameters;
+      let refused: 'no-agent' | 'no-source' | 'busy' | 'triggers-busy' | 'runner' | 'moving' | 'folder-runner' | 'runtime-moved' | 'model-moved' | 'host-gone' | 'many-fields' | undefined;
       try {
         if (data.swapAllowance !== undefined) {
           // As it is after the cap's docker call, not as read at the start.
@@ -578,6 +609,8 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
           // finished, so judge these settings again at the write (HB-0709).
           if ((data.image !== undefined || sharedPathList !== undefined || data.removeSharedPath !== undefined) && store.activeOperationFor(agent.id)?.kind === 'move-host') { refused = 'moving'; return; }
           const current = store.getAgent(agent.id)!;
+          if (parameters && data.parametersWas) parameters = mergeSetupFields(parameters, data.parametersWas, current.parameters ?? []);
+          if ((parameters?.length ?? 0) > SETUP_FIELDS_MAX) { refused = 'many-fields'; return; }
           if ((switchingProfile || model !== undefined) && !store.getHost(current.hostId)) { refused = 'host-gone'; return; }
           const additions = sharedPathList?.filter(p => !current.sharedPaths?.includes(p));
           if (additions?.length) {
@@ -638,7 +671,7 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
           if (data.icon !== undefined || data.iconColor !== undefined) {
             store.setAgentIcon(agent.id, data.icon, data.iconColor);
           }
-          if (data.parameters !== undefined) store.setAgentParameters(agent.id, data.parameters, { authored: persona?.trim() });
+          if (parameters !== undefined) store.setAgentParameters(agent.id, parameters, { authored: persona?.trim() });
           if (data.groupAccess !== undefined) store.setAgentGroupAccess(agent.id, data.groupAccess);
           if (data.richMessages !== undefined) store.setAgentRichMessages(agent.id, data.richMessages);
           if (data.embedMode !== undefined) {
@@ -663,10 +696,29 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
             // Same layer-sync rule as direct file edits: without it, the next
             // "Apply values" re-renders the persona from the stale layer and
             // reverts this edit. Its one key, the rest as it is now (HB-0567).
-            if (store.getAgent(agent.id)?.paramFiles) store.setAgentParamFile(agent.id, 'persona', persona.trim());
+            const layer = store.getAgent(agent.id)?.paramFiles;
+            if (layer) {
+              leftOut = leftOutNote('The description', fieldsLeftOut(store.getAgent(agent.id)?.parameters, layer.persona, persona.trim()));
+              store.setAgentParamFile(agent.id, 'persona', persona.trim());
+            }
           }
           if (group !== undefined) store.setAgentGroup(agent.id, group ? group : null);
-          if (runsHere) store.setAgentMigratedTo(agent.id, null);
+          if (runsHere) {
+            // The bot that went with it leaves its record here as Detach takes one off, with the
+            // mark, and its next start is a rebuild: its config still names the bot. Not when
+            // another request cleared the mark meanwhile: the bot it has now is its own.
+            const gone = current.migratedTo && change.botGone;
+            if (gone && store.getChannelForAgent(agent.id, 'telegram')?.id === gone.id) {
+              store.deleteChannelForAgent(agent.id);
+              store.expireInvitesFor(agent.id, 'agent-detached');
+              store.setAgentPendingAction(agent.id, null);
+              store.setAgentWebOnly(agent.id, true);
+              oweRebuild(agent.id, traceLater);
+              traceLater('channel.detached', { accountId: gone.accountId });
+              botLeft = gone.accountId;
+            }
+            store.setAgentMigratedTo(agent.id, null);
+          }
           if (data.image !== undefined) {
             store.setAgentImage(agent.id, data.image);
             // No rebuild is started here (the page and the manager's
@@ -697,6 +749,7 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
       if (refused === 'no-source') return refuse(409, new SourceGoneError().userMessage);
       if (refused === 'busy') return refuse(409, SOURCE_SWITCH_BUSY);
       if (refused === 'host-gone') return refuse(409, MACHINE_GONE);
+      if (refused === 'many-fields') return refuse(409, `With the setup fields added on another page since, there would be more than ${SETUP_FIELDS_MAX}. Open this page again and take some off first.`);
       if (refused === 'model-moved') return refuse(409, MODEL_DESTINATION_CHANGED);
       if (refused === 'runtime-moved') return refuse(409, SWITCH_RUNTIME_MOVED);
       if (refused === 'triggers-busy') return refuse(409, 'The agent is busy. Change its event-trigger permission once its current operation finishes.');
@@ -707,6 +760,7 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
     })));
     if (refusedInside) return refusedInside;
     for (const [event, detail] of traced) trace(agent.id)(event, detail);
+    if (botLeft) forgetBotName(agent.id);
     // true, or 'pending' while its class's change under way is applied (as the model route says).
     const classDetached = dropped?.detached ?? false;
     // Stored; a container that kept its old limits is said (memoryPending).
@@ -803,7 +857,9 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
       ...(change.imageUnanswered ? { imageCheck: IMAGE_UNANSWERED } : {}),
       ...(filesCapGone ? { filesCapPending: `The limit is saved, but it could not be written to the agent. ${VOLUME_GONE}` } : {}),
       ...(browserPending ? { browserPending } : {}),
+      ...(botLeft ? { botLeft: `Its Telegram bot @${botLeft} went with it to the other Hatchabot and stays there. Give it another under Telegram.` } : {}),
       ...(cronTriggersPending ? { cronTriggersPending } : {}),
+      ...(leftOut ? { warning: leftOut } : {}),
     } };
   };
 

@@ -7,10 +7,9 @@ import { readSetting, serviceEnvironment } from '../../config/liveSettings.js';
  * containers with no network and no secrets mounted.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { backupDate, backupsDir, ownerMark, SCRIPT_KILL_GRACE_MS, scriptDeadline } from './backupFiles.js';
+import { backupDate, backupsDir, DIRECT, ownerMark, SCRIPT_KILL_GRACE_MS, scriptDeadline } from './backupFiles.js';
 
 const SCRIPT = resolve(fileURLToPath(import.meta.url), '../../../../scripts/restore-drill.sh');
 
@@ -21,7 +20,7 @@ export interface DrillVolume {
   layout: boolean | null;
   /** true: restored into a throwaway and its files found; false: that failed; null: not tried. */
   restored: boolean | null;
-  /** '' | unreadable | layout | extract | timeout | budget | nodocker | missing (the set's record says it was captured; no archive) */
+  /** '' | unreadable | layout | extract | database (one in it is damaged) | timeout | budget | nodocker | missing (the set's record says it was captured; no archive) */
   note: string;
   passed: boolean;
 }
@@ -45,11 +44,21 @@ export interface DrillRecord {
   volumes: DrillVolume[];
 }
 
+/**
+ * The day a drill ended by this machine's clock, which starts it and names the
+ * backup it checked: a page open in another zone shows this one (HB-2196).
+ * '' for a record with no time in it.
+ */
+export function drillDay(d: Pick<DrillRecord, 'startedAt' | 'finishedAt'>): string {
+  const at = new Date(d.finishedAt || d.startedAt);
+  return Number.isNaN(at.getTime()) ? '' : backupDate(at);
+}
+
 export function drillsDir(base = backupsDir()): string {
   return join(base, 'drills');
 }
 
-const RECORD = /^20\d\d-\d\d-\d\dT\d\d-\d\d-\d\dZ\.json$/;
+export const RECORD = /^20\d\d-\d\d-\d\dT\d\d-\d\d-\d\dZ\.json$/;
 /** A docker volume's name, as docker takes it (and a file name holds it). */
 const VOLUME_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/;
 
@@ -60,13 +69,13 @@ const VOLUME_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/;
  * folder share drills/, and readiness took the other install's newest record
  * that named a volume as this one's proof (review of HB-0540). A record that
  * names no owner is taken as this install's; without a mark of its own, every
- * record is.
+ * record is. `io`: a page's copy of the folder (backupFolder.ts).
  */
-export function listDrills(base = backupsDir(), mark = ownerMark()): DrillRecord[] {
+export function listDrills(base = backupsDir(), mark = ownerMark(), io = DIRECT): DrillRecord[] {
   const dir = drillsDir(base);
-  if (!existsSync(dir)) return [];
+  if (!io.exists(dir)) return [];
   let files: string[];
-  try { files = readdirSync(dir).filter((f) => RECORD.test(f)); } catch { return []; }
+  try { files = io.names(dir).filter((f) => RECORD.test(f)); } catch { return []; }
   const out: DrillRecord[] = [];
   // The newest 30 of this install's: the newest 30 of every install's, then
   // filtered, left this one's out under another's newer drills (second review
@@ -74,7 +83,7 @@ export function listDrills(base = backupsDir(), mark = ownerMark()): DrillRecord
   for (const f of files.sort().reverse()) {
     if (out.length >= 30) break;
     let r: Record<string, unknown>;
-    try { r = JSON.parse(readFileSync(join(dir, f), 'utf8')) as Record<string, unknown>; } catch { continue; }
+    try { r = JSON.parse(io.text(join(dir, f))) as Record<string, unknown>; } catch { continue; }
     if (!r || typeof r !== 'object') continue;
     const s = (v: unknown) => (typeof v === 'string' ? v.slice(0, 80) : '');
     const owner = s(r.owner);

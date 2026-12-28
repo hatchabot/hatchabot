@@ -70,7 +70,8 @@ const UNSURE_SAID_MAX = 200;
  * Say it once for this agent's file: `what` is what is said of it (a hash
  * of the file and its unsure headings, or that it is a link, HB-2061); said
  * again when that changes. The map holds what was last said of each agent's
- * AGENTS.md, and forgets it once a plain file is read with nothing to say.
+ * AGENTS.md (and of its TOOLS.md, under a key of its own), and forgets it
+ * once a plain file is read with nothing to say.
  */
 function sayOnce(said: Map<string, string>, agentId: string, what: string, say: () => void): void {
   if (said.get(agentId) === what) return;
@@ -95,10 +96,11 @@ function sayOnce(said: Map<string, string>, agentId: string, what: string, say: 
  * (HB-2061): `cat` followed one, and the sections were written back with
  * what it led to as the agent's own AGENTS.md, which every checked read then
  * took for its own. An AGENTS.md that is a link, a hard link, a folder or
- * another kind of entry is left as it is, nothing written into it, and said
- * on the agent once (agentsmd.sync_skipped); true, as there is nothing more
- * it can do until a file of the agent's own is there. Its peers' tool is
- * still kept in step.
+ * another kind of entry, or too large to read (HB-2162), is left as it is,
+ * nothing written into it, and said on the agent once
+ * (agentsmd.sync_skipped); true, as there is nothing more it can do until a
+ * file of the agent's own that it reads is there. Its peers' tool is still
+ * kept in step.
  */
 export async function syncDataSourceDocs(
   deps: { store: Store; provider: RuntimeProvider },
@@ -168,10 +170,17 @@ export async function syncDataSourceDocs(
     // on the agent, so an owner who took an account or a peer away can see why
     // AGENTS.md still names it, and what to fix.
     // Each text's fences are read once and passed to every question asked of
-    // it; a section that changes the text reads the new one (seventh review).
+    // it; a section that changes the text reads the new one (seventh review),
+    // then lets the others in: a dozen readings of a long file in one piece
+    // held the server for seconds (HB-2162).
     let next = text;
     let fences = readFences(next);
-    const take = (to: string) => { if (to !== next) { next = to; fences = readFences(next); } };
+    const take = async (to: string) => {
+      if (to === next) return;
+      next = to;
+      fences = readFences(next);
+      await new Promise((r) => setImmediate(r));
+    };
     const unsure = unsureSections(next, [
       DATA_SOURCES_HEADING, '## Memory policy', '## Memory budget', OPERATOR_HEADING, INSTALL_HEADING,
       GOOGLE_ACCOUNTS_HEADING, SCHEDULED_RESULTS_HEADING, PEERS_HEADING, ...(agent.ops ? OPS_MANAGED_HEADINGS : []),
@@ -181,8 +190,8 @@ export async function syncDataSourceDocs(
       const said = createHash('sha256').update(text).update('\0').update(unsure.join('\n')).digest('hex');
       sayOnce(unsureSaid, agentId, said, () => log('agentsmd.section_unsure', { agentId, headings: unsure, ...fenceDisagreement(next, fences) }));
     }
-    take(replaceSection(next, DATA_SOURCES_HEADING, dataSourcesSection(sources), fences));
-    take(replaceSection(next, '## Memory policy', memoryPolicySection(agent.sharedMemory), fences));
+    await take(replaceSection(next, DATA_SOURCES_HEADING, dataSourcesSection(sources), fences));
+    await take(replaceSection(next, '## Memory policy', memoryPolicySection(agent.sharedMemory), fences));
     // Its memory budget: what its container has, so it sizes jobs to fit.
     // A section that already says the cap it has now, in either wording, is
     // left as it is: AGENTS.md is not rewritten for no change. One that does
@@ -193,23 +202,23 @@ export async function syncDataSourceDocs(
     // `HATCHABOT_MEMORY_CAP` in its environment is the old one.
     const cap = memoryCapFor(store, agent);
     if (!next.includes(memoryBudgetSection(cap)) && !next.includes(memoryBudgetSection(cap, { live: true }))) {
-      take(replaceSection(next, '## Memory budget', memoryBudgetSection(cap, { live: !!opts.turn }), fences));
+      await take(replaceSection(next, '## Memory budget', memoryBudgetSection(cap, { live: !!opts.turn }), fences));
     }
     // The operator identity: injected so every agent already knows who it serves.
-    take(replaceSection(next, OPERATOR_HEADING, operatorSection(store.getOperatorProfile(agent.ownerId)), fences));
+    await take(replaceSection(next, OPERATOR_HEADING, operatorSection(store.getOperatorProfile(agent.ownerId)), fences));
     // Where to install tools: here, not TOOLS.md, which OpenClaw 2026.9 does not read (HB-0397).
-    take(withInstallSection(next, fences));
+    await take(withInstallSection(next, fences));
     // The Google accounts it holds: it could not otherwise know (HB-0394).
     const google = attachedGoogleAccounts(store, agentId);
-    take(google.length ? replaceSection(next, GOOGLE_ACCOUNTS_HEADING, googleAccountsSection(google), fences) : removeSection(next, GOOGLE_ACCOUNTS_HEADING, fences));
+    await take(google.length ? replaceSection(next, GOOGLE_ACCOUNTS_HEADING, googleAccountsSection(google), fences) : removeSection(next, GOOGLE_ACCOUNTS_HEADING, fences));
     // Where scheduled results go, for an agent in no chat app only: one asked
     // in its web chat told its owner it needed Telegram (2026-10-12). Adding or
     // removing a chat app rebuilds the agent, which brings this back here.
     if (store.listChannelsForAgent(agentId).length === 0) {
       const version = await provider.info(runtimeRef).then((i) => i.openclawVersion, () => undefined);
-      take(replaceSection(next, SCHEDULED_RESULTS_HEADING, scheduledResultsSection(agent.slug, conversationDeliverySupported(version)), fences));
+      await take(replaceSection(next, SCHEDULED_RESULTS_HEADING, scheduledResultsSection(agent.slug, conversationDeliverySupported(version)), fences));
     } else {
-      take(removeSection(next, SCHEDULED_RESULTS_HEADING, fences));
+      await take(removeSection(next, SCHEDULED_RESULTS_HEADING, fences));
     }
     // The management agent's own notes are Hatchabot's: keep the sections that
     // go stale between releases current on every build, instead of only when
@@ -218,17 +227,17 @@ export async function syncDataSourceDocs(
       // A renamed section takes the old one's place; never both.
       for (const [was, now] of Object.entries(OPS_RENAMED_HEADINGS)) {
         if (!next.split('\n').some((l) => l.trimEnd() === was)) continue;
-        take(next.split('\n').some((l) => l.trimEnd() === now) ? removeSection(next, was, fences) : replaceSection(next, was, opsSection(now) ?? '', fences));
+        await take(next.split('\n').some((l) => l.trimEnd() === now) ? removeSection(next, was, fences) : replaceSection(next, was, opsSection(now) ?? '', fences));
       }
       for (const heading of OPS_MANAGED_HEADINGS) {
         const section = opsSection(heading);
-        if (section) take(replaceSection(next, heading, section, fences));
+        if (section) await take(replaceSection(next, heading, section, fences));
       }
     }
     // Agent-to-agent: install the call-agent tool + peer manifest, and list the
     // granted peers in AGENTS.md so the agent knows it can consult them.
     const peers = await peerTools();
-    take(peers.length ? replaceSection(next, '## Peers', peerToolsSection(peers.map((p) => ({ name: p.name }))), fences) : removeSection(next, '## Peers', fences));
+    await take(peers.length ? replaceSection(next, '## Peers', peerToolsSection(peers.map((p) => ({ name: p.name }))), fences) : removeSection(next, '## Peers', fences));
     if (next === text) return true; // already current: never churn the user's file
     const b64 = Buffer.from(next, 'utf8').toString('base64');
     // tmp+mv so a failure can't leave AGENTS.md truncated.
@@ -353,8 +362,14 @@ export async function syncInstallDocs(
     // A read that failed (a timeout, a restarting container) is not an empty file.
     const read = await readWholeCoreFile(provider, runtimeRef, agent.slug, 'TOOLS.md', 'text');
     if ('failed' in read) { log('installdocs.failed', { agentId, stderr: read.failed.stderr.slice(0, 300) }); return; }
-    // Left as it is, and said: the old notes in it stay until a file of its own is there.
-    if ('refused' in read) { log('installdocs.skipped', { agentId, name: 'TOOLS.md', kind: read.refused.kind }); return; }
+    // Left as it is, and said, once: any old notes in it stay until a file of its own that is read is there.
+    const said = `${agentId}/TOOLS.md`;
+    if ('refused' in read) {
+      const { kind } = read.refused;
+      sayOnce(unsureSaid, said, `not-plain:${kind}`, () => log('installdocs.skipped', { agentId, name: 'TOOLS.md', kind }));
+      return;
+    }
+    unsureSaid.delete(said);
     if (!read.content) return; // no TOOLS.md: nothing to take out
     const next = toolsMdWithoutInstallSection(read.content);
     if (next === read.content) return; // none of Hatchabot's in it: never churn the agent's file

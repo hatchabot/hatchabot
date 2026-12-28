@@ -194,10 +194,11 @@ it('shares the description without the setup answer rendered into it', async () 
     const detail = { ...memberDetail, role: 'user', persona: 'Shared agent', operation: undefined };
     expect(res.json()).toEqual(url === '/v1/agents' ? [{ ...detail, ...rosterFields, webChat: true, unread: false, lastActivityAt: expect.any(String) }] : detail);
   }
+  // No text uses the field any more: a new value for it is refused, and nothing changes (HB-2110).
   const newFolder = '/fixture/owner/herbs';
   const changed = await applyFolder(newFolder);
-  expect(changed.statusCode, changed.body).toBe(200);
-  expect((await b.read('/v1/agents/garden', 'keeper')).paramValues).toEqual({ folder: newFolder });
+  expect(changed.statusCode, changed.body).toBe(400);
+  expect((await b.read('/v1/agents/garden', 'keeper')).paramValues).toEqual({ folder });
   for (const url of ['/v1/agents', '/v1/agents/garden']) {
     const member = await b.read(url, 'reader');
     expect(member.persona).toBe('Shared agent');
@@ -612,12 +613,12 @@ it('preserves the row and list fields used by each viewer when the optional feat
     attentionAck: 'last alert',
   } satisfies Partial<Agent>;
   const sharedList = values(`botUsername deepLink lastActiveAt lastActivityAt unread
-    hostUnreachable queuedForRebuild openclawVersion latestOpenclawVersion updateAvailable
+    hostUnreachable dockerDown notAnsweringSince queuedForRebuild openclawVersion latestOpenclawVersion updateAvailable
     rebuiltAt rebuildDueAt startedAt restarts lastExitCode selfRestarts memoryCapEffective memoryPeakBytes
     memoryCapHits memoryKills swapAllowanceEffective swapInEffect swapBytes rebuild`);
   const ownerList = values(`hostName peersPending imageTrial imageIsDefault progress modelWarm
     budget budgetPaused budgetSwitch budgetCheaper handoverCutOff machineBudget machineStep spendStep
-    spike accessAlert stuck searchTrouble capabilityAlerts instructionSize diskOver telegramSkipped contextReset botDisplayName
+    spike accessAlert stuck searchTrouble capabilityAlerts instructionSize diskOver telegramSkipped contextReset
     botPooled botNamePending botNamedAt swapAllowanceDefault swapWithheld swapFix`);
   const row = { ...b.store.getAgent('garden')!, ...sharedRow, ...ownerRow, model: 'next model' };
   const extra = { ...sharedList, ...ownerList, webChat: true };

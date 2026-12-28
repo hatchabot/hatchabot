@@ -9,7 +9,7 @@ import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { dropAppPending } from '../apps/appPending.js';
 import { archiveAgent, ArchiveError, leaveBotToCopy } from './archive.js';
-import { botMayAnswerElsewhere, copyElsewhere } from '../coordination/dockerHold.js';
+import { botMayAnswerElsewhere, botStayed, copyElsewhere } from '../coordination/dockerHold.js';
 import { AgentBusyError, markBusy } from '../coordination/busy.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { sameParkedApp, removeParkedApp, parkDiscordBot } from '../channels/discordPool.js';
@@ -17,7 +17,7 @@ import { eventLabel, IN_PROGRESS } from '../health/eventLabels.js';
 import { beginOperation, forgetFilesReplacing, handleFor, holdDeleteEnds, type OperationRecorder } from '../coordination/operations.js';
 import { checkpointMemory } from '../memory/checkpoint.js';
 import { createAgentRecord, SKIP_POOL } from '../provisioning/setup.js';
-import { slugify } from '../../domain/slug.js';
+import { newNameRefusal } from '../coordination/agentName.js';
 import { MACHINE_LOGIN_NO_RUNNER, machineLoginOnly, modelOverrideProblem } from '../../domain/sourceRules.js';
 import { underWay } from '../../util/queues.js';
 
@@ -187,21 +187,8 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
     const capErr = guards.capProblem();
     if (capErr) return { ok: false, status: 429, error: capErr };
 
-    // The slug is derived from the name and is UNIQUE per owner — it becomes
-    // a container name and a workspace path. Catch the collision here: letting
-    // it reach the INSERT surfaces a raw SQLite error as "Internal Server
-    // Error", which tells the owner nothing about what to do next.
-    const slug = slugify(data.name);
-    const clash = store
-      .listAllActiveAgents()
-      .find((a) => a.ownerId === ownerId && a.slug === slug);
-    if (clash) {
-      return { ok: false, status: 409,
-        error:
-          `You already have an agent called "${clash.name}" (${clash.state.toLowerCase()}). ` +
-          `Pick a different name, or delete that one first.`,
-      };
-    }
+    const nameProblem = newNameRefusal(store, ownerId, data.name);
+    if (nameProblem) return { ok: false, status: 409, error: nameProblem };
     // A rename to this name still under way (it holds the name until it
     // answers): made now, the rename then saved it too (HB-0305).
     if (!guards.holdName(`agent-name:${ownerId}:${data.name.trim().toLowerCase()}`)) {
@@ -362,6 +349,9 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
       queued = store.transact(() => {
         store.setAgentState(agent.id, 'PROVISIONING');
         store.setAgentWebOnlyIfNoBot(agent.id, true);
+        // Its Slack app did not come back: who was linked on it is forgotten. A Slack id is one workspace's, and
+        // the next app may be in another (HB-2138); a Discord id is the same everywhere, and stays.
+        if (!store.getChannelForAgent(agent.id, 'slack')) store.deleteChannelForAgent(agent.id, 'slack');
         return beginOperation(deps.operations, 'provision', agent.id, { from: 'PROVISIONING', hostId: agent.hostId }, { queued: true }).id;
       }, 'immediate');
     } catch (err) {
@@ -427,8 +417,10 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
       let leftToCopy = false;
       // A migrated-away agent's bot now belongs to the peer that received it.
       // Releasing it back into THIS pool would let a new local agent lease it
-      // and fight the peer for the same token — release only when it stays ours.
-      if (!agent.migratedTo) {
+      // and fight the peer for the same token — release only when it stays ours
+      // (as a shared house bot does when a member's agent moves, HB-2132).
+      const stayed = botStayed(store, agent);
+      if (!agent.migratedTo || stayed) {
         // A PASTED bot's token is parked in the pool BY DEFAULT — bots are the
         // scarce resource (Telegram's per-account ceiling), and the Bot pool
         // tab is where a token gets discarded on purpose. ?recycleBot=0 opts
@@ -445,7 +437,7 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
         // agents (HB-1733 review 1 #5): its container may still run on the
         // Docker that has its volume, polling the bot.
         const heldElsewhere = botMayAnswerElsewhere(store, agent.id);
-        if ((copyElsewhere(agent) || heldElsewhere) && query.recycleBot !== '1') {
+        if ((copyElsewhere(agent) && !stayed || heldElsewhere) && query.recycleBot !== '1') {
           trace(agent.id)('bot.not_parked', heldElsewhere ? { why: 'held' } : { why: 'a copy was downloaded', exportedAt: agent.exportedAt });
           leftToCopy = true;
           await leaveBotToCopy(deps.channel, channel.accountId, agent.id, (e, d) => trace(agent.id)(e, d), channel.secretRef);

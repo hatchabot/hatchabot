@@ -8,7 +8,8 @@ import { underWay } from '../../util/queues.js';
 
 /**
  * A new client secret reaching the agents that hold the old one (HB-0808,
- * from src/api/routes.ts; HB-0427, HB-0463). What is owed is the store's
+ * from src/api/routes.ts; HB-0427, HB-0463), and the new sign-in of an account
+ * connected again (HB-1574). What is owed is the store's
  * (`connectionsOwedClientSecret`, `connectionOwedClientSecret`), so a restart
  * loses nothing; the back-off of an agent whose import keeps failing
  * (`secretRetries`) is a cache, and the pass under way (`secretPassRunning`)
@@ -22,6 +23,8 @@ export interface ClientSecretDelivery {
   deliverClientSecret(clientId: string, opts?: { backoff?: boolean; owed?: OwedSecret[] }): { sent: { pushing: number; waiting: number }; done: Promise<void> };
   /** Saving the client: everyone owed is asked at once, a back-off forgotten. */
   deliverClientSecretNow(clientId: string): { pushing: number; waiting: number };
+  /** An account connected again: the agents it is attached to get its new sign-in, as they do a new secret. */
+  deliverSignIn(clientId: string, connectionId: string): { pushing: number; waiting: number };
   /** One agent's owed accounts, in one connection turn and one exec. */
   deliverSecretTo(agentId: string, connectionIds: string[], clientId: string, passAt?: number): Promise<void>;
   /** The pass: undefined while the last one still runs, or with no client set. */
@@ -66,11 +69,13 @@ export function createClientSecretDelivery(deps: ClientSecretDeliveryDeps, helpe
   /**
    * Who is still owed the client's last saved secret, from one store query
    * (the Connections page's secretPending reads the same): an account attached
-   * and never imported, or imported before it. One made with another client
-   * is not owed: only connecting it again mends it (needsReconnect).
+   * and never imported, or imported before it. And who holds an account's
+   * sign-in from before it was connected again: Google may have ended that
+   * one (HB-1574). One made with another client is not owed: only connecting
+   * it again mends it (needsReconnect).
    */
   const owedClientSecret = (clientId: string): OwedSecret[] =>
-    store.connectionsOwedClientSecret('google', clientId)
+    store.connectionsOwedClientSecret('google', clientId, { orSignIn: true })
       .filter((o) => o.state !== 'DELETED' && o.state !== 'ARCHIVED' && !o.migratedTo);
   /** Failed imports of a new secret in a row, per agent and account, and when the pass tries again: 10 minutes, doubling up to a day. */
   const secretRetries = new Map<string, { fails: number; at: number }>();
@@ -151,6 +156,13 @@ export function createClientSecretDelivery(deps: ClientSecretDeliveryDeps, helpe
     return deliverClientSecret(clientId).sent;
   };
   /**
+   * A reconnect used to reach an agent only when it was next started or attached to: one that ran kept the old
+   * sign-in, dead or about to be (HB-1574). Its agents alone are asked, at once: what any of them failed at before, the
+   * owner has just mended.
+   */
+  const deliverSignIn = (clientId: string, connectionId: string): { pushing: number; waiting: number } =>
+    deliverClientSecret(clientId, { owed: owedClientSecret(clientId).filter((o) => o.connectionId === connectionId) }).sent;
+  /**
    * The pass: the running agents still owed the configured client's secret,
    * from the records, so a restart loses nothing. Not while the last pass
    * still runs (undefined then); it ends when its imports have.
@@ -171,8 +183,8 @@ export function createClientSecretDelivery(deps: ClientSecretDeliveryDeps, helpe
     } finally { pass(); }
   };
 
-  // What is still owed every 10 minutes: a new Google client secret to a
-  // running agent that did not take it (HB-0463). Off in tests (routes.ts
+  // What is still owed every 10 minutes: a new Google client secret or
+  // sign-in to a running agent that did not take it (HB-0463). Off in tests (routes.ts
   // passes 0 there, as before).
   let sweepTimer: ReturnType<typeof setInterval> | undefined;
   if (deps.sweepEveryMs > 0) {
@@ -182,7 +194,7 @@ export function createClientSecretDelivery(deps: ClientSecretDeliveryDeps, helpe
   }
 
   return {
-    pushClientSecret, deliverClientSecret, deliverClientSecretNow, deliverSecretTo, clientSecretSweep,
+    pushClientSecret, deliverClientSecret, deliverClientSecretNow, deliverSignIn, deliverSecretTo, clientSecretSweep,
     stop: () => { if (sweepTimer) clearInterval(sweepTimer); sweepTimer = undefined; },
   };
 }

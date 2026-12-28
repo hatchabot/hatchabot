@@ -1,4 +1,6 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { answerText } from '../src/mgmt/answer.js';
+import { agentTimeZone } from '../src/orchestrator/schedules/timezone.js';
 import { Broker, type AgentSummary, type ApiClient } from '../src/mgmt/broker.js';
 import { toolDef } from '../src/mgmt/tools.js';
 import { FilingRefused, PendingStore, type PendingConfirm } from '../src/mgmt/pendingStore.js';
@@ -112,7 +114,7 @@ class FakeApi implements ApiClient {
     return created;
   }
   async getFile(_id: string, name: string) {
-    return this.files[name] ?? '';
+    return { content: this.files[name] ?? '' };
   }
   async putFile(id: string, name: string, content: string) {
     this.calls.push(`put:${id}:${name}:${content.length}`);
@@ -256,6 +258,18 @@ describe('broker resolution (owner-scoped)', () => {
     // A substring with no exact match and >1 hit must be AMBIGUOUS.
     const amb = await broker.handleTool('stop_agent', { agent: 'advis' }, WHO);
     expect(amb).toMatchObject({ ok: false, error: { code: 'AMBIGUOUS' } });
+  });
+
+  it('refuses a word that is one agent\'s slug and what another is called now, naming both (HB-2185)', async () => {
+    const agents = [{ ...AGENTS[0]!, name: 'Cooking', slug: 'kitchen' }, { ...AGENTS[1]!, name: 'Kitchen', slug: 'pantry' }];
+    const api = new FakeApi(agents, { p1: [] });
+    const broker = new Broker(api, new PendingStore());
+    broker.setMode(true);
+    expect(await broker.handleTool('stop_agent', { agent: 'kitchen' }, WHO)).toMatchObject({
+      ok: false, error: { code: 'AMBIGUOUS', message: `2 agents go by "kitchen": Cooking (${agents[0]!.id}), Kitchen (${agents[1]!.id}). Use an id.` },
+    });
+    expect((await broker.handleTool('get_agent', { agent: 'Kitchen' }, WHO) as any).data.id).toBe(agents[1]!.id);
+    expect((await broker.handleTool('get_agent', { agent: 'pantry' }, WHO) as any).data.id).toBe(agents[1]!.id);
   });
 
   it('NOT_FOUND for a reference that matches nothing', async () => {
@@ -813,12 +827,15 @@ describe('base-image candidates from chat — candidate first, promote stays in 
     expect(r).toMatchObject({ ok: false, error: { code: 'FORBIDDEN_TOOL' } });
   });
 
-  it('reads: the candidate list, and the build log trimmed for chat', async () => {
+  it('reads: the candidate list, and the end of a long build log, saying so (HB-2144)', async () => {
     const { broker } = make();
     const l = await broker.handleTool('list_base_images', {}, WHO);
     expect((l as any).data.tags).toHaveLength(4);
     const b = await broker.handleTool('get_base_build', {}, WHO);
-    expect((b as any).data.log.length).toBe(3000);
+    expect((b as any).data.log.length).toBe(5000);
+    const given = JSON.parse(answerText('get_base_build', (b as any).data)) as { cut: string; log: string };
+    expect(given.log.length).toBeLessThan(4000);
+    expect(given.cut).toBe(`log: the last ${given.log.length.toLocaleString('en-US')} of 5,000 characters`);
   });
 });
 
@@ -960,17 +977,19 @@ describe('one-call tools (restTools.ts) — resolved at propose time, replayed o
     });
     const task = { name: 'Update', message: 'Check the garden' };
     const proposal = await broker.handleTool('add_cron', { agent: 'a1', ...task, ...input }, WHO);
-    const shown = flag === '--cron' ? 'on cron ' + value : 'every ' + value;
+    // Given no zone, one on a cron expression is made in the agent's own: said on the card, and named once it is made (HB-2193).
+    const shown = flag === '--cron' ? 'on cron ' + value + ' (in the agent\'s own time zone)' : 'every ' + value;
     expect(proposal).toMatchObject({ pending: { summary: expect.stringContaining(shown + '\n') } });
     expect(send).not.toHaveBeenCalled();
     const confirmed = await confirm(broker, proposal);
     expect(createStatus).toBe(201);
     expect(confirmed).toMatchObject({ ok: true, done: true, text: expect.stringMatching(/^✅/) });
+    if (flag === '--cron') expect(confirmed).toMatchObject({ text: expect.stringContaining(`Its times are in ${agentTimeZone()}.`) });
     const schedule = 'every_minutes' in input && input.every_minutes !== null ? { everyMinutes: input.every_minutes } : { cron: '@daily' };
     expect(send).toHaveBeenCalledExactlyOnceWith('POST', '/v1/agents/a1/crons', { ...task, ...schedule });
     const add = world.provider.execLog.find(cmd => cmd[0] === 'cron' && cmd[1] === 'add')!;
     expect(add.slice(add.indexOf(flag), add.indexOf(flag) + 2)).toEqual([flag, value]);
-    expect(add).not.toContain('--tz');
+    expect(add.includes('--tz') ? add[add.indexOf('--tz') + 1] : undefined).toBe(flag === '--cron' ? agentTimeZone() : undefined);
   });
 
   it('changes are still refused in read-only mode', async () => {
@@ -1073,7 +1092,7 @@ describe('night review, 2026-09-27: what a card shows is what runs', () => {
     const { broker, api } = make({ rw: true });
     api.pairing = [{ code: 'ABCD1234', meta: { firstName: 'Sam', username: 'sam_example' } }];
     const r = await broker.handleTool('approve_member', { agent: 'a1', code: 'ABCD1234' }, WHO);
-    expect((r as any).pending.summary).toMatch(/Admit Sam @sam_example \(code ABCD1234\)/);
+    expect((r as any).pending.summary).toMatch(/Admit “Sam” @sam_example \(code ABCD1234\)/);
     const bad = await broker.handleTool('approve_member', { agent: 'a1', code: 'ZZZZ9999' }, WHO);
     expect(bad).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
     await confirm(broker, r);

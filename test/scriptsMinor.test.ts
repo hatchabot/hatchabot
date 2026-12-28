@@ -160,7 +160,7 @@ exit 1`);
     const path = fixtureToolPath(bin, ['bash', 'cat', 'date', 'dirname', 'env', 'grep', 'head', 'od', 'rm',
       'sed', 'seq', 'tail', 'touch', 'tr', 'wc']);
     const spawnSync = fixtureLauncher(root, home, path);
-    const run = (extra: Record<string, string> = {}) => spawnSync('bash', [sandboxedScript(join(app, 'scripts', 'candidate-gate.sh')), 'hatchabot-runtime:made-up'], {
+    const run = (extra: Record<string, string> = {}, ...args: string[]) => spawnSync('bash', [sandboxedScript(join(app, 'scripts', 'candidate-gate.sh')), 'hatchabot-runtime:made-up', ...args], {
       cwd: elsewhere, encoding: 'utf8', timeout: 60_000, env: scriptEnv(home, path, { TMPDIR: home, HATCHABOT_CLI: join(bin, 'gate cli'), ...extra }),
     });
     const docker = () => (existsSync(calls) ? readFileSync(calls, 'utf8') : '').split('\n').filter((l) => l.startsWith('docker '));
@@ -213,8 +213,7 @@ esac`);
     copyFileSync('scripts/gateway-tool.cjs', join(g.app, 'scripts/gateway-tool.cjs'));
     copyCoreLiveHelpers(g.app);
     const r = g.run();
-    if (outcome === 'interrupted') expect(r.signal).toBe('SIGTERM');
-    else expect(r.status, r.stderr).toBe(1);
+    expect(r.status, r.stderr).toBe(outcome === 'interrupted' ? 143 : 1);
     // create runs as a background job writing to a file of its own (HB-2029: $! from a process
     // substitution is unset on a Mac's bash 3.2), and the file goes with the gate, however it ends.
     expect(readdirSync(g.home).filter((f) => f.startsWith('candidate-gate.'))).toEqual([]);
@@ -243,8 +242,17 @@ esac`);
 
   // create is a background job (HB-2029), which a non-interactive bash shields from the terminal's
   // Ctrl-C: the gate's clean-up ends it, as the process substitution it was ended with the gate.
-  it('stopped during create\'s readiness wait, the gate ends create too, and deletes the agent', async () => {
+  // Just after starting it: bash gives a job's pid to a variable in a command of its own, and a
+  // signal before that one left the gate without a pid to end (HB-2123; one run in seventy of the
+  // first case, on a crowded CPU). The copy run here waits half a second between the two.
+  it.each(["during create's readiness wait", 'just after starting create, its pid not yet taken'])('stopped %s, the gate ends create too, and deletes the agent', async (when) => {
     const g = gate();
+    if (when.startsWith('just after')) {
+      const script = join(g.app, 'scripts', 'candidate-gate.sh');
+      const parts = readFileSync(script, 'utf8').split('\ncreate_pid=$!\n');
+      expect(parts, 'the line that takes create\'s pid').toHaveLength(2);
+      writeFileSync(script, parts.join(`\n${shellWord(systemTool('sleep'))} 0.5\ncreate_pid=$!\n`));
+    }
     const pidFile = join(g.home, 'create-pid'), ended = join(g.home, 'create-ended');
     // The stand-in holds none of the gate's output, so the run returns when the gate ends; ended,
     // it ends its sleep and leaves a mark.
@@ -262,7 +270,7 @@ esac`);
 esac`);
     const r = g.run();
     try {
-      expect(r.signal, r.stdout + r.stderr).toBe('SIGTERM');
+      expect(r.status, r.stdout + r.stderr).toBe(143);
       await until('create to be ended by the gate\'s clean-up', () => existsSync(ended));
     } finally {
       // Left running (the check failed): ended here, by its own pid, so its sleep goes too.
@@ -270,6 +278,35 @@ esac`);
     }
     expect(readFileSync(join(g.home, 'deleted'), 'utf8')).toBe('delete fixture-id --yes\n');
     expect(readdirSync(g.home).filter((f) => f.startsWith('candidate-gate.'))).toEqual([]);
+  });
+
+  // The server makes the agent create asked it for whether or not create is still there to be told
+  // (HB-2123): no ID came, and the gate said nothing of the agent it left on the install. With the
+  // real CLI and a terminal's Ctrl-C: test/candidateGateStopped.test.ts.
+  it.each(['listed at once', 'listed at the third look', 'never listed', 'to be kept', 'its delete ended each time'])('stopped before create had the server\'s answer, the gate finds its agent by name and deletes it by ID, or names it (%s)', (outcome) => {
+    const g = gate();
+    shim(g.bin, 'gate cli', `echo "$*" >> "$HOME/cli"
+case "$1" in
+  create) exec 2>/dev/null; echo "$2" > "$HOME/created"; kill -TERM "$PPID"; exec ${shellWord(systemTool('sleep'))} 60 ;;
+  list) echo look >> "$HOME/looks"
+    if [ "$(wc -l < "$HOME/looks")" -lt ${outcome === 'listed at the third look' ? 3 : outcome === 'never listed' ? 99 : 1} ]; then echo '[{"name":"another","id":"other-id"}]'
+    else printf '[{"name":"another","id":"other-id"},{"name":"%s","id":"fixture-id"}]\\n' "$(cat "$HOME/created")"; fi ;;
+  delete) ${outcome === 'its delete ended each time' ? 'exit 130' : ''} ;;
+  *) exit 1 ;;
+esac`);
+    shim(g.bin, 'sleep', 'exit 0');
+    shim(g.bin, 'docker', `case "$1 $2" in
+  'image inspect') [[ "$*" == *openclaw-version* ]] && echo 2026.7.1 ;;
+esac`);
+    const r = g.run({}, ...(outcome === 'to be kept' ? ['--keep'] : []));
+    expect(r.status, r.stdout + r.stderr).toBe(143);
+    const name = readFileSync(join(g.home, 'created'), 'utf8').trim();
+    const said = r.stdout.split(`Stopped while ${name} was being created`)[1];
+    const deleted = readFileSync(join(g.home, 'cli'), 'utf8').split('\n').filter((l) => l.startsWith('delete'));
+    if (outcome === 'never listed') expect([deleted, said]).toEqual([[], expect.stringContaining(`hatchabot delete ${name} --yes`)]);
+    else if (outcome === 'to be kept') expect([deleted, said]).toEqual([[], expect.stringContaining(`kept: ${name}`)]);
+    else if (outcome === 'its delete ended each time') expect([deleted, said]).toEqual([Array(3).fill('delete fixture-id --yes'), expect.stringMatching(new RegExp(`If ${name} is still in the app, .*hatchabot delete fixture-id --yes`))]);
+    else expect([deleted, said]).toEqual([['delete fixture-id --yes'], expect.stringContaining(`cleaned up: ${name} deleted`)]);
   });
 
   it.each(['Linux', 'Darwin'] as const)('uses DOCKER_CONTEXT alone from .env ahead of the recorded context (%s)', (platform) => {

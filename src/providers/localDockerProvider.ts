@@ -42,17 +42,19 @@ import { redactConsoleIdentities } from '../domain/consoleIdentityShape.js';
 import { captureSeedOutput, type SeedMarkers } from './seedCapture.js';
 import { SEED_STEP_MARK } from '../domain/seedOutput.js';
 import { CONTAINER_GEN } from '../domain/rebuildPolicy.js';
-import { LOOP_LINE } from '../domain/loopLines.js';
+import { isLoopLine } from '../domain/loopLines.js';
 import { decodedCommand, envFilePlan } from './envLines.js';
-import { CALL_RE, logKey, stampKey } from '../domain/modelCallLines.js';
+import { logKey, readCallLine, stampKey } from '../domain/modelCallLines.js';
 import { dockerMemorySwap, parseCgroupLimit, parseSwapProbe, procCgroupPath, SWAP_PROBE_SCRIPT, type CompressedSwap } from '../domain/swap.js';
 
 /** How much an imported archive may expand to on the volume (default 8 GiB). */
 const IMPORT_MAX_BYTES = Math.floor((Number(process.env.HATCHABOT_IMPORT_MAX_GB) || 8) * 2 ** 30);
+/** How much of a log line the usage read looks at: what it counts stands in the first few hundred characters, and docker itself keeps a longer line in pieces of this size. */
+const MAX_LOG_LINE = 16 * 1024;
 import { DockerOpsJails } from './dockerOpsJails.js';
 import { HOST_ALIAS } from './doorman.js';
 import type { PublishedImage } from './releaseManifest.js';
-import { DockerImages, IMAGE_REF_RE } from './dockerImages.js';
+import { DockerImages, IMAGE_REF_RE, imageToRunOk } from './dockerImages.js';
 import { BROWSER_CHROMIUM_ARGV, BROWSER_CLOSE_SOURCE, BROWSER_FENCE_VERSION, BROWSER_LOGINS_RE, BROWSER_LOGINS_ROLE, BROWSER_PROFILE_PREP, BROWSER_PROFILE_UNLOCK, BROWSER_READY_FILE, BROWSER_START_SCRIPT, BROWSER_UID, browserLoginsVolume } from './browserContainer.js';
 import { channelFromChild, PANEL_RELAY_SOURCE, type BrowserPanelChannel } from './browserPanelRelay.js';
 
@@ -979,7 +981,7 @@ export class LocalDockerProvider implements RuntimeProvider {
     // The image's name first: the seed below runs in it, so a pre-rename
     // daemon's alias has to exist before that, not only for the container (HB-0065).
     const image = spec.image ?? this.image;
-    if (!IMAGE_REF_RE.test(image)) throw new ProviderError(`bad image ref ${image}`, 'That image name is not valid.');
+    if (!imageToRunOk(image)) throw new ProviderError(`bad image ref ${image}`, 'That image name is not valid.');
     await this.#images.ensureRuntimeTag(image);
     const cpuLimit = spec.cpuLimit === undefined ? await this.agentCpuLimit(spec.agentId, runtimeRef) : spec.cpuLimit;
 
@@ -1440,8 +1442,8 @@ export class LocalDockerProvider implements RuntimeProvider {
       const health = await this.exec(instanceRef ?? runtimeRef, ['health']);
       return { phase: 'running', healthy: health.code === 0, ...identity };
     }
-    if (state === 'restarting') return { phase: 'starting' };
-    return { phase: 'error', message: `container state: ${state}` };
+    if (state === 'restarting') return { phase: 'starting', ...identity };
+    return { phase: 'error', message: `container state: ${state}`, ...identity };
   }
 
   async volumesThere(runtimeRefs: string[]): Promise<Set<string>> {
@@ -1724,14 +1726,18 @@ export class LocalDockerProvider implements RuntimeProvider {
     return this.#client.run([
       'inspect',
       '-f',
-      `{{.Image}}|{{ index .Config.Labels "org.agentclaw.openclaw-version" }}|{{ index .Config.Labels "org.hatchabot.channels" }}|{{ index .Config.Labels "hatchabot.gen" }}|{{range $k, $v := .NetworkSettings.Networks}}{{$k}},{{end}}|{{.Created}}|{{ index .Config.Labels "org.hatchabot.embed-engine" }}|{{ index .Config.Labels "org.hatchabot.plugins" }}|{{ index .Config.Labels "org.hatchabot.plugin-install" }}|{{.RestartCount}}|{{.State.StartedAt}}|{{.State.ExitCode}}|{{.HostConfig.Memory}}|{{.Id}}|{{.HostConfig.MemorySwap}}`,
+      `{{.Image}}|{{ index .Config.Labels "org.agentclaw.openclaw-version" }}|{{ index .Config.Labels "org.hatchabot.channels" }}|{{ index .Config.Labels "hatchabot.gen" }}|{{range $k, $v := .NetworkSettings.Networks}}{{$k}},{{end}}|{{.Created}}|{{ index .Config.Labels "org.hatchabot.embed-engine" }}|{{ index .Config.Labels "org.hatchabot.plugins" }}|{{ index .Config.Labels "org.hatchabot.plugin-install" }}|{{.RestartCount}}|{{.State.StartedAt}}|{{.State.ExitCode}}|{{.HostConfig.Memory}}|{{.Id}}|{{.HostConfig.MemorySwap}}|{{range .Config.Env}}{{if eq (index (split . "=") 0) "TZ"}}{{.}}{{end}}{{end}}`,
       container,
     ]);
   }
 
   #infoAnswer(res: ExecResult): RuntimeInfo {
-    if (res.code !== 0) return {};
-    const [imageId, openclawVersion, channels, gen, nets, created, engine, plugins, install, restarts, started, exitCode, memLimit, fullId, swapLimit] = res.stdout.trim().split('|');
+    if (res.code !== 0) {
+      // A runner that did not answer its probe is asleep or offline: that says nothing of its Docker.
+      if (res.unreachable || !DAEMON_UNREACHED.test(res.stderr)) return {};
+      return this.remote && WAY_FAILED.test(res.stderr) ? { runnerAway: true } : { dockerDown: true };
+    }
+    const [imageId, openclawVersion, channels, gen, nets, created, engine, plugins, install, restarts, started, exitCode, memLimit, fullId, swapLimit, zone] = res.stdout.trim().split('|');
     return {
       memoryLimitBytes: /^\d+$/.test(memLimit ?? '') ? Number(memLimit) : undefined,
       memorySwapLimitBytes: /^-?\d+$/.test(swapLimit ?? '') ? Number(swapLimit) : undefined,
@@ -1746,6 +1752,7 @@ export class LocalDockerProvider implements RuntimeProvider {
       plugins: parsePluginsLabel(plugins),
       pluginInstall: parsePluginInstallLabel(install),
       containerGen: Number(gen) || 0,
+      timeZone: zone === undefined ? undefined : /^TZ=(.+)$/.exec(zone)?.[1] ?? 'UTC',
       onAgentNetwork: this.#onAgentNetwork((nets ?? '').split(',').filter(Boolean)),
       containerCreatedAt: created && !Number.isNaN(Date.parse(created)) ? new Date(created).toISOString() : undefined,
     };
@@ -1824,26 +1831,26 @@ export class LocalDockerProvider implements RuntimeProvider {
       const child = spawn(this.docker, this.#client.argv(['logs', '--since', sinceIso, '--timestamps', container]), { env: serviceEnvironment() });
       const keep: string[] = [];
       let loops = 0, fresh = 0;
+      const read = (line: string) => {
+        if (line.includes('[model-fetch] response') && keep.length < 200_000) {
+          keep.push(redactConsoleIdentities(line));
+          const call = readCallLine(line);
+          if (call && stampKey(call.stamp) > sinceKey) fresh++;
+        }
+        // …and the loop lines token health counts (a channel message stalled
+        // and retried, a compaction that failed): tokenHealth.ts parseLoopLines.
+        else if (isLoopLine(line) && loops++ < 20_000) keep.push(redactConsoleIdentities(line));
+      };
       // One line buffer per stream: docker writes the container's stdout and
       // stderr to ours separately, and a shared buffer spliced a half line of
       // one onto a half line of the other — a model call that never parsed (HB-0006).
       const eater = () => {
-        let buf = '';
+        let line = '';
         return (chunk: Buffer) => {
-          buf += chunk.toString('utf8');
-          let nl;
-          while ((nl = buf.indexOf('\n')) >= 0) {
-            const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
-            if (line.includes('[model-fetch] response') && keep.length < 200_000) {
-              keep.push(redactConsoleIdentities(line));
-              const call = CALL_RE.exec(line);
-              if (call && stampKey(call[1]!) > sinceKey) fresh++;
-            }
-            // …and the loop lines token health counts (a channel message stalled
-            // and retried, a compaction that failed): tokenHealth.ts LOOP_LINE.
-            else if (LOOP_LINE.test(line) && loops++ < 20_000) keep.push(redactConsoleIdentities(line));
-          }
-          if (buf.length > 1_000_000) buf = ''; // a pathological line: drop it
+          chunk.toString('utf8').split('\n').forEach((piece, i) => {
+            if (i > 0) { read(line); line = ''; }
+            line += piece.slice(0, MAX_LOG_LINE - line.length);
+          });
         };
       };
       child.stdout.on('data', eater());
@@ -3269,7 +3276,7 @@ export class LocalDockerProvider implements RuntimeProvider {
       }
     }
     if ((await this.#containerState(embedder)) === 'absent') {
-      if (!IMAGE_REF_RE.test(spec.image.replace(/@sha256:[0-9a-f]{64}$/, ''))) throw new ProviderError(`bad embedder image ${spec.image}`, 'The embedding service image name is not valid.');
+      if (!imageToRunOk(spec.image)) throw new ProviderError(`bad embedder image ${spec.image}`, 'The embedding service image name is not valid.');
       const run = await this.#client.run([
         'run', '-d', '--name', embedder, '--network', net, '--network-alias', 'embedder',
         '--restart', 'unless-stopped', '--label', 'hatchabot.role=embedder', '--label', `hatchabot.embed-key=${keyHash}`,
@@ -3695,9 +3702,17 @@ const REACH_DOWN_MS = 30_000;
  * briefly out of the docker group after a reboot), a TLS, context or connect
  * misconfiguration. Docker 29 says "failed to connect to the docker API at …"
  * (HB-1718). `status()` reads it as "unknown", `hostGatewayAddress` as "did
- * not answer".
+ * not answer", `info()` as `dockerDown`, but where the way to a runner failed
+ * (WAY_FAILED).
  */
 const DAEMON_UNREACHED = /cannot connect to the docker daemon|is the docker daemon running|failed to connect to the docker|permission denied|denied while trying to connect|error during connect|cannot connect|no such host|context .* not found/i;
+/**
+ * The way to a runner failed, and nothing is known of its Docker (HB-2148): ssh's own failure, which is its exit status
+ * 255 (its key refused, a changed host key, no route), or a tcp:// one's network error. "Start Docker there" was said
+ * of a runner whose key was refused, while Docker ran and its agents answered. A Docker that is not running there says
+ * so through ssh with another status, or refuses the connection.
+ */
+const WAY_FAILED = /exited with exit status 255|no such host|no route to host|network is unreachable|host is down|i\/o timeout/i;
 
 /** Where a remote docker endpoint is to be reached: ssh://[user@]host[:port] (22) or tcp://host:port. */
 export function remoteTarget(dockerHost: string): { host: string; port: number } | undefined {

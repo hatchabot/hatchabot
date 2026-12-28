@@ -3,13 +3,14 @@ import { maskSetupDescription } from '../../domain/templateParams.js';
 import { formatMemoryCap } from '../../domain/memoryCap.js';
 import { agentMemoryLimits, COMPRESSED_SWAP_FIX, defaultSwapAllowance } from '../../domain/swap.js';
 import type { Agent } from '../../domain/types.js';
+import { hiddenEnvNote } from '../../openclaw/compatibility.js';
 import { opsDriftOf } from '../../ops/opsDrift.js';
 import type { RuntimeInfo, RuntimeProvider } from '../../providers/provider.js';
 import { agentWorkState } from '../../store/agentWorkState.js';
 import { peersCsv, type Store } from '../../store/store.js';
 import { isBusy } from '../coordination/busy.js';
 import { publicOperation } from '../coordination/operations.js';
-import { dockerHoldOf } from '../coordination/dockerHold.js';
+import { botStayed, dockerHoldOf } from '../coordination/dockerHold.js';
 import { effectiveModel } from '../../domain/modelRefs.js';
 import { foldersToOffer } from '../apps/folderShare.js';
 
@@ -59,7 +60,7 @@ const ownerFields = [
 ] as const satisfies readonly (keyof Agent)[];
 
 const sharedExtras = [
-  'foreign', 'webChat', 'hostUnreachable', 'deepLink', 'botUsername',
+  'foreign', 'webChat', 'hostUnreachable', 'dockerDown', 'notAnsweringSince', 'deepLink', 'botUsername',
   'lastActiveAt', 'lastActivityAt', 'queuedForRebuild', 'unread', 'openclawVersion',
   'latestOpenclawVersion', 'updateAvailable', 'rebuiltAt', 'rebuildDueAt', 'startedAt', 'restarts', 'lastExitCode',
   'selfRestarts', 'memoryCapEffective', 'memoryPeakBytes', 'memoryCapHits', 'memoryKills',
@@ -69,7 +70,7 @@ const ownerExtras = [
   'hostName', 'swapAllowanceDefault', 'swapWithheld', 'swapFix', 'diskOver', 'peersPending',
   'imageTrial', 'telegramSkipped', 'contextReset', 'stuck', 'budget', 'budgetPaused',
   'budgetSwitch', 'budgetCheaper', 'handoverCutOff', 'spendStep', 'spike', 'accessAlert',
-  'machineStep', 'machineBudget', 'botDisplayName', 'botPooled', 'botNamePending', 'botNamedAt',
+  'machineStep', 'machineBudget', 'botPooled', 'botNamePending', 'botNamedAt',
   'searchTrouble', 'capabilityAlerts', 'instructionSize', 'modelWarm', 'imageIsDefault', 'progress',
 ] as const;
 type AgentViewExtras = Partial<Record<(typeof sharedExtras)[number] | (typeof ownerExtras)[number], unknown>>
@@ -167,8 +168,12 @@ export function createAgentView(deps: AgentViewDeps): AgentView {
       ...fieldsOf(agent, ownerFields),
       operation,
       dataSources: sources,
-      envVars: store.listAgentEnv(agent.id).map(({ id, name, createdAt }) => ({ id, name, createdAt })),
+      // A name OpenClaw keeps from the agent's commands says so, here and on a template's field for one (HB-2202).
+      envVars: store.listAgentEnv(agent.id).map(({ id, name, createdAt }) => ({ id, name, createdAt, note: hiddenEnvNote(name) })),
+      parameters: agent.parameters?.map((p) => (p.target === 'env' ? { ...p, note: hiddenEnvNote(p.key.toUpperCase()) } : p)),
       keepsLogins: agent.browser && agent.browserLogins ? true : undefined,
+      // Beside `exportedAt`: that copy, or the move, has no Telegram bot, so it is given back here as ever (HB-2132).
+      botStayed: botStayed(store, agent) || undefined,
       pendingAction: agent.pendingAction?.received ? undefined : agent.pendingAction,
       hasParamFiles: !!agent.paramFiles,
       gatewayTokenPredatesAdoption: agent.gatewayHandover === 'owed' || undefined,

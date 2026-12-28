@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,6 +8,8 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fixtureEnvironment, fixtureHostname } from './fixtures/page-server/environment.mjs';
 import { openChrome, listenerInode } from './ui-chrome-pipe.mjs';
+
+const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 
 async function until(label, check) {
   const end = Date.now() + 20_000;
@@ -138,7 +141,7 @@ async function fourFlows(chrome, origin, changeFixture) {
     const releaseMark = await click('#v2tab-personality', whilePressed);
     assert.equal(await evaluate("document.querySelector('#v2tab-personality').getAttribute('aria-selected')"), 'true', 'Personality selected after release');
     const file = await responseSince(releaseMark, 'GET', '/v1/agents/a1/files/SOUL.md', 200);
-    assert.deepEqual(file, { name: 'SOUL.md', content: 'Garden notebook for this household.' });
+    assert.deepEqual(file, { name: 'SOUL.md', content: 'Garden notebook for this household.', revision: sha256('Garden notebook for this household.') });
     await shown('the loaded SOUL.md in the editor', "document.querySelector('#editContent')?.value === 'Garden notebook for this household.'");
     await shown('editable name', "document.querySelector('#editName')?.offsetWidth");
   }

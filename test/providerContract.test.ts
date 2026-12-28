@@ -449,6 +449,18 @@ describe.each([['MockProvider', mock], ['LocalDockerProvider on the Docker stand
     expect(await provider.status(ref)).toEqual({ phase: 'stopped' });
   });
 
+  it('makes an agent on an image pinned by its digest, and refuses a name that is no image before it makes anything (HB-2129)', async () => {
+    const { provider } = fixture();
+    const digest = `@sha256:${'a'.repeat(64)}`;
+    for (const image of [digest, `runtime${digest.slice(0, -1)}`, `runtime${digest}:latest`, `runtime${digest}\n`, '-v', '']) {
+      await expect(provider.provision({ ...spec, image }), image).rejects.toThrow(/bad image ref/);
+    }
+    expect(await provider.status(provider.runtimeRefFor(spec))).toEqual({ phase: 'absent' });
+    const { runtimeRef } = await provider.provision({ ...spec, image: `registry.example/family/runtime${digest}` });
+    await provider.start(runtimeRef);
+    expect(await provider.status(runtimeRef)).toEqual({ phase: 'running', healthy: true });
+  });
+
   it('replaces the running container at its stored ref and retains that volume', async () => {
     const { provider } = fixture();
     const { runtimeRef } = await provider.provision(spec);

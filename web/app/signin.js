@@ -592,17 +592,21 @@ async function reachTurnOn(btn) {
 async function reachTurnOff(btn) {
   if (!await askConfirm('Turn off public access? The public address stops working at once; people outside your network will need Tailscale again.', { yes: 'Turn off', danger: true })) return;
   await withBusy(btn, async () => {
-    let offSucceeded = false;
+    let offSucceeded = false, notice;
     try {
-      await api('/v1/public-access/off', { method: 'POST', body: {} });
+      ({ notice } = await api('/v1/public-access/off', { method: 'POST', body: {} }));
       offSucceeded = true;
       toast('Public access is off');
     } catch (e) {
       if (e.status !== 409 || !e.data?.warning) { $('reachErr').textContent = e.message; return; }
       reachOffWarning = e.data.warning;
+      notice = e.data.notice;
       reachRender({ ...e.data, listening: false });
     }
     await loadReach(false, offSucceeded);
+    // What Off left on the internet, or removed that was not its own to leave (HB-2109): only its answer says it, and the look clears it.
+    const said = $('reachErr').textContent;
+    if (notice && !said.includes(notice)) $('reachErr').textContent = [said, notice].filter(Boolean).join(' ');
     void loadConfig();
   });
 }
@@ -643,8 +647,9 @@ async function loadSecurityNotices() {
   try { r = await api('/v1/security/notices', { noRetry: true }); } catch { return; }
   if (!read.ok()) return;
   const notices = r.notices || [];
-  const report = notices.find(n => n.kind === 'owner-adoption');
-  const alert = notices.find(n => n.kind !== 'owner-adoption');
+  // Nobody signed in anywhere: public access, or an adoption, is read and dismissed, with nothing to sign out of (HB-2109).
+  const plain = n => n.kind === 'owner-adoption' || n.kind.startsWith('public.');
+  const report = notices.find(plain), alert = notices.find(n => !plain(n));
   el.hidden = !report && !alert;
   const aboutMe = alert && (!alert.aboutOwner || !r.canSignOutOthers || !/sign .* out everywhere/.test(alert.text));
   el.innerHTML = html`${report && html`<div>${report.text}</div><button data-id="${report.id}" ${onAction('click', 'dismissSecurityNotice', [{ $: 'el' }])}>Dismiss</button>`}
@@ -707,7 +712,8 @@ async function loadConfig() {
     ? 'Or sign in with the username and password you were given.'
     : 'Sign in with your account on this machine.';
   if (setup) $('loginDlg').querySelector('h3').textContent = 'Welcome to Hatchabot';
-  if (claim) { $('loginDlg').querySelector('h3').textContent = 'Set your password'; void loadClaim(claim); }
+  // Its form is on the sign-in screen: where someone is signed in, claimWhileSignedIn asks instead, once that is known.
+  if (claim && (appConfig.signInRequired || pageSignedOut)) { $('loginDlg').querySelector('h3').textContent = 'Set your password'; void loadClaim(claim); }
   applyClaudePlanPolicy();
   if (identity) loadGoogleButton();
 }
@@ -956,6 +962,25 @@ async function loadClaim(code) {
     $('loginErr').textContent = e.message;
     $('acctClaim').style.display = 'none';
     $('acctLogin').style.display = '';
+  }
+}
+
+/**
+ * An invitation or reset link opened where someone is signed in. The sign-in screen, which holds its form, does not come
+ * up for them, so the app opened as that person and the link did nothing, without a word (HB-2153). Say whom it is for,
+ * as the form does, and ask: nobody is signed out unasked. After a sign-out the page loads again, with the form.
+ */
+async function claimWhileSignedIn() {
+  const code = new URLSearchParams(location.search).get('claim');
+  if (!code || !appConfig.localAccounts) return;
+  const putAway = () => history.replaceState(null, '', location.pathname); // out of the address, or each reload asks again
+  try {
+    const link = await api('/v1/local-accounts/claim?code=' + encodeURIComponent(code));
+    const use = await askConfirm(`This link lets ${link.username} choose a ${link.reset ? 'new ' : ''}password. This browser is signed in already. Sign out here, and use the link?`, { yes: 'Sign out and use it', no: 'Stay signed in' });
+    if (use) await signOut(); else if (!pageSignedOut) putAway();
+  } catch (e) {
+    if (e.status === 404) putAway();
+    toast(`${e.message} You are still signed in here.`, 15000);
   }
 }
 
@@ -1732,6 +1757,7 @@ async function unlinkTelegram() {
 registerPageHooks('signin', {
   beforeWrite: bindAccountWrite, apiFailure: signInFailure,
   fleetMetaRefresh() { void loadSecurityNotices(); },
+  accountIdentified() { void claimWhileSignedIn(); },
 });
 
 registerActions({

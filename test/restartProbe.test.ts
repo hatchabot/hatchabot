@@ -118,6 +118,21 @@ describe('scripts/restart.sh health probe (#225)', () => {
     expect(restart('PORT="9090"  # quoted, with a comment\nAGENTCLAW_BIND=192.0.2.10\n', 'http://192.0.2.10:9090/healthz', 'Darwin').status).toBe(0);
   });
 
+  it('names the address the service gives out, read as the service reads it, and the command\'s own only when it has none (HB-1542)', () => {
+    const up = (env: string, cli = '') => restart(`PORT=9137\n${env}`, 'http://localhost:9137/healthz', 'Linux', false, {}, false, 0, '', (_repo, home) => {
+      if (cli) { mkdirSync(join(home, '.config', 'hatchabot'), { recursive: true }); writeFileSync(join(home, '.config', 'hatchabot', 'env'), cli); }
+    }).out;
+    // Its name from before the rename, which the service takes: a sed that knew the new one alone said "up on http://localhost:9137", with a tip to set it.
+    const old = up('AGENTCLAW_PUBLIC_URL=https://box.example.com\n');
+    expect(old).toContain('Hatchabot is up — https://box.example.com  (listener: http://localhost:9137)');
+    expect(old).not.toContain('Tip:');
+    // The whole value, a # in it too, and Windows line endings.
+    expect(up('HATCHABOT_PUBLIC_URL="https://box.example.com/#home"\r\n')).toContain('up — https://box.example.com/#home  (');
+    const cli = "HATCHABOT_PUBLIC_URL='https://cli.example.com' # its own\n";
+    expect(up('HATCHABOT_PUBLIC_URL=https://box.example.com\n', cli)).toContain('up — https://box.example.com  (');
+    expect(up('', cli)).toContain('up — https://cli.example.com  (');
+  });
+
   it('with no node on its PATH (cron, a bare ssh, an nvm node), the lines bash reads as systemd does are still read (review of HB-1529)', () => {
     const plain = restart('PORT=9137\nHATCHABOT_BIND=192.0.2.10\n', 'http://192.0.2.10:9137/healthz', 'Linux', false, {}, false, 0, '', undefined, false);
     expect(plain.status, plain.out).toBe(0);

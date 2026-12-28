@@ -1,5 +1,7 @@
 import { buildRelease } from '../openclaw/releaseLabel.mjs';
-import { REST_BY_NAME, type RestCtx, type RestTool } from './restTools.js';
+import { DEFINITION_CHARS } from './answer.js';
+import { filedFrom, filesToWrite } from './definitionCard.js';
+import { onCard, REST_BY_NAME, type RestCtx, type RestTool } from './restTools.js';
 import { z } from 'zod';
 import { toolDef } from './tools.js';
 import { TemplateParamSchema } from '../domain/templateParams.js';
@@ -26,6 +28,12 @@ export interface AgentSummary {
   aiProfileId: string;
   /** The Hatchabot agent (the manager): its image pin is deliberate, never a trial. */
   ops?: boolean;
+  lastActiveAt?: string;
+  /** RUNNING, and its gateway has not answered since then (the list's own word: agentList.ts). */
+  notAnsweringSince?: string;
+  /** RUNNING, and its machine does not answer; `dockerDown`: the machine does, and Docker on it is not running. */
+  hostUnreachable?: boolean;
+  dockerDown?: boolean;
 }
 
 export interface ProfileSummary {
@@ -136,8 +144,10 @@ export interface ApiClient {
   listProfiles(): Promise<ProfileSummary[]>;
   listHosts(): Promise<HostSummary[]>;
   createAgent(body: { name: string; persona?: string; aiProfileId: string; hostId: string; telegram?: boolean }): Promise<AgentSummary>;
-  getFile(id: string, name: string): Promise<string>;
-  putFile(id: string, name: string, content: string): Promise<void>;
+  /** `revision`: which text it is now, null when there is no file; putFile holds the file to it. */
+  getFile(id: string, name: string): Promise<{ content: string; revision?: string | null }>;
+  /** `expected`: the revision it was read as. It is then replaced only while it is still that one. */
+  putFile(id: string, name: string, content: string, expected?: string | null): Promise<void>;
   patchAgent(id: string, body: { persona?: string; parameters?: Array<Record<string, unknown>> }): Promise<void>;
   // images
   getRuntime(): Promise<{ imageVersion?: string; npmLatest?: string; upgradeAvailable: boolean }>;
@@ -324,7 +334,7 @@ export class Broker {
       try {
         rec = this.pending.create(
           { ownerId: who.ownerId, chatId: who.chatId, fromUserId: who.fromUserId, tool: name, resolved, summary,
-            source: who.source, note: who.note?.trim().slice(0, 400) || undefined, risk: riskOf(name) },
+            source: who.source, note: who.note?.trim().slice(0, 400) || undefined, risk: def.risk },
           AUTHORING_TOOLS.has(name) ? AUTHORING_TTL_MS : undefined,
         );
       } catch (e) {
@@ -447,7 +457,7 @@ export class Broker {
     return () => (fleet ??= this.api.listAgents());
   }
 
-  /** id → slug → unique name, against the OWNER'S fleet only. */
+  /** id → the one agent with that slug or name, against the OWNER'S fleet only. */
   async #resolve(ref: unknown, fleet: () => Promise<AgentSummary[]> = () => this.api.listAgents()): Promise<AgentSummary> {
     if (typeof ref !== 'string' || !ref.trim()) {
       throw new BrokerError('INVALID_INPUT', 'Missing agent reference.');
@@ -455,14 +465,13 @@ export class Broker {
     const agents = await fleet();
     const byId = agents.find((a) => a.id === ref);
     if (byId) return byId;
-    const bySlug = agents.find((a) => a.slug === ref);
-    if (bySlug) return bySlug;
-    const byName = agents.filter((a) => a.name.toLowerCase() === ref.toLowerCase());
+    // Together: a renamed agent keeps its slug, which may be what another is called now (HB-2185).
+    const byName = agents.filter((a) => a.slug === ref || a.name.toLowerCase() === ref.toLowerCase());
     if (byName.length === 1) return byName[0]!;
     if (byName.length > 1) {
       throw new BrokerError(
         'AMBIGUOUS',
-        `${byName.length} agents named "${ref}": ${byName.map((a) => a.id).join(', ')}. Use an id.`,
+        `${byName.length} agents go by "${ref}": ${byName.map((a) => `${a.name} (${a.id})`).join(', ')}. Use an id.`,
       );
     }
     // last resort: substring, but never auto-pick more than one
@@ -515,8 +524,7 @@ export class Broker {
       case 'list_agents': {
         let list = await this.api.listAgents();
         if (typeof args.state === 'string') list = list.filter((a) => a.state === args.state);
-        const limit = typeof args.limit === 'number' ? args.limit : 50;
-        return list.slice(0, limit);
+        return typeof args.limit === 'number' ? list.slice(0, args.limit) : list;
       }
       case 'get_agent':
         return this.api.getAgent((await this.#resolve(args.agent)).id);
@@ -546,10 +554,8 @@ export class Broker {
         return this.api.listImages();
       case 'list_base_images':
         return this.#need(this.api.listBaseImages).call(this.api);
-      case 'get_base_build': {
-        const b = await this.#need(this.api.baseBuild).call(this.api);
-        return { ...b, log: (b.log ?? '').slice(-3000) };
-      }
+      case 'get_base_build':
+        return this.#need(this.api.baseBuild).call(this.api);
       case 'get_image_log': {
         if (typeof args.name !== 'string' || !args.name) throw new BrokerError('INVALID_INPUT', 'Missing image name.');
         return this.api.imageLog(args.name);
@@ -641,10 +647,16 @@ export class Broker {
       await this.#derivedImageGuard(name, args);
       const ctx = await this.#restCtx(rt, args);
       const call = await this.#restCall(rt, ctx);
+      // The names on its card, as every card says them; the tool's own `__` words are made of such names.
+      const said: RestCtx = {
+        ...ctx,
+        agent: ctx.agent && { ...ctx.agent, name: onCard(ctx.agent.name) },
+        input: Object.fromEntries(Object.entries(ctx.input).map(([k, v]) => [k, typeof v === 'string' && v.trim() && !k.startsWith('__') ? onCard(v, 200) : v])),
+      };
       return {
         agentId: ctx.agent?.id ?? '',
         agentName: ctx.agent?.name ?? '',
-        rest: { call, card: rt.card ? rt.card(ctx, call) : `${name.replace(/_/g, ' ')}`, rebuild: rt.rebuildAfter },
+        rest: { call, card: rt.card ? rt.card(said, call) : `${name.replace(/_/g, ' ')}`, rebuild: rt.rebuildAfter },
       };
     }
     if (name === 'create_agent') {
@@ -697,7 +709,7 @@ export class Broker {
       if (name === 'remove_image' && existing.pinnedBy > 0) {
         throw new BrokerError(
           'INVALID_INPUT',
-          `"${imgName}" is pinned by ${existing.pinnedBy} agent(s) — unpin them (Settings → Environment) first.`,
+          `"${imgName}" is pinned by ${existing.pinnedBy} agent(s) — unpin them first (each one's Advanced tab, under Runtime: Image → Fleet default).`,
         );
       }
       return { agentId: '', agentName: imgName, spec: { name: imgName, base } };
@@ -789,7 +801,8 @@ export class Broker {
         const req = waiting.find((p) => p.code.toUpperCase() === code.toUpperCase());
         if (!req) throw new BrokerError('INVALID_INPUT', `No one is waiting with pairing code ${code} on this agent. list_pending shows who is.`);
         const m = req.meta ?? {};
-        const who = [[m.firstName, m.lastName].filter(Boolean).join(' '), m.username ? `@${m.username}` : ''].filter(Boolean).join(' ') || 'someone with no name set';
+        const name = [m.firstName, m.lastName].filter(Boolean).join(' ');
+        const who = [name && `“${onCard(name)}”`, m.username && `@${onCard(m.username)}`].filter(Boolean).join(' ') || 'someone with no name set';
         // The waiting request's own spelling: the approve route matches it
         // exactly (regression review, 2026-09-28).
         return { ...base, code: req.code, who };
@@ -797,7 +810,10 @@ export class Broker {
       case 'remove_member': {
         const userId = args.userId;
         if (typeof userId !== 'string' || !userId) throw new BrokerError('INVALID_INPUT', 'Missing userId.');
-        return { ...base, userId };
+        const members = await this.api.listMembers(agent.id);
+        const member = members.find((m) => m.userId === userId);
+        if (!member) throw new BrokerError('INVALID_INPUT', `"${agent.name}" has no member "${userId}". Its members: ${members.map((m) => `${m.displayName ?? '(no name)'} (${m.userId})`).join(', ') || '(none)'}.`);
+        return { ...base, userId, who: member.displayName && `“${onCard(member.displayName)}”` };
       }
       case 'update_definition': {
         const soul = typeof args.soul === 'string' ? args.soul : undefined;
@@ -812,19 +828,21 @@ export class Broker {
           throw new BrokerError('INVALID_INPUT', 'Nothing to change — give soul, agents_md, persona, or fields.');
         }
         // Diff stats against what's live NOW, so the card says how big the
-        // change is, not just that there is one. Best-effort: a stopped agent
-        // can't serve its files, and the write itself will fail loudly later.
-        const diffs: string[] = [];
+        // change is, not just that there is one. One that cannot be read (a
+        // stopped agent's) is not filed: nothing would hold the card to it.
+        const filed: Array<ReturnType<typeof filedFrom>> = [];
         for (const [label, next] of [['SOUL.md', soul], ['AGENTS.md', agentsMd]] as const) {
           if (next === undefined) continue;
-          try {
-            const cur = await this.api.getFile(agent.id, label);
-            diffs.push(`${label}: ${diffStat(cur, next)}`);
-          } catch {
-            diffs.push(`${label}: ${next.split('\n').length} lines (current unavailable)`);
+          const cur = await this.api.getFile(agent.id, label).then((f) => f.content, (err: Error) => {
+            throw new BrokerError('INVALID_INPUT', `Nothing was filed: this would replace all of "${agent.name}"'s ${label}, which cannot be read now: ${err.message} Once it can be, read it, then propose this again.`);
+          });
+          // It was given only the beginning of it (read_agent_file), and this replaces the whole file (HB-2144).
+          if (cur.length > DEFINITION_CHARS) {
+            throw new BrokerError('INVALID_INPUT', `Nothing was filed: "${agent.name}"'s ${label} is ${cur.length.toLocaleString('en-US')} characters, and read_agent_file gives you the first ${DEFINITION_CHARS.toLocaleString('en-US')} at most, so replacing it from that would lose the rest. The owner can change it in Hatchabot, in the agent's settings under Personality. Once it is no longer than ${DEFINITION_CHARS.toLocaleString('en-US')} characters, you can propose changes to it again.`);
           }
+          filed.push(filedFrom(label, next, cur));
         }
-        return { ...base, spec: { soul, agentsMd, persona, fields, diff: diffs.join(' · ') || undefined } };
+        return { ...base, spec: { soul, agentsMd, persona, fields, diff: filed.map((f) => f.diff).join(' · ') || undefined, from: Object.assign({}, ...filed.map((f) => f.from)) as Record<string, string> } };
       }
       default:
         throw new BrokerError('FORBIDDEN_TOOL', `Not a mutate tool: ${name}`);
@@ -921,13 +939,20 @@ export class Broker {
       }
       case 'update_definition': {
         const s = r.spec!;
+        // Both files are judged before the first is written, then each by its own write.
+        const files = await filesToWrite(s, (name) => this.api.getFile(r.agentId, name));
+        /** A later step's failure says what was done before it. */
+        const after = (done: typeof files, left: string) => (err: Error): never => {
+          throw done.length ? new Error(`${done.map((f) => f.name).join(' and ')} ${done.length > 1 ? 'were' : 'was'} replaced, but not ${left}: ${err.message}`) : err;
+        };
         // File writes first (each takes its own pre-edit snapshot server-side).
-        if (s.soul !== undefined) await this.api.putFile(r.agentId, 'SOUL.md', s.soul);
-        if (s.agentsMd !== undefined) await this.api.putFile(r.agentId, 'AGENTS.md', s.agentsMd);
+        for (const [i, f] of files.entries()) {
+          await this.api.putFile(r.agentId, f.name, f.text, f.revision).catch(after(files.slice(0, i), f.name));
+        }
         const patch: { persona?: string; parameters?: Array<Record<string, unknown>> } = {};
         if (s.persona !== undefined) patch.persona = s.persona;
         if (s.fields !== undefined) patch.parameters = s.fields;
-        if (Object.keys(patch).length) await this.api.patchAgent(r.agentId, patch);
+        if (Object.keys(patch).length) await this.api.patchAgent(r.agentId, patch).catch(after(files, 'its persona or setup fields'));
         return;
       }
       case 'start_agent': {
@@ -956,9 +981,6 @@ export class Broker {
   }
 }
 
-/** Approximate line-diff size: "120 → 180 lines (~64 changed)". Set-based, so
- *  it understates moves — good enough for a card whose full content the owner
- *  can read below it. */
 /** Statuses of an operation that is not over (operations.ts). */
 const OP_ACTIVE = new Set(['queued', 'running', 'interrupted']);
 /** …and of one that ended without making its change. */
@@ -1011,18 +1033,6 @@ export async function followOperation(
   ].filter(Boolean).join(' ');
 }
 
-export function diffStat(before: string, after: string): string {
-  const a = before.split('\n');
-  const b = after.split('\n');
-  const aSet = new Set(a);
-  const bSet = new Set(b);
-  const changed = Math.max(
-    a.filter((l) => !bSet.has(l)).length,
-    b.filter((l) => !aSet.has(l)).length,
-  );
-  return `${a.length} → ${b.length} lines (~${changed} changed)`;
-}
-
 const previewOf = (label: string, text: string, maxChars: number): string => {
   const all = text.split('\n');
   const lines = all.slice(0, 14).join('\n');
@@ -1037,8 +1047,9 @@ const previewOf = (label: string, text: string, maxChars: number): string => {
 
 /** Human-facing confirmation text — the RESOLVED target, never the raw input.
  *  Authoring proposals are multi-line: the card IS the review surface. */
-export function summarize(tool: string, r: Resolved): string {
-  if (r.rest) return r.rest.card;
+export function summarize(tool: string, resolved: Resolved): string {
+  if (resolved.rest) return resolved.rest.card;
+  const r = { ...resolved, agentName: onCard(resolved.agentName, 200) };
   if (tool === 'build_image') {
     const s = r.spec!;
     return [
@@ -1073,7 +1084,7 @@ export function summarize(tool: string, r: Resolved): string {
     const s = r.spec!;
     const head =
       tool === 'create_agent'
-        ? `🧬 Create agent "${r.agentName}"\nAI: ${s.aiProfileName} · host: this machine`
+        ? `🧬 Create agent "${r.agentName}"\nAI: ${onCard(s.aiProfileName)} · host: this machine`
         : `✏️ Update definition of "${r.agentName}"`;
     const parts: string[] = [head];
     if (s.persona !== undefined) parts.push(`persona: ${s.persona.slice(0, 200)}`);
@@ -1108,24 +1119,8 @@ export function summarize(tool: string, r: Resolved): string {
     case 'approve_member':
       return `✅ Admit ${r.who ?? 'the person with pairing code ' + r.code} (code ${r.code}) to "${r.agentName}"`;
     case 'remove_member':
-      return `Remove member ${r.userId} from "${r.agentName}"`;
+      return `Remove ${r.who ? `${r.who} (${onCard(r.userId, 200)})` : `member ${onCard(r.userId, 200)}`} from "${r.agentName}"`;
     default:
       return `${tool} on "${r.agentName}"`;
   }
-}
-
-/**
- * How much care a change deserves, shown on its card.
- *  - routine: easily undone, nothing restarts.
- *  - disruptive: restarts or takes an agent offline, or changes who it talks to.
- *  - careful: builds images, changes what an agent can do or whom it can
- *    direct, or rewrites its definition.
- */
-export type Risk = 'routine' | 'disruptive' | 'careful';
-const CAREFUL = new Set(['build_image', 'rebuild_image', 'remove_image', 'build_base_candidate', 'try_base_candidate', 'delete_base_image',
-  'pin_image', 'set_peers', 'update_definition', 'create_agent', 'restore_snapshot', 'remove_member', 'approve_member']);
-const DISRUPTIVE = new Set(['stop_agent', 'rebuild_agent', 'set_source', 'set_model', 'set_class', 'archive_agent', 'restore_agent', 'compact_agent', 'set_context_cap', 'set_budget',
-  'remove_telegram', 'add_telegram', 'remove_channel', 'end_base_trial', 'clone_agent', 'remove_cron', 'add_cron']);
-export function riskOf(tool: string): Risk {
-  return CAREFUL.has(tool) ? 'careful' : DISRUPTIVE.has(tool) ? 'disruptive' : 'routine';
 }

@@ -30,6 +30,7 @@ import { consoleAllowUsers, consoleIdentityEnabled } from '../console/consoleAcc
 import { consoleIdentity, supportsConsoleIdentity } from '../../openclaw/consoleIdentity.js';
 import { SEARCH_KEY_REF, MEDIA_KEY_REF } from '../settings/fleetKeys.js';
 import { effectiveModel, modelProviderOf } from '../../domain/modelRefs.js';
+import { localModelUrl } from '../../domain/sourceRules.js';
 import { sharePathProblem, hostPathTargetProblem } from '../../domain/sharePaths.js';
 import { commandOwnersFor } from '../members/commandOwners.js';
 import type { ProvisionDeps } from './provisionDeps.js';
@@ -121,7 +122,8 @@ export async function buildRuntimeSpec(
   // Claude Code reads it from CLAUDE_CODE_OAUTH_TOKEN; no ~/.claude mount.
   const oauthToken =
     subscription && profile.secretRef ? await readCredential(profile.secretRef) : undefined;
-  if (local && !profile.baseUrl) {
+  const modelServer = profile.baseUrl && localModelUrl(profile.baseUrl);
+  if (local && !modelServer) {
     throw new Error('Local AI profile has no model server URL');
   }
 
@@ -403,7 +405,7 @@ export async function buildRuntimeSpec(
         // `anthropic/gemini-…` provisions healthy and fails on first use.
         provider: modelProviderOf(profile),
         // A local model server is reached on the jail's own gateway address.
-        baseUrl: ops && local ? (profile.baseUrl ?? 'http://172.17.0.1:11434/v1').replace(/\/\/172\.17\.0\.1(?=[:/])/, `//${ops.host}`) : profile.baseUrl,
+        baseUrl: ops && modelServer ? modelServer.replace(/\/\/172\.17\.0\.1(?=[:/])/, `//${ops.host}`) : modelServer,
         ops: ops && { mcpUrl: ops.mcpUrl, token: ops.token },
         setupToken: oauthToken,
         gatewayToken: gateway.token,
@@ -527,9 +529,11 @@ export function recordApplied(store: Store, agentId: string, spec?: RuntimeSpec,
   const rendered = spec && renderedFrom.get(spec);
   if (rebuilt && rendered) store.recordAppliedPeers(agentId, rendered.peerIds);
   const profile = agent && store.getAIProfile(agent.aiProfileId);
-  // A container made from a spec starts its restart and memory counts again and
-  // has the manager's lockdown put back: a later one is new, not what a Clear covered (HB-0409).
-  if (agent && spec) store.dropAttentionAckKeys(agentId, ['restart:', 'memory', 'opsDrift']);
+  // A container made from a spec starts its restart and memory counts again, has
+  // the manager's lockdown put back and is the rebuild it needed: a later one is
+  // new, not what a Clear covered (HB-0409, HB-0473). A need this one did not
+  // cure shows once more. A mere start makes no container and drops nothing.
+  if (agent && spec) store.dropAttentionAckKeys(agentId, ['restart:', 'memory', 'opsDrift', 'rebuild:']);
   if (agent && rendered) store.setAgentApplied(agentId, rendered.profileId, rendered.model);
   else if (agent && profile) store.setAgentApplied(agentId, profile.id, effectiveModel(agent, profile));
   // Whose searches its Brave calls spend, until the next build (sourceUsage.ts attributeBrave).

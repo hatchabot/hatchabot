@@ -21,12 +21,13 @@ export type { ProblemReportRow } from './problemReportStore.js';
 import { hashToken } from './tokenHash.js';
 export type { ModelChangeRow } from './modelLedgerStore.js';
 import { CommitEffects } from './commitEffects.js';
+import { JournalSync } from './journalSync.js';
 import { AiSourceStore } from './aiSourceStore.js';
 import { expectedHandle, MEMBER_ACCESS_SCHEMA, MemberStore, pairingSeat } from './memberStore.js';
 export { expectedHandle, handleText, HANDLE_MAX, NAMES_NOBODY, normalizeHandle } from './memberStore.js';
 import { BudgetStore, type BudgetPauseRow } from './budgetStore.js';
 export type { BudgetPauseRow } from './budgetStore.js';
-import { AccountStore, rowToLocalAccount, rowToSecondFactor, type LocalAccountRow, type SecondFactorRow } from './accountStore.js';
+import { AccountStore, FIRST_USE_MS, rowToLocalAccount, rowToSecondFactor, type LocalAccountRow, type SecondFactorRow } from './accountStore.js';
 export type { SecondFactorKind, SecondFactorRow } from './accountStore.js';
 import { ConsoleImageDigests } from './consoleImageDigests.js';
 import { readHibernateRecord, writeHibernateRecord } from './hibernateMark.js';
@@ -62,7 +63,7 @@ import { SCHEMA_STEPS, migrateRecordedSteps, type SchemaStanding, type SchemaSte
 import type { FolderRoom, SchemaWork } from './schemaCopy.js';
 import { prepareSchema } from './schemaRecovery.js';
 import { machineOwners } from './machineOwner.js';
-import { ConnectionStore } from './connectionStore.js';
+import { ConnectionStore, noSendInPlace } from './connectionStore.js';
 export { REMOVED_OWNER, type ConnectionCleanup } from './connectionStore.js';
 import { UsageStore } from './usageStore.js';
 export { lastOkFrom, tokenRise, type PracticeUsageRow, type TokenIncidentRow } from './usageStore.js';
@@ -123,9 +124,9 @@ export { lastOkFrom, tokenRise, type PracticeUsageRow, type TokenIncidentRow } f
  *    agents, its state then, as JSON (coordination/dockerHold.ts, HB-1733);
  *  - `setup-purged`: its own failed first setup purged its volume, until a
  *    provision makes it or a sweep finds it (dockerHold.ts `SETUP_PURGED`);
- *  - `judged-image`: what a source switch's check judged its rebuild on, as JSON (coordination/judgedImage.ts, HB-1772); `pending-image`: the tag an import or move brings it onto, before its container, with that operation's id, as JSON (machines/tagPublish.ts, design S91).
+ *  - `judged-image`: what a source switch's check judged its rebuild on, as JSON (coordination/judgedImage.ts, HB-1772); `pending-image`: the tag an import or move brings it onto, before its container, with that operation's id, as JSON (machines/tagPublish.ts, design S91); `copy-without-bot`: the times of the copies that left its Telegram bot here (coordination/dockerHold.ts `noteCopy`, HB-2132); `not-answering`: since when its gateway has not answered the sweep, and how often in a row, as JSON (lifecycle/reconcile.ts, HB-2147).
  */
-export type AgentHoldKind = 'app-stop' | 'class-detach' | 'class-limits' | 'model-waits-image' | 'model-apply' | 'embed-reindex' | 'skip-pool' | 'pending-joins' | 'budget-pause' | 'docs-sync' | 'first-contact' | 'download-stop' | 'knock-door' | 'ops-tools-restart' | 'ops-tools-listed' | 'bot-handover' | 'owner-start' | 'docker-elsewhere' | 'setup-purged' | 'judged-image' | 'capability-alerts' | 'owed-hook-attempt' | 'instruction-alert' | 'pending-image';
+export type AgentHoldKind = 'app-stop' | 'class-detach' | 'class-limits' | 'model-waits-image' | 'model-apply' | 'embed-reindex' | 'skip-pool' | 'pending-joins' | 'budget-pause' | 'docs-sync' | 'first-contact' | 'download-stop' | 'knock-door' | 'ops-tools-restart' | 'ops-tools-listed' | 'bot-handover' | 'owner-start' | 'docker-elsewhere' | 'setup-purged' | 'judged-image' | 'capability-alerts' | 'owed-hook-attempt' | 'instruction-alert' | 'pending-image' | 'copy-without-bot' | 'not-answering';
 
 /** How a group section sorts itself: A→Z by name, or newest first. */
 export type SectionSort = 'name' | 'time' | 'activity';
@@ -2165,14 +2166,14 @@ export class Store {
   deleteDiscordBot(applicationId: string): void {
     this.db.prepare(`DELETE FROM discord_bots WHERE application_id = ?`).run(applicationId);
   }
-  deleteChannelForAgent(agentId: string, kind: ChannelKind | 'all' = 'telegram'): void {
+  deleteChannelForAgent(agentId: string, kind: ChannelKind | 'all' = 'telegram', keepPeople = false): void { // keepPeople: an archive's, for the same bot's return
     if (kind === 'all') {
       this.db.prepare(`DELETE FROM channels WHERE agent_id = ?`).run(agentId);
       this.db.prepare(`DELETE FROM member_identities WHERE agent_id = ?`).run(agentId);
       return;
     }
     this.db.prepare(`DELETE FROM channels WHERE agent_id = ? AND kind = ?`).run(agentId, kind);
-    if (kind !== 'telegram') this.db.prepare(`DELETE FROM member_identities WHERE agent_id = ? AND kind = ?`).run(agentId, kind);
+    if (kind !== 'telegram' && !keepPeople) this.db.prepare(`DELETE FROM member_identities WHERE agent_id = ? AND kind = ?`).run(agentId, kind);
   }
 
   // ---- Memberships -------------------------------------------------------
@@ -2190,6 +2191,7 @@ export class Store {
   }
 
   readonly #commitEffects = new CommitEffects();
+  readonly #journal = new JournalSync(this.#commitEffects);
   afterCommit(effect: () => void): void { this.#commitEffects.afterCommit(effect); }
 
   /**
@@ -2684,8 +2686,8 @@ export class Store {
       const consent = (this.db.prepare(`SELECT created_at FROM connections WHERE id = ?`).get(c.keep) as { created_at: string }).created_at;
       const before = Number.isFinite(Date.parse(consent)) ? new Date(Date.parse(consent) - 1000).toISOString() : '1970-01-01T00:00:00.000Z';
       this.db.prepare(
-        `INSERT OR IGNORE INTO agent_connections (agent_id, connection_id, gmail_no_send, attached_at, materialized_at)
-         SELECT agent_id, ?, gmail_no_send, attached_at, CASE WHEN materialized_at IS NULL THEN NULL WHEN materialized_at < ? THEN materialized_at ELSE ? END
+        `INSERT OR IGNORE INTO agent_connections (agent_id, connection_id, gmail_no_send, no_send_at, attached_at, materialized_at)
+         SELECT agent_id, ?, gmail_no_send, no_send_at, attached_at, CASE WHEN materialized_at IS NULL THEN NULL WHEN materialized_at < ? THEN materialized_at ELSE ? END
          FROM agent_connections WHERE connection_id = ? AND ${movers}`,
       ).run(c.keep, consent, before, c.old, owner, localOwner);
       this.db.prepare(`DELETE FROM agent_connections WHERE connection_id = ? AND ${movers}`).run(c.old, owner, localOwner);
@@ -3024,6 +3026,7 @@ export class Store {
         finishedAt: op.finishedAt ?? null,
       });
     this.pruneOperations(op.agentId ?? null);
+    this.#journal.written(this.db);
   }
 
   recordRebuildPredecessor(id: string, ref: string | undefined): void {
@@ -3051,6 +3054,7 @@ export class Store {
     if ('finishedAt' in patch) set('finished_at', patch.finishedAt ?? null);
     set('updated_at', new Date().toISOString());
     this.db.prepare(`UPDATE operations SET ${cols.join(', ')} WHERE id = ?`).run(...vals, id);
+    this.#journal.written(this.db);
     return this.getOperation(id);
   }
 
@@ -3541,7 +3545,7 @@ export class Store {
     const a = this.localAccount(id);
     if (!a || !this.ownsNothing(id)) return false;
     const seen = this.db.prepare(`SELECT last_seen FROM accounts WHERE owner_id = ?`).get(id) as { last_seen: string | null } | undefined;
-    if (seen?.last_seen && Date.parse(seen.last_seen) - Date.parse(a.createdAt) > 10_000) return false;
+    if (seen?.last_seen && Date.parse(seen.last_seen) - Date.parse(a.createdAt) > FIRST_USE_MS) return false;
     if (this.db.prepare(`SELECT 1 FROM memberships WHERE user_id = ? LIMIT 1`).get(id)) return false;
     for (const table of ['cli_tokens', 'second_factors', 'known_devices'] as const) if (this.db.prepare(`SELECT 1 FROM ${table} WHERE owner_id = ? LIMIT 1`).get(id)) return false;
     return true;
@@ -3654,6 +3658,9 @@ export class Store {
   /** Record the outcome of a git clone/refresh. `error` undefined = success,
    *  which also clears any previous failure. */
   setDataSourceSync(agentId: string, id: string, error?: string): void {
+    // It stopped syncing, or syncs again: a Clear that names it is over; one of other repos alone stands (HB-0473).
+    const was = this.getDataSource(agentId, id), cleared = this.getAgent(agentId)?.attentionAck?.split('\n') ?? [];
+    if (was && !was.syncError !== !error) this.dropAttentionAckKeys(agentId, cleared.filter((k) => k.startsWith('unsynced:') && k.slice('unsynced:'.length).split(',').includes(was.mountName)));
     this.db
       .prepare(`UPDATE data_sources SET sync_error = ?, synced_at = ? WHERE agent_id = ? AND id = ?`)
       .run(error ?? null, new Date().toISOString(), agentId, id);
@@ -3810,9 +3817,6 @@ export class Store {
   }
   tokenDeltas(...args: Parameters<UsageStore['tokenDeltas']>) {
     return this.usage.tokenDeltas(...args);
-  }
-  tokenIncreasesByAgent(...args: Parameters<UsageStore['tokenIncreasesByAgent']>) {
-    return this.usage.tokenIncreasesByAgent(...args);
   }
   tokenIncreases(...args: Parameters<UsageStore['tokenIncreases']>) {
     return this.usage.tokenIncreases(...args);
@@ -4415,6 +4419,12 @@ export class Store {
   attachConnection(...args: Parameters<ConnectionStore['attachConnection']>) {
     return this.connections.attachConnection(...args);
   }
+  markNoSend(...args: Parameters<ConnectionStore['markNoSend']>) {
+    return this.connections.markNoSend(...args);
+  }
+  attachmentsWithNoSend(...args: Parameters<ConnectionStore['attachmentsWithNoSend']>) {
+    return this.connections.attachmentsWithNoSend(...args);
+  }
   markConnectionMaterialized(...args: Parameters<ConnectionStore['markConnectionMaterialized']>) {
     return this.connections.markConnectionMaterialized(...args);
   }
@@ -4447,9 +4457,9 @@ export class Store {
     return (this.db.prepare(`SELECT email FROM connection_removals WHERE agent_id = ?`).all(agentId) as Array<{ email: string }>).map((r) => r.email);
   }
 
-  listAgentConnections(agentId: string): Array<{ connectionId: string; gmailNoSend: boolean; attachedAt: string | null; materializedAt: string | null }> {
+  listAgentConnections(agentId: string): Array<{ connectionId: string; gmailNoSend: boolean; noSendInPlace: boolean; attachedAt: string | null; materializedAt: string | null }> {
     return (this.db.prepare(`SELECT * FROM agent_connections WHERE agent_id = ?`).all(agentId) as any[]).map((r) => ({
-      connectionId: r.connection_id, gmailNoSend: !!r.gmail_no_send,
+      connectionId: r.connection_id, gmailNoSend: !!r.gmail_no_send, noSendInPlace: noSendInPlace(r),
       attachedAt: r.attached_at ?? null, materializedAt: r.materialized_at ?? null,
     }));
   }
@@ -4500,9 +4510,9 @@ export class Store {
   }
 
   /** Per-agent attach/materialize provenance for one connection (health view). */
-  listConnectionAttachments(connectionId: string): Array<{ agentId: string; attachedAt: string | null; materializedAt: string | null }> {
+  listConnectionAttachments(connectionId: string): Array<{ agentId: string; gmailNoSend: boolean; attachedAt: string | null; materializedAt: string | null }> {
     return (this.db.prepare(`SELECT * FROM agent_connections WHERE connection_id = ?`).all(connectionId) as any[]).map((r) => ({
-      agentId: r.agent_id, attachedAt: r.attached_at ?? null, materializedAt: r.materialized_at ?? null,
+      agentId: r.agent_id, gmailNoSend: !!r.gmail_no_send, attachedAt: r.attached_at ?? null, materializedAt: r.materialized_at ?? null,
     }));
   }
 
@@ -5625,14 +5635,14 @@ export class Store {
   }
 
   /**
-   * Seed a new attachment from the newest active owner seat on the user's
-   * own agents. Another agent's owner may vouch for a guest on that agent
-   * alone.
+   * Seed a new attachment from the newest active owner seat on the user's own agents. Another agent's owner may vouch for a
+   * guest on that agent alone. Not from an archived agent's on Slack, kept for the return of its own app: a Slack id is one
+   * workspace's, and the next app may be in another, where the owner met silence (HB-2138).
    */
   identityOfUserAnywhere(userId: string, kind: Exclude<ChannelKind, 'telegram'>): string | undefined {
     const r = this.db
       .prepare(`SELECT i.channel_user_id FROM member_identities i JOIN memberships m USING (agent_id, user_id)
-        JOIN agents a ON a.id = i.agent_id AND a.owner_id = i.user_id
+        JOIN agents a ON a.id = i.agent_id AND a.owner_id = i.user_id AND (i.kind != 'slack' OR a.state != 'ARCHIVED')
         WHERE i.user_id = ? AND i.kind = ? AND m.status = 'active' AND m.role = 'owner' ORDER BY i.bound_at DESC LIMIT 1`)
       .get(userId, kind) as { channel_user_id: string } | undefined;
     return r?.channel_user_id;

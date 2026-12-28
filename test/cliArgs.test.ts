@@ -52,6 +52,16 @@ describe('<agent> matching (audit: any id prefix matched)', () => {
     expect(matchAgent(list, 'kitchen-helper').hit?.name).toBe('Kitchen Helper');
     expect(matchAgent(list, 'kitchen helper').hit?.name).toBe('Kitchen Helper');
   });
+  it('refuses a word that is one agent\'s slug and what another is called now, naming both; the name as it is shown is one (HB-2185)', () => {
+    const two = [
+      { id: 'agent-first-0000', name: 'Cooking', slug: 'kitchen' }, // renamed since it was made
+      { id: 'agent-second-0000', name: 'Kitchen', slug: 'pantry' },
+    ];
+    expect(matchAgent(two, 'kitchen')).toEqual({ problem: '"kitchen" names 2 agents: Cooking, Kitchen' });
+    expect(matchAgent(two, 'Kitchen').hit?.id).toBe('agent-second-0000');
+    expect(matchAgent(two, 'cooking').hit?.id).toBe('agent-first-0000');
+    expect(matchAgent(two, 'pantry').hit?.id).toBe('agent-second-0000');
+  });
   it('never matches a 1–3 character id prefix', () => {
     expect(matchAgent(list, 'a').hit).toBeUndefined();
     expect(matchAgent(list, 'a1b').problem).toMatch(/at least 4 characters/);

@@ -35,6 +35,12 @@ const InstallApp = z.object({
 /** POST /v1/agents/:id/app/update (HB-0814): a ref, new settings, and the same yes. */
 const UpdateApp = z.object({ ref: z.string().nullish(), values: AppValues, allowShared: z.boolean().nullish() });
 
+/**
+ * POST /v1/agents/:id/app/rollback: the release the page showed as running, and the one its button said it goes back to
+ * (HB-2209). Left out, as the CLI and an older page do: whichever they are now.
+ */
+const RollBackApp = z.object({ from: z.string().nullish(), to: z.string().nullish() });
+
 /** POST /v1/agents/:id/data-sources. */
 const AddDataSource = z
   .object({
@@ -122,8 +128,8 @@ export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext, gate?
     const body = appBody(InspectApp, req, reply); if (!body) return reply;
     try {
       // `name`: a new agent's, so its chat comes with {app_dir}, {agent}… filled in for it (HB-0259).
-      const name = typeof body.name === 'string' && body.name.trim() ? body.name : undefined;
-      return await inspect(body.source ?? '', body.ref || 'HEAD', name);
+      const forNew = typeof body.name === 'string' && body.name.trim() ? { ownerId: ownerIdOf(req), name: body.name } : undefined;
+      return await inspect(body.source ?? '', body.ref || 'HEAD', forNew);
     } catch (e) { return appFail(reply, e, 'Reading the app'); }
   });
 
@@ -220,8 +226,13 @@ export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext, gate?
   /** Back to the release before the last install or update. */
   app.post<{ Params: { id: string } }>('/v1/agents/:id/app/rollback', async (req, reply) => {
     const a = appTarget(req, reply); if (!a) return reply;
+    const body = appBody(RollBackApp, req, reply); if (!body) return reply;
     const had = store.getAgentApp(a.id);
     if (!had?.previousSha || !had.previousManifest) return reply.code(409).send({ error: 'There is no earlier release to go back to.' });
+    // Rolled back on another page already, the release before is the one just left: it was put back.
+    if ((body.from ?? had.sha) !== had.sha || (body.to ?? had.previousSha) !== had.previousSha) {
+      return reply.code(409).send({ error: `The app changed since this page showed it, so nothing was rolled back: ${had.sha.slice(0, 12)} runs now.`, unchanged: true });
+    }
     try {
       await rollback(a, had, ownerIdOf(req));
       return { app: appView(a) };

@@ -32,7 +32,7 @@ const oauthNonceCookie = (https: boolean, nonce: string, maxAgeS: number): strin
  * through to it; a body that is not an object is refused.
  */
 const StartConsent = z.object({ services: z.unknown() }).partial().nullish();
-/** POST /v1/agents/:id/connections/attach and …/detach (HB-0814): one of the caller's connections; attach may keep it from sending mail. */
+/** POST /v1/agents/:id/connections/attach and …/detach (HB-0814): one of the caller's connections; attach may keep it from sending mail (left out: as it is attached now). */
 const AttachConnection = z.object({ connectionId: z.string().nullish(), gmailNoSend: z.boolean().nullish() }).nullish();
 const DetachConnection = z.object({ connectionId: z.string().nullish() }).nullish();
 
@@ -223,14 +223,17 @@ export function registerGoogleRoutes(app: FastifyInstance, ctx: RouteContext): v
       if (!client) return page('Not connected', 'The OAuth client was removed mid-flow.', false);
       try {
         // The code exchanged, and only what Google granted kept (oauth.link).
-        const { email, granted, refused } = await oauth.link(claim, client, oauthRedirectUri(req as any), req.query.code);
+        const { email, granted, refused, dropped } = await oauth.link(claim, client, oauthRedirectUri(req as any), req.query.code);
         const names = (list: string[]) => list.map((s) => s[0]!.toUpperCase() + s.slice(1)).join(', ');
         if (!granted.length) {
           return page('Not connected', `Google granted none of the services asked for (${names(refused)}). Nothing was stored — press Connect again and leave them ticked.`, false);
         }
+        const missing = refused.length + dropped.length;
         return page(`✅ ${email} connected`,
-          (refused.length ? `Connected for ${names(granted)} only: ${names(refused)} ${refused.length === 1 ? 'was' : 'were'} not granted (to add ${refused.length === 1 ? 'it' : 'them'}, press Connect again and leave ${refused.length === 1 ? 'it' : 'them'} ticked). ` : '') +
-          'You can close this tab. Back in Hatchabot, attach this account to any agent under its ⚙ Settings → Connections.', true);
+          (refused.length ? `Connected for ${names(granted)} only: ${names(refused)} ${refused.length === 1 ? 'was' : 'were'} not granted. ` : '') +
+          (dropped.length ? `It no longer has ${names(dropped)}, which it had before. The agents that use it lose ${dropped.length === 1 ? 'it' : 'them'} too once they have the new sign-in: within about ten minutes while they run, else at their next start. ` : '') +
+          (missing ? `To add ${missing === 1 ? 'it' : 'them'}, tick everything this account should have under ⚙ Settings → Connections, press Connect Google account… and leave it all ticked on Google's page. ` : '') +
+          'You can close this tab. Back in Hatchabot, attach this account to any agent on its Data tab, under Connections.', true);
       } catch (err) {
         return page('Not connected', String((err as Error).message ?? err).slice(0, 300), false);
       }
@@ -263,7 +266,7 @@ export function registerGoogleRoutes(app: FastifyInstance, ctx: RouteContext): v
       if (!parsed.success) return reply.code(400).send({ error: zodMessage(parsed.error) });
       const body = parsed.data ?? {};
       // Only the caller's own connection, judged again in the agent's connection turn (vault.attach).
-      const out = await vault.attach(agent, ownerIdOf(req), body.connectionId ?? undefined, body.gmailNoSend === true);
+      const out = await vault.attach(agent, ownerIdOf(req), body.connectionId ?? undefined, body.gmailNoSend ?? undefined);
       if (!out) return reply.code(404).send({ error: 'No such connection.' });
       // Deleted (or given to another account) while the attach waited its turn.
       if ('agentGone' in out) return reply.code(404).send({ error: 'Not found' });

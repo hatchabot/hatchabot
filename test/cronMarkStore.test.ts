@@ -458,9 +458,9 @@ it('each schedules service, the template tasks and the model review reach only t
   expectTypeOf<Parameters<typeof retryPendingSchedules>[0]>().toEqualTypeOf<TemplateDeps>();
   expectTypeOf<Parameters<typeof retryPendingSchedulesWhenUp>[0]>().toEqualTypeOf<TemplateDeps & { stop?: AbortSignal }>();
 
-  // The tasks: a task's note and quiet mark, and the template tasks still waiting.
+  // The tasks: a task's note and quiet mark, whether the agent has a TZ of its own, and the template tasks still waiting.
   type Tasks = Parameters<typeof createScheduledTasks>[0];
-  expectTypeOf<Flat<TasksStore>>().toEqualTypeOf<Flat<Marks<'cronNotes' | 'setCronNote' | 'addQuietedCron' | 'forgetAdoptFingerprint'> & ParkedOperations & TargetReads>>();
+  expectTypeOf<Flat<TasksStore>>().toEqualTypeOf<Flat<Marks<'cronNotes' | 'setCronNote' | 'addQuietedCron' | 'forgetAdoptFingerprint'> & Pick<Store, 'listAgentEnv'> & ParkedOperations & TargetReads>>();
   expectTypeOf<Tasks['store']>().toEqualTypeOf<TasksStore>();
   expectTypeOf<Shape<Omit<Tasks, 'store'>>>().toEqualTypeOf<{
     providerFor: (hostId: string) => RuntimeProvider;
@@ -481,7 +481,7 @@ it('each schedules service, the template tasks and the model review reach only t
 
   // The service the routes build is the three together (the agent read once).
   expectTypeOf<Flat<SchedulesDeps['store']>>()
-    .toEqualTypeOf<Flat<{ cronMarks: Omit<MarkOperations, 'recordCarriedTask'> } & SweepReads & TargetReads & Omit<ParkedOperations, 'getAgent'> & Omit<TriggerOperations, 'getAgent'>>>();
+    .toEqualTypeOf<Flat<{ cronMarks: Omit<MarkOperations, 'recordCarriedTask'> } & SweepReads & TargetReads & Pick<Store, 'listAgentEnv'> & Omit<ParkedOperations, 'getAgent'> & Omit<TriggerOperations, 'getAgent'>>>();
 
   // The model review: the quiet mark of its task made quiet.
   type Review = Parameters<typeof syncModelReviewCron>[0];

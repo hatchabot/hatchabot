@@ -6,6 +6,7 @@ import { requireSettledClass } from '../coordination/classDetach.js';
 import { telegramCredentialOwner } from '../../channels/telegramSpare.js';
 import { isPublishedRelease } from '../../openclaw/compatibility.js';
 import { stopAndConfirm } from '../coordination/quiesce.js';
+import { noteCopy } from '../coordination/dockerHold.js';
 import { CHANNEL_TOKEN_ENV, PORTABLE_STATE_DIR_ERROR } from '../../providers/portableConfig.js';
 import { moveCrossesDown } from '../../openclaw/configWriter.js';
 import { validIcon, validIconColor } from '../homeScreen/agentIcons.js';
@@ -281,7 +282,8 @@ export interface ExportManifest {
    * one (usageReadings' ranOnAnEarlierSource). Its transcripts come with it,
    * so its lifetime totals here include that time: the import marks them so
    * when it lands on another source (HB-1551). Ids of the other machine,
-   * never looked up here; absent in older files, which stay unmarked.
+   * looked up here only to tell a copy made here (its web chat, HB-2186);
+   * absent in older files, which stay unmarked.
    */
   ai: { vendor: string; model: string; models?: string[]; ranOn?: string; ranBefore?: string };
   /** The copy tells its recipient which credentials stayed on the source. */
@@ -294,6 +296,8 @@ export interface ExportManifest {
     displayName?: string;
     channelUserId?: string;
     status: 'active' | 'revoked';
+    /** Chats with it on the web, by an account of the Hatchabot it was made on (HB-2186). */
+    webChat?: boolean;
   }>;
   /**
    * Per-agent env vars WITH their secret values. A full export is a private
@@ -532,6 +536,7 @@ const ManifestSchema = z.object({
         displayName: z.string().max(64).optional(),
         channelUserId: z.string().regex(/^\d{1,32}$/).optional(),
         status: z.enum(['active', 'revoked']),
+        webChat: z.boolean().optional().catch(undefined),
       }),
     )
     .max(256),
@@ -709,7 +714,7 @@ export async function exportAgent(
     try { value = await secrets.get(e.secretRef); }
     catch {
       // The file a copy filters is checked against it before anything else (HB-1855), and a Rebuild needs it too.
-      if (e.name === 'OPENCLAW_CONFIG_PATH') throw new TransferError(`Env var "${e.name}" has no stored value (its secret is missing). Remove it in Settings → Environment, then export again.`);
+      if (e.name === 'OPENCLAW_CONFIG_PATH') throw new TransferError(`Env var "${e.name}" has no stored value (its secret is missing). Remove it on the agent's Advanced tab (Environment), then export again.`);
       missing.push(e.name); continue;
     }
     if (e.name === 'OPENCLAW_STATE_DIR' && value && posix.resolve('/home/node', value.replace(/^~\//, '')) !== '/home/node/.openclaw') {
@@ -848,7 +853,7 @@ export async function exportAgent(
   const inspection = await provider.inspectPortableState(agent.runtimeRef, portable, { skipSize: download, signal });
   const omittedEnv = new Set(inspection.omittedEnv);
   const broken = missing.find(name => !omittedEnv.has(name));
-  if (broken) throw new TransferError(`Env var "${broken}" has no stored value (its secret is missing). Remove it in Settings → Environment, then export again.`);
+  if (broken) throw new TransferError(`Env var "${broken}" has no stored value (its secret is missing). Remove it on the agent's Advanced tab (Environment), then export again.`);
   manifest.envVars = envVars.filter(e => !omittedEnv.has(e.name));
   if (botToken && inspection.telegramEnv && !omittedEnv.has('TELEGRAM_BOT_TOKEN') && !manifest.envVars.some(e => e.name === 'TELEGRAM_BOT_TOKEN')) {
     manifest.envVars.push({ name: 'TELEGRAM_BOT_TOKEN', value: botToken });
@@ -903,7 +908,7 @@ export async function exportAgent(
       if (!registrationOnly && !mayCopyBot()) throw new TransferError('The Telegram bot changed during export. Download a new copy.');
       if (agent.hibernatedAt) store.setHibernated(agentId, null);
       // A backup can follow a copy already running elsewhere. Preserve that earlier mark.
-      if (purpose === 'run-elsewhere') store.setAgentExportedAt(agentId, new Date().toISOString());
+      if (purpose === 'run-elsewhere') noteCopy(store, agentId, new Date().toISOString(), !!botToken);
       // An HTTP backup keeps its restart record until the full response finishes.
       if (downloadHold) store.clearAgentHold(agentId, 'download-stop', downloadHold);
       log('agent.exported', { agentId, bytes, ...(dropped.length ? { dropped } : {}) });
@@ -1756,6 +1761,12 @@ async function importAgentInner(
     // when the file seats that id as somebody else (one person, two seats).
     const known = store.knownChannelUserId(opts.ownerId);
     const ownerChannelUserId = known && !manifest.memberships.some((m) => m.role !== 'owner' && m.channelUserId === known) ? known : undefined;
+    // Web chat is an account's here, so it comes back only where the copy was
+    // made (HB-2186). A password account's id is made up here: if it is here,
+    // it is the one. A Google account has one id everywhere, so the source the
+    // agent ran on must be one of ours too: the file is not taken at its word.
+    const madeHere = !!manifest.ai.ranOn && !!store.getAIProfile(manifest.ai.ranOn);
+    const chatsHere = (userId: string) => !!store.localAccount(userId) || (madeHere && !!store.emailForOwner(userId));
     const previousOwnerIds = manifest.memberships.flatMap((m) => (m.role === 'owner' && m.channelUserId && m.channelUserId !== known ? [m.channelUserId] : []));
     for (const m of ordered) {
       const userId = m.role === 'owner' ? opts.ownerId : m.userId;
@@ -1779,6 +1790,7 @@ async function importAgentInner(
         channelUserId: m.role === 'owner' ? ownerChannelUserId : m.channelUserId,
         status: m.status,
         joinedAt: now,
+        webChat: m.role !== 'owner' && m.status === 'active' && !!m.webChat && chatsHere(m.userId),
       });
     }
     op.step('members');

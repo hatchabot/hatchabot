@@ -7,10 +7,11 @@ import type { RouteContext } from '../routeContext.js';
 /**
  * PUT /v1/agents/:id/params (HB-0814): the values, or a reset. Each is read
  * as before: `values` is checked by the service in its own words
- * ("Malformed setup values."), `reset` is yes when truthy, and a body that
+ * ("Malformed setup values."), and so is `was`, what the form showed of them
+ * before they were changed (HB-2207); `reset` is yes when truthy, and a body that
  * is not an object is read as without either (the service's 400).
  */
-const SetupValuesBody = z.object({ values: z.unknown().optional(), reset: z.unknown().optional() });
+const SetupValuesBody = z.object({ values: z.unknown().optional(), was: z.unknown().optional(), reset: z.unknown().optional() });
 
 /** A sha256 as the look gives it: 64 lowercase hex. */
 const SHA256 = z.string().regex(/^[0-9a-f]{64}$/);

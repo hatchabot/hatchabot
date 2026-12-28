@@ -1,5 +1,5 @@
 import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
 import { machineLoginOnly } from '../../domain/sourceRules.js';
 import { imageRepository } from '../../domain/imageRepository.js';
@@ -11,6 +11,7 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { createAgentRecord } from '../provisioning/setup.js';
+import { agentTimeZone } from '../schedules/timezone.js';
 import { createDoormen } from './doormen.js';
 import { slugify } from '../../domain/slug.js';
 import { keyedLock } from '../../util/queues.js';
@@ -73,8 +74,12 @@ export interface HatchabotAgent {
    * a time, none yet, the agent cap). `wanted`: the AI source asked for.
    */
   create(ownerId: string, wanted: string | null | undefined, rowMade?: () => void): Promise<OpsRefusal | { agent: Agent }>;
-  /** Save the operator's profile and push it into their running agents, waiting for busy ones; how many are owed it. */
-  setOperatorProfile(ownerId: string, content: string): { pushing: number };
+  /**
+   * Save the operator's profile and push it into their running agents, waiting for busy ones; how many are owed it.
+   * `expected`: the revision the text was written from (profileRevision, HB-2208). Another one is saved by now: nothing is,
+   * and the answer is `changed`. Without it (a page from before it, a script) the profile is replaced whatever it is now.
+   */
+  setOperatorProfile(ownerId: string, content: string, expected?: string | null): { pushing: number } | { changed: true };
   /** End the lockdown check's timer: at shutdown. */
   stop(): void;
 }
@@ -145,6 +150,9 @@ export function createOpsTurns(
 
   return { opsAgentOf, runTurn: runOpsTurn, notifier: opsNotifier };
 }
+
+/** The revision of an operator's profile, as a file's (HB-2111): the SHA-256 of its text in hex, null for none. */
+export const profileRevision = (content: string): string | null => (content ? createHash('sha256').update(content, 'utf8').digest('hex') : null);
 
 export function createHatchabotAgent(deps: HatchabotAgentDeps,
   turns = createOpsTurns(() => deps.store.listAllActiveAgents(), deps.providerFor, deps.forgetSessions, (detail, event) => deps.log.info(detail, event)),
@@ -229,7 +237,7 @@ export function createHatchabotAgent(deps: HatchabotAgentDeps,
         name: 'Morning fleet check',
         message: OPS_DIGEST_MESSAGE,
         cron: '0 8 * * *',
-        tz: Intl.DateTimeFormat().resolvedOptions().timeZone || undefined,
+        tz: agentTimeZone(), // the agents' zone, not always this machine's (HB-2194)
       }]);
       return { agent };
     }, 'immediate');
@@ -259,7 +267,10 @@ export function createHatchabotAgent(deps: HatchabotAgentDeps,
   };
 
   // ---- operator identity profile --------------------------------------------
-  const setOperatorProfile = (ownerId: string, content: string): { pushing: number } => {
+  const setOperatorProfile: HatchabotAgent['setOperatorProfile'] = (ownerId, content, expected) => {
+    // This very text there already (Save pressed again, its first answer lost) is saved.
+    const now = store.getOperatorProfile(ownerId);
+    if (expected !== undefined && now !== content && profileRevision(now) !== expected) return { changed: true };
     // Push the new identity into the operator's RUNNING agents now (rewrites the
     // managed AGENTS.md section live — no rebuild); stopped agents pick it up on
     // their next provision. Best-effort per agent.

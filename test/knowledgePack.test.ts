@@ -288,7 +288,12 @@ describe('docs/troubleshooting.md', () => {
     const bad: string[] = [];
     for (const e of entries) {
       const title = e.split('\n')[0]!.slice(0, 70);
-      for (const f of ['Check', 'Cause', 'Fix', 'Fixed in', 'Code']) if (!new RegExp(`^- \\*\\*${f}:\\*\\*`, 'm').test(e)) bad.push(`${title}: no ${f}`);
+      for (const f of ['Check', 'Cause', 'Fix', 'Fixed in', 'Code']) {
+        const n = [...e.matchAll(new RegExp(`^- \\*\\*${f}:\\*\\*`, 'gm'))].length;
+        if (!n) bad.push(`${title}: no ${f}`);
+        // A merge that kept both sides of a changed line left the old advice beside the new, and an old marker beside its release (HB-1969).
+        if (n > 1) bad.push(`${title}: ${f} is there ${n} times`);
+      }
       const fixed = /^- \*\*Fixed in:\*\*\s*(.*)$/m.exec(e)?.[1] ?? '';
       for (const [, v] of fixed.matchAll(/`v(\d+\.\d+\.\d+)`/g)) if (!releases.has(v!)) bad.push(`${title}: v${v} is not a release in CHANGELOG.md or docs/changelog/`);
       if (fixed && !/`v\d+\.\d+\.\d+`|—/.test(fixed)) bad.push(`${title}: Fixed in is a version in backticks or —`);
@@ -299,25 +304,47 @@ describe('docs/troubleshooting.md', () => {
     expect(bad).toEqual([]);
   });
 
+  it('every `hatchabot …` command it and the README name is one the CLI has (HB-2199)', () => {
+    const cli = codeOnly('src/cli.ts', read('src/cli.ts'));
+    const unknown = [playbookText(process.cwd()) ?? '', read('README.md')].flatMap((text) => [
+      ...[...text.matchAll(/`hatchabot ([a-z][a-z-]*)(?=[ `])/g)].map((m) => m[1]!).filter((word) => !cli.includes(`'${word}'`)),
+      ...[...text.matchAll(/`hatchabot accounts ([a-z][a-z-]*)/g)].map((m) => m[1]!).filter((sub) => !cli.includes(`sub === '${sub}'`)).map((sub) => `accounts ${sub}`),
+    ]);
+    expect([...new Set(unknown)]).toEqual([]);
+  });
+
   // A fix not released yet says so (`— (unreleased, HB-NNNN)`), and the release that ships it writes
   // its version there with scripts/fixed-in.mjs (HB-1925): a marker in words it cannot place would stop
   // that release's version commit at scripts/release.sh, so it is refused here, when it is written.
   // Which fields say so is found here by words listed by hand, not by the script's MARKER (review point 5:
   // "awaiting release" passed both): a new way of saying it fails here until the script knows it.
-  const NOT_OUT = /\b(?:unreleased|not (?:yet )?released|pending|awaiting|next release|upcoming|branch)\b/i;
-  it('every "Fixed in" that says a fix is unreleased is one scripts/fixed-in.mjs knows and can fill', () => {
-    const stuck: string[] = [];
-    let seen = 0;
-    for (const f of ['docs/troubleshooting.md', ...readdirSync('docs/troubleshooting').filter((n) => n.endsWith('.md')).map((n) => `docs/troubleshooting/${n}`)]) {
-      for (const e of entriesOf(read(f))) {
-        const field = e.field?.text ?? '';
-        if (!NOT_OUT.test(field)) continue;
-        seen++;
-        if (!pendingClauses(field).length || fillLine(field, '9.9.9') === null) stuck.push(`${f}: ${e.title.slice(0, 70)}: ${field}`);
-      }
+  const NOT_OUT = /\b(?:unreleased|not (?:yet )?released|pending|awaiting|next release|release after|upcoming|branch)\b/i;
+  /** The entries of `text` whose Fixed in says a fix is not out, and those of them the script cannot fill. */
+  const notOut = (file: string, text: string) => {
+    const seen: string[] = [], stuck: string[] = [];
+    let fields = 0;
+    for (const e of entriesOf(text)) {
+      if (e.field) fields++;
+      const field = e.field?.text ?? '';
+      if (!NOT_OUT.test(field)) continue;
+      seen.push(e.title);
+      if (!pendingClauses(field).length || fillLine(field, '9.9.9') === null) stuck.push(`${file}: ${e.title.slice(0, 70)}: ${field}`);
     }
-    expect(seen).toBeGreaterThan(0);
-    expect(stuck, 'Write it as `- **Fixed in:** — (unreleased, HB-NNNN)`').toEqual([]);
+    return { fields, seen, stuck };
+  };
+  it('every "Fixed in" that says a fix is unreleased is one scripts/fixed-in.mjs knows and can fill', () => {
+    // Shown on made-up entries: the real playbook has none left once each names its release (HB-1969).
+    const made = ['— (unreleased, HB-0001).', 'not yet released (HB-0002)', 'the release after `v1.0.0`', '`v1.0.0` (HB-0003).', '—']
+      .map((field, i) => `### Entry ${i}\n\n- **Check:** x\n- **Fixed in:** ${field}\n- **Code:** y\n`).join('\n');
+    expect(notOut('made-up.md', made)).toEqual({
+      fields: 5, seen: ['Entry 0', 'Entry 1', 'Entry 2'],
+      stuck: ['made-up.md: Entry 1: - **Fixed in:** not yet released (HB-0002)', 'made-up.md: Entry 2: - **Fixed in:** the release after `v1.0.0`'],
+    });
+    const found = ['docs/troubleshooting.md', ...readdirSync('docs/troubleshooting').filter((n) => n.endsWith('.md')).map((n) => `docs/troubleshooting/${n}`)]
+      .map((f) => notOut(f, read(f)));
+    // Every entry's field was read, so an empty list is no broken reader.
+    expect(found.reduce((n, f) => n + f.fields, 0)).toBe(entries.length);
+    expect(found.flatMap((f) => f.stuck), 'Write it as `- **Fixed in:** — (unreleased, HB-NNNN)`').toEqual([]);
   });
 
   // The index lists areas, not entries (HB-1632): a pointer names the area file, and the entry is there, its
@@ -347,6 +374,71 @@ describe('docs/troubleshooting.md', () => {
       const text = existsSync(f) ? read(f) : '';
       for (const [re, what] of PUBLIC) expect(re.test(text), `${f} has ${what}: ${re.exec(text)?.[0]}`).toBe(false);
     }
+  });
+});
+
+/**
+ * "Settings → X", in the docs and in what the app says, is a tab of the page's
+ * own list (`V2_SETTINGS`), and "its X tab" one of an agent's (`V2_TABS`):
+ * well over a hundred places still named tabs that had been renamed or merged
+ * (Settings → AI sources, → Access, → Images), so people were sent to places
+ * the app does not have (HB-2107). Only the tab is checked, not what follows
+ * it: "Settings → Connections → Voice & media", once that part had moved to
+ * AI, would pass.
+ */
+describe('the tabs the docs and the app send people to are there (HB-2107)', () => {
+  const labels = (file: string, list: string) => [...(read(file).split(`const ${list} = [`)[1]?.split('];')[0] ?? '').matchAll(/\['\w+', '([^']+)'/g)].map((m) => m[1]!);
+  const inSettings = labels('web/app/settings.js', 'V2_SETTINGS');
+  const onAgent = labels('web/app/sheet.js', 'V2_TABS');
+  // What may stand between the words: spaces, tags, Markdown, quotes, an emoji, a joined string's `' + '`.
+  const GAP = '(?:<[^>]*>|[^\\w<→.;:(){}$])*';
+  const SETTINGS = new RegExp(`Settings${GAP}→${GAP}([A-Z][A-Za-z]*(?: sources| keys)?)`, 'g');
+  const ITS_TAB = new RegExp(`\\b(?:[Ii]ts|[Aa]gent\\\\?['’]s)${GAP}([A-Z][A-Za-z]*)${GAP}tab\\b`, 'g');
+  /** The tabs `text` names, as written: every one, and those that are on neither list. */
+  const tabsNamed = (text: string) => {
+    const words = text.replace(/\n[\s>]*/g, ' ');
+    const found = [...[...words.matchAll(SETTINGS)].map((m) => ({ tab: `Settings → ${m[1]}`, there: inSettings.includes(m[1]!) })),
+      ...[...words.matchAll(ITS_TAB)].map((m) => ({ tab: `its ${m[1]} tab`, there: onAgent.includes(m[1]!) }))];
+    return { all: found.length, gone: found.filter((f) => !f.there).map((f) => f.tab) };
+  };
+  // Another product's settings, and words about how Hatchabot's own were.
+  const OTHERS = [
+    'docs/voice.md: Settings → Talk', // OpenClaw's
+    'docs/runner-setup.md: Settings → Sharing', 'web/index.html: Settings → Sharing', // macOS
+    'src/orchestrator/apps/gitSource.ts: Settings → Deploy keys', 'web/app/connections.js: Settings → Deploy keys', // the git host's
+    'web/app/setup.js: Settings → API keys', // the Anthropic console's
+    'docs/channel-parity.md: Settings → Telegram', 'docs/channel-parity.md: Settings → Discord', // the request, quoted
+    'docs/troubleshooting/telegram-discord-and-slack-1.md: Settings → Telegram', // the entry on where it went
+    ...['Settings → AI sources', 'Settings → Access', 'Settings → Images', 'Settings → Data', 'its Environment tab'].map((t) => `docs/troubleshooting/the-web-app.md: ${t}`), // the entry on where each one is now
+    'docs/features.md: its Tools tab', 'docs/features.md: its Health tab', // the old Status page's
+  ];
+  // Written for their day: what changed when, plans, and audits.
+  const HISTORY = /^docs\/(?:changelog|deck)\/|^docs\/audit|-design\.md$|-runs\.md$|^docs\/architecture-spec\.md$/;
+  const walk = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((d) => (d.isDirectory() ? walk(join(dir, d.name)) : [join(dir, d.name)]));
+  const docs = () => ['README.md', 'AGENTS.md', ...walk('docs').filter((f) => f.endsWith('.md') && !HISTORY.test(f))].map((f) => ({ file: f, text: read(f) }));
+  /** What the app and the scripts say: their text without comments. */
+  const said = () => [
+    ...[...walk('src').filter((f) => /\.(?:ts|mjs|cjs)$/.test(f)), ...walk('web/app').filter((f) => f.endsWith('.js'))].map((f) => { const s = refSource(f); return { file: f, text: s.kind === 'file' ? s.text : '' }; }),
+    { file: 'web/index.html', text: read('web/index.html').replace(/<style>[\s\S]*?<\/style>|<!--[\s\S]*?-->/g, ' ') },
+    ...['install.sh', ...walk('scripts').filter((f) => f.endsWith('.sh'))].map((f) => ({ file: f, text: read(f).replace(/^\s*#.*$/gm, '') })),
+  ];
+
+  it('reads the page\'s own lists, and tells a tab that is there from one that is not, however it is written', () => {
+    expect(inSettings).toEqual(expect.arrayContaining(['You', 'AI', 'Messaging', 'Advanced']));
+    expect(onAgent).toEqual(expect.arrayContaining(['Overview', 'Data', 'Telegram', 'Advanced']));
+    expect(tabsNamed('⚙ Settings → AI, <b>⚙ Settings</b> → <b>You</b>, **Settings →\n  Messaging → Telegram**, its **Data** tab, the agent\'s Schedule tab').gone).toEqual([]);
+    expect(tabsNamed('⚙ Settings → AI sources, <b>Settings</b> → <b>Access</b>, **Settings →\n> Images**, `Settings → ` + \'Bot pool\', its Peers tab, the agent\\\'s **Runtime** tab').gone)
+      .toEqual(['Settings → AI sources', 'Settings → Access', 'Settings → Images', 'Settings → Bot', 'its Peers tab', 'its Runtime tab']);
+  });
+
+  it('every tab named in the docs, the playbook, the app and the scripts is one of them', () => {
+    const read1 = docs().map((d) => ({ file: d.file, ...tabsNamed(d.text) })), read2 = said().map((d) => ({ file: d.file, ...tabsNamed(d.text) }));
+    // Both were read: hundreds in the docs, tens in the app.
+    expect(read1.reduce((n, d) => n + d.all, 0)).toBeGreaterThan(500);
+    expect(read2.reduce((n, d) => n + d.all, 0)).toBeGreaterThan(80);
+    const gone = [...new Set([...read1, ...read2].flatMap((d) => d.gone.map((t) => `${d.file}: ${t}`)))];
+    expect(gone.filter((g) => !OTHERS.includes(g)), 'The page has no such tab: name the one it is on now (V2_SETTINGS in web/app/settings.js, V2_TABS in web/app/sheet.js)').toEqual([]);
+    expect(OTHERS.filter((o) => !gone.includes(o)), 'No longer said: take it off OTHERS').toEqual([]);
   });
 });
 

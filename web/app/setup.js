@@ -21,6 +21,7 @@ function resetSetupOpening() {
 
 let backupAgeH = null; // hours since the newest backup set; null = unknown or not the machine owner
 let backupIncomplete = false; // the newest set's run failed or never finished (review, 2026-09-29)
+let backupSilent = ''; // the server's words while the backup folder does not answer (a NAS asleep or off)
 /** What this machine knows about its own tailnet, for the HTTPS setup step. */
 let tailnet = null;
 
@@ -40,7 +41,12 @@ async function loadBackupAge() {
     const newest = (r.backups ?? [])[0];
     backupAgeH = newest ? (Date.now() - Date.parse(newest.date + 'T03:30:00')) / 3600_000 : null;
     backupIncomplete = newest?.complete === false;
-  } catch { backupAgeH = null; backupIncomplete = false; } // not the host owner, or no backups configured
+    backupSilent = '';
+  } catch (e) {
+    // A folder that does not answer says nothing of the backups: what the last look said stands, as on the machine line (HB-2215).
+    backupSilent = e.status === 503 ? e.message : '';
+    if (!backupSilent) { backupAgeH = null; backupIncomplete = false; } // not the host owner, or no backups configured
+  }
 }
 
 /**
@@ -77,7 +83,7 @@ function setupSteps() {
       <p class="sub" style="margin:4px 0 6px">A Claude subscription (Pro or Max) powers every agent. On the machine running Hatchabot, run
         <code>npm i -g @anthropic-ai/claude-code</code>, then <code>claude</code> once to log in, then <code>claude setup-token</code> and paste the token here.
         Anthropic's terms ask software from other developers to use an API key rather than a plan's sign-in: check
-        <a href="https://code.claude.com/docs/en/legal-and-compliance" target="_blank" rel="noopener">them</a> before you rely on this. An API key works the same way (⚙ AI sources).</p>
+        <a href="https://code.claude.com/docs/en/legal-and-compliance" target="_blank" rel="noopener">them</a> before you rely on this. An API key works the same way (⚙ Settings → AI).</p>
       <label>Model</label>
       <select id="setupModel" style="width:auto">
         <option value="claude-opus-4-8">Claude Opus 4.8 (best)</option>
@@ -126,7 +132,7 @@ function setupSteps() {
       body: tailnetStepBody() }]),
     ...(managed ? [] : [{ key: 'backup', done: backupAgeH !== null && backupAgeH < 48 && !backupIncomplete, title: backupAgeH !== null && backupAgeH < 48 && !backupIncomplete ? 'Backups are running' : 'Check a backup has actually run', body: html`
       <p class="sub" style="margin:4px 0 6px">Agents keep everything on a volume — memory, files, members. A nightly backup set is what stands between that and a bad day,
-        and a backup nobody has looked at is not a backup. ${backupAgeH === null ? 'Nothing has been backed up yet.' : `The newest set is ${Math.round(backupAgeH / 24)} days old${backupIncomplete ? ', and it is incomplete' : ''}.`}</p>
+        and a backup nobody has looked at is not a backup. ${backupAgeH === null ? backupSilent || 'Nothing has been backed up yet.' : `The newest set is ${Math.round(backupAgeH / 24)} days old${backupIncomplete ? ', and it is incomplete' : ''}.`}</p>
       <div class="actions" style="justify-content:flex-start"><button class="primary" ${onAction('click', 'openAiDlg', ["backups"])}>Open Backups</button></div>` }]),
     { key: 'gemini', optional: true, done: fleetKeys.media === true,
       title: fleetKeys.media === true ? 'Shared Gemini key saved (not tested)' : fleetKeys.media === false ? 'Add a shared key for Telegram voice notes' : 'Shared Gemini key status unavailable',
@@ -329,7 +335,7 @@ function renderSetup() {
     setupPaint(el, html`<div class="card">
       <div class="name">Welcome 👋</div>
       <p class="sub" style="margin:6px 0">Your account is ready, but no AI source has been shared with it yet — agents need one to think with.</p>
-      <p class="sub" style="margin:0 0 10px"><b>Ask whoever runs this server</b> to open ⚙ Settings → AI sources and tick <b>Shared</b> on theirs. It takes them one click, and their plan covers your agents.</p>
+      <p class="sub" style="margin:0 0 10px"><b>Ask whoever runs this server</b> to open ⚙ Settings → AI and tick <b>Shared</b> on theirs. It takes them one click, and their plan covers your agents.</p>
       <p class="sub" style="margin:0">Or bring your own: <a href="#" ${onAction('click', 'openAiDlg', ["ai"], 'prevent')}>add an API key</a> — billed to you, per token.</p>
     </div>`);
     return;

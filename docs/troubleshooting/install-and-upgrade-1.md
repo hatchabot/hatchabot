@@ -24,7 +24,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the doctor line itself; `docker info` in a terminal.
 - **Cause:** the Docker daemon is not running (Docker Desktop closed on a Mac), or on Linux your user is not in the docker group.
 - **Fix:** start Docker. On Linux: `sudo usermod -aG docker $USER`, then log out and in (and see the entry above). Since HB-1728 the doctor asks the Docker the service is on (the docker context its start wrote down), and since HB-1732 it names it: "Docker does not answer on the docker context "…", the one Hatchabot's service runs its agents on", with both ways on: start that Docker, or `DOCKER_CONTEXT=<its context>` in `.env`, then restart Hatchabot. When the doctor is fine and Hatchabot says Docker did not answer, see "Hatchabot says Docker did not answer, or its agents are missing, while `docker info` in a terminal works" in [docker-disk-and-memory.md](docker-disk-and-memory.md).
-- **Fixed in:** — (the context named, HB-1732, pending release)
+- **Fixed in:** — (the context named since `v2.204.0`, HB-1732)
 - **Code:** `src/doctor.ts` — `doctorReport`, `dockerUnreachedLine`
 
 ### `hatchabot doctor`: "Control plane not answering at http://localhost:8080" (or at an old port), while the app works on another port or address
@@ -61,6 +61,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade: doctor skips the name check for the address the `.env` binds to too, when that is an IP address (a bind that is a name is checked by name, as a certificate can hold it), and still checks that the certificate is the install's own. Each probe uses its own connection, so one that skipped the name check lets no later one through. On an older release: `hatchabot doctor --url https://<a name the certificate holds>:<port>`.
 - **Fixed in:** `v2.178.0`
 - **Code:** `src/doctor.ts` — `probeControlPlane`, `gatherFacts`
+
+### `hatchabot doctor`: "Control plane not answering … (unable to verify the first certificate)", with a certificate made by mkcert or your own authority
+- **Symptom:** the app answers in a browser and the other `hatchabot` commands work, but doctor says "Control plane not answering at https://localhost:<port> (unable to verify the first certificate)".
+- **Check:** `openssl x509 -in <the file HATCHABOT_TLS_CERT names> -noout -subject -issuer` prints two different names, and that file does not hold the issuer's certificate.
+- **Cause:** doctor took the install's certificate only when it was self-signed, or when the authority that signed it was in the file or a known one. The other commands take the certificate as the file names it.
+- **Fix:** nothing is wrong with the install. Upgrade: doctor takes the certificate as the other commands do.
+- **Fixed in:** `v2.212.0` (HB-1429).
+- **Code:** `src/doctor.ts` — `probeControlPlane`; `src/config/installTls.ts` — `pinnedRequest`
 
 ### `hatchabot doctor`: "Control plane not checked … the install's certificate, HATCHABOT_TLS_CERT=…, cannot be used"
 - **Symptom:** doctor says "Control plane not checked at https://localhost:<port>: the install's certificate, HATCHABOT_TLS_CERT=<file>, cannot be used: there is no such file" (or "this user may not read it", "it is a folder", "there is no PEM certificate in it"). Before the fix it probed the listener without the certificate and said "Control plane not answering at … (… self-signed certificate …)", or gave the file's `EACCES`, which named neither the setting nor what to do.
@@ -175,6 +183,24 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.173.0`
 - **Code:** `src/orchestrator/diagnostics/problemReport.ts` — `maskWords`, `judgePath`, `maskAddress`
 
+### Report a problem left a Telegram bot's token inside its web address in the issue
+
+- **Symptom:** a draft, a log line or an agent's timeline shows `https://api.telegram.org/bot…` or `/file/bot…` with the bot's token after `bot`; or a shared copy that holds such an address says nothing of "things that look like passwords or keys".
+- **Check:** the version is `v2.211.1` or older, and the bot is not one of the report's own agents' (those are masked by their value).
+- **Cause:** the rule for a bot's token wanted a break between words before its number, and there is none between `bot` and the number.
+- **Fix:** upgrade: the token is `***` there too, in drafts kept before as well. If an issue already shows one, revoke it with @BotFather (/revoke), then give the agent the new one.
+- **Fixed in:** `v2.212.0` (HB-2166).
+- **Code:** `src/domain/redact.ts` — `CREDENTIAL_RULES`; `src/domain/personalData.ts` — `scanPersonalData`.
+
+### Report a problem left a key written after "API key:" in the issue
+
+- **Symptom:** a draft shows `API key: …` or `Secret key: …` with the key after it, in the agent's log or in your own words; `API key …` with no colon is masked.
+- **Check:** the version is `v2.211.1` or older, and the key has under 40 characters (a longer one, or one that starts with `sk-`, is masked by its shape).
+- **Cause:** the rule for a key after its name in plain words wanted a space there, and the rules for a setting want the name in one piece (`api_key:`).
+- **Fix:** upgrade: a value with a letter and a digit goes after a colon or an equals sign too, also after `Access key:`, `Private key:` and the like. If an issue already shows a key, replace the key at its provider: editing the issue does not take it back.
+- **Fixed in:** `v2.212.0` (HB-2165).
+- **Code:** `src/orchestrator/diagnostics/problemReport.ts` — `maskCredentialForms`.
+
 ### Report a problem answers 500 on every draft after a runner was added
 - **Check:** `GET`, `POST` or `PATCH` on `/v1/problem-reports` answers 500 with `URI malformed`, and a runner's address has a bad `%` in its user: `tcp://a%ZZ@host:2376`.
 - **Cause:** `endpointIdentity` decoded the user outside its `try`, and `reportRedaction` reads every runner row.
@@ -263,14 +289,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### Shared host: an upgrade fetched the runtime image, but the tenant's daemon still has the old one
 - **Check:** `.env` sets `DOCKER_HOST`; `DOCKER_HOST=<that value> docker image inspect hatchabot-runtime:latest --format '{{ index .Config.Labels "org.agentclaw.openclaw-version" }}'` shows the older OpenClaw.
 - **Cause:** `upgrade.sh` and the channel timer do not read `.env`, so the image step used the default daemon.
-- **Fix:** upgrade. Until then, Settings → Advanced → Runtime images, or `DOCKER_HOST=<that value> ./scripts/build-runtime-image.sh`.
+- **Fix:** upgrade. Until then, `DOCKER_HOST=<that value> ./scripts/build-runtime-image.sh` in the install folder.
 - **Fixed in:** `v2.173.0`
 - **Code:** `scripts/upgrade.sh` — `DOCKER_HOST`
 
 ### A full disk reads as "No bundle for vX yet", or the installer goes on to "using the native install instead"
 - **Check:** `df -h <install folder>` and `df -h /tmp` show little free. The upgrade's log repeats "No bundle for…", or a first install has tar's "No space left on device" just before it asks for git and build tools.
 - **Cause:** any download failure read as no bundle yet, and any unpack failure on a first install as a bundle that cannot be used.
-- **Fix:** free about 1 GB (`docker system prune`, old backup sets), then try again. Each now says the disk is full, with the space free, and exits without going on to a heavier install. A folder beside the install that this user cannot write is said as that instead: fix its permissions.
+- **Fix:** free about 1 GB (`docker image prune`, `docker builder prune`, old backup sets; never `docker system prune`, which removes stopped agents' containers too), then try again. Each now says the disk is full, with the space free, and exits without going on to a heavier install. A folder beside the install that this user cannot write is said as that instead: fix its permissions.
 - **Fixed in:** `v2.173.0`
 - **Code:** `scripts/upgrade.sh` — `disk_full`, `no_stage`; `install.sh` — `install_bundle`, `bundle_room`
 
@@ -296,11 +322,12 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/machines/runnerSetup.ts` — `parseSshEndpoint`; `src/orchestrator/machines/hosts.ts` — `addProblem`; `src/api/machine/machineRoutes.ts` — `/v1/hosts`
 
 ### "I upgraded but nothing changed"
-- **Check:** `hatchabot doctor` prints "Checkout has local changes (…) — the installer refuses to upgrade over them", or "Running vX, but the stable channel names vY".
-- **Cause:** a git-checkout install will not move over local edits, and an upgrade that was refused leaves the old release running.
-- **Fix:** `git -C <install dir> stash` (or commit the changes), then `hatchabot upgrade`. A bundle install has no checkout and never shows this.
-- **Fixed in:** —
-- **Code:** `src/doctor.ts` — `checkoutFacts`
+- **Symptom:** an upgrade says `… has local changes`, or ends with the old release still running.
+- **Check:** `hatchabot doctor` prints "Checkout has local changes (…) — an upgrade refuses to go over them", or "Running vX, but the stable channel names vY". `git -C <install dir> status --short` lists the files: `??` is one the release does not have, such as a Mac's `.DS_Store` or an editor's `.env~`.
+- **Cause:** a git-checkout install will not move over local edits, nor over a file that is not the release's, and an upgrade that was refused leaves the old release running. Up to v2.211.1 the advice was `git stash` alone, which leaves a file git does not track where it is, so the next try was refused as well.
+- **Fix:** move each `??` file out of the folder (`mv -i <install dir>/<file> ~/`), put edits of the release's own files aside with `git -C <install dir> stash`, then `hatchabot upgrade`. The doctor prints the commands with the files' names. `.DS_Store` and editors' `~` copies no longer count. A bundle install has no checkout and never shows this.
+- **Fixed in:** `v2.212.0` (HB-2191).
+- **Code:** `src/doctor.ts` — `checkoutFacts`; `scripts/upgrade.sh`; `install.sh`
 
 ### Doctor said "hatchabot upgrade vX (keeps the channel)", and after running it upgrades stopped and the public address answers 503
 - **Check:** `cat <install>/data/channel` prints a version rather than a channel, and `hatchabot doctor` says "Pinned to vX" or that the automatic-upgrades safeguard is off.
@@ -341,7 +368,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** `docker image ls hatchabot-runtime`, on the Docker the service runs on: since HB-1728 the doctor looks there (the docker context its start pinned, which its line `docker context "…", the service's` names), so add `--context <that name>` when the docker CLI's current context is another.
 - **Cause:** the image was removed (a `docker system prune -a`, say) or never downloaded.
 - **Fix:** `hatchabot upgrade-image`: it builds on the Docker the service runs on, and pulls the published image, building only if that fails. `./scripts/build-runtime-image.sh` in the install directory does the same, but on the docker CLI's current context, which after Docker Desktop opened on Linux is another one, and the doctor goes on saying the image is missing.
-- **Fixed in:** — (the doctor's fix line names `hatchabot upgrade-image` from HB-1728, pending release)
+- **Fixed in:** — (the doctor's fix line names `hatchabot upgrade-image` since `v2.204.0`, HB-1728)
 - **Code:** `src/doctor.ts` — `runtimeImage`, `doctorReport`; `src/cli.ts` — `upgrade-image`; `scripts/build-runtime-image.sh`
 
 ### After re-running setup, new agents still run an old OpenClaw, and setup said "Runtime image already present"
@@ -391,8 +418,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** `docker context ls`, as the user Hatchabot runs as, lists the context the record names (`head -1 data/hatchabot.sqlite.docker-context`), and `docker --context <it> volume ls | grep hatchabot-` lists the agents' volumes there. The refusal names the Docker it asked: `DOCKER_HOST=…`, or a context.
 - **Cause:** the agents are on a Docker this run did not ask. Docker Engine and Docker Desktop each keep their own containers and volumes, and each user has their own docker config: a purge run with `sudo`, or as another user, or after the context was removed, asks another Docker. Before HB-1728's review a purge read that as "no agents", deleted the database and `.env` (the only record of the agents, and the key to their data), and left their containers and volumes behind. A `DOCKER_CONTEXT` or `DOCKER_HOST` exported in the shell is not used: only `.env`'s, or the context the service's start pinned, as the service does.
 - **Fix:** run it as the user Hatchabot runs as. If the agents are on another Docker than the record names, name it in `.env` (`DOCKER_CONTEXT=<a context of this client>`, or `DOCKER_HOST=…`) and run it again. If the agents are gone from this machine for good (or never started), `--purge-anyway` goes on with whatever Docker answers. A Docker that does not answer at all is still refused, even then (the entry above).
-- **Fixed in:** — (HB-1728, pending release)
-A purge that lost Docker part-way after removing every volume it listed says to run the next one with `--purge-anyway`, as that one finds none of them.
+- **Fixed in:** `v2.204.0` (HB-1728). A purge that lost Docker part-way after removing every volume it listed says to run the next one with `--purge-anyway`, as that one finds none of them.
 - **Code:** `scripts/uninstall.sh` — `--purge-anyway`, `agent_names` (`local`), `LOCAL_REFS`, `asked_docker`, `CONTEXT_STOPS`; `scripts/service-env.sh` — `service_docker_context`
 
 ### `uninstall.sh --purge` deleted other files in the folder that held a moved database
@@ -437,6 +463,22 @@ A purge that lost Docker part-way after removing every volume it listed says to 
 - **Fix:** upgrade, then run uninstall again. Already purged: `docker rm -f agentclaw-<short>` and `docker volume rm agentclaw-vol-<short>` for each one `docker ps -a` lists (their data cannot be read without the deleted key).
 - **Fixed in:** `v2.171.0`
 - **Code:** `scripts/uninstall.sh` — `agent_names`, `VOL_NAMES`; `src/domain/dockerNames.ts` — `dockerNames`
+
+### Uninstall said Hatchabot is no longer running, but its web app still answers (it was run after `su -` or `sudo -iu`)
+- **Symptom:** `uninstall.sh` ended with "Hatchabot is no longer running or installed on this machine.", and the app is still up; after a `--purge`, on a database that is gone. From the release with the fix it stops instead: "could NOT stop hatchabot.service (systemd says nothing) — kept", then "systemd gave no answer: this shell cannot reach the user's own systemd (no user bus)", exit 1, nothing removed. In the same shell `follow-channel.sh --uninstall` and `follow-latest.sh --uninstall` said "Stopped following …" while their timer went on upgrading the machine.
+- **Check:** `systemctl --user status hatchabot` in that shell says "Failed to connect to bus", and `echo "$XDG_RUNTIME_DIR"` prints an empty line.
+- **Cause:** a shell got with `su` or `sudo -u` has no way to the user's own systemd, which runs Hatchabot, so every `systemctl --user` fails there. Before the fix uninstall read that as "no such unit": it passed over the running service, stopped the agents and, with `--purge`, deleted the database and `.env` under it.
+- **Fix:** log in as the user Hatchabot runs as (SSH, or at the machine), or in that shell run `export XDG_RUNTIME_DIR=/run/user/$(id -u)`, then run the uninstall again: it stops the service that was left running and removes its units. A timer left running is stopped the same way, by its script's `--uninstall` run again. Where systemd does not run the machine at all (WSL without it, a container) no unit can be running: uninstall goes on, removes the unit files, and says it stopped no server; stop one you started by hand yourself. If that user's systemd cannot be started on this machine, delete `~/.config/systemd/user/hatchabot*` by hand, then run it again.
+- **Fixed in:** `v2.212.0` (HB-2174).
+- **Code:** `scripts/uninstall.sh` — `NO_BUS`, `no_systemd`; `scripts/systemd-quote.sh` — `stop_user_timer`
+
+### `sudo ./scripts/uninstall.sh` said Hatchabot is gone, but it still runs; with `--purge` its data was deleted under it
+- **Symptom:** run with `sudo`, uninstall ended with "Hatchabot is no longer running or installed on this machine.", having named no unit it stopped, and the app is still up. With `--purge` the database and `.env` are gone too. From the release with the fix it stops first: "✗ This is root, and Hatchabot runs as …, whose checkout this is (…/hatchabot.service)", exit 2, nothing stopped or removed.
+- **Check:** as the user Hatchabot runs as, without sudo: `ls ~/.config/systemd/user/hatchabot*` still lists its units, and `systemctl --user is-active hatchabot` says `active`.
+- **Cause:** Hatchabot is a service of one user, and with `sudo` the script looked for it in root's home folder, where there is none: it passed over every unit without a word. On a Mac `sudo` keeps the home folder, but root's launchd does not list the user's jobs, so each read as stopped.
+- **Fix:** run it again as that user, without `sudo`: it stops the service that was left running and removes its units. Data a `--purge` deleted comes back only from a backup set ("Restoring from backup" in the README). As root it goes on when the user the checkout belongs to has no unit of Hatchabot's: an install root runs itself. A run that finds no service to stop, as root or as another user of the machine, says at its end that one another user runs, or that was started by hand, is still running, and no longer that Hatchabot is gone.
+- **Fixed in:** `v2.212.0` (HB-2225).
+- **Code:** `scripts/uninstall.sh` — `user_home`, `CHECKOUT_OWNER`, `UNITS_FOUND`
 
 ### Uninstall said Hatchabot is no longer running, but an agent's container is still up
 - **Check:** `docker ps` still lists the agent; `docker stop <name>` fails with an error from the daemon (permission denied by a security profile, a daemon that is stuck).
@@ -514,5 +556,5 @@ A purge that lost Docker part-way after removing every volume it listed says to 
 - **Check:** Compare the summary with Bash's earlier “line …: …: Permission denied” message. Check for a space in the path, a leading “cd:” in the summary, or a “Read-only file system” message followed by exit 5 for a path outside the install, caches, state and temp folders.
 - **Cause:** The upgrade helper treated whitespace as the start of the filename when reading the Bash diagnostic. A truncated external path looked relative to the install. A later parser included the Bash builtin name.
 - **Fix:** Use the full path in the earlier message to check permissions for the user running the upgrade. On a disk with ample space the corrected helper uses the full path. A read-only write inside the install gives exit 5 and the timer retries without counting it. A write to an external mount such as `/srv/shared files/output` gives exit 3 and counts against the release.
-- **Fixed in:** — (unreleased)
+- **Fixed in:** `v2.205.0`
 - **Code:** `scripts/upgrade-helpers.sh` — `said_path`

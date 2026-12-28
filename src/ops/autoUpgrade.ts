@@ -74,7 +74,9 @@ export async function autoUpgradeStatus(p: AutoUpgradeProbes = realProbes()): Pr
   // As follow-channel.sh decides it on each tick (audit #043).
   const channel = pin && /^(stable|beta|latest)$/.test(pin) ? pin : /^ExecStart=.*follow-channel\.sh"?[ \t]+(\S+)[ \t]*$/m.exec(unit ?? '')?.[1];
   if (channel !== 'stable') {
-    return { ok: false, channel, why: channel ? `The channel timer follows "${channel}", not stable.` : 'The channel timer\'s service could not be read, so the channel it follows is unknown.' };
+    return { ok: false, channel, why: channel ? `The channel timer follows "${channel}", not stable.`
+      : unit === undefined ? 'The channel timer\'s service could not be read, so the channel it follows is unknown.'
+        : `The channel timer's service names no ${dir ? '' : 'install or '}channel to follow.` };
   }
   if (pin && /^v[0-9]/.test(pin)) return { ok: false, channel, why: `This machine is pinned to ${pin}: automatic upgrades are paused.` };
   if (!dir) return { ok: false, channel, why: 'The channel timer\'s service does not say which install it upgrades, so it may not be this one.' };

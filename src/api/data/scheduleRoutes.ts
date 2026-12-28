@@ -92,7 +92,7 @@ export function registerScheduleRoutes(app: FastifyInstance, ctx: RouteContext):
       throw err;
     }
     if ('refused' in out) return refuse(reply, out);
-    return reply.code(201).send({ created: true, id: out.id, ...(parsed.data.notify ? { notify: out.noted } : {}) });
+    return reply.code(201).send({ created: true, id: out.id, tz: out.tz, ...(parsed.data.notify ? { notify: out.noted } : {}) });
   });
 
   // Enable / disable a task, or change it in place (name, message, schedule).

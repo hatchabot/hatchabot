@@ -318,21 +318,29 @@ it.each(['POST', 'PATCH'] as const)('an owner %s of the budget\'s own cheaper mo
 // between was written back over. Here another connection changes only the
 // action, to "pause", the moment the request reads it: it must wait for the
 // write (SQLITE_BUSY with no timeout), and its retry then lands on top.
-it.each(['agent', 'machine'] as const)('the %s budget: an amount saved alone keeps an action set meanwhile on another connection', async scope => {
+// The other half (HB-2206): what happens at the limit, saved alone, keeps an amount set meanwhile.
+it.each([
+  ['agent', 'an amount', 'an action', { usd: 30 }, { usd: 30, atLimit: 'pause' }],
+  ['machine', 'an amount', 'an action', { usd: 30 }, { usd: 30, atLimit: 'pause' }],
+  ['agent', 'an action', 'an amount', { atLimit: 'cheaper' }, { usd: 100, atLimit: 'cheaper' }],
+  ['machine', 'an action', 'an amount', { atLimit: 'cheaper' }, { usd: 100, atLimit: 'cheaper' }],
+] as const)('the %s budget: %s saved alone keeps %s set meanwhile on another connection', async (scope, _saved, kept, payload, both) => {
   const { db, store, other, provider } = await house();
   const w = testWorld({ store, localOwner: owner, provider });
   const routes = await w.register();
   try {
     const key = scope === 'agent' ? id : MACHINE;
     store.setBudget(key, owner, 20, 'warn', at);
-    const toPause = () => other.transact(() => {
-      other.setBudget(key, owner, other.getBudget(key)!.usd, 'pause', '2026-10-12T12:00:01Z');
+    const theirs = () => other.transact(() => {
+      const now = other.getBudget(key)!;
+      if (kept === 'an action') other.setBudget(key, owner, now.usd, 'pause', '2026-10-12T12:00:01Z');
+      else other.setBudget(key, owner, 100, now.atLimit, '2026-10-12T12:00:01Z');
     }, 'immediate');
     const outcomes: string[] = [];
     const prepare = db.prepare.bind(db);
     vi.spyOn(db, 'prepare').mockImplementation((sql: string) => {
       if (!outcomes.length && /SELECT \* FROM budgets WHERE scope = \?/.test(sql)) {
-        try { toPause(); outcomes.push('committed'); }
+        try { theirs(); outcomes.push('committed'); }
         catch (err) {
           if (!(err instanceof Database.SqliteError)) throw err;
           outcomes.push(err.code);
@@ -341,11 +349,11 @@ it.each(['agent', 'machine'] as const)('the %s budget: an amount saved alone kee
       return prepare(sql);
     });
     const url = scope === 'agent' ? `/v1/agents/${id}/budget` : '/v1/budgets/machine';
-    const response = await w.f.inject({ method: 'PUT', url, headers: { 'x-hatchabot-owner': owner }, payload: { usd: 30 } });
+    const response = await w.f.inject({ method: 'PUT', url, headers: { 'x-hatchabot-owner': owner }, payload });
     expect(response.statusCode, response.body).toBe(200);
     expect(outcomes).toEqual(['SQLITE_BUSY']);
-    toPause();
-    expect(store.getBudget(key)).toMatchObject({ usd: 30, atLimit: 'pause' });
+    theirs();
+    expect(store.getBudget(key)).toMatchObject(both);
   } finally { await routes.stop(); await w.f.close(); }
 });
 

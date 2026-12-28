@@ -14,7 +14,7 @@ import { currentShutdown } from '../../util/appShutdown.js';
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync, type Dirent, type Stats } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseEnv } from 'node:util';
 import { defaultBackupsDir, defaultDbPath } from '../../envCompat.js';
@@ -27,13 +27,13 @@ import { forgetDmPolicy } from '../coordination/dmPolicyMemo.js';
 import { volumeFoundGone } from '../coordination/dockerHold.js';
 import { allowlistScrubScript, DROP_CHAT_ACCOUNTS_SCRIPT, inChannelConfigTurn, keepOnlyTelegramAccountScript, RESTORED_ACCESS_SCRIPT, revokedScrubTargets } from '../members/members.js';
 import { beginOperation, handleFor, rethrowIfCrash, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
-import { queueRemovalsSince, removeQueuedOnVolume } from '../google/googleConnections.js';
+import { noSendOnRestoredVolume, queueRemovalsSince, removeQueuedOnVolume } from '../google/googleConnections.js';
 import { processAlive } from '../../domain/processAlive.js';
 
 // A dated backup directory is exactly `YYYY-MM-DD`, matching what the script
 // creates (`date +%F`) and prunes. Anything else in the base dir is ignored,
 // and this same shape gates prune against path traversal.
-const DATE_DIR = /^20\d\d-\d\d-\d\d$/;
+export const DATE_DIR = /^20\d\d-\d\d-\d\d$/;
 
 const SCRIPT = resolve(fileURLToPath(import.meta.url), '../../../../scripts/backup-volumes.sh');
 
@@ -86,6 +86,12 @@ export interface BackupSet {
    * before v2.193.0.
    */
   replacing?: string[];
+  /**
+   * Of `failedVolumes`, those whose archive is in the set with a damaged
+   * database in it, twice in a row (HB-2134): not whole, so no restore picks
+   * it by itself. Absent in a record from before it was looked at.
+   */
+  damaged?: string[];
   /** Volumes no agent uses, left out of the set (a leftover to remove by hand). */
   orphans?: string[];
   /** When the run started (ISO), from the record. */
@@ -114,16 +120,39 @@ export interface BackupSet {
   foreign?: boolean;
 }
 
-type SetRecord = Pick<BackupSet, 'complete' | 'running' | 'failedVolumes' | 'replacing' | 'orphans' | 'startedAt' | 'finishedAt' | 'missing' | 'skipped' | 'captured'>;
+type SetRecord = Pick<BackupSet, 'complete' | 'running' | 'failedVolumes' | 'replacing' | 'damaged' | 'orphans' | 'startedAt' | 'finishedAt' | 'missing' | 'skipped' | 'captured'>;
 
 /** A run that has said "running" this long without a verdict was killed. */
 const RUN_STALE_MS = 6 * 3600_000;
 
+/**
+ * What the readers of the backup folder ask of it, each answer or error as
+ * Node's own call gives it. DIRECT is those calls, for whoever may wait on the
+ * folder alone: a command, a restore. A page reads a copy instead
+ * (backupFolder.ts), since the folder may be a NAS that does not answer.
+ */
+export interface FolderReads {
+  exists(path: string): boolean;
+  names(dir: string): string[];
+  /** The names of its regular files. */
+  files(dir: string): string[];
+  stat(file: string): Pick<Stats, 'ino' | 'size' | 'mtimeMs'>;
+  text(file: string): string;
+}
+export const regularFiles = (entries: Dirent[]): string[] => entries.filter((entry) => entry.isFile()).map((entry) => entry.name);
+export const DIRECT: FolderReads = {
+  exists: (path) => existsSync(path),
+  names: (dir) => readdirSync(dir),
+  files: (dir) => regularFiles(readdirSync(dir, { withFileTypes: true })),
+  stat: (file) => statSync(file),
+  text: (file) => readFileSync(file, 'utf8'),
+};
+
 /** What a set's backup-status.json says, read defensively (the file is the script's, not ours). */
-export function readSetStatus(dir: string, now = Date.now()): SetRecord {
+export function readSetStatus(dir: string, now = Date.now(), io = DIRECT): SetRecord {
   let raw: unknown;
   try {
-    raw = JSON.parse(readFileSync(join(dir, STATUS_FILE), 'utf8'));
+    raw = JSON.parse(io.text(join(dir, STATUS_FILE)));
   } catch {
     return {};
   }
@@ -141,6 +170,7 @@ export function readSetStatus(dir: string, now = Date.now()): SetRecord {
     ...(finishedAt ? { finishedAt } : {}),
     failedVolumes: names(r.failedVolumes),
     ...(Array.isArray(r.replacing) ? { replacing: names(r.replacing) } : {}),
+    ...(Array.isArray(r.damaged) && r.damaged.length ? { damaged: names(r.damaged) } : {}),
     orphans: names(r.orphans, 500),
     ...(Array.isArray(r.missing) ? { missing: names(r.missing) } : {}),
     ...(Array.isArray(r.skipped) ? { skipped: names(r.skipped) } : {}),
@@ -161,24 +191,27 @@ export function backupDate(day: Date): string {
 }
 
 export const STATUS_FILE = 'backup-status.json';
+/** Who made a set (ownerMark), and the key it saved: what says so for a set from before that file. */
+export const OWNER_FILE = '.backup-owner', KEY_FILE = 'secret-key.env';
 
-function safeStatSize(p: string): number {
+function safeStatSize(p: string, io: FolderReads): number {
   try {
-    return statSync(p).size;
+    return io.stat(p).size;
   } catch {
     return 0;
   }
 }
 
 /** Dated sets with a registry, a run record or a modern or legacy volume archive. Report unreadable dates until the newest own set is found. */
-export function* backupDirectories(base: string, mark: string | undefined, opts: { others?: boolean; unreadable?: string[] } = {}) {
+export function* backupDirectories(base: string, mark: string | undefined, opts: { others?: boolean; unreadable?: string[]; io?: FolderReads } = {}) {
+  const io = opts.io ?? DIRECT;
   let foundOwn = false;
-  for (const date of readdirSync(base).filter((name) => DATE_DIR.test(name)).sort().reverse()) {
+  for (const date of io.names(base).filter((name) => DATE_DIR.test(name)).sort().reverse()) {
     const dir = join(base, date);
     let files: string[];
     let hasDb: boolean;
     try {
-      files = readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name);
+      files = io.files(dir);
       hasDb = files.includes('hatchabot.sqlite') || files.includes('agentclaw.sqlite');
       if (!hasDb && !files.includes(STATUS_FILE) && !files.some(f => /-vol(?:-[^/]+)?\.tgz$/.test(f))) continue;
     } catch (err) {
@@ -186,7 +219,7 @@ export function* backupDirectories(base: string, mark: string | undefined, opts:
       if (!foundOwn && code !== 'ENOTDIR' && code !== 'ENOENT') opts.unreadable?.push(date);
       continue;
     }
-    const foreign = !!mark && foreignSet(dir, mark);
+    const foreign = !!mark && foreignSet(dir, mark, io);
     if (foreign && !opts.others) continue;
     if (!foreign) foundOwn = true;
     yield { date, dir, files, foreign, hasDb };
@@ -201,9 +234,11 @@ export function* backupDirectories(base: string, mark: string | undefined, opts:
  * `limit`: stop at that many sets kept. Newest first, and a set's owner read
  * only when it is reached: the home screen's ?latest=1 read every set's mark
  * (and a legacy set's saved key) for the one it shows (second review of HB-0540).
+ * `io`: a page's copy of the folder (backupFolder.ts).
  */
-export function listBackups(base = backupsDir(), opts: { others?: boolean; limit?: number; unreadable?: string[] } = {}): BackupSet[] {
-  if (!existsSync(base) || (opts.limit !== undefined && opts.limit <= 0)) return [];
+export function listBackups(base = backupsDir(), opts: { others?: boolean; limit?: number; unreadable?: string[]; io?: FolderReads } = {}): BackupSet[] {
+  const io = opts.io ?? DIRECT;
+  if (!io.exists(base) || (opts.limit !== undefined && opts.limit <= 0)) return [];
   const prefixes = [`${envSettings.prefix.read()}-`, 'agentclaw-'];
   const mark = ownerMark();
   const sets: BackupSet[] = [];
@@ -211,7 +246,7 @@ export function listBackups(base = backupsDir(), opts: { others?: boolean; limit
     let sizeBytes = 0;
     const volumes: BackupVolume[] = [];
     for (const f of files) {
-      const size = safeStatSize(join(dir, f));
+      const size = safeStatSize(join(dir, f), io);
       sizeBytes += size;
       if (f.endsWith('.tgz')) {
         const stem = f.slice(0, -'.tgz'.length);
@@ -227,9 +262,9 @@ export function listBackups(base = backupsDir(), opts: { others?: boolean; limit
       date,
       sizeBytes,
       hasDb,
-      hasKey: files.includes('secret-key.env'),
+      hasKey: files.includes(KEY_FILE),
       volumes,
-      ...readSetStatus(dir),
+      ...readSetStatus(dir, undefined, io),
       ...(foreign ? { foreign: true } : {}),
     });
     if (opts.limit !== undefined && sets.length >= opts.limit) break;
@@ -386,9 +421,9 @@ export function ownerMark(key = process.env.HATCHABOT_SECRET_KEY): string | unde
  * install's own mark is known (as backupRunning); a set that says neither is
  * taken as this one's.
  */
-export function foreignSet(dir: string, mark = ownerMark()): boolean {
+export function foreignSet(dir: string, mark = ownerMark(), io = DIRECT): boolean {
   if (!mark) return false;
-  const owner = setOwner(dir);
+  const owner = setOwner(dir, io);
   return owner !== '' && owner !== mark;
 }
 
@@ -400,16 +435,16 @@ export function foreignSet(dir: string, mark = ownerMark()): boolean {
  */
 const setOwners = new Map<string, { stamp: string; owner: string }>();
 const SET_OWNERS_MAX = 1000;
-function setOwner(dir: string): string {
-  const stampOf = (f: string) => { try { const st = statSync(join(dir, f)); return `${st.ino}:${st.size}:${st.mtimeMs}`; } catch { return '-'; } };
-  const stamp = `${stampOf('.backup-owner')}|${stampOf('secret-key.env')}`;
+function setOwner(dir: string, io: FolderReads): string {
+  const stampOf = (f: string) => { try { const st = io.stat(join(dir, f)); return `${st.ino}:${st.size}:${st.mtimeMs}`; } catch { return '-'; } };
+  const stamp = `${stampOf(OWNER_FILE)}|${stampOf(KEY_FILE)}`;
   const known = setOwners.get(dir);
   if (known && known.stamp === stamp) return known.owner;
   let owner = '';
-  try { owner = readFileSync(join(dir, '.backup-owner'), 'utf8').trim(); } catch { /* not marked */ }
+  try { owner = io.text(join(dir, OWNER_FILE)).trim(); } catch { /* not marked */ }
   if (!owner) {
     try {
-      const saved = parseEnv(readFileSync(join(dir, 'secret-key.env'), 'utf8'));
+      const saved = parseEnv(io.text(join(dir, KEY_FILE)));
       // '' for a file that holds neither name: undefined would take ownerMark's
       // default, this install's own key, and call the set this install's,
       // where backup-owner.sh's set_owner says it names none (fifteenth review).
@@ -999,6 +1034,8 @@ async function restoreSteps(
       if (notDown) throw new Error(`its runtime could not be confirmed stopped (${notDown})`);
       await provider.importStateFromFile(runtimeRef, safetyFile, { ownCopy: true });
       store.setAgentCuratedSkillsApplied(agentId, appliedCuratedSkillsBefore);
+      // It was put on that night's copy, and recorded: this volume may never have had it (HB-2116).
+      await noSendOnRestoredVolume({ store, provider, log }, { id: agentId, runtimeRef, image: store.getAgent(agentId)?.image });
     } catch (e) {
       rethrowIfCrash(e);
       rollbackErr = e;
@@ -1167,6 +1204,7 @@ async function restartAfterRestore(deps: RestoreDeps, agentId: string, runtimeRe
  * volume here early, while it is stopped: at the start's sync alone, the
  * restored account could be used for the seconds before it (HB-1207). It
  * stays queued either way: the start's sync takes it off and confirms it.
+ * One attached with "no send" has that put in place the same way.
  */
 async function applyCurrentSettingsOver(deps: RestoreDeps, agentId: string, runtimeRef: string, copiedAt: number): Promise<string[]> {
   const { store, provider } = deps;
@@ -1174,6 +1212,8 @@ async function applyCurrentSettingsOver(deps: RestoreDeps, agentId: string, runt
   const undone: string[] = [];
   queueRemovalsSince(store, agentId, Number.isFinite(copiedAt) ? copiedAt : 0);
   await removeQueuedOnVolume({ store, provider, log }, { id: agentId, runtimeRef, image: store.getAgent(agentId)?.image });
+  // "No send" is the copy's too, or it has none (HB-2116).
+  await noSendOnRestoredVolume({ store, provider, log }, { id: agentId, runtimeRef, image: store.getAgent(agentId)?.image });
   // The tasks Hatchabot made on it (the weekly review) are the copy's now:
   // its next build makes one again that the copy cannot hold (HB-1123), and
   // looks first by its id for one recorded after the copy (HB-1317).

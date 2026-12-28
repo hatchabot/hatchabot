@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { LocalAccount } from '../domain/types.js';
 import { REMOVED_OWNER } from './connectionStore.js';
+import { noteUse, useIsDue } from './lastUse.js';
 import { assertAccountsModeSupported } from './machineOwner.js';
 import { tombstoneStillNamed } from './usageStore.js';
 
@@ -52,6 +53,9 @@ export function rowToSecondFactor(r: any): SecondFactorRow {
     createdAt: r.created_at, confirmedAt: r.confirmed_at ?? undefined, lastUsedAt: r.last_used_at ?? undefined,
   };
 }
+
+/** Seen this long after it was made, a local account has been used (Store.localAccountNeverUsed). */
+export const FIRST_USE_MS = 10_000;
 
 /** Local credentials, second factors, session changes and the account directory on Store's connection. */
 export class AccountStore {
@@ -307,8 +311,31 @@ export class AccountStore {
     })();
   }
 
-  /** Record/refresh a signed-in account so shares can be addressed by email. */
+  /**
+   * Record/refresh a signed-in account so shares can be addressed by email.
+   * Run on every signed-in request. Its first row and a changed address are
+   * what a share is sent to: written, or the request is refused. When it was
+   * last seen is only noted (lastUse.ts), once that is due: sooner while the
+   * account counts as never used (Store.localAccountNeverUsed), or when
+   * another account with its address was seen since (Store.ownerForEmail
+   * takes the one seen last).
+   */
   recordAccount(ownerId: string, email?: string): void {
+    const now = Date.now();
+    const was = this.db
+      .prepare(
+        `SELECT a.email, a.last_seen, l.created_at, EXISTS (SELECT 1 FROM accounts o
+           WHERE o.email = a.email COLLATE NOCASE AND o.owner_id != a.owner_id AND o.last_seen >= a.last_seen) AS behind
+         FROM accounts a LEFT JOIN local_accounts l ON l.id = a.owner_id WHERE a.owner_id = ?`,
+      )
+      .get(ownerId) as { email: string | null; last_seen: string; created_at: string | null; behind: number } | undefined;
+    if (was && (email === undefined || email === was.email)) {
+      const neverUsed = was.created_at !== null && !(Date.parse(was.last_seen) - Date.parse(was.created_at) > FIRST_USE_MS);
+      if (neverUsed || was.behind || useIsDue(was.last_seen, now)) {
+        noteUse(this.db, () => { this.db.prepare(`UPDATE accounts SET last_seen = ? WHERE owner_id = ?`).run(new Date(now).toISOString(), ownerId); });
+      }
+      return;
+    }
     this.db
       .prepare(
         `INSERT INTO accounts (owner_id, email, last_seen) VALUES (?, ?, ?)
@@ -316,7 +343,7 @@ export class AccountStore {
            email = COALESCE(excluded.email, accounts.email),
            last_seen = excluded.last_seen`,
       )
-      .run(ownerId, email ?? null, new Date().toISOString());
+      .run(ownerId, email ?? null, new Date(now).toISOString());
   }
 
   /** Known accounts other than `exceptOwner` — the recipient picker for a share. */
@@ -348,22 +375,23 @@ export class AccountStore {
     return this.listAccounts(ownerId).filter((a) => wanted.has(a.ownerId));
   }
 
-  /** Resolve a private bearer and its authority together, and record this use. */
+  /** Resolve a private bearer and its authority together, and note this use once that is due (lastUse.ts). */
   resolveCliToken(token: string): { owner: string; scope: string | null } | undefined {
+    const now = Date.now();
     const row = this.db
       .prepare(
         // agent_id IS NULL: an agent-scoped A2A call token must NOT authenticate
         // as a full owner bearer — it only works on the A2A /message endpoint.
-        `SELECT id, owner_id, scope FROM cli_tokens
+        `SELECT id, owner_id, scope, last_used_at FROM cli_tokens
          WHERE token_hash = ? AND agent_id IS NULL AND (expires_at IS NULL OR expires_at > ?)`,
       )
-      .get(hashToken(token), new Date().toISOString()) as
-      | { id: string; owner_id: string; scope: string | null }
+      .get(hashToken(token), new Date(now).toISOString()) as
+      | { id: string; owner_id: string; scope: string | null; last_used_at: string | null }
       | undefined;
     if (!row) return undefined;
-    this.db
-      .prepare(`UPDATE cli_tokens SET last_used_at = ? WHERE id = ?`)
-      .run(new Date().toISOString(), row.id);
+    if (useIsDue(row.last_used_at, now)) {
+      noteUse(this.db, () => { this.db.prepare(`UPDATE cli_tokens SET last_used_at = ? WHERE id = ?`).run(new Date(now).toISOString(), row.id); });
+    }
     return { owner: row.owner_id, scope: row.scope };
   }
 

@@ -19,15 +19,15 @@ const emptyPath = pathEntry(mkdtempSync(join(sandbox, 'bin-')));
 const work = mkdtempSync(join(sandbox, 'work-'));
 afterAll(() => rmSync(sandbox, { recursive: true, force: true }));
 
-interface Route { path: string; method?: string; status?: number; reply?: unknown }
+interface Route { path: string; method?: string; status?: number; reply?: unknown; replies?: Array<{ reply: unknown }> }
 interface Seen { path: string; method: string; body?: any }
 const base: Route[] = [{ path: '/v1/config', reply: { authMode: 'password' } }];
 
-function cli(routes: Route[], args: string[]) {
+function cli(routes: Route[], args: string[], env: Record<string, string> = {}) {
   const home = mkdtempSync(join(sandbox, 'home-'));
   const r = spawnSync(process.execPath, ['--import', './test/support/cliFetchFixture.mjs', '--import', 'tsx', 'src/cli.ts', ...args], {
     cwd: resolve('.'), encoding: 'utf8', timeout: 30_000,
-    env: { HOME: home, PATH: emptyPath, HATCHABOT_URL: 'http://fixture.invalid', HATCHABOT_TOKEN: 'fixture-cli-value', HATCHABOT_CWD: work, HB_CLI_FIXTURE: JSON.stringify([...base, ...routes]) },
+    env: { HOME: home, PATH: emptyPath, HATCHABOT_URL: 'http://fixture.invalid', HATCHABOT_TOKEN: 'fixture-cli-value', HATCHABOT_CWD: work, HB_CLI_FIXTURE: JSON.stringify([...base, ...routes]), ...env },
   });
   expect(r.error).toBeUndefined();
   const requests: Seen[] = r.stdout.split('\n').filter((l) => l.startsWith('FIXTURE_REQUEST ')).map((l) => JSON.parse(l.slice('FIXTURE_REQUEST '.length)));
@@ -57,6 +57,24 @@ it.each([
   expect(result.stdout).toContain(warning);
 });
 
+it('env says of a variable that the agent’s own commands do not get it, as it is set and in the list (HB-2202)', () => {
+  const note = 'OpenClaw keeps DATABASE_URL from the commands the agent runs.';
+  const envVars = [
+    { id: 'e1', name: 'GARDEN_KEY', createdAt: '2026-12-01T08:00:00.000Z' },
+    { id: 'e2', name: 'DATABASE_URL', createdAt: '2026-12-02T08:00:00.000Z', note },
+  ];
+  const routes = [{ path: '/v1/agents', reply: agents }, { path: '/v1/agents/a1', reply: { ...agents[0], envVars } },
+    { path: '/v1/agents/a1/env', method: 'POST', reply: { ...agents[0], envVars } }];
+  const said = (args: string[]) => {
+    const r = cli(routes, ['env', 'a1', ...args]);
+    expect(r.status, r.stderr).toBe(0);
+    return r.stdout.split('\n').filter((l) => l && !l.startsWith('FIXTURE_REQUEST '));
+  };
+  expect(said(['set', 'DATABASE_URL', 'made-up'])).toEqual(['DATABASE_URL set — applies on the next rebuild', note]);
+  expect(said(['set', 'GARDEN_KEY', 'made-up'])).toEqual(['GARDEN_KEY set — applies on the next rebuild']);
+  expect(said([]).map((l) => l.replace(/ {2,}/, ' '))).toEqual(['GARDEN_KEY set 2026-12-01', 'DATABASE_URL set 2026-12-02', ` ${note}`]);
+});
+
 it('prints the new agent ID before its first provisioning check when requested', () => {
   const r = cli([
     { path: '/v1/ai-profiles', reply: profiles },
@@ -67,6 +85,68 @@ it('prints the new agent ID before its first provisioning check when requested',
   expect(r.stderr).toContain('fixture failure');
   expect(r.status).toBe(1);
   expect(r.stdout).toMatch(/created-id fixture-id\ncreating "Garden Notes"…\nFIXTURE_REQUEST .*"path":"\/v1\/agents\/fixture-id"/);
+});
+
+it('list tells an agent that runs from one that does not answer (HB-2147), or cannot: its machine does not (HB-2148)', () => {
+  const since = '2026-12-27T14:10:00.000Z';
+  const reply = agents.map((a) => (a.id === 'a2' ? { ...a, notAnsweringSince: since } : a.id === 'a3' ? { ...a, hostUnreachable: true, dockerDown: true } : a));
+  const text = cli([{ path: '/v1/agents', reply }], ['list']).stdout;
+  expect(text).toMatch(/^Homework Helper +RUNNING /m);
+  expect(text).toMatch(/^Soccer Schedule +NO ANSWER /m);
+  expect(text).toMatch(/^Garden Notes +OUT OF REACH /m);
+  const json = cli([{ path: '/v1/agents', reply }], ['list', '--json']).stdout.replace(/^FIXTURE_REQUEST .*\n/gm, '');
+  expect((JSON.parse(json) as Array<{ id: string; state: string; notAnsweringSince: string | null; outOfReach: boolean }>).slice(0, 3).map((a) => [a.id, a.state, a.notAnsweringSince, a.outOfReach]))
+    .toEqual([['a1', 'RUNNING', null, false], ['a2', 'RUNNING', since, false], ['a3', 'RUNNING', null, true]]);
+});
+
+it('health exits 1 for an agent that does not answer, so a script can ask (HB-2149)', () => {
+  const health = (status: string) => cli([{ path: '/v1/agents', reply: agents }, { path: '/v1/agents/a1/health', reply: { status, reachable: status !== 'unreachable' } }], ['health', 'a1']);
+  const silent = health('unreachable');
+  expect(silent.stdout).toContain('Homework Helper: not answering');
+  expect(silent.status).toBe(1);
+  // One that answers with something wrong beside it (a chat app gone) does answer.
+  for (const status of ['healthy', 'degraded']) expect(health(status).status, status).toBe(0);
+});
+
+it('ai takes a source by its name, as create and switch-source do; a name nobody has changes nothing (HB-2149)', () => {
+  const ai = (source: string) => cli([{ path: '/v1/agents', reply: agents }, { path: '/v1/ai-profiles', reply: profiles }, { path: '/v1/agents/a1', method: 'PATCH', reply: {} }], ['ai', 'a1', source]);
+  const named = ai('default SOURCE');
+  expect(named.status, named.stderr).toBe(0);
+  expect(named.requests.at(-1)).toMatchObject({ method: 'PATCH', path: '/v1/agents/a1', body: { aiProfileId: 'p2' } });
+  // The command it offers next is one that can be typed as it stands.
+  expect(named.stdout).toContain('hatchabot ai "Homework Helper" p2 --now');
+  const nobody = ai('Third source');
+  expect(nobody.status).toBe(1);
+  expect(nobody.stderr).toContain('no AI source "Third source"');
+  expect(nobody.requests.some((r) => r.method === 'PATCH')).toBe(false);
+});
+
+it.each([['retry', 'provision', 'FAILED'], ['unarchive', 'restore', 'ARCHIVED']])('%s --wait waits, and says how it ended (HB-2149)', (cmd, route, state) => {
+  const now = (seen: Record<string, unknown>) => ({ reply: { ...agents[0], ...seen } });
+  const waited = (...looks: Array<{ reply: unknown }>) => cli([
+    { path: '/v1/agents', reply: [{ ...agents[0], state }] },
+    { path: `/v1/agents/a1/${route}`, method: 'POST', status: 202, reply: {} },
+    { path: '/v1/agents/a1', replies: looks },
+  ], [cmd, 'a1', '--yes', '--wait'], { HB_CLI_FIXTURE_CLOCK: 'virtual' });
+  const settingUp = now({ state: 'PROVISIONING', busy: true });
+
+  // Failed and busy: its turn has not come, and the failure is the last try's.
+  const up = waited(now({ state: 'FAILED', stateReason: 'the last try', busy: true }), settingUp, now({ state: 'RUNNING', busy: false }));
+  expect(up.status, up.stderr).toBe(0);
+  expect(up.stdout).toContain('"Homework Helper" is RUNNING.');
+  const failed = waited(settingUp, now({ state: 'FAILED', stateReason: 'a made-up reason' }));
+  expect([failed.status, failed.stderr]).toEqual([1, expect.stringContaining('"Homework Helper" failed: a made-up reason')]);
+  // One that waits for a bot token waits for its owner: said at once, not after a quarter of an hour.
+  const asks = waited(settingUp, now({ state: 'PROVISIONING', busy: false, pendingAction: { type: 'bot_token' } }));
+  expect([asks.status, asks.stderr]).toEqual([1, expect.stringContaining('waiting on you')]);
+});
+
+it('data is another word for folders, not for app (HB-2150)', () => {
+  const shared = { ...agents[0], dataSources: [{ id: 'ds1', kind: 'folder', access: 'ro', mountName: 'notes', hostPath: '/home/made-up/notes' }] };
+  const said = (cmd: string) => cli([{ path: '/v1/agents', reply: [shared] }], [cmd, 'a1']);
+  const [data, folders] = [said('data'), said('folders')];
+  expect(folders.stdout).toContain('/home/made-up/notes');
+  expect([data.status, data.stdout], data.stderr).toEqual([0, folders.stdout]);
 });
 
 it('prints a Hatchabot launch link for the console worker check', () => {
@@ -120,6 +200,22 @@ it.each([
   expect(made?.body.persona).toBe(manifest.chat);
   const install = r.requests.find((x) => x.method === 'POST' && x.path === '/v1/agents/fixture-id/app');
   expect(install?.body).toEqual({ source: 'https://example.org/fixture/garden-log.git', ...(ref ? { ref } : {}), commit: read, values: {}, fromCreation: true });
+}, 60_000);
+
+it('app create, with its agent waiting for something: the install it says to run is the one asked for, its ref and settings too, a setting by its name (HB-1939)', () => {
+  const manifest = { app: 'garden-log', name: 'Garden log', chat: 'Release A: log the garden each evening.', tasks: [], config: { key: { label: 'Key', required: true }, bed: { label: 'Bed' } } };
+  const create = (...more: string[]) => cli([
+    { path: '/v1/apps/inspect', reply: { sha: 'c0ffee0123456789c0ffee0123456789c0ffee01', manifest, ask: [], connections: [], chat: manifest.chat } },
+    { path: '/v1/ai-profiles', reply: profiles },
+    { path: '/v1/hosts', reply: [{ id: 'local', kind: 'local' }] },
+    { path: '/v1/agents', method: 'POST', reply: { id: 'fixture-id' } },
+    { path: '/v1/agents/fixture-id', reply: { id: 'fixture-id', state: 'FAILED' } },
+  ], ['app', 'create', 'Garden Notes', 'https://example.org/fixture/garden-log.git', '--no-telegram', 'key=made-up-value', ...more]);
+  const pinned = create('--ref', 'v2', 'bed=north');
+  expect(pinned.status).toBe(1);
+  expect(pinned.stderr).toContain('install with: hatchabot app install "Garden Notes" https://example.org/fixture/garden-log.git --ref v2 key=… bed=… (each … the value you gave)');
+  expect(pinned.stderr).not.toContain('made-up-value');
+  expect(create().stderr).toContain('garden-log.git key=… (each');
 }, 60_000);
 
 describe('a bare `hatchabot pairing` asks only agents on a chat app (audit #058)', () => {
@@ -239,4 +335,15 @@ it('reach shows the closed listener and the cleanup advice after an interrupted 
   ], ['reach', 'on', '--yes']);
   expect(on.status).toBe(1);
   expect(on.stderr).toContain(warning);
+});
+
+it('reach on prints why Tailscale refused, and what to run (HB-2108)', () => {
+  const path = '/v1/public-access';
+  const missing = [{ what: 'Tailscale takes no change from the user Hatchabot runs as (access denied).', fix: 'Run `sudo tailscale set --operator=$USER` as that user, once, then turn public access on again.' }];
+  const on = cli([
+    { path, reply: { on: false } },
+    { path: path + '/on', method: 'POST', status: 409, reply: { error: 'Turn on Funnel (EIO)', missing } },
+  ], ['reach', 'on', '--yes']);
+  expect(on.status).toBe(1);
+  expect(on.stderr).toContain(`✗ Tailscale: ${missing[0]!.what} ${missing[0]!.fix}`);
 });

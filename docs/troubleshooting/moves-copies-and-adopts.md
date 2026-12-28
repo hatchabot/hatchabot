@@ -15,12 +15,37 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.211.0` (HB-1999)
 - **Code:** `src/orchestrator/apps/folderShare.ts` — `folderShare`, `foldersStillAsked`, `foldersToOffer`, `FolderAsked`, `FOLDER_TO_CONFIRM`, `import.folder_to_confirm`. `src/orchestrator/transfer/transfer.ts` — `foldersAskedWords`, `exportAgent`. `src/orchestrator/transfer/migrate.ts` — `foldersWords`, `missingFolders`. `src/orchestrator/lifecycle/agentView.ts` — `foldersAskedFor`. `web/app/connections.js` — `renderDataList`, `addAskedFolder`. `src/cli.ts` — `foldersAskedLines`.
 
+### Bringing in an OpenClaw agent offered my whole home folder, said it was shared, and the agent cannot read its folders
+- **Check:** the agent's notes (its workspace's `.md`, `.txt` and `.json` files) name a file kept straight in your home folder, such as `~/shopping-list.txt`. After "Bring in selected", the question lists your home folder only, and the agent's Data tab stays without folders.
+- **Cause:** for a file, the folder it is in is offered. That was the home folder, which may not be shared, and it took the place of every folder in it that the notes name. The refusal was on the screen for a moment, then replaced by "Shared 1 folder(s)".
+- **Fix:** open the agent → Data and add each folder it reads. From this release on, only folders that can be shared are offered, at most as many as one agent can hold, and a message to close says which were not shared, and why. A file straight in the home folder is still not offered: move it into a folder of its own and share that.
+- **Fixed in:** `v2.212.0` (HB-2152).
+- **Code:** `src/orchestrator/transfer/dataPaths.ts` — `scanWorkspacePaths`; `src/orchestrator/apps/folderShare.ts` — `folderShare`; `web/app/create.js` — `offerFolders`
+
+### After a power cut, an agent just moved to another machine has no memory on either
+
+- **Symptom:** the machine Hatchabot runs on lost power (or its kernel crashed, or its virtual machine was reset) within about half a minute of a move's end. Started again, the agent's page says "The move to <machine> was interrupted by a restart and undone", the agent is on the machine it left, and its memory is gone. A restore from a backup cut off the same way says that nothing was changed, and the agent runs on half-written files.
+- **Check:** that outcome in Activity, just after the power came back, and no volume for the agent on either machine: `docker volume ls | grep hatchabot-<name>` here, and with `docker -H <runner>` there. A restart, an upgrade or a crash of Hatchabot alone does not do this.
+- **Cause:** the last half minute of what Hatchabot wrote down was not on the disk yet, and the power cut took it back. Hatchabot found a move still under way and undid it: it deleted the new copy to go back to the old one, which the finished move had already deleted.
+- **Fix:** upgrade. Each step of an operation is on the disk before the next one begins, and undoing a move deletes nothing unless the machine it goes back to still has the agent. An agent already lost comes back from its newest backup: choose **Rebuild here, empty…** on its page (**Rebuild** when it is on a runner), then restore the backup from Settings → Backups or with `hatchabot backups restore "<agent>" <YYYY-MM-DD> --yes`.
+- **Fixed in:** `v2.212.0` (HB-2189).
+- **Code:** `src/store/journalSync.ts` — `JournalSync`; `src/store/store.ts` — `insertOperation`, `updateOperation`; `src/orchestrator/transfer/moveHost.ts` — `putBack`, `hasVolume`, `endNotPutBack`, `resumeMoveHost`
+
+### A move says "it cannot go back" or "it cannot be undone", and "Nothing was deleted"
+
+- **Symptom:** a move to another machine failed, or was cut off, and its outcome says that the machine the agent left "has no copy of it any more" or "isn't answering". Put it back, or Remove the copy, answers "It can't go back to <machine>".
+- **Check:** `docker volume ls | grep hatchabot-<name>` on both machines says which one has the agent's files.
+- **Cause:** the machine the move would go back to no longer has the agent's volume, or cannot be asked, so the copy on the other one may be the only one. Hatchabot keeps it; before, undoing the move deleted it.
+- **Fix:** "It stays on <machine>": press Start on its page once that machine answers. "It may be unfinished": the copy was cut off part way; go on from a backup as in the entry above. A held move: choose Try again once both machines answer; if the other machine is gone for good, "I removed the copy on <machine>", then go on from a backup.
+- **Fixed in:** `v2.212.0` (HB-2189).
+- **Code:** `src/orchestrator/transfer/moveHost.ts` — `putBack`, `hasVolume`, `endNotPutBack`, `notPutBackError`; `src/orchestrator/health/eventLabels.ts` — `move.not_undone`
+
 ### A large agent copy exhausts memory in the command line
 
 - **Check:** Check whether Download, Restore or Import fails on the CLI machine with an out-of-memory or file-size error when handling a large copy.
 - **Cause:** The CLI collected the entire download or read the entire upload file before sending it.
 - **Fix:** Use a destination folder where the CLI can create and rename a file. Download stages the complete response before replacing a backup or writing to a pipe. With `--out /dev/stdout`, status goes to stderr. For Restore and Import, allow room in the CLI’s temporary folder for one private copy of the input. The setup preview and every image-choice attempt read that same copy, even for a FIFO.
-- **Fixed in:** — (unreleased, HB-1926)
+- **Fixed in:** `v2.210.0` (HB-1926)
 - **Code:** `src/cli.ts` — `saveTarget`, `uploadAgentFile`, `templateSetupFields`.
 
 ### Download copy says healthy pairing data could not be read
@@ -28,21 +53,21 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Check whether the archive helper’s temporary filesystem has space for the pairing database and the working copy SQLite creates during its rebuild.
 - **Cause:** The helper reported every failure while staging pairing data as a read error, including a full temporary disk.
 - **Fix:** Free space or increase the quota on the temporary filesystem named in the error, then retry. The helper uses that disk for the staged configuration and pairing data.
-- **Fixed in:** — (unreleased, HB-1927)
+- **Fixed in:** `v2.210.0` (HB-1927)
 - **Code:** `src/providers/portableArchive.cjs` — `stagePairing`, `archive`. `src/providers/portableConfig.ts` — `portableArchiveProblem`.
 
 ### A Download copy or a move says the agent's OpenClaw settings file differs from what Hatchabot set, or that its image chooses its own
 
 - **Symptom:** **Download** (a copy to keep or to run elsewhere), or a move to another Hatchabot, is refused before the agent stops, with one of: "Its OpenClaw settings file differs from what Hatchabot set (a change waiting for a rebuild, or a choice made by its image). Rebuild it, then try again. If this stays, take OPENCLAW_CONFIG_PATH out of its image and keep its settings in openclaw.json."; "Its image chooses its own OpenClaw settings file (OPENCLAW_CONFIG_PATH), which a copy cannot carry. …"; "The selected OpenClaw configuration must be a file inside the agent home."; "The OpenClaw configuration must be a regular file."; "Docker did not say which image this agent runs on …" or "Docker did not answer when asked which image this agent runs on …". The agent keeps running and no file is made. On releases before this one, such an agent was copied with that settings file whole: the channels (Slack, Discord, other bots), owners and pairings a kept copy leaves out travelled in it.
-- **Check:** the agent's Environment tab shows Hatchabot's own `OPENCLAW_CONFIG_PATH`, if it has one. On the machine, print only that one setting, never the whole environment (it holds the agent's keys and tokens): `docker container inspect --format '{{range .Config.Env}}{{if eq (index (split . "=") 0) "OPENCLAW_CONFIG_PATH"}}{{println .}}{{end}}{{end}}' <the agent's container>` gives the one its gateway reads, and the same `--format` with `docker image inspect <its image>` the one its image sets. A setting added, changed or removed since the agent's last Rebuild is not in its container yet. Images Hatchabot builds set none.
+- **Check:** the agent's Advanced tab → Environment shows Hatchabot's own `OPENCLAW_CONFIG_PATH`, if it has one. On the machine, print only that one setting, never the whole environment (it holds the agent's keys and tokens): `docker container inspect --format '{{range .Config.Env}}{{if eq (index (split . "=") 0) "OPENCLAW_CONFIG_PATH"}}{{println .}}{{end}}{{end}}' <the agent's container>` gives the one its gateway reads, and the same `--format` with `docker image inspect <its image>` the one its image sets. A setting added, changed or removed since the agent's last Rebuild is not in its container yet. Images Hatchabot builds set none.
 - **Cause:** a copy filters the settings file it is told is the agent's, and restore puts that content in `openclaw.json`. Releases before this one learnt that file only from Hatchabot's own setting: a file the image chose travelled as an ordinary file, a setting not rebuilt yet named a file the gateway did not read, and on an agent from before the move of its home (a legacy mount) the setting was read one folder off, so a file of the same name below was taken for it. An agent whose image chooses its file cannot be copied right by filtering: the same image, restored, opens that file again, and Hatchabot's own settings changes miss it too. So a copy is now made only when the file the gateway reads is the one Hatchabot set (its setting, or `openclaw.json` with none) and is on the agent's volume, compared where each lands (the same file spelled with `~/` is fine).
 - **Fix:** for each message:
-  - "Differs from what Hatchabot set": **Rebuild** the agent, then try again. If it still says so, its image chooses the file (wherever it points, on the volume or not): take `OPENCLAW_CONFIG_PATH` out of the image (keep the settings in `openclaw.json`, or name the file in its Environment tab), rebuild it on that image, then copy.
-  - "Its image chooses its own…": its image names a settings file of its own and the agent also has a Hatchabot setting (its Environment tab), whatever file that setting names: in the container the setting wins, so the copy cannot tell which file the image meant; fix the image as above.
-  - "Must be a file inside the agent home": the file Hatchabot's setting names (its Environment tab), or the one a config names in its own `env`, is a relative path, under a folder that is not the agent's volume, or leaves it with `..`. Name a file in the agent's home by its full path, or `~/…`, then Rebuild if it was the setting.
+  - "Differs from what Hatchabot set": **Rebuild** the agent, then try again. If it still says so, its image chooses the file (wherever it points, on the volume or not): take `OPENCLAW_CONFIG_PATH` out of the image (keep the settings in `openclaw.json`, or name the file under Advanced → Environment), rebuild it on that image, then copy.
+  - "Its image chooses its own…": its image names a settings file of its own and the agent also has a Hatchabot setting (Advanced → Environment), whatever file that setting names: in the container the setting wins, so the copy cannot tell which file the image meant; fix the image as above.
+  - "Must be a file inside the agent home": the file Hatchabot's setting names (Advanced → Environment), or the one a config names in its own `env`, is a relative path, under a folder that is not the agent's volume, or leaves it with `..`. Name a file in the agent's home by its full path, or `~/…`, then Rebuild if it was the setting.
   - "Must be a regular file": the file named is a folder or a link; name the settings file itself. "The OpenClaw directory is a symbolic link": make the agent's `.openclaw` a real folder.
   - "Did not say which image": start or rebuild the agent, so Docker can name its image. "Did not answer": try again once its machine (a runner, or this one's Docker) answers. A copy is never made with the default image in its place: only the agent's own image says which file it reads.
-  - A setting whose value is gone gets its own words ("Env var "OPENCLAW_CONFIG_PATH" has no stored value …"): remove it in the Environment tab, Rebuild, then copy.
+  - A setting whose value is gone gets its own words ("Env var "OPENCLAW_CONFIG_PATH" has no stored value …"): remove it under Advanced → Environment, Rebuild, then copy.
 - **Fixed in:** `v2.211.0` (HB-1855)
 - **Code:** `src/providers/gatewayConfigPath.ts` — `gatewayPaths`, `gatewayPathsOf`, `portableConfig`. `src/providers/portableArchive.cjs` — `imageChoosesConfig`, `archive`. `src/providers/portableConfig.ts` — `PORTABLE_CONFIG_DIFFERS`, `PORTABLE_IMAGE_CONFIG`, `PORTABLE_IMAGE_UNKNOWN`, `PORTABLE_IMAGE_UNANSWERED`, `portableArchiveProblem`. `src/providers/mockPortableState.ts` — `builtSetting`.
 
@@ -51,7 +76,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** See whether the first Send request asked for a second factor and whether the same agent and recipient received another Send request after you opened a different draft.
 - **Cause:** The first request could retry after verification even after its draft had closed.
 - **Fix:** Cancel a pending verification for a draft you have closed. With the fix, closing or replacing the draft cancels its pending retry.
-- **Fixed in:** — (unreleased, HB-1672)
+- **Fixed in:** `v2.205.0` (HB-1672)
 - **Code:** `web/app/templates.js` — `openSendAgent`, `doSendAgent`, `endSendOpening`
 
 ### An inbox import continues after the session that opened the name prompt ends
@@ -59,7 +84,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Look for an import request sent when the name was confirmed after sign-out or a change of account. A shared copy with no setup fields goes straight from the name to the request.
 - **Cause:** Import checked the sharing session before asking for a name and after collecting setup fields. It could send a name answered under another session.
 - **Fix:** Cancel the old prompt and start Import from the intended account’s inbox. With the fix, leaving the sharing session discards the pending name.
-- **Fixed in:** — (unreleased, HB-1672)
+- **Fixed in:** `v2.205.0` (HB-1672)
 - **Code:** `web/app/templates.js` — `acceptShare`, `inboxSession`
 
 ### A move says “This move reservation expired” while the destination is reading the copy
@@ -192,6 +217,13 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.160.0` (#165)
 - **Code:** `src/api/data/transferRoutes.ts` — `'/v1/agents/:id/clone'`
 
+### Cloning an agent with a long name: "Give the agent a name of 1 to 64 characters."
+- **Check:** the agent's own name has 58 characters or more, and you took the name offered for the clone (or gave `hatchabot clone` none).
+- **Cause:** the name offered was the agent's with " (copy)" after it, which went past the 64 characters a name holds.
+- **Fix:** give the clone a shorter name. After upgrading, the name offered is cut to fit.
+- **Fixed in:** `v2.212.0`.
+- **Code:** `src/domain/copyName.ts` — `copyName`
+
 ### A clone is missing some of its source's daily notes, and the message did not say so
 - **Check:** in the source agent's Files, a folder under `memory/` (or a note) cannot be opened by the agent (its permissions were changed by hand or by a tool).
 - **Cause:** the memory reader passed over a folder it could not open without listing it, and a note it could not read stopped the whole copy of the daily notes.
@@ -205,7 +237,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** look for `(openclawVersion)` in the error. Check the source image’s OpenClaw label in Settings → Advanced → Runtime images. Older importers had a 40-character limit.
 - **Cause:** a supported release label with a long prerelease name can exceed the old archive field limit.
 - **Fix:** upgrade the receiving Hatchabot and import the same download.
-- **Fixed in:** — (HB-1668, unreleased).
+- **Fixed in:** `v2.205.0` (HB-1668).
 - **Code:** `src/orchestrator/transfer/transfer.ts` — `exportAgent`, `ManifestSchema`.
 
 ### A downloaded copy of an agent will not import: "That export is malformed … (agent.model)" or "(agent.persona)"
@@ -237,7 +269,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/api/signIn/auth.ts` — `REHOST_MOVE_RECEIPT`, `cliBearer`; `src/orchestrator/transfer/migrate.ts` — `receiveMove`, `moveState`
 
 ### "Move to another Hatchabot" is refused: "This server's runtime image is OpenClaw X, older than the agent's Y", though the agent runs X
-- **Check:** this machine's default image was upgraded and the agent has not been rebuilt since; its Runtime tab names the older OpenClaw version.
+- **Check:** this machine's default image was upgraded and the agent has not been rebuilt since; its icon's tooltip names the older OpenClaw version.
 - **Cause:** the preflight sent this machine's default image's version, not the version the agent's own container runs.
 - **Fix:** upgrade: the preflight sends the agent's own version, as the move's file does. Meanwhile, upgrade the other server's image.
 - **Fixed in:** `v2.168.0`
@@ -247,7 +279,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the other server has an agent with the same short name (slug) that answers on a different bot, and its own import of this agent failed afterwards. Check who owns that agent and whether the restore returned 429 at the destination's capacity limit.
 - **Cause:** when the import's answer was lost (a proxy timeout), a RUNNING agent with the same slug there was taken as proof of arrival, even while the move's own receipt said its import was still under way. A capacity refusal could also leave no receipt, and the list could include another owner's shared agent.
 - **Fix:** upgrade: while the receipt says the import is under way, the move waits for it (and is held, asked again every 10 minutes, if it does not settle). The destination now records admission refusals against the move id. The mover accepts a list entry only when its owner matches the account identified by the destination at preflight and its bot matches the one being moved. For an agent already affected: check the other server; if it is not there, choose "Runs here again" on this copy, then start it.
-- **Fixed in:** `v2.168.0` for an import still under way. Admission refusals and list ownership — unreleased.
+- **Fixed in:** `v2.168.0` for an import still under way; admission refusals and list ownership: `v2.205.0`.
 - **Code:** `src/orchestrator/transfer/migrate.ts` — `destinationHasAgent`, `moveState`
 
 ### After a restart, an agent you were importing is gone: "Import interrupted — import the file again"
@@ -285,7 +317,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check for a late delivery or a restart:** compare the times of the failed receipt poll and any later restore under that id. Look for a second destination process, a restart while a repeat was unpacking, or an import whose clean-up is still held.
 - **Cause on earlier destinations:** each process counted only its own requests. A repeat could lose its link to the move at restart, and an id stayed open after the mover got a definitive failure. A callback more than 90 days old could also update a new reservation of its old id.
 - **Fix:** if both agents are running, stop the source copy and keep the destination copy. Upgrade both servers. The destination now records each request and its operation on disk. A pending request, live import or held clean-up keeps failure provisional across processes and restarts. For a move that really failed, a later restore gets HTTP 409 with “This move ID cannot accept this delivery. Keep your copy on the source server.” That refusal creates no agent. Keep the source copy and start a new move to try again. A linked import that can still land or owes cleanup keeps its reservation past day 90. A successful import starts a fresh 90-day window, including after recovery. During that window the mover can still see the arrival after the agent moves onward or the destination downgrades to a release that reads only the primary operation. A receipt poll closes a failed reservation. When the first delivery is still on its way, the source can ask the destination to close the move before admitting it.
-- **Fixed in:** `v2.158.1` for the empty-list case. Duplicate delivery, restart recovery, definitive failure and receipt reuse — unreleased (HB-1774, HB-1775, HB-1785, HB-1786, HB-1793, HB-1795–HB-1798).
+- **Fixed in:** `v2.158.1` for the empty-list case; duplicate delivery, restart recovery, definitive failure and receipt reuse: `v2.205.0` (HB-1774, HB-1775, HB-1785, HB-1786, HB-1793, HB-1795–HB-1798).
 - **Code:** `src/orchestrator/transfer/migrate.ts` — `destinationHasAgent`, `receiveMove`, `moveState`; `src/store/moveReceiptStore.ts` — `insertMoveReceipt`, `linkMoveOperation`, `attachMoveOperation`, `setMoveOutcome`, `endInterruptedMoveLeases`
 
 ### Repeated move preflights fill the destination database or an older move id is refused
@@ -340,14 +372,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the destination received a repeat restore with the move id and `?async=1`. The background runner rejected it before starting the import. The earlier import was undone and its agent row is gone. On a first restore, check for a rolled-back import with a database lock error and an empty operation id on the receipt.
 - **Cause:** the repeat held the move id while waiting for its import, and the runner's rejection skipped the callback that releases it. An attach that threw could also leave a first request recording its failure against an operation id the receipt never acquired.
 - **Fix:** upgrade the destination. A rejected background request releases its hold as soon as admission fails. A restore retries a busy database write before answering, with the outcome and lease release in one transaction. A first request whose attach failed records its rollback while the receipt still has no operation.
-- **Fixed in:** — (S7 reviews 41 and 43, unreleased)
+- **Fixed in:** `v2.205.0` (S7 reviews 41 and 43)
 - **Code:** `src/api/data/transferRoutes.ts` — `registerTransferRoutes`; `src/orchestrator/transfer/migrate.ts` — `receiveMove`, `moveState`
 
 ### Restoring a copy answers "Something went wrong on the server", and the log says `UNIQUE constraint failed: agents.owner_id, agents.slug`
 - **Check:** the log has `SQLITE_CONSTRAINT_UNIQUE`, "UNIQUE constraint failed: agents.owner_id, agents.slug", for a restore or an import, and the same file was restored a moment before (twice from the app, or a move's restore that a proxy resent); an agent of that id is there now, or the other import was undone.
 - **Cause:** an import checked the agent's id before it waited on its image and bot checks, and wrote its row only after them. Another import of the same file made its row meanwhile, or was undone and left its record holding the id, so the row was refused by the database rather than with words.
 - **Fix:** upgrade: the id is looked at again where the row is written, holding the database's write lock. A live agent of it is refused with "An agent with slug "…" already lives here." (400), and an undone one's record makes way, so that import goes on. On an older version, the agent that landed is the one; import again only if none did. For a move, upgrade the source too. Older movers asked after a generic 500 but restarted on a worded 400 even when another delivery landed. The upgraded mover checks what became of the move before restarting.
-- **Fixed in:** — (HB-1784, unreleased)
+- **Fixed in:** `v2.205.0` (HB-1784)
 - **Code:** `src/orchestrator/transfer/transfer.ts` — `slugMakesWay`, `importAgent`
 
 ### Importing a downloaded copy says "This copy was saved by OpenClaw 2026.7…; this machine would run it on 2026.9…, which cannot read it"
@@ -365,14 +397,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/transfer/transfer.ts` — `importProfile`; `src/orchestrator/transfer/migrate.ts` — `preflight`, `migrateAgent`, `sourceChoiceFrom`; `web/app/moves.js` — `rehostAgent`
 
 ### Importing an agent's own download says "That export is malformed or from an incompatible version (ai.model)" or "(envVars)"
-- **Check:** the agent's AI source names a model id longer than 64 characters (Settings → AI), or the agent has more than 64 environment variables (its Environment tab).
+- **Check:** the agent's AI source names a model id longer than 64 characters (Settings → AI), or the agent has more than 64 environment variables (Advanced → Environment).
 - **Cause:** the source machine accepted both, but the import read model ids up to 64 characters and at most 64 variables, so a valid agent's own copy was refused.
 - **Fix:** upgrade the machine you import on; the same file then imports. The AI source's model is only a hint there, and an import takes up to 256 variables. From v2.160.0 an agent can have at most 64 variables set (an older one with more keeps them).
 - **Fixed in:** `v2.160.0` (#162, #141)
 - **Code:** `src/orchestrator/transfer/transfer.ts` — `ManifestSchema`; `src/domain/envPolicy.ts` — `MAX_AGENT_ENV_VARS`, `MAX_IMPORTED_ENV_VARS`
 
 ### A downloaded copy of a large agent will not import: "That file isn't a Hatchabot export (or is too large)", though the download worked
-- **Check:** the agent's saved state is close to the limit (about 201 MB compressed) and it has large environment values (its Environment tab: many, or values of several KB).
+- **Check:** the agent's saved state is close to the limit (about 201 MB compressed) and it has large environment values (Advanced → Environment: many, or values of several KB).
 - **Cause:** the export set aside 8 KB for everything but the state, but an agent may have 64 environment values of 8 KB each. Near the limit, the file came out over the 256 MB an import reads back. In v2.178.0 the export began measuring the settings, including environment values and any bot token, before stopping the agent. That release refused a state that would exceed the import limit.
 - **Fix:** upgrade both installations to a build with the large-download fix (HB-0066) and download again. Larger copies now store the compressed volume separately from the settings. An older file that already exceeds the legacy import limit needs a fresh download. If the settings alone exceed 256 MiB, reduce the largest environment values and try again.
 - **Fixed in:** `v2.178.0`
@@ -388,7 +420,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### A restored or moved agent has less memory than it had: its class gave it more
 - **Check:** the agent was in a class with a memory cap or swap allowance, and had none of its own; after the import it runs on the machine's default (3 GB unless set).
 - **Cause:** a downloaded copy carried only the agent's own memory cap and swap, and the class does not travel.
-- **Fix:** upgrade on the machine that makes the copy. Until then, set the agent's own cap (its sheet → Runtime → Memory cap) after the import. Since this release the copy carries the class's budgets when the agent has none of its own, held to the destination's rules.
+- **Fix:** upgrade on the machine that makes the copy. Until then, set the agent's own cap (its Advanced tab → Memory cap) after the import. Since this release the copy carries the class's budgets when the agent has none of its own, held to the destination's rules.
 - **Fixed in:** `v2.171.0`
 - **Code:** `src/orchestrator/transfer/transfer.ts` — `exportAgent`, `importedLimits`
 
@@ -535,7 +567,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### A moved or restored agent lost its repos and folders
 - **Check:** the agent came from Download copy / Restore or Move to another Hatchabot before v2.165.0; its Data tab is empty; its AGENTS.md says "Data sources: None"; a clone is still on its volume under `~/.openclaw/<repo>` (Files → .openclaw).
 - **Cause:** the export carried only the legacy shared folders; the Data tab's repos and folders were not in the file, and the clone's deploy key stayed on the volume untracked.
-- **Fix:** add the repo again (Settings → Data → Add a repo; a new deploy key: add it on the git host, press Test, Rebuild) and delete the old key on the git host. Since the fix the file carries repos with their keys and folders as declarations.
+- **Fix:** add the repo again (its Data tab → Git repos; a new deploy key: add it on the git host, press Test, Rebuild) and delete the old key on the git host. Since the fix the file carries repos with their keys and folders as declarations.
 - **Fixed in:** `v2.165.0`
 - **Code:** `src/orchestrator/transfer/transfer.ts` — `ExportedDataSource`, `exportAgent`, `importAgent`; `src/orchestrator/transfer/migrate.ts` — the preflight's `sharedPaths`
 
@@ -543,8 +575,8 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 - **Check:** the source stayed stopped after Download copy. Archive or Delete said the bot was left to a downloaded copy, even though you kept the file only as a backup.
 - **Cause:** older releases marked every portable download as a copy that might answer on the bot elsewhere.
-- **Fix:** upgrade and choose **A copy to keep** for a backup. Restore starts web-only, even if the original bot has since gone to another agent. To add Telegram, choose a pool bot or paste a fresh token. A later archive or delete can return Telegram to the pool and make Discord and Slack available here. Choose **A copy to run elsewhere** when moving by file. It carries an eligible Telegram bot. Only the machine owner can export a shared house bot. The download names the channels left behind. Archive or Delete then leaves Telegram out of the pool, Archive keeps Discord and Slack for this agent's restore alone, and Delete forgets their tokens here. If the CLI says the server did not confirm the purpose, keep the source stopped while that file runs elsewhere. Upgrade the source server and download a fresh copy for a web-only backup. Files downloaded before upgrading can still contain the original credentials, and their sources keep their earlier mark. If the source still exists and you know no copy is using its bots, starting the source again clears that mark.
-- **Fixed in:** — (unreleased, HB-1782)
+- **Fix:** upgrade and choose **A copy to keep** for a backup. Restore starts web-only, even if the original bot has since gone to another agent. To add Telegram, choose a pool bot or paste a fresh token. A later archive or delete can return Telegram to the pool and make Discord and Slack available here. Choose **A copy to run elsewhere** when moving by file. It carries an eligible Telegram bot. Only the machine owner can export a shared house bot. The download names the channels left behind. Archive or Delete then leaves a Telegram bot the copy carries out of the pool, Archive keeps Discord and Slack for this agent's restore alone, and Delete forgets their tokens here. If the CLI says the server did not confirm the purpose, keep the source stopped while that file runs elsewhere. Upgrade the source server and download a fresh copy for a web-only backup. Files downloaded before upgrading can still contain the original credentials, and their sources keep their earlier mark. If the source still exists and you know no copy is using its bots, starting the source again clears that mark.
+- **Fixed in:** `v2.206.0` (HB-1782)
 - **Code:** `src/orchestrator/transfer/transfer.ts` — `exportAgent`; `src/orchestrator/coordination/dockerHold.ts` — `copyElsewhere`; `src/orchestrator/lifecycle/agentRecords.ts` — `remove`; `src/orchestrator/channels/botChanges.ts` — `parkArchivedChannels`
 
 ### A downloaded file still contained messaging credentials for a channel left behind
@@ -552,7 +584,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** check which server version made the file and whether the source had Telegram, Slack or Discord configured. The download's channel list describes the intended connections. On older releases the volume could also carry their credentials in the OpenClaw configuration or its backups.
 - **Cause:** the portable export included the original configuration files in the volume even when it omitted the channel from the manifest.
 - **Fix:** make a new copy after upgrading the source. The exporter writes the selected configuration at the standard restore path and skips the raw configuration backups. It removes omitted channels and the environment variables they reference. If Download names a config include, inline its settings in the selected configuration before retrying. A custom state directory requires migration to the standard OpenClaw home before Download. An eligible Telegram bot keeps its proxy and matching token environment binding on a move. When the agent borrows a shared Telegram bot, only its workspace registration travels in the configuration. Existing downloads still have their original contents.
-- **Fixed in:** — (unreleased, HB-1782)
+- **Fixed in:** `v2.206.0` (HB-1782)
 - **Code:** `src/providers/portableConfig.ts` — `portableArchiveArgs`; `src/orchestrator/transfer/transfer.ts` — `exportAgent`
 
 ### A copy contained pairing codes or linked users for a channel left behind
@@ -560,7 +592,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Compare the channels listed by Download or Move with the pairing stores in the extracted volume. Look for `*-pairing.json` and `*-allowFrom.json` in OpenClaw's `credentials/` directory. In `state/openclaw.sqlite`, check the channel and account in `channel_pairing_requests` and `channel_pairing_allow_entries`. Both stores can be present after an OpenClaw upgrade. In the outer manifest, check membership links and labels and the names in `envVars`. In the selected configuration, check the channel tags in `commands.ownerAllowFrom` and the peers in `bindings`.
 - **Cause:** Older exports could retain a channel ID as a member’s generated label, or carry it through a command owner, environment variable, peer binding, pairing file or SQLite planner sample. On a partially migrated volume, the migration marker could also hide the pairing store still used by the running container.
 - **Fix:** Upgrade Hatchabot on the source and make a fresh copy. **A copy to keep** restores web-only and leaves all channel pairings on the source. **A copy to run elsewhere** and **Move** keep pairings for the eligible Telegram account and for custom channels that travel in the selected configuration. Household members keep their seats. A label generated from a linked ID becomes “Member” when its channel stays behind. Replace any earlier download you still use. If the export reports that it could not read pairing data, check that the source agent can read its pairing store before retrying. If preflight reports a nonstandard state directory, check the running container’s effective `OPENCLAW_STATE_DIR`, including defaults supplied by its image.
-- **Fixed in:** — (unreleased, HB-1852)
+- **Fixed in:** `v2.207.0` (HB-1852)
 - **Code:** `src/providers/portableArchive.cjs` — `stagePairing`, `filterPairingDatabase`
 
 ### After Download copy, the deleted source's bot answered for a new agent here
@@ -617,7 +649,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** A readable note still mentions the old workspace after the adopt. In **Activity → See all**, select the agent and look for “adopt path rewrite failed” around the time of the adopt. Check its details for a folder the agent could not read, for example a “permission denied” error.
 - **Cause:** The first directory the agent could not list stopped the rewrite before it could report the skipped paths.
 - **Fix:** After upgrading, the rewrite continues through readable folders. Open the agent’s **Setup log** and look for “Workspace paths left unchanged in” followed by the skipped path and the reason. If the agent should be able to read that folder, restore its permission to open and list it. Then correct the old paths in the affected files or adopt the source again.
-- **Fixed in:** — unreleased (HB-1951).
+- **Fixed in:** `v2.210.0` (HB-1951).
 - **Code:** `src/orchestrator/transfer/cronImport.ts` — `REWRITE_SCRIPT`, `rewriteWorkspaceFiles`.
 
 ### After adopting a workspace whose path has an apostrophe, none of its paths were rewritten
@@ -686,7 +718,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/transfer/dataPaths.ts` — `scanWorkspacePaths`
 
 ### An agent restored from a Download copy, or moved to another Hatchabot, runs out of memory where it did not before
-- **Check:** the source agent had its own memory cap or swap allowance (its sheet → Advanced); the copy here shows the default.
+- **Check:** the source agent had its own memory cap or swap allowance (its Advanced tab); the copy here shows the default.
 - **Cause:** a Download copy did not carry the agent's own cap or swap allowance, so the copy got the receiving machine's defaults.
 - **Fix:** set the cap again on its sheet (Advanced → Memory cap), or upgrade both ends and export again. Since the fix, the copy carries both, applied under the receiving machine's rules (a member's import is held to its per-agent maximum).
 - **Fixed in:** `v2.164.2`
@@ -761,6 +793,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** revalidate the master after reads and the child's owner, parent, runtime, host, slug and lifecycle before reads, snapshots, writes and final metadata updates. Retry from the current master's page after the transfer is complete.
 - **Fixed in:** `v2.186.0` (HB-0721).
 - **Code:** `src/api/routes.ts`; `test/templateSharingRaces.test.ts`
+
+### Bringing in an OpenClaw agent on its own bot fails: "seedMembers.0: Invalid input: expected string, received number"
+- **Symptom:** in the web app (or with `hatchabot adopt --reuse-bot`), the new agent is refused with that line, each time you try. The old agent's bot may already be switched off in OpenClaw.
+- **Check:** in `~/.openclaw/openclaw.json`, the bot's `allowFrom` has an id without quotes, such as `[10001]`.
+- **Cause:** OpenClaw takes an id written as a number, and Hatchabot passed it on as one, where it wants text.
+- **Fix:** upgrade; before that, put the ids in quotes (`["10001"]`) and try again.
+- **Fixed in:** `v2.212.0` (HB-2142).
+- **Code:** `src/orchestrator/transfer/openclawImport.ts` — `telegramIdsIn`, `discoverOpenclawAgents`; `src/orchestrator/transfer/adopt.ts` — `findExistingBot`
 
 ### Adopting on a Mac fails with a systemctl error, or the old bot keeps answering
 - **Symptom:** adopting an agent on macOS fails with an error about `systemctl`, or the old OpenClaw bot keeps answering after the adopt.
@@ -918,7 +958,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** compare the times of both hand-overs with the gateway's restart log.
 - **Cause:** each request restarted the gateway independently.
 - **Fix:** upgrade, or finish one takeover before starting another. Each hand-over waits through the preceding quiet check before changing the config. It skips a restart when the last successful restart already loaded that revision with its bots disabled.
-- **Fixed in:** — pending release (HB-1503).
+- **Fixed in:** `v2.209.0` (HB-1503).
 - **Code:** `src/orchestrator/transfer/openclawImport.ts` — `quiesceOpenclawBots`
 
 ### The adopt's hand-over steps restart the wrong gateway unit
@@ -927,7 +967,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the web app and the CLI built the command themselves, from the default unit name and from the CLI's own shell and platform, though the server's own hand-over uses its setting and its machine.
 - **Fix:** restart the unit the setting names (`systemctl --user restart <that unit>`). After upgrading, the inspect answer carries the command the server's hand-over runs, and both print it.
 - A pasted command from an older server can also lose a backslash or split a custom unit at a space. Check the name printed by systemctl against the configured unit. Upgrade and copy the command again to keep the unit name intact. An updated CLI also quotes its local fallback when an older server omits the command.
-- **Fixed in:** `v2.193.0` (HB-1282), with shell quoting in the next release (HB-1537).
+- **Fixed in:** `v2.193.0` (HB-1282); with shell quoting in `v2.209.0` (HB-1537).
 - **Code:** `src/orchestrator/transfer/openclawImport.ts` — `restartByHand`; `src/orchestrator/transfer/adopts.ts` — `inspect`; `web/app/create.js` — `gatewayRestartCmd`; `src/cli.ts` — `gatewayRestartCommand`
 
 ### An import's reason for rolling back ends in the middle of a word
@@ -944,7 +984,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the adopt's re-point of the workspace's own paths wrote through every link in the workspace to a file, wherever that file was. The adopt never copies a link, so the link was the agent's own, and the file outside was not the workspace's.
 - **Fix:** put the file's old paths back by hand (or from its own backup). Since v2.193.0 a link is written through only when its real path is inside the workspace; one to a file outside it is left as it is. A hard link is still written in place, wherever the file's other names are: if a file in the workspace is a hard link to one outside it, make it a copy, or a link, before adopting.
 - If the link changed during an adopt, upgrade before retrying. The rewrite now resolves the link once and replaces that checked file by rename. A target with several hard links is updated through a checked file descriptor so every name keeps the change. The rewrite first saves a recovery copy beside a hard-linked file. If restoring also fails, Activity names that copy. If the rewrite skips a file, Activity names it and gives the reason. Check the file there, correct the problem and adopt again.
-- **Fixed in:** `v2.193.0` for stationary links, next release for links changed during the rewrite (HB-1467).
+- **Fixed in:** `v2.193.0` for stationary links, `v2.209.0` for links changed during the rewrite (HB-1467).
 - **Code:** `src/orchestrator/transfer/cronImport.ts` — `REWRITE_SCRIPT`, `rewriteWorkspaceFiles`
 
 ### Downloading a full copy fails while packing and leaves the source stopped
@@ -959,7 +999,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** compare the creation reply with the agent's settings after reopening its page. A web-only copy can initially omit the web-only flag, and a template with setup fields can initially report that it has no saved template files.
 - **Cause:** the import, inbox and clone replies used the draft from before the copy service saved the setup fields, parent and Telegram choice. An accepted inbox share could report no template files and omit its parent until the next read.
 - **Fix:** reopen the agent to read its saved settings. After upgrading, its first reply includes the committed setup.
-- **Fixed in:** — (HB-1696, pending release)
+- **Fixed in:** `v2.204.0` (HB-1696)
 - **Code:** `src/orchestrator/transfer/copies.ts` — `importTemplateFile`, `clone`; `src/orchestrator/transfer/inbox.ts` — `createInbox`; `src/api/data/transferRoutes.ts` — `registerTransferRoutes`
 
 ### A shared template includes a setup answer, or part of its training is missing
@@ -967,7 +1007,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the description, SOUL.md and AGENTS.md in the shared copy. Check whether the sender applied answers, edited the training or removed the last setup field before sharing it.
 - **Cause:** Earlier exports could use the live, filled-in text or an edited layer. A host-path mount could include parent directory names, and the list of data sources could include a repository URL entered during setup.
 - **Fix:** Export a fresh template after upgrading. It carries verified original training with its placeholders. If the original cannot be verified, the description travels empty and the affected files are omitted. The recipient can supply replacement training in their own copy. Host-path mounts show a basename or a generic folder label. The recipient supplies their repository in the setup question. For an older configured agent, a repository whose origin is unknown is omitted.
-- **Fixed in:** — (HB-1696, pending release)
+- **Fixed in:** `v2.204.0` (HB-1696)
 - **Code:** `src/orchestrator/transfer/template.ts` — `exportTemplate`, `importTemplate`
 
 ### A failed template import leaves a partial agent in the roster
@@ -975,7 +1015,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** whether the import reported a storage error and the agent already appears with the filled-in description.
 - **Cause:** Earlier imports saved the agent before its seed and setup privacy state. A later write could fail and leave the draft visible.
 - **Fix:** Resolve the storage error and retry after upgrading. The agent, seed, declarations and shared description now commit together. A failed write rolls back that import.
-- **Fixed in:** — (HB-1696, pending release)
+- **Fixed in:** `v2.204.0` (HB-1696)
 - **Code:** `src/orchestrator/transfer/template.ts` — `importTemplate`
 
 ### A share sent during sign-in still waits for its recipient to be bound
@@ -983,7 +1023,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** The share appears when the recipient opens the inbox with their verified email. A later verified sign-in binds the pending share to their account.
 - **Cause:** A send could read the recipient before a simultaneous sign-in recorded the account, then insert the share after sign-in had finished binding deliveries.
 - **Fix:** Open the inbox using the same verified address. After upgrading, the sender holds the database write lock from the recipient lookup through insertion of the share.
-- **Fixed in:** — (HB-1660, pending release)
+- **Fixed in:** `v2.204.0` (HB-1660)
 - **Code:** `src/orchestrator/transfer/inbox.ts` — `createInbox`; `src/store/inboxStore.ts` — `insertShare`; `src/store/store.ts` — `claimSharesForEmail`
 
 ### An inbox page shows a share while its badge says zero
@@ -991,7 +1031,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Another session accepted or dismissed a share while the page loaded. Refreshing the inbox makes the rows and badge agree.
 - **Cause:** A second database connection could settle a share between the reads for the page and its total.
 - **Fix:** Refresh the inbox. After upgrading, each page reads its rows and total from one database snapshot.
-- **Fixed in:** — (HB-1660, pending release)
+- **Fixed in:** `v2.204.0` (HB-1660)
 - **Code:** `src/orchestrator/transfer/inbox.ts` — `createInbox`; `src/store/inboxStore.ts` — `listInbox`, `countInbox`
 
 ### An inbox action uses a share that changed after the page opened
@@ -1000,7 +1040,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Refresh the inbox for the bound recipient. If another session accepted the share, check that recipient's agents for the copy.
 - **Cause:** The route checked the recipient before the write. The write checked only the pending status, and Dismiss ignored whether the write succeeded.
 - **Fix:** Refresh the inbox before retrying. After upgrading, Accept and Dismiss check the bound account or the unbound delivery's verified address in the update. For an unbound delivery, lookup and settlement both lowercase the addresses before comparing them, including accented letters. A request that loses the pending share reports a conflict.
-- **Fixed in:** — (HB-1660, pending release)
+- **Fixed in:** `v2.204.0` (HB-1660)
 - **Code:** `src/store/inboxStore.ts` — `setShareStatus`; `src/orchestrator/transfer/inbox.ts` — `createInbox`; `src/api/data/transferRoutes.ts` — `registerTransferRoutes`
 
 ### A shared agent disappeared from the inbox after Accept, but no agent appeared
@@ -1009,7 +1049,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Sign in as the recipient, refresh the inbox and look for the name chosen during Accept in the agent list. Check Activity for an interrupted import or a cleanup waiting for a retry.
 - **Cause:** Earlier releases marked the delivery accepted before reading its file. A restart could leave the claim without a draft or an operation to recover. A later failure could also leave the draft and its credentials while returning the delivery to the inbox. Older imports lack the claim identifier that proves which acceptance to undo.
 - **Fix:** If cleanup is waiting, resolve the reported storage problem and use **Try again** on the import operation. It works even if the machine chosen at Accept has since been removed. Accept the returned share once. For an interrupted import from an earlier release, check **Activity** for the resend instruction. If the delivery and copy are both missing, ask the sender to share it again. With claim tracking, restart returns the delivery after cleanup or resumes the saved setup. An empty bot pool still allows web-only setup.
-- **Fixed in:** — (HB-1712, pending release)
+- **Fixed in:** `v2.204.0` (HB-1712)
 - **Code:** `src/orchestrator/transfer/inbox.ts` — `createInbox`. `src/orchestrator/transfer/copies.ts` — `materializeImportEffects`. `src/orchestrator/transfer/transfer.ts` — `resumeImport`, `resumeShareImport`, `undoShareImport`. `src/store/inboxStore.ts` — `reopenShare`, `legacyImportOutcomes`.
 
 ### After an upgrade, a shared agent accepted on an older release is in neither the inbox nor Activity, and nothing offers Try again
@@ -1018,7 +1058,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the recipient's operations list shows nothing for it (an operation shows only on an agent they still have); Hatchabot's log has `op.resume_failed` for the import with that text from before the upgrade.
 - **Cause:** the import's **Try again** shows only on its draft, which was deleted, and its Activity row comes from the outcome its rollback records, which a held import does not have yet.
 - **Fix:** upgrade. From this release Hatchabot's start, and its pass every ten minutes, run such an import again as **Try again** would: its restart rule needs no runner now, so the draft's credentials are removed and the import is undone. Activity then tells the recipient which copy it was, who sent it, and what to do: "Your accepted copy of Garden from <the sender's address> could not be set up after the machine it was going onto was removed, and was undone. Ask <the sender's address> to share it again." (with no address kept: "Ask the sender …"). The delivery does not come back to the inbox: an import from an older release cannot prove which acceptance to reopen, so the sender shares it again. If removing the credentials fails, it stays held and is tried again ten minutes later; Hatchabot's log says `op.resume_failed` when the reason changes, not at every try. A held import whose draft is still there (setting up, or archived) is left for the recipient's own **Try again** on that draft.
-- **Fixed in:** — (unreleased, HB-1714).
+- **Fixed in:** `v2.205.0` (HB-1714).
 - **Code:** `src/orchestrator/lifecycle/operationsResume.ts` — `heldShareImportsOutOfSight`, `startResumeOperations`, `retryHeldOperations`, `resumeOne`. `src/orchestrator/transfer/transfer.ts` — `resumeShareImport`, `undoShareImport`, `heldShareWords`. `src/store/inboxStore.ts` — `legacyImportOutcomes`, `shareOrigin`.
 
 ### A shared copy leaves out a linked instruction file or daily note
@@ -1027,7 +1067,8 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Upgrade before sharing. Use a regular file containing the text meant to travel, or link to a file included by the same copy.
 - A configured agent can share its bounded original even when its regular live file has grown too large. The share reports that the live edit was left out.
 - A SOUL.md or AGENTS.md that is a hard link (a second name of another file, which may be any file of the agent's home) is not read either, and is named as a link out of the share, "(link target is outside the shared files)" (HB-2062). A master's first **Apply** of its setup values, and a **Push to children** of a master that has never applied them, read its files the same way, and refuse while one is a hard link or a link out of the workspace (a link to another file of the workspace is still left out, as above), in the words they give any agent ("AGENTS.md is a hard link (a second name of another file), which Apply values does not read — upload …, then apply the values again. Nothing was changed."; "The master's AGENTS.md is …, which a push does not read — …"). Before, such a file was read as missing: Apply values stored a layer without AGENTS.md, and rendered SOUL.md only from then on, and a push left the file out, both saying nothing. Put a plain AGENTS.md in its place (upload one in the Files tab's **Workspace**, choosing to replace it), then apply again. A master whose first Apply already ran that way: restore the snapshot it took then ("before its setup values or definition changed"), which takes the layer away again, then put the plain AGENTS.md in place and apply.
-- **Fixed in:** `v2.211.0` (HB-1938; hard links and the master's refusal HB-2062).
+- A clone of your own agent leaves out a USER.md or a file under memory/ that is a hard link, and names it: "(a hard link: its file has another name)". To copy it, replace it by a file of its own: `cp notes.md n && mv n notes.md` (HB-2069).
+- **Fixed in:** `v2.211.0` (HB-1938; hard links and the master's refusal HB-2062); a clone's hard links: `v2.212.0` (HB-2069).
 - **Code:** `src/orchestrator/files/snapshots.ts` — `sharedCoreRead`; `src/orchestrator/transfer/template.ts` — `exportTemplate`, `readCloneMemory`, `readTemplateOriginal`; `src/orchestrator/definition/definitionPush.ts` — `readCapped`; `src/orchestrator/definition/setupValues.ts`
 
 ### A Download or Send leaves out SOUL.md or AGENTS.md, "not looked at since it was saved"

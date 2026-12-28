@@ -739,6 +739,7 @@ interface SharedOperations {
   withAppSecretRead<T>(secrets: SecretStore, refs: string[], read: () => Promise<T>): Promise<T>;
   retireAppSecrets(secrets: SecretStore, refs: string[]): void;
   getAgent(id: string): Agent | undefined;
+  listAgents(ownerId: string): Agent[];
   getAgentApp(agentId: string): AgentApp | undefined;
   setAgentApp(a: AgentApp): void;
   deleteAgentApp(agentId: string): void;
@@ -746,7 +747,7 @@ interface SharedOperations {
   accountTelegram(ownerId: string): string | undefined;
   emailForOwner(ownerId: string): string | undefined;
   listConnections(ownerId: string): Array<{ id: string; kind: string; email: string; services: string[]; createdAt: string; clientId: string | null; clientSecretAt: string | null }>;
-  listConnectionAttachments(connectionId: string): Array<{ agentId: string; attachedAt: string | null; materializedAt: string | null }>;
+  listConnectionAttachments(connectionId: string): Array<{ agentId: string; gmailNoSend: boolean; attachedAt: string | null; materializedAt: string | null }>;
   listOperations(agentIds: string[], limit?: number, opts?: { exceptKinds?: readonly string[] }): OperationRow[];
   activeOperationFor(agentId: string): OperationRow | undefined;
   transact<T>(fn: () => T, mode?: 'deferred' | 'immediate'): T;

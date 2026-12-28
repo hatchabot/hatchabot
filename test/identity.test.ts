@@ -5,6 +5,7 @@ import { IdentityVerifier, IdentityError, IdentityUnavailableError, principalFor
 import { installErrorHandler } from '../src/api/errorHandler.js';
 import { registerInstallSignIn } from '../src/api/routes.js';
 import { _resetLoginThrottle, sessionTtlMs } from '../src/api/signIn/auth.js';
+import { fullDisk } from './helpers/fullDisk.js';
 import { publicApp } from './helpers/publicApp.js';
 import { principalOf } from '../src/api/principal.js';
 import { Store } from '../src/store/store.js';
@@ -537,6 +538,24 @@ describe('a Google outage is not a failed sign-in (HB-0424)', () => {
       expect(back.status, JSON.stringify(back.json)).toBe(200);
     } finally { h.app.server.closeAllConnections(); await h.close(); }
   }, 60_000);
+});
+
+it('a stranger at the public address is refused in the same words on a full disk (HB-2167)', async () => {
+  const h = await publicApp({ mode: 'identity', verifier: verifier() });
+  try {
+    h.store.insertHost({ id: 'h', ownerId: 'user-owner', kind: 'local', provider: 'mock', name: 'm', settings: {}, createdAt: 'now' });
+    h.store.recordAccount('user-owner', 'owner@example.com');
+    h.store.insertSecondFactor({ id: 'f', ownerId: 'user-owner', kind: 'totp', data: 'sealed' });
+    await h.sessions.publicAccess.evaluate();
+    const stranger = async () => {
+      const r = await h.pub('/v1/session', { body: { idToken: makeToken({ email: 'stranger@example.com' }) } });
+      return [r.status, r.json, r.res.headers.getSetCookie()];
+    };
+    const refused = await stranger();
+    expect(refused).toEqual([403, { error: expect.stringMatching(/^Only people who were invited/) }, []]);
+    fullDisk(h.store.rawDb());
+    expect(await stranger()).toEqual(refused);
+  } finally { h.app.server.closeAllConnections(); await h.close(); }
 });
 
 // Review, 2026-09-29: Google sign-in, and the posture check of its allow list.

@@ -12,7 +12,7 @@
         openV2Agent('a1', 'ai');
         $('editProfile').value = 'p-two'; onEditProfileChange();
         ok('A: the model button waits on Use this', $('modelBtn').disabled);
-        openV2Agent('a2', 'ai');
+        switchTo('a2', 'ai');
         ok("B's own source is shown and its model button is on: " + $('modelBtn').title, $('editProfile').value === 'p1' && !$('modelBtn').disabled && !$('modelBtn').title);
         openV2Agent('a1', 'ai');
         $('editProfile').value = 'p-two'; $('editCheckpoint').checked = true;
@@ -21,7 +21,7 @@
         h.once('/v1/agents/a1', 'PATCH');
         const saving = switchProfile();
         await until(() => h.held.length === 1);
-        openV2Agent('a2', 'ai'); $('editCheckpoint').checked = false;
+        switchTo('a2', 'ai'); $('editCheckpoint').checked = false;
         await h.free(); await saving;
         const rebuilt = calls('POST', /\/rebuild$/).slice(before);
         eq('leaving before the patch answers cancels its rebuild', rebuilt, []);
@@ -81,7 +81,7 @@
         h.once('/v1/runtime/images');
         const pa = populateImagePicker('hatchabot/runtime:trial');
         await until(() => h.held.length === 1);
-        openV2Agent('a2', 'advanced');
+        switchTo('a2', 'advanced');
         await populateImagePicker('');
         eq("B's pin: the fleet default", $('editImage').value, '');
         await h.free(); await pa;
@@ -89,7 +89,7 @@
         ok("and A's pin is not offered as B's", ![...$('editImage').options].some((o) => o.value === 'hatchabot/runtime:trial'));
         // A, then B while its list loads, then A again before it came: A's picker is drawn again, and Pin waits for A's list.
         openV2Agent('a1', 'advanced'); await populateImagePicker('hatchabot/runtime:trial');
-        openV2Agent('a2', 'advanced');
+        switchTo('a2', 'advanced');
         h.once('/v1/runtime/images');
         const pb = populateImagePicker('');
         await until(() => h.held.length === 1);
@@ -110,7 +110,7 @@
         h.once('/v1/agents/a1/data-sources', 'POST');
         const added = addDataSource();
         await until(() => h.held.length === 1);
-        openV2Agent('a2', 'knowledge');
+        switchTo('a2', 'knowledge');
         renderDataList([folder('b-one'), folder('b-two')]);
         $('toastBox').textContent = ''; await h.free(); await added;
         eq("B's list stays B's", sheetSession.editData.map((d) => d.id), ['b-one', 'b-two']);
@@ -125,7 +125,7 @@
         openV2Agent('a1', 'advanced');
         openV2Agent('a1', 'personality'); openV2Agent('a1', 'advanced');
         eq('the same agent again: its own draft', $('envValue').value, 'made-up-value');
-        openV2Agent('a2', 'advanced');
+        switchTo('a2', 'advanced');
         eq('another agent: the boxes are empty', [$('envName').value, $('envValue').value], ['', '']);
         // And the choices beside them: write access, a public repo.
         openV2Agent('a1', 'knowledge');
@@ -133,7 +133,7 @@
         openV2Agent('a1', 'knowledge');
         openV2Agent('a1', 'advanced'); openV2Agent('a1', 'knowledge');
         eq('the same agent again: its choices', [$('pathAccess').value, $('repoPublic').checked], ['rw', true]);
-        openV2Agent('a2', 'knowledge');
+        switchTo('a2', 'knowledge');
         eq('another agent: read-only, not public', [$('pathAccess').value, $('repoAccess').value, $('repoPublic').checked], ['ro', 'ro', false]);
       } finally {
         await h.free(); window.__answer = {}; window.__confirmAnswer = true;
@@ -681,6 +681,244 @@
         v2Close(); delete window.__override['/v1/agents/a1/crons'];
       }
     },
+    selectionLetGoOutsideKeepsWhatWasTyped: async () => {
+      // HB-2151: text selected back past the panel's edge, the button let go on the dimmed page. The browser sends that
+      // click to the dialog, from outside its box, as it does one on the backdrop; the press began in the text.
+      const at = { clientX: 2, clientY: 2 };
+      const drag = (from, dlg) => {
+        const r = from.getBoundingClientRect();
+        from.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerType: 'mouse', button: 0, clientX: r.left + 20, clientY: r.top + 10 }));
+        dlg.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1, ...at }));
+      };
+      const asked = window.__confirms.length;
+      try {
+        openV2Agent('a1', 'personality');
+        await until(() => sheetSession?.editLoaded?.agentId === 'a1' && $('v2Pane').contains($('editContent')));
+        const box = v2AgentDlg.getBoundingClientRect();
+        ok('the corner of the page is outside the panel: ' + Math.round(box.left) + ', ' + Math.round(box.top), box.left > at.clientX || box.top > at.clientY);
+        const typed = $('editContent').value + ' Water the tomatoes at seven.';
+        $('editContent').value = typed;
+        drag($('editContent'), v2AgentDlg);
+        eq('the settings stay, with what was typed, and ask nothing', [v2AgentDlg.open, $('editContent')?.value, window.__confirms.length - asked], [true, typed, 0]);
+        // The next click out there is a click on the backdrop, press and all: it asks, being unsaved.
+        window.__confirmAnswer = false;
+        v2AgentDlg.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerType: 'mouse', button: 0, ...at }));
+        v2AgentDlg.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1, ...at }));
+        await until(() => window.__confirms.length > asked && !confirmDlg.open);
+        eq('kept', [v2AgentDlg.open, $('editContent')?.value], [true, typed]);
+        v2Close();
+        // Every dialog has the rule: Settings, typed in and dragged out of; a click that began out there still closes it.
+        await openAiDlg('advanced');
+        drag(aiDlg.querySelector('h3') ?? aiDlg.firstElementChild, aiDlg);
+        ok('Settings stays too', aiDlg.open);
+        aiDlg.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerType: 'mouse', button: 0, ...at }));
+        aiDlg.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1, ...at }));
+        ok('and a click on the backdrop closes it', !aiDlg.open);
+      } finally { window.__confirmAnswer = true; v2Close(); if (aiDlg.open) aiDlg.close(); }
+    },
+    leavingUnsavedSettingsAsksFirst: async () => {
+      // HB-2151: each way out of an agent's settings, with something typed and not saved. Every one dropped it unasked
+      // but the header's switch to another agent.
+      scenarioReply('GET /v1/agents/a1/fs', { path: '', entries: [] });
+      const real = pageActions.openGateway, went = [];
+      pageActions.openGateway = (...args) => { went.push(args); };
+      const esc = () => { const key = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }); (document.activeElement ?? document.body).dispatchEvent(key); return key.defaultPrevented; };
+      const ways = {
+        '‹ Back': () => $('v2AgentBar').querySelector('.v2sback').click(),
+        '✕': () => $('v2AgentBar').querySelector('.v2sclose').click(),
+        Esc: () => ok('Esc is held at the key', esc()),
+        'an Esc the browser sends on': () => ok('refused', !v2AgentDlg.dispatchEvent(new Event('cancel', { cancelable: true }))),
+        'a click outside': () => v2AgentDlg.dispatchEvent(new MouseEvent('click', { clientX: 2, clientY: 2 })),
+        Chat: () => $('v2BarActions').querySelector('[aria-label="Chat"]').click(),
+      };
+      const typeOne = async () => {
+        openV2Agent('a1', 'personality');
+        await until(() => sheetSession?.editLoaded?.agentId === 'a1' && $('v2Pane').contains($('editContent')));
+        $('editContent').value += ' Typed and not saved.';
+        return $('editContent').value;
+      };
+      try {
+        for (const [way, go] of Object.entries(ways)) {
+          const typed = await typeOne(), asked = window.__confirms.length;
+          window.__confirmAnswer = false;
+          go();
+          await until(() => window.__confirms.length > asked && !confirmDlg.open);
+          eq(way + ': says what would be lost', window.__confirms.slice(asked), ['What you changed on Personality is not saved yet. Close these settings and lose it?']);
+          await sleep(20);
+          eq(way + ': kept, nothing gone to', [v2AgentDlg.open, $('editContent')?.value, went.length], [true, typed, 0]);
+          // Left on a tab that is not shown any more: still theirs, still asked about.
+          $('v2tab-files').click();
+          window.__confirmAnswer = true;
+          go();
+          await until(() => !v2AgentDlg.open);
+          eq(way + ': asked once more, and closed', window.__confirms.length - asked, 2);
+          await sleep(20);
+          eq(way + ': and on to where it goes', went.splice(0).length, way === 'Chat' ? 1 : 0);
+        }
+        // A task being written on Schedule, left for another tab, is kept by the sheet too (leaveSchedule).
+        openV2Agent('a1', 'schedule');
+        await until(() => scheduleSession?.id === 'a1' && $('v2Pane').contains($('cronMsg')));
+        $('cronMsg').value = 'Bins out tonight';
+        $('v2tab-personality').click();
+        $('editDesc').value += ' More.';
+        let asked = window.__confirms.length;
+        ways['✕']();
+        await until(() => !v2AgentDlg.open);
+        eq('both tabs named', window.__confirms.slice(asked), ['What you changed on Personality and Schedule is not saved yet. Close these settings and lose it?']);
+        // Nothing typed: no question, on any tab, and closed at once.
+        asked = window.__confirms.length;
+        for (const [tab] of V2_TABS) {
+          openV2Agent('a1', tab);
+          await sleep(60);
+          eq(tab + ': nothing unsaved', v2UnsavedTabs(), []);
+          ways['✕']();
+          ok(tab + ': closed at once', !v2AgentDlg.open);
+        }
+        eq('and nothing asked', window.__confirms.length, asked);
+        // A file picker closed with nothing chosen says cancel too, from its input up: not a way out (it emptied the sheet).
+        await typeOne();
+        $('v2tab-files').click();
+        const input = await until(() => $('v2UploadInput'));
+        input.dispatchEvent(new Event('cancel', { bubbles: true }));
+        await sleep(20);
+        eq('Upload… and no file chosen: the tab stays, the edit elsewhere too, nothing asked', [$('v2UploadInput') === input, v2UnsavedTabs(), window.__confirms.length], [true, ['Personality'], asked]);
+        v2Close();
+        // No press of the owner's in there closes it past the question.
+        for (const [tab] of V2_TABS) {
+          openV2Agent('a1', tab);
+          await sleep(20);
+          eq(tab + ': every way out asks', [...v2AgentDlg.querySelectorAll('[data-on-click]')].filter(b => b.dataset.onClick.split(' ').includes('v2Close')).map(b => b.textContent.trim()), []);
+        }
+      } finally { pageActions.openGateway = real; window.__confirmAnswer = true; v2Close(); }
+    },
+    leavingSettingsAsksOnlyAboutEdits: async () => {
+      // Review of HB-2151: the question is about what would be lost. Text still being put back counts; a task or a link that
+      // Edit only opened, the file that is looked at and a bot token that was taken do not. Those still hold a redraw.
+      scenarioReply('GET /v1/agents/a1/fs', { path: '', entries: [] });
+      const h = auditHold(), list = await (await fetch('/v1/agents')).json();
+      const press = () => $('v2AgentBar').querySelector('.v2sclose').click();
+      const closes = (what) => { const asked = window.__confirms.length; press(); eq(what + ': closed at once, nothing asked', [v2AgentDlg.open, window.__confirms.slice(asked)], [false, []]); };
+      const asks = async (what, tab) => {
+        const asked = window.__confirms.length;
+        window.__confirmAnswer = false; press();
+        await until(() => window.__confirms.length > asked && !confirmDlg.open).catch(() => {});
+        eq(what + ': asked, and kept', [window.__confirms.slice(asked), v2AgentDlg.open], [[`What you changed on ${tab} is not saved yet. Close these settings and lose it?`], true]);
+        window.__confirmAnswer = true;
+      };
+      const soul = async () => { openV2Agent('a1', 'personality'); await until(() => sheetSession?.editLoaded?.agentId === 'a1' && $('v2Pane').contains($('editContent'))); };
+      const tasks = async () => { openV2Agent('a1', 'schedule'); await until(() => scheduleSession?.listLoaded); editCronJob('c1'); ok('Edit is open', $('cronMsg').value.startsWith('Say good')); };
+      const links = async () => { openV2Agent('a1', 'sharing'); await until(() => sheetSession.peersLoadedFor === 'a1' && $('peerPick').querySelector('option[value="a4"]')); };
+      try {
+        await soul();
+        const typed = $('editContent').value += ' Typed and not saved.';
+        $('v2tab-files').click();
+        h.once('/v1/agents/a1/files/SOUL.md');
+        $('v2tab-personality').click();
+        await until(() => h.held.length === 1);
+        ok('its text is still to be put back', $('editContent').value !== typed);
+        await asks('text being put back', 'Personality');
+        await h.free(); await until(() => $('editContent').value === typed);
+        v2Close();
+
+        await soul();
+        h.once('/v1/agents/a1/files/AGENTS.md');
+        $('editFile').value = 'AGENTS.md'; void pickEditFile();
+        await until(() => h.held.length === 1);
+        closes('another file, not loaded yet');
+        await h.free();
+        await soul(); $('editFile').value = 'AGENTS.md'; void pickEditFile();
+        $('v2tab-files').click();
+        closes('another file, and another tab');
+
+        // A line break as another program writes it is one line break in the box: untouched is unchanged.
+        window.__override['/v1/agents/a1/crons'] = { crons: [{ id: 'c1', name: 'Morning brief', scheduleExpr: '0 8 * * *', message: 'Say good morning.\r\nThen the weather.', enabled: true, payloadKind: 'agentTurn' }] };
+        await tasks(); closes('a task opened by Edit');
+        await tasks(); $('v2tab-files').click(); closes('a task opened by Edit, and another tab');
+        await tasks(); $('cronMsg').value += ' Changed.'; await asks('a task changed', 'Schedule');
+        ok('and Edit still holds a redraw when it is put back', ($('cronMsg').value = $('cronMsg').value.replace(' Changed.', ''), v2SheetUnsaved()));
+        closes('changed, and put back');
+
+        const link = { asksBack: false, asksBackActs: false, asleep: false, stopped: false, failed: false };
+        window.__override['/v1/agents/a1/peers'] = { peers: [], candidates: [{ id: 'a4', name: 'Meal Planner', granted: true, allowActions: true, ...link }, { id: 'a8', name: 'Budget Tracker', granted: false, allowActions: false, ...link }] };
+        await links(); editPeer('a4'); closes('a link opened by Edit');
+        await links(); editPeer('a4'); $('v2tab-files').click(); closes('a link opened by Edit, and another tab');
+        await links(); editPeer('a4'); $('peerActs').click(); await asks('its tick changed', 'Sharing'); v2Close();
+        await links(); $('peerPick').value = 'a8'; pickPeer(); await asks('an agent picked, not added yet', 'Sharing'); v2Close();
+
+        window.__override['/v1/agents'] = list.map((x) => x.id === 'a1' ? { ...x, pendingAction: { type: 'bot_token', instructions: 'Make a bot with BotFather' } } : x);
+        await refresh(false);
+        openV2Agent('a1', 'overview');
+        (await until(() => $('tok-a1'))).value = '123456:made-up-token-for-the-test';
+        await asks('a token pasted', 'Overview');
+        window.__answer = { 'POST /v1/agents/a1/channel-token': [{ status: 202, body: { username: 'garden_bot', stepAnswered: true } }] };
+        await submitToken('a1');
+        closes('a token that was taken');
+      } finally {
+        await h.free(); window.__answer = {}; window.__confirmAnswer = true; v2Close();
+        for (const k of ['/v1/agents/a1/crons', '/v1/agents/a1/peers', '/v1/agents']) delete window.__override[k];
+        await refresh(false);
+      }
+    },
+    settingsLeftFromElsewhereAskToo: async () => {
+      // Review of HB-2151: the ways out that are not in the settings' own header, and where each goes.
+      scenarioReply('GET /v1/agents/a1/fs', { path: '', entries: [] });
+      const gateway = openGateway, settings = openAiDlg, went = [], manager = agents.find((a) => a.ops);
+      const secure = Object.getOwnPropertyDescriptor(window, 'isSecureContext');
+      const typeOne = async () => {
+        openV2Agent('a1', 'personality');
+        await until(() => sheetSession?.editLoaded?.agentId === 'a1' && $('v2Pane').contains($('editContent')));
+        $('editContent').value += ' Typed and not saved.';
+      };
+      const both = async (what, go, after) => {
+        for (const yes of [false, true]) {
+          const asked = window.__confirms.length;
+          window.__confirmAnswer = yes;
+          await go(); await until(() => window.__confirms.length > asked && !confirmDlg.open).catch(() => {});
+          await sleep(20);
+          eq(what + (yes ? ', let go' : ', kept') + ': asked once', window.__confirms.length - asked, 1);
+          if (!yes) eq(what + ', kept: still there, nothing gone to', [v2AgentDlg.open, v2AgentId, v2UnsavedTabs().length, went.length], [true, 'a1', 1, 0]);
+        }
+        after();
+      };
+      openGateway = (...args) => { went.push(['console', ...args]); };
+      openAiDlg = async (tab) => { went.push(['settings', tab]); };
+      Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true });
+      window.__override['/v1/agents/a1/voice'] = { status: 'configured', provider: 'Example voice provider' };
+      window.__override['/v1/agents/a1/crons'] = { crons: [{ id: 'c1', name: 'Morning brief', scheduleExpr: '0 8 * * *', message: 'Say good morning.', enabled: true, payloadKind: 'agentTurn' }], notes: [], noteReach: false };
+      try {
+        // Another agent's settings, asked for over these: the ⚙ of a console opened over them by a notification.
+        await typeOne();
+        await both('another agent', () => openV2Agent('a2'), () => eq('its Overview', [v2AgentId, v2Tab, v2UnsavedTabs()], ['a2', 'overview', []]));
+        v2Close();
+        openV2Agent('a1', 'schedule'); await until(() => scheduleSession?.listLoaded);
+        $('cronMsg').value = 'Bins out tonight';
+        await both('the Schedule tab’s link', () => $('cronBody').querySelector('.cron-note-hint button').click(), () => eq('the manager’s chat apps', [v2AgentId, v2Tab], [manager.id, 'messaging']));
+        v2Close();
+        for (const [what, go, to] of [
+          ['Try voice', () => v2VoiceOpen('a1', 'chat'), ['console', 'a1', v2Find('a1').slug, 'chat']],
+          ['Voice key settings', () => v2VoiceKeySettings('a1'), ['settings', 'conn']],
+        ]) {
+          await typeOne(); $('v2tab-advanced').click();
+          await until(() => $('v2Voice')?.dataset.status === 'configured');
+          await both(what, go, () => eq(what + ' goes on', [v2AgentDlg.open, went.splice(0)], [false, [to]]));
+        }
+        // The suggestions come by themselves, half a minute after the press: over someone typing they are only said.
+        const suggest = async () => { window.__answer = { 'POST /v1/ops-agent/suggest': [{ body: { asked: true, agentId: manager.id, slug: manager.slug } }] }; await askOpsSuggest(); };
+        await typeOne();
+        const asked = window.__confirms.length;
+        await suggest();
+        eq('nothing asked, nothing opened, the text kept', [window.__confirms.length - asked, went.length, v2AgentDlg.open, v2UnsavedTabs()], [0, 0, true, ['Personality']]);
+        ok('said where it can be seen: ' + $('v2SheetNote').textContent, !$('v2SheetNote').hidden && /suggestions are ready/.test($('v2SheetNote').textContent));
+        v2Close(); openV2Agent('a1', 'overview');
+        await suggest();
+        eq('nothing unsaved: the manager’s console', [v2AgentDlg.open, went.splice(0)], [false, [['console', manager.id, manager.slug]]]);
+      } finally {
+        openGateway = gateway; openAiDlg = settings; window.__answer = {}; window.__confirmAnswer = true;
+        if (secure) Object.defineProperty(window, 'isSecureContext', secure); else delete window.isSecureContext;
+        for (const k of ['voice', 'crons']) delete window.__override['/v1/agents/a1/' + k];
+        v2Close();
+      }
+    },
     clearedAddBoxesAreNotEdits: async () => {
       // Eighth review: a draft typed into an Add box, kept through a close and reopen (and noted as filled then), then
       // added: the emptied box is as filled, so nothing is unsaved and the sheet still redraws after Stop.
@@ -739,6 +977,46 @@
         ok('saved after the refill: nothing held unsaved', !v2SheetUnsaved());
       } finally {
         await h.free(); delete window.__override['/v1/agents']; await refresh(false);
+        try { shut(); } catch {}
+      }
+    },
+    variableKeptFromTheAgentsCommands: async () => {
+      // HB-2202: OpenClaw keeps some names from the commands an agent runs. The server's `note` says so of a variable
+      // and of a setup field that becomes one: shown as it is saved, and beside its own row alone from then on.
+      const list = await (await fetch('/v1/agents')).json();
+      const note = 'OpenClaw keeps DATABASE_URL from the commands the agent runs.';
+      const plain = { id: 'env-1', name: 'GARDEN_KEY' }, kept = { id: 'env-2', name: 'DATABASE_URL', note };
+      const envField = (key, more) => ({ key, label: key, type: 'text', target: 'env', required: true, ...more });
+      const has = (extra) => { window.__override['/v1/agents'] = list.map((x) => x.id === 'a1' ? { ...x, state: 'RUNNING', ...extra } : x); };
+      const rows = (id) => [...$(id).querySelectorAll('.pair')].map((r) => r.textContent.includes(note));
+      const shut = v2Close;
+      try {
+        has({ envVars: [plain] }); await refresh(false);
+        openV2Agent('a1', 'advanced');
+        await until(() => v2AgentId === 'a1' && $('v2Pane').querySelector('#envList .pair'));
+        eq('an ordinary name has no warning', rows('envList'), [false]);
+        for (const [added, said] of [[kept, true], [{ id: 'env-3', name: 'MADE_UP_KEY' }, false]]) {
+          const envVars = [plain, kept, ...(added === kept ? [] : [added])];
+          has({ envVars });
+          $('envName').value = added.name; $('envValue').value = 'made-up-value'; $('toastBox').textContent = '';
+          window.__answer = { 'POST /v1/agents/a1/env': [{ body: { envVars } }] };
+          await addEnvVar();
+          ok(`${added.name} added: ${$('toastBox').textContent}`, $('toastBox').textContent.includes(added.name) && $('toastBox').textContent.includes(note) === said);
+          eq('beside its own row alone', rows('envList'), envVars.map((v) => v === kept));
+        }
+        shut();
+        const fields = [envField('garden_key'), envField('database_url', { note })];
+        has({ parameters: fields }); await refresh(false);
+        openV2Agent('a1', 'personality');
+        await until(() => $('v2Pane').querySelector('#paramList') && sheetSession.editParams.length === 2);
+        eq('a setup field for one says so', rows('paramList'), [false, true]);
+        ok('and is no edit', !v2SheetUnsaved());
+        $('toastBox').textContent = '';
+        window.__answer = { 'PATCH /v1/agents/a1': [{ body: { ...v2Find('a1'), parameters: fields } }] };
+        await saveSetupFields();
+        ok('and as the fields are saved: ' + $('toastBox').textContent, $('toastBox').textContent.includes(note));
+      } finally {
+        window.__answer = {}; delete window.__override['/v1/agents']; await refresh(false);
         try { shut(); } catch {}
       }
     },
@@ -860,6 +1138,31 @@
         await set('STOPPED');
         eq('a focused button does not stop the redraw', sheetSession.drawnState, 'STOPPED');
       } finally {
+        v2Close();
+        delete window.__override['/v1/agents']; await refresh(false);
+      }
+    },
+    // HB-2192: the copy a move left here, whose pool bot went with the agent: marked as running here again, it says so.
+    runsHereAgainWithoutItsBot: async () => {
+      const list = await (await fetch('/v1/agents')).json();
+      const left = 'Its Telegram bot @kitchenbot went with it to the other Hatchabot and stays there. Give it another under Telegram.';
+      const press = async () => {
+        $('toastBox').textContent = '';
+        [...v2AgentDlg.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Runs here again').click();
+        await until(() => $('toastBox').textContent.includes('Cleared'));
+        return $('toastBox').textContent;
+      };
+      window.__override['/v1/agents'] = list.map((a) => a.id === 'a1' ? { ...a, state: 'STOPPED', migratedTo: 'Desktop (2026-12-20)' } : a);
+      window.__answer = { 'PATCH /v1/agents/a1': [{ status: 200, body: { id: 'a1', botLeft: left } }, { status: 200, body: { id: 'a1' } }] };
+      window.__confirmAnswer = true; window.__confirms = [];
+      try {
+        await refresh(false);
+        openV2Agent('a1', 'overview');
+        ok('says which bot is not here, and what to do', (await press()).includes(left));
+        ok('two copies on one bot are warned of first, as before', /two copies polling one Telegram bot/.test(String(window.__confirms[0]?.text ?? window.__confirms[0])));
+        ok('with its bot still here, nothing of one', !/Telegram|undefined/.test(await press()));
+      } finally {
+        window.__confirms = []; window.__answer = {};
         v2Close();
         delete window.__override['/v1/agents']; await refresh(false);
       }

@@ -124,6 +124,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.191.0` when both runs are that release or later (HB-1067). A run of an earlier release is not fixed (HB-1217).
 - **Code:** `scripts/upgrade-helpers.sh` — `lock_left_over`, `proc_start_utc`, `started_as`
 
+### After a restart the script names the wrong address, or says to set HATCHABOT_PUBLIC_URL when it is set
+- **Symptom:** `scripts/restart.sh` (and an upgrade) ends with "Hatchabot is up on http://localhost:8080" and "Tip: set HATCHABOT_PUBLIC_URL …", though invitations show your `https://` address; or it names that address cut short.
+- **Check:** .env sets the address under its name from before the rename (`AGENTCLAW_PUBLIC_URL`), or it has a `#` in it.
+- **Cause:** only the printed line is wrong: the script read that one setting by a rule of its own, not as the service reads it.
+- **Fix:** nothing is needed; upgrade to have the address the service uses.
+- **Fixed in:** `v2.212.0` (HB-1542).
+- **Code:** `scripts/restart.sh`; `scripts/service-env.sh` — `env_named`; `test/restartProbe.test.ts`
+
 ### Hatchabot listens on a port at random, or does not start, when PORT in .env is empty, 0 or has a note after it
 - **Symptom:** on Linux, after editing .env, the web app is not at its port (`http://<this machine>:8080` by default), and `hatchabot doctor` asks port 8080 and finds nothing there. Or the service does not start, and `journalctl --user -u hatchabot` shows `ERR_SOCKET_BAD_PORT` and `Received type number (NaN)`.
 - **Check:** `grep -n '^[[:space:]]*PORT[[:space:]]*=' .env` shows the last such line as `PORT=`, `PORT=0`, or a port with a note after it (`PORT=9137 # moved`), which systemd keeps as part of the value. For the port at random, `journalctl --user -u hatchabot | grep -i 'listening'` names a port other than 8080.
@@ -183,7 +191,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
   ```
 
 - If the file is missing, unreadable or belongs to another checkout, verify which checkout should run the service. Restore read access or use that checkout’s installer from a shell with its Node and Docker on PATH.
-- **Fixed in:** `v2.204.0` (launcher). Automatic service updates pending release (HB-1681, HB-1710).
+- **Fixed in:** `v2.204.0` (launcher); automatic service updates in `v2.208.0` (HB-1681, HB-1710).
 - **Code:** `deploy/hatchabot.service`, `scripts/launchd-plist.sh`, `scripts/upgrade-step.sh`, `src/store/rollbackMark.ts` — `restampRollbackMark`, `test/startService.test.ts`, `test/upgradeStep.test.ts`
 
 ### Hatchabot keeps running after stopping npm, or never starts in dev mode
@@ -200,7 +208,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Look for `The providers option was retired. Pass createProviders to start().` and check the options object the embedding code passes to startup.
 - **Cause:** The old option supplied a prebuilt provider map. Docker providers now need the install's warning callback when they are constructed. Ignoring the old option could run boot cleanup against the default Docker daemon.
 - **Fix:** Replace the providers option with a createProviders function that returns the intended map. For a mock, return the map containing that mock. For a Docker provider, pass the function's first argument as volumeEvent when constructing the provider. Startup refuses the retired option before acquiring the install, opening SQLite or contacting Docker.
-- **Fixed in:** — (unreleased, HB-1654)
+- **Fixed in:** — (the option is refused since `v2.204.0`, HB-1654)
 - **Code:** `src/index.ts` — `StartDeps`, `start`; `test/start.test.ts`
 
 ### A new-agent budget with a limit action disappears after restarting on macOS
@@ -208,7 +216,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Look at the saved new-agent budget. An older writer could leave a line such as `HATCHABOT_NEW_AGENT_BUDGET=12 pause`. The service log may say `pause: command not found`.
 - **Cause:** The launchd launcher sources the settings file with Bash. An unquoted space ends the assignment.
 - **Fix:** Quote the value, for example `HATCHABOT_NEW_AGENT_BUDGET='12 pause'`, or save the budget again with the fixed release. Both launchd and systemd can load the saved value.
-- **Fixed in:** — (unreleased, HB-1650).
+- **Fixed in:** `v2.204.0` (HB-1650).
 - **Code:** `src/orchestrator/settings/defaults.ts` — `createDefaults`, `scripts/service-env.sh` — `env_named`.
 
 ### Saving a machine setting changes a line inside a multiline value
@@ -216,7 +224,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** In the settings file, check whether an apparent assignment lies between the opening and closing quotes of a different value, or follows a continued line.
 - **Cause:** The settings writer used to match individual lines inside a multiline assignment. CRLF endings could hide the opening quote. Trimming a single-line value could also make its final escaped space look like a continuation.
 - **Fix:** Restore the original multiline value from a known-good copy if needed. The fixed writer leaves a multiline file intact and accepts a single-line value ending in an escaped space. To use the settings control, first put the value named in its error on one line if the setting supports that representation.
-- **Fixed in:** — (unreleased, HB-1650).
+- **Fixed in:** `v2.204.0` (HB-1650).
 - **Code:** `src/config/envFile.ts` — `multilineSetting`, `src/ops/tailnet.ts` — `writeEnvVar`, `unsetEnvVar`.
 
 ### A line changed by hand in the settings file is back after a start
@@ -225,7 +233,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** A `.env.bak-<date>` copy beside the file, made at that start, holds the old value, and the log of that start says `env.synced`. A `.env.tmp-<pid>-…` file beside `.env` is a copy a stop cut off.
 - **Cause:** At each start Hatchabot puts the settings file in order (every setting listed, in groups) in the background: it reads the file, writes its tidied copy beside it and renames the copy over the file. A change made between the read and the rename was written over, and a stop did not wait for the tidy, so a stop in the middle of it could leave the copy behind.
 - **Fix:** Upgrade. The tidy now looks at the file again once its copy is written and puts the copy in place only if the file is still as it read it; otherwise it removes the dated copy it made of that read, starts again from what is there, and after three tries leaves the file as it is (`env.sync_refused`: "… kept changing while it was being put in order: left as it is"). A stop waits for the tidy. On an older release, make the change again once the start is done, and remove a leftover `.env.tmp-…` file (the settings file itself is whole: the copy is only put in place by a rename).
-- **Fixed in:** — (unreleased, HB-1753).
+- **Fixed in:** `v2.205.0` (HB-1753).
 - **Code:** `src/config/envFile.ts` — `syncEnvFile`, `replaceEnvFile`, `TIDY_TRIES`; `src/index.ts` — `syncEnvFile` (the start's tidy, in the drain).
 
 ### A line changed by hand in the settings file is back after a setting was saved in the app
@@ -234,7 +242,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** The saved setting's line is in the file with its new value, and the line changed by hand has the value it had before that save. A save that refused answers "The settings file kept changing while this was being saved: left as it is. Try again." (`EAGAIN`).
 - **Cause:** Each save read the file, wrote its changed copy beside it and renamed the copy over the file. The lock it takes orders only this process's saves; a change by hand or by another process takes none, and one made between the read and the rename was written over with the file as the save had read it.
 - **Fix:** Upgrade. A save now looks at the file again once its copy is written and puts the copy in place only if the file is still as it read it; otherwise it reads the file again and makes its change on what is there, by the same rules (a value somebody chose is still not written over), and after three tries leaves the file as it is and says so. On an older release, make the hand change again after the save. An independent editor can still save between the final read and the rename. If both saves overlapped, reopen the file after the app answers and reapply any missing line.
-- **Fixed in:** — (unreleased, HB-1758).
+- **Fixed in:** `v2.205.0` (HB-1758).
 - **Code:** `src/ops/tailnet.ts` — `writeEnvVar`, `unsetEnvVar`, `editSettings`, `setLine`, `EDIT_TRIES`; `src/config/envFile.ts` — `replaceEnvFile`.
 
 ### An empty HATCHABOT_PREFIX or HATCHABOT_IMAGE in .env names nothing docker accepts
@@ -243,7 +251,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** `grep -E '^(HATCHABOT_PREFIX|HATCHABOT_IMAGE)=$' .env`.
 - **Cause:** Some readers took an empty value as written and others as the default.
 - **Fix:** Upgrade: empty is the default everywhere, as the scripts' `${HATCHABOT_PREFIX:-hatchabot}` reads it, so the start, its local provider, the doctor and the backup name the same containers and volumes. On an older release, take the empty line out of `.env` (or comment it), or set it to the default, and restart.
-- **Fixed in:** — (unreleased, HB-1731).
+- **Fixed in:** `v2.205.0` (HB-1731).
 - **Code:** `src/config/envCatalog.ts` — `envSettings`, `nameOrDefault`; `src/index.ts` — `createInstallProviders`, `agentVolumes`.
 
 ### What’s new shows an older release or keeps the New marker after reading
@@ -251,7 +259,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** compare the version in the footer with the version and date at the top of the installed CHANGELOG.md. Check whether the release has a suffix such as `-rc.2`, the tab stayed open through a rollback, or the browser has run out of storage.
 - **Cause:** the panel skipped prerelease headings. The footer could keep the version from the original page or read an old marker after a storage write failed. Opening the panel during the first account lookup could also leave it loading.
 - **Fix:** reload the page after an upgrade or rollback. With the fix, the footer becomes available once the account is known. It shows the running version returned with the notes, orders numbered prereleases like the upgrade script, and remembers a successful read in this tab even when storage is full.
-- **Fixed in:** — (unreleased, HB-1851).
+- **Fixed in:** `v2.206.0` (HB-1851).
 - **Code:** `src/api/machine/releaseNotesRoutes.ts` — `registerReleaseNotesRoutes`. `web/app/release-notes.js` — `renderReleaseVersion`, `openReleaseNotes`.
 
 ### On a Mac, doctor probes port 8080 even though Hatchabot answers on the configured port
@@ -259,7 +267,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Compare the listener in `hatchabot doctor` with the last `PORT` assignment in the service settings. On affected installs the port is set with an `export PORT=…` line.
 - **Cause:** The launchd wrapper sources the file in Bash. Older versions of doctor skipped exported assignments when choosing the listener.
 - **Fix:** If doctor reports an unresolved setting, check the line number in the message. Write each assignment on its own line and use a literal value, such as `PORT=9137`. Run doctor again.
-- **Fixed in:** — (HB-1892, pending release)
+- **Fixed in:** `v2.207.0` (HB-1892)
 - **Code:** `src/doctor.ts` — `envMap`, `serviceUrl`. `src/config/envFile.ts` — `launchdValues`. `scripts/service-env.sh` — `env_named`.
 
 ### An installer preview offers to install or start Docker
@@ -267,7 +275,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** The installer was run with HATCHABOT_DRY_RUN=1 on a machine where Docker is missing, stopped or inaccessible to the current user.
 - **Cause:** Earlier installers ran Docker setup before checking for a dry run. Accepting an offer, including through HATCHABOT_YES=1, could change the machine.
 - **Fix:** Use the updated installer for a preview. It checks for the Docker client and, on systemd hosts, the service state without contacting the daemon. It reports the prerequisite, selected release and install mode before exiting.
-- **Fixed in:** — (unreleased, HB-1890).
+- **Fixed in:** `v2.207.0` (HB-1890).
 - **Code:** `install.sh` — `HATCHABOT_DRY_RUN`
 
 ### A native rollback could not put the saved dependencies back
@@ -276,7 +284,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** In the affected checkout, look for `node_modules.prev` and read the filesystem error immediately before the message.
 - **Cause:** The rollback could not remove the partial installation or rename the saved dependencies. Earlier versions could clear the record after either operation failed.
 - **Fix:** Correct the filesystem error, keep the saved dependencies and record in place, then rerun the upgrade or deploy for that checkout. If repair still fails, the timer retries without counting a failure against the requested release.
-- **Fixed in:** — (unreleased, HB-1887).
+- **Fixed in:** `v2.207.0` (HB-1887).
 - **Code:** `scripts/upgrade-helpers.sh` — `restore_deps`; `scripts/upgrade.sh` and `scripts/deploy-release.sh` — `rollback`
 
 ### A purge stopped because it could not confirm removal of the database
@@ -285,7 +293,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Check the named path and any filesystem error above it. Look for missing search or write permission on its parent, a read-only filesystem, or an unavailable mount.
 - **Cause:** The main database entry survived removal, or the purge could not establish that it was absent. Previously the purge could delete the key and recovery files while the database still needed them.
 - **Fix:** Keep the named settings file and all database files together while correcting the filesystem problem. To recover data, preserve the WAL and journal with the database. If the main file is gone and only a schema copy remains, the purge names the leftover file.
-- **Fixed in:** — (unreleased, HB-1888).
+- **Fixed in:** `v2.207.0` (HB-1888).
 - **Code:** `scripts/uninstall.sh` — `remove_main_db`, `rm_db`
 
 ### The upgrade restarted the service, but the page still shows the old version
@@ -294,7 +302,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** At the listener printed by the restart, check `/healthz` and compare the page's `HATCHABOT_VERSION` with the top-level `version` in the started checkout's `package.json`. A recorded restart can read it with Python 3 when Node is off PATH. The one-shot recovery probe still needs Node to confirm it.
 - **Cause:** An old process can answer the health check while the new one is starting or has failed to take the port. Earlier releases could accept that health response and discard the rollback copy.
 - **Fix:** Check the service log for a startup or bind error and identify which process owns the listener. Correct the startup problem before retrying the upgrade. The restart waits through a temporary mismatch during startup.
-- **Fixed in:** — (unreleased, HB-1889). Applies when the tree being started contains the fix.
+- **Fixed in:** `v2.207.0` (HB-1889). Applies when the tree being started contains the fix.
 - **Code:** `scripts/restart.sh` — `serves_version`
 
 ### On a Mac, Hatchabot changes port after a restart
@@ -302,7 +310,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Compare the order of the port assignments in the settings file with the backup the startup tidy made. A quoted export such as `export "PORT=9137"` above `PORT=8123` should leave 8123 in force.
 - **Cause:** The tidy used to move the quoted export below the plain assignment. Bash then applied 9137 last on the next start.
 - **Fix:** Restore the intended port with one plain `PORT=8123` assignment, using your port number, and restart. With the fix, the tidy leaves the file alone when it cannot interpret a raw shell line.
-- **Fixed in:** — (unreleased, HB-1907).
+- **Fixed in:** `v2.210.0` (HB-1907).
 - **Code:** `src/config/envFile.ts` — `syncEnvText`, `sourcedValues`.
 
 ### On a Mac, the service stops starting or opens a different database after a settings tidy
@@ -310,7 +318,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Compare the settings file with its latest tidy backup. Look for a failing command substitution moved to the end, or a database path starting with `~/` moved above the assignment to `HOME`.
 - **Cause:** launchd starts Hatchabot only if Bash finishes sourcing the file successfully. The last assignment can take its status from a command substitution. Bash also expands a leading tilde using the home directory in force on that line.
 - **Fix:** Restore the previous line order from the backup and restart. After upgrading, a tidy that encounters these expansions leaves the settings file in place.
-- **Fixed in:** — (unreleased, HB-1907).
+- **Fixed in:** `v2.210.0` (HB-1907).
 - **Code:** `src/config/envFile.ts` — `syncEnvText`, `shellExpansion`.
 
 ### On a Mac, the sign-in mode or the address used for invite links reverts after restart
@@ -318,7 +326,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Look for a commented example above an active `export HATCHABOT_AUTH=password` or an exported `HATCHABOT_PUBLIC_URL` in the service settings. Bash uses the last active assignment for each name. If the mode already ends on `accounts` and Hatchabot still shows shared-password sign-in, the switch is waiting for a restart.
 - **Cause:** The save could change the example or an earlier plain assignment. The later export then restored the previous value at startup.
 - **Fix:** Restart to finish a saved switch. A retry on the fixed release preserves the owner and issued recovery code. For a pending save, upgrade and try again. An unrelated literal such as `two\ words` is accepted. If Hatchabot reports an unresolved line, put the setting on that line in plain assignment form with a literal value.
-- **Fixed in:** — (unreleased, HB-1908).
+- **Fixed in:** `v2.210.0` (HB-1908).
 - **Code:** `src/ops/tailnet.ts` — `setLine`, `writePublicUrl`. `src/config/envFile.ts` — `launchdValues`. `src/orchestrator/accounts/familyAccounts.ts` — `createFamilyAccounts`.
 
 ### Saving a tailnet link overwrites a chosen public address
@@ -326,7 +334,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Look at the last active `HATCHABOT_PUBLIC_URL` in the previous settings. On Linux, check its line ending. On either platform, check the hostname after any URL user information.
 - **Cause:** The Linux writer could overlook an assignment ending in CRLF. The loopback check could also mistake a username of `localhost` for the destination host.
 - **Fix:** Restore the chosen address on its active line and restart. After upgrading, the save recognises Linux CRLF assignments and checks the parsed hostname before replacing an HTTP or HTTPS loopback URL.
-- **Fixed in:** — (unreleased, HB-1908).
+- **Fixed in:** `v2.210.0` (HB-1908).
 - **Code:** `src/ops/tailnet.ts` — `setLine`, `writePublicUrl`.
 
 ### A purge stops: HATCHABOT_ENV_FILE is set in this shell
@@ -335,7 +343,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** `echo "${HATCHABOT_ENV_FILE-unset}"` in the shell that ran the uninstall; look for it in the service's environment too (the systemd unit or its drop-ins, the launchd job).
 - **Cause:** The setting is for tests. It points the service at a settings file other than the `.env` in its install folder, but the command line, `hatchabot doctor`, backups and uninstall always read the install folder's `.env`. With it set, a purge could not be sure which database it was removing.
 - **Fix:** `unset HATCHABOT_ENV_FILE`, then run the uninstall again. If the service's environment sets it too, move those settings into the install folder's `.env` and take it out, so every part of Hatchabot reads the same file.
-- **Fixed in:** — (unreleased, HB-1906).
+- **Fixed in:** `v2.210.0` (HB-1906).
 - **Code:** `scripts/uninstall.sh`; `src/config/envFile.ts` — `envFilePath`
 
 ### Docker is unusually busy just after Hatchabot restarts
@@ -343,7 +351,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Check the agents' Activity around the restart for more than six overlapping recoveries. For example, six already-running agents can have work due when a manager’s tools restart is skipped and its waiting app install begins. This can happen even if startup marked no agents running.
 - **Cause:** Startup allowed six recoveries from each group at once. A skipped tools restart or a snapshot restore finishing could also send work to Docker while all six slots were busy.
 - **Fix:** Let the current recovery finish. After upgrading, ready agents in the same boot pass share six slots. An unfinished operation leaves the slots available to others. A completed restore and a skipped manager’s waiting install use the same slots through completion.
-- **Fixed in:** — (unreleased, HB-1869).
+- **Fixed in:** `v2.210.0` (HB-1869).
 - **Code:** `src/orchestrator/lifecycle/bootRecovery.ts` — `resumeBootOperations`. `src/orchestrator/lifecycle/afterStart.ts` — `afterItsOperation`. `src/util/queues.ts` — `semaphore`.
 
 ### Retrying an embedded start adds shutdown listeners
@@ -351,7 +359,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** In a process that calls Hatchabot’s start function, compare the SIGTERM and SIGINT listener counts before the call and after provider construction fails. On affected versions each failed attempt leaves another listener on each signal. If the emitter refuses SIGINT during registration, check for an extra SIGTERM listener alone.
 - **Cause:** The failure closed the database and released its lock, but skipped the shutdown step that removes the listeners.
 - **Fix:** Restart the embedding process to clear accumulated listeners. Upgrade so future failed starts remove their own listeners before returning the error.
-- **Fixed in:** — (unreleased, HB-1870).
+- **Fixed in:** `v2.210.0` (HB-1870).
 - **Code:** `src/index.ts` — `startInstall`, `startOnDatabase`. `src/api/bootSchedules.ts` — `registerBootSchedules`.
 
 ### Purge cannot confirm that the service's database is absent
@@ -359,7 +367,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Look up the full database path printed by uninstall, including any literal `#`. Check that its parent folders are searchable, mounted and reachable without a symlink loop.
 - **Cause:** When two settings readers interpreted the database path differently, an older purge could select the alternate file even after a lookup error at the service's path.
 - **Fix:** Restore access to the service's database folder and verify which database the service uses before retrying. Purge checks the final entry inside the reachable parent folder. A missing parent or dangling link stops it before shutdown, even when there is no alternate database.
-- **Fixed in:** — (unreleased, HB-1913).
+- **Fixed in:** `v2.210.0` (HB-1913).
 - **Code:** `scripts/uninstall.sh` — `db_entry_absent`
 
 ### Purge keeps the settings file for the database key
@@ -367,7 +375,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Read the database and settings paths in the output. Check whether the original volume is mounted, whether the configured database is a symlink, and which units, CLI files and Docker resources the run reported removing.
 - **Cause:** An empty mountpoint can conceal the original database. A different file can also appear at the same name during shutdown. Removing a symlink leaves its target intact.
 - **Fix:** Keep the named `.env` with the original database. Purge records the file and directory before reading agents, checks again before and after stopping services, and removes the key only after verifying removal of that same database. An absent database (including on a retry), a link-only removal, or an unverified unlink keeps the key. Remount and verify the original path before retrying. To resume service after a stop, run the restart commands printed for your jobs. If Docker cleanup already removed the listed volumes, retry with `--purge-anyway` after checking the path.
-- **Fixed in:** — (unreleased, HB-1914).
+- **Fixed in:** `v2.210.0` (HB-1914).
 - **Code:** `scripts/uninstall.sh` — `db_identity`, `check_database`, `remove_main_db`
 
 ### An installer dry run shows a newer release than setup finishes
@@ -375,7 +383,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Compare the tag in the install folder's `BUNDLE.json` with the release in the preview. Setup may already have written its settings file without installing the service.
 - **Cause:** The preview used the channel release before checking which bundle was already unpacked.
 - **Fix:** Rerun the installer to finish the unpacked release. Run `hatchabot upgrade` afterward for the channel release. The dry run shows both when they differ. If another folder owns the service, use that install. If setup cannot determine the unpacked tag, restore the matching bundle metadata and retry.
-- **Fixed in:** — (unreleased, HB-1911).
+- **Fixed in:** `v2.210.0` (HB-1911).
 - **Code:** `install.sh` — `set_up`
 
 ### A purge refuses because the data folder is a link
@@ -452,10 +460,10 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ### The upgrade says it could not fetch the runtime image, when its Docker was not running
 
-- **Symptom:** an upgrade (or the channel timer's) printed "The runtime image here carries OpenClaw nothing; this release's default is … — fetching it", then "⚠ Could not fetch the … image now — run ./scripts/build-runtime-image.sh later, or Settings → Images", while the real trouble was that the Docker Hatchabot runs its agents on (the `DOCKER_HOST` or `DOCKER_CONTEXT` in `.env`, such as a tenant's rootless daemon on a shared host, or the context its start wrote down) was not running. Since the fix it says "⚠ The Docker daemon the service runs its agents on (…) did not answer: <docker's own words>. The runtime image was neither checked nor fetched (this release's default is OpenClaw …)." The upgrade itself is not affected either way.
+- **Symptom:** an upgrade (or the channel timer's) printed "The runtime image here carries OpenClaw nothing; this release's default is … — fetching it", then "⚠ Could not fetch the … image now — run ./scripts/build-runtime-image.sh later …", while the real trouble was that the Docker Hatchabot runs its agents on (the `DOCKER_HOST` or `DOCKER_CONTEXT` in `.env`, such as a tenant's rootless daemon on a shared host, or the context its start wrote down) was not running. Since the fix it says "⚠ The Docker daemon the service runs its agents on (…) did not answer: <docker's own words>. The runtime image was neither checked nor fetched (this release's default is OpenClaw …)." The upgrade itself is not affected either way.
 - **Check:** as Hatchabot's user, with the `DOCKER_HOST` or `DOCKER_CONTEXT` line from `.env` set, `docker info` fails ("Cannot connect to the Docker daemon at …").
 - **Cause:** the image step took a look at the image that failed for "no image here" and went on to fetch, on a daemon that was not there to answer, so the only words were the fetch's.
-- **Fix:** start that Docker, or correct `DOCKER_HOST` or `DOCKER_CONTEXT` in `.env`; then `./scripts/build-runtime-image.sh` in the install folder, or Settings → Images. Since the fix the image step asks the daemon (`docker info`) whenever its look at the image fails, and fetches only when it answers with its version; the look and that question each have 20 seconds, with `timeout` or `gtimeout` or, on a Mac with neither, without them ("no answer in 20 seconds"). They ask with the service's Docker settings from `.env`, `DOCKER_TLS` among them, never this shell's; when `.env` cannot be read as the service reads it, the image is neither checked nor fetched, and the upgrade says so.
+- **Fix:** start that Docker, or correct `DOCKER_HOST` or `DOCKER_CONTEXT` in `.env`; then `./scripts/build-runtime-image.sh` in the install folder. Since the fix the image step asks the daemon (`docker info`) whenever its look at the image fails, and fetches only when it answers with its version; the look and that question each have 20 seconds, with `timeout` or `gtimeout` or, on a Mac with neither, without them ("no answer in 20 seconds"). They ask with the service's Docker settings from `.env`, `DOCKER_TLS` among them, never this shell's; when `.env` cannot be read as the service reads it, the image is neither checked nor fetched, and the upgrade says so.
 - **Fixed in:** `v2.211.0` (HB-0472).
 - **Code:** `scripts/upgrade.sh` — the runtime image step (`LOOK_RC`, `deadline`, `DAEMON_SETTINGS`)
 

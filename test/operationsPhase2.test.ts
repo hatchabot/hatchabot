@@ -527,7 +527,8 @@ describe('the rebuild queue survives a restart', () => {
     expect(w.store.listEvents([id], 50).filter((e) => e.event.startsWith('op.'))).toEqual([]);
   });
 
-  for (const phase of ['running', 'stopped'] as const) {
+  // `restarting`: its gateway keeps quitting (HB-2095). Left REBUILDING, with its operation over, it had no Retry.
+  for (const phase of ['running', 'stopped', 'restarting'] as const) {
     it(`a rebuild cut off after REBUILDING, its container ${phase}: reconcile's rule, recorded on the operation`, async () => {
       const w = await makeWorld();
       const id = await seedRunningAgent(w);
@@ -538,6 +539,7 @@ describe('the rebuild queue survives a restart', () => {
       op.step('replacing', { replacementRef: runtime.instanceRef });
       w.store.setAgentState(id, 'REBUILDING');
       if (phase === 'stopped') await w.provider.stop(ref);
+      runtime.phase = phase;
       newBootForTests();
       markInterrupted(quietOperations(w.store));
       // Reconcile leaves it to the recovery (the operation is not over).
@@ -552,6 +554,8 @@ describe('the rebuild queue survives a restart', () => {
         expect(w.store.getAgent(id)).toMatchObject({ state: 'FAILED', stateReason: 'The rebuild was interrupted — tap Retry.' });
         expect(after).toMatchObject({ status: 'failed', outcome: 'The rebuild was interrupted — tap Retry.' });
       }
+      // Under a FAILED card nothing runs on (HB-2096).
+      expect(runtime.phase).toBe(phase === 'running' ? 'running' : 'stopped');
     });
   }
 

@@ -70,6 +70,27 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.168.0`
 - **Code:** `src/mgmt/restTools.ts` — `set_class`; `src/api/agents/classRoutes.ts` — `'/v1/agents/:id/class'`
 
+### The Hatchabot agent answers from only part of a log, a list or a file, or a change it proposed took the end off an agent's AGENTS.md
+- **Check:** ask it for 200 lines of a busy agent's log and for the newest line: it names an older one than the agent's own Logs show. A file that lost its end is whole in the agent's newest `pre-edit` snapshot, taken as the change was confirmed.
+- **Cause:** each answer of its tools was cut after 12,000 characters, and nothing said so: a log lost its newest lines, a list its last rows, and a file of over about 11,000 characters its end. A change of SOUL.md or AGENTS.md replaces the whole file, so one written from such an answer took that end out of it.
+- **Fix:** upgrade. Then, if a file lost its end, restore that snapshot (it puts MEMORY.md back too) and ask for the change again. An answer too long to give whole now keeps a log's newest lines, or whole rows from the start, and says how much of it is there. SOUL.md and AGENTS.md are given whole up to 24,000 characters; a longer one is not replaced from there but in the app, in the agent's settings under Personality.
+- **Fixed in:** `v2.212.0` (HB-2144).
+- **Code:** `src/mgmt/answer.ts` — `answerText`, `DEFINITION_CHARS`; `src/mgmt/broker.ts` — `'update_definition'`
+
+### After confirming a change of an agent's instructions, an earlier change of them is gone
+- **Check:** the agent's timeline has two saves of SOUL.md or AGENTS.md, the second from a card of the Hatchabot agent's that was filed before the first was made. The file as it was is in the `pre-edit` snapshot taken as the card was confirmed.
+- **Cause:** such a card replaces the whole file, and it replaced whatever was there when it was confirmed: of two cards confirmed one after the other only the second's change was left, and an edit made in the app (or by the agent itself) while a card waited was undone.
+- **Fix:** upgrade, restore that snapshot (it puts MEMORY.md back too) and ask for the later change again. A card whose file has changed since now says so and changes nothing: ask the Hatchabot agent for it again. A section Hatchabot keeps itself (its peers, its Google accounts, its memory budget) that changed meanwhile does not stop a card, and stays as Hatchabot wrote it, unless the card changes that section too: text added at the end of AGENTS.md stands in the last of them. Such a card is not made for an agent that is stopped, as its file cannot be read: start the agent first.
+- **Fixed in:** `v2.212.0` (HB-2145).
+- **Code:** `src/mgmt/definitionCard.ts` — `filedFrom`, `filesToWrite`; `src/mgmt/broker.ts` — `'update_definition'`
+
+### A card of the Hatchabot agent's deleted, stopped or ran a scheduled task other than the one it spoke of
+- **Check:** the card named the task by its id only, and the words under it are the agent's own ("why"). The same went for the snapshot a card puts back and the member it removes.
+- **Cause:** the card gave the id alone, so nobody could tell a wrong one from the card.
+- **Fix:** upgrade: a card now has the task's name and when it runs, the snapshot's date and label, the member's name, all three from Hatchabot itself; one that is not there gets no card. A deleted task has to be made again; its words are in the agent's conversation or an earlier backup. A card to run a one-time task also says that it will not come at its time any more: OpenClaw takes that run for its one run.
+- **Fixed in:** `v2.212.0` (HB-2146).
+- **Code:** `src/mgmt/restTools.ts` — `taskFor`, `'restore_snapshot'`; `src/mgmt/broker.ts` — `'remove_member'`
+
 ### The Hatchabot agent's search_source finds nothing for a pattern like "a|b"
 - **Check:** the search used a regular expression without `regex: true`.
 - **Cause:** since v2.158.3 search_source looks for plain text by default.
@@ -183,7 +204,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/mgmt/apiClient.ts` — `listAgents`; `src/mgmt/broker.ts` — `end_base_trial`
 
 ### Asking the Hatchabot agent to switch an agent's AI source by name moved it to a different source of the same name
-- **Check:** two of your AI sources (or one of yours and a shared one) have the same name in Settings → AI sources, and the agent's page shows the other one after the confirmed `set_source` card.
+- **Check:** two of your AI sources (or one of yours and a shared one) have the same name in Settings → AI, and the agent's page shows the other one after the confirmed `set_source` card.
 - **Cause:** the tool took the first source with that name, and its card showed only the name, so the two could not be told apart.
 - **Fix:** upgrade: a name that more than one source has is refused with their ids, and a card for one of them shows its id. Rename one of the sources, or name it by id. Switch the agent back on its page if it moved.
 - **Fixed in:** `v2.168.0`
@@ -239,7 +260,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/mgmt/restTools.ts` — `clone_agent`; `src/mgmt/broker.ts` — `#execMutate`
 
 ### The Hatchabot agent prepares a model change that fails on Confirm: "isn't one of this source's models"
-- **Check:** the model is not in the agent's AI source's switchable list (Settings → AI sources), though the vendor offers it; or it is in the list but the agent's card was refused with "isn't offered by this agent's source".
+- **Check:** the model is not in the agent's AI source's switchable list (Settings → AI), though the vendor offers it; or it is in the list but the agent's card was refused with "isn't offered by this agent's source".
 - **Cause:** the manager checked the model against the vendor's catalogue, while Confirm checks the source's own list and the agent's runtime.
 - **Fix:** upgrade: the manager checks the change as Confirm will, and says the source's models when it is refused. To use a model the vendor offers, add it to the source's switchable list first.
 - **Fixed in:** `v2.178.0`
@@ -303,7 +324,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/store/mgmtCardStore.ts` — `getMgmtProposal`, `listMgmtProposals`; `src/store/store.ts` — `adoptLocalOwnerData`
 
 ### Text typed in the operator profile disappears when it saves
-- **Symptom:** in Settings → Operator profile, text typed after pressing Save disappears when "Saved — applying to N running agents…" appears, with no error.
+- **Symptom:** in the box of Settings → You that every agent is told, text typed after pressing Save disappears when "Saved — applying to N running agents…" appears, with no error.
 - **Check:** the lost text was typed between Save and that message, or the tab was opened again while it saved.
 - **Cause:** the save put the server's copy back over the box without checking it had changed.
 - **Fix:** before upgrading, wait for the message, then type again; after upgrading nothing is needed.
@@ -325,6 +346,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** if it did not happen, press **File it again** on the card (since 2.192.0), then Confirm the new card, under Alerts or, for a cost or model change, under Usage → Recommended; before 2.192.0, ask the management agent to file it again.
 - **Fixed in:** `v2.191.0` (HB-1053); File it again in `v2.192.0`.
 - **Code:** `src/orchestrator/ops/mgmtCards.ts` — `markInterruptedConfirms`, `refile`, `tellInterruptedConfirms`; `src/api/ops/mgmtChat.ts` — `cardPlace`, `'/v1/proposals/:id/again'`; `web/app/cards.js` — `mgmtFailedCard`
+
+### A change card says "⚠ …" and has no Confirm or Cancel any more
+- **Symptom:** you pressed Confirm or Cancel on a change card and it says `⚠ …`: the connection failed, Hatchabot was restarting, or you closed the second-factor prompt ("The second factor was not given"). Its buttons are gone, and the card stays.
+- **Check:** reload the page: the same card has its buttons again.
+- **Cause:** the page took the buttons away whatever the answer was, and does not draw a card anew while it still waits.
+- **Fix:** reload the page. A card that is still there was not carried out, and can be confirmed or cancelled. Since the fix the buttons stay, under the reason.
+- **Fixed in:** `v2.212.0` (HB-2154).
+- **Code:** `web/app/cards.js` — `mgmtProposalCard`
 
 ### Cancel on a management card keeps spinning for minutes
 - **Symptom:** Cancel on a card keeps spinning for minutes before the card goes.
@@ -372,7 +401,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Look at the agent's Activity and the service log around the upgrade. Hatchabot restarted during a Start of that agent, or an app install was running when the log reported `ops.door_wait_ended` with `opened: true`. On an affected release there is no subsequent `ops.restarted_for_tools` for that agent. A refused restart can also appear as `ops.restart_for_tools_failed` with “Another operation is already running on this agent.”
 - **Cause:** The agent asks for its tools when its gateway starts. Recovery could still be checking an interrupted Start when the refresh read the agent as stopped. A door that opened late could also try its restart while an app install held the agent and then skip the later check.
 - **Fix:** On an affected release, let the install finish, then use Stop and Start on the Hatchabot agent's page while the door is open. After upgrading to a release with the fix, Hatchabot waits for the interrupted Start to settle. If Docker stayed stopped, a surviving tools restart can start the manager. If the owner Start took and the closed-door restart was skipped, the open-door refresh waits for that manager’s boot handoff before stopping its container. A refresh held by the install can retry once when the reservation ends. When the listener opens during a start or a rebuild, a fresh tools/list confirms the gateway reached it. If the order is uncertain, Hatchabot keeps one open-door retry due. A subsequent ordinary boot with the same tools leaves a refreshed manager running.
-- **Fixed in:** — (HB-1790, pending release).
+- **Fixed in:** `v2.205.0` (HB-1790); the open-door refresh waits for the hand-off of a Start that was cut off: `v2.210.0`.
 - **Code:** `src/api/bootManagement.ts` — `refreshTools`, `whileClosed`, `toolsRefreshOver`. `src/orchestrator/lifecycle/bootRecovery.ts` — `resumeBootOperations`. `src/orchestrator/ops/opsToolsRefresh.ts` — `refreshOpsAgentTools`, `refreshAfterDoorWait`, `lookForManagersThatAskedWithNoDoor`. `test/start.test.ts`
 
 ### A profile saved while an agent is busy never reaches that agent
@@ -388,7 +417,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the door listens on loopback rather than on the docker bridge's gateway: `ss -ltn 'sport = :8091'` (the port is `HATCHABOT_OPS_PORT` when that is set) shows `127.0.0.1:8091`, while `docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'` names another address, which is where the agent's doorman dials. `HATCHABOT_OPS_BIND` is not set. Then which: Hatchabot's last start had no management agent (HB-1716), or the service log around that start, or around the agent's making or build, shows Docker not answering ("Cannot connect to the Docker daemon", "failed to connect to the docker API") (HB-1718). On a fixed release, while Docker does not answer, nothing listens on the port and the service log has `ops.door_waiting`; `ops.door_wait_ended` says when the door opened, followed by `ops.restarted_for_tools` for each running agent. `ops.door_waiting` with "docker unavailable" is the service unable to run the docker client at all (not on the service's PATH, or not executable): there is no door until it can. An agent that answers without its tools: the service log has `ops.restarted_for_tools` with `askedBeforeDoor` once it was started again for that (HB-1721); `ops.tools_restart_left` when it was at work at every look and is left to the next start; `ops.tools_unheard` when it was started again for that before and the door has not heard it ask since.
 - **Cause:** the door opens once per run of Hatchabot, and every later build reuses it, so where its first opener put it is where it stays. Making the agent opened it with no addresses, so it took loopback (HB-1716). And a bridge gateway Docker did not answer for was read as "nothing to bind", the answer of Docker Desktop and rootless Docker, where loopback is right, so the first opener after it took loopback too (HB-1718). Either way the doorman, which reaches this machine at the bridge's gateway, found nothing listening. A start with a management agent and Docker answering opens the door on the gateway, which is why a restart helped. An agent reads its tool list once, when it starts, and Docker starts it with itself, so one that asked before the door opened has none until it starts again.
 - **Fix:** upgrade, or restart Hatchabot once `docker info` answers. After the fix, the door reads where to listen from the machine itself, whoever opens it (making the agent, its build or the start), and a read Docker did not answer settles nothing: making or rebuilding the agent meanwhile is refused with "Hatchabot could not open the management agent’s door on this machine. Docker did not answer. Try again once it is running." (since HB-1732, on the docker context its start pinned: "… Docker did not answer on the docker context "…", the one Hatchabot runs its agents on. Start that Docker; or, to move Hatchabot to another, set DOCKER_CONTEXT=<its context> in .env and restart Hatchabot …"), and the start keeps trying, 1 s and then up to 10 s apart, until Docker answers or Hatchabot stops. A door that opened only after that wait has each running agent restarted once, so it asks for its tools again. A door that opened at once can still have opened after Docker started an agent (a reboot where Docker came up first): since HB-1721 the door writes down each time an agent asks for its tools, and five minutes after it opened, each running agent whose container started before the door and that has not asked since its start is restarted once (an agent the door never saw ask, from before this release, is taken to have its tools; one that started at or after the door asked it, whatever its tool fingerprint says, and is left; Docker giving no start time, nothing is done). One at work is not restarted: a conversation in the last five minutes (on Telegram, in its console or anywhere else), conversations that could not be read, an owner's ask or a consult from the app, a Recover context, a setup waiting, a guests' web chat, or an operation on it. It is looked at again a minute later, ten looks in all, then left to the next start (`ops.tools_restart_left`). A stop of Hatchabot during the look leaves it alone. One this restart did not help (it still does not ask: its doorman cannot reach the door, or the door refuses its key, as after restoring a database older than its last build) is confirmed so five minutes after the restart, by the same run of Hatchabot with its door open, and is not restarted again until the door hears it ask; that run and each start after warn `ops.tools_unheard`: rebuild it from its page, and look at its doorman container (`docker ps -a --filter name=doorman`). A restart Hatchabot itself stopped or restarted before confirming gets one more restart at the next start. Docker Desktop and rootless Docker get loopback at once whenever Docker answered or the setting says which (macOS and Windows count as Docker Desktop before Docker answers). For "docker unavailable": make the docker client runnable for the service (run `scripts/install-service.sh` again, which writes the service's PATH, then restart Hatchabot), or on rootless Docker or Docker Desktop set `HATCHABOT_DOCKER_ROOTLESS=1` or `HATCHABOT_DOCKER_DESKTOP=1`, which put the door on loopback without asking Docker. An agent that still has no tools: Stop it, then Start it.
-- **Fixed in:** — (unreleased, HB-1716, HB-1718; an agent Docker started before a door that opened at once, HB-1721, pending release).
+- **Fixed in:** `v2.204.0` (HB-1716, HB-1718); an agent Docker started before a door that opened at once: `v2.205.0` (HB-1721).
 - **Code:** `src/ops/opsServer.ts` — `opsDoorCandidates`, `OpsDoorUnread`, `openWhenReadable`, `createOpsListener`; `src/providers/localDockerProvider.ts` — `hostGatewayAddress`, `DAEMON_UNREACHED`; `src/orchestrator/ops/opsToolsRefresh.ts` — `refreshOpsAgentTools`, `noteToolsListed`, `restartIfAskedWithNoDoor`, `lookForManagersThatAskedWithNoDoor`, `confirmUnheard`; `src/api/ops/mgmtChat.ts` — `opsMcp`; `src/orchestrator/ops/hatchabotAgent.ts` — `create`; `src/api/bootManagement.ts` — `openWhenReadable`, `refreshTools`; `test/opsListener.test.ts`, `test/start.test.ts`, `test/localDockerProvider.test.ts`, `test/opsToolsRecovery.test.ts`
 
 ### Making a Hatchabot agent says "Hatchabot's service cannot find the docker command", or the start waits with "the docker client could not be run"
@@ -396,7 +425,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** as Hatchabot's user, `systemctl --user show hatchabot -p Environment` (macOS: the plist's `PATH`) names no folder with `docker` in it, or the `docker` found there is not executable for that user, while `docker info` in your own shell answers: Docker runs, and only the service cannot reach it.
 - **Cause:** every call Hatchabot makes to Docker runs the docker client, so a client it cannot run is not a Docker that has not answered: no wait ends it, and starting Docker changes nothing. Before HB-1721 the words said "Docker did not answer. Try again once it is running." or "Docker is not available on this host.", which sent people to a Docker that was running. Since HB-1718 the door is not opened while where to listen cannot be read, and since HB-1720 loopback is not this machine until Docker has said what it is, so both wait, and with sign-in off the start holds; both go on by themselves within ten seconds once the service can run a client (one put into its PATH while it waits). Guessing rootless or Docker Desktop from a socket's path would open the door, but nothing else can run without the client, so Hatchabot does not guess.
 - **Fix:** on Linux, run `scripts/install-service.sh` again (it writes the service's PATH from the shell you run it in, so run it where `docker info` answers), then restart Hatchabot (`./scripts/restart.sh`). On a Mac, run `scripts/setup-host.sh` again in a Terminal where `docker info` answers: it writes the launchd job's PATH from there and loads the job again (install-service.sh is for systemd and does nothing for launchd). The words name the one for the machine (since HB-1721's review). Or put the docker client in a folder the service's PATH has, or make it executable for Hatchabot's user. `HATCHABOT_DOCKER_ROOTLESS=1` or `HATCHABOT_DOCKER_DESKTOP=1` in `.env` opens the door on loopback without asking Docker, but the agents still need the client.
-- **Fixed in:** — (HB-1721, pending release: the words; the waits are HB-1718's and HB-1720's)
+- **Fixed in:** `v2.205.0` (HB-1721: the words; the waits are HB-1718's and HB-1720's, in `v2.204.0`)
 - **Code:** `src/providers/dockerClient.ts` — `clientUnrunWords`; `src/providers/localDockerProvider.ts` — `loopbackPeers`, `hostGatewayAddress`; `src/ops/opsServer.ts` — `OpsDoorUnread`; `src/api/signIn/signInGuards.ts` — `loopbackTrust`; `scripts/install-service.sh`; `scripts/setup-host.sh`
 
 ### A management card shows twice, more than twenty wait, or a cut-off confirm is marked only at the next restart
@@ -404,7 +433,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** each needs two writers on one database at the same instant: a second Hatchabot process on the same data folder, or the start's mark meeting another write (the log line's error says `database is locked`).
 - **Cause:** the list read the waiting and the answered cards in two statements; the open limit was counted, then the card written; the start's mark read the cards before it took the writer's lock; and a card's outcome was written whatever its state (HB-1762).
 - **Fix:** upgrade. Until then: refresh the page (a card shown twice is one card); confirm or cancel cards to come back under the limit; a cut-off confirm is marked at the next restart. Since the fix the list is one read, the limit is counted in the card's own insert (the management agent is told "There are already 20 proposals waiting for the owner…", and File it again answers "There are already 20 changes waiting for you…"), the start's mark waits for the lock, and an outcome is written only over the answer it was decided from: a confirm whose card another process's start marked Interrupted while it ran keeps the mark, and the service log has `proposals.outcome_kept` with the card's id (its real result is in the `mgmt.confirmed` or `mgmt.failed` line beside it).
-- **Fixed in:** — (HB-1762, unreleased)
+- **Fixed in:** `v2.205.0` (HB-1762)
 - **Code:** `src/store/mgmtCardStore.ts` — `listMgmtProposals`, `fileMgmtProposal`, `markInterruptedMgmtProposals`, `setMgmtProposalOutcome`; `src/orchestrator/ops/mgmtCards.ts` — `OPEN_CARDS_CAP`, `recordOutcome`, `refile`; `src/mgmt/broker.ts` — `handleTool`, `BrokerOptions`; `src/api/ops/mgmtChat.ts` — `'/v1/proposals/:id/again'`, `resolveProposal`
 
 ### File it again handled by two Hatchabot processes on one data folder at once: one of them answers "Internal Server Error"
@@ -412,8 +441,16 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the card was filed again: it says so under Recent, and the new card waits under Alerts. Only the second press failed.
 - **Cause:** both presses found the card not yet filed again before either wrote. The second's own write then found it filed and refused, with an error the route did not expect, so it answered 500 (HB-1765).
 - **Fix:** nothing to undo: the second press wrote nothing, and the first press's card is the one to confirm. Upgrade to have the second press told "It was filed again already: its card is under Alerts." (a 409), as a press after the first one finished is.
-- **Fixed in:** — (HB-1765, unreleased)
+- **Fixed in:** `v2.205.0` (HB-1765)
 - **Code:** `src/orchestrator/ops/mgmtCards.ts` — `refile`, `RefiledMeanwhile`; `src/api/ops/mgmtChat.ts` — `'/v1/proposals/:id/again'`, `refiledAlready`; `src/store/mgmtCardStore.ts` — `setMgmtProposalRefiled`
+
+### A line of "About you" saved on another page is gone after a later save
+- **Symptom:** a line was added to **Settings → You → About you** on one page, a phone for example, while it was open on another one. A save on that other page put back the text without the line, and every running agent was told the older text.
+- **Check:** Settings → You → About you has no trace of the line, and neither has the "About the operator" part of an agent's AGENTS.md.
+- **Cause:** Save replaced the whole text, whatever had been saved since it was read.
+- **Fix:** upgrade: a save goes only over the text it was written from. Changed since, nothing is saved, what was typed stays, and the page offers **Open the newer one** (asks before what was typed is lost) or **Save over it**. Until then, add the line again.
+- **Fixed in:** `v2.212.0` (HB-2208).
+- **Code:** `src/orchestrator/ops/hatchabotAgent.ts` — `setOperatorProfile`, `profileRevision`; `src/api/ops/opsAgentRoutes.ts` — `'/v1/operator-profile'`; `web/app/settings.js` — `loadOperator`, `saveOperator`, `openNewerOperator`
 
 ### Save is disabled for an older About you draft
 
@@ -428,7 +465,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Count your own non-archived agents, including the new manager. If another agent fits, retry after the manager finishes setup.
 - **Cause:** The committed manager and its request both occupied a slot during image lookup.
 - **Fix:** Upgrade. The row takes over the request’s slot as soon as it commits.
-- **Fixed in:** — (unreleased, HB-1929).
+- **Fixed in:** `v2.210.0` (HB-1929).
 - **Code:** `src/api/ops/opsAgentRoutes.ts`, `src/orchestrator/ops/hatchabotAgent.ts`, `src/api/requestHolds.ts` — `capRowMade`.
 
 ### The Hatchabot agent's card for trying a candidate image (or ending the trial) said it rebuilds the agent, but the agent stayed stopped
@@ -438,3 +475,10 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** nothing is wrong: start the agent when you want it on the image. After upgrading, the card says both cases, as the page does, judged when you confirm: if the agent is running then, it rebuilds; if it is stopped or asleep, it moves onto the image when it next starts. The answer to the confirm says which happened. Neither tool is offered for a failed, provisioning or rebuilding agent, whose rebuild would be refused after its pin had changed: wait until it is running or stopped, as the page's try picker does. A failed, provisioning or rebuilding agent is refused when the card is made and again when it is confirmed, with nothing changed.
 - **Fixed in:** `v2.211.0` (HB-0515).
 - **Code:** `src/mgmt/broker.ts` — `summarize`, `resolveMutate`, `execMutate`.
+
+### `HATCHABOT_MGMT_ANTHROPIC_KEY` is set, and the Hatchabot agent does not use it
+- **Check:** the install's settings file has the line; the Hatchabot agent runs on the AI source its own page shows.
+- **Cause:** the setting was for the Telegram management bot, which went in v2.0.0. Nothing has read it since, and it still stood in the list of settings.
+- **Fix:** choose the Hatchabot agent's AI source on its page, as for any agent, and take the line out. After upgrading the setting is out of the list; a line you wrote stays in the file, under "Other settings", and does nothing.
+- **Fixed in:** `v2.212.0` (HB-2150).
+- **Code:** `src/config/envCatalog.ts` — `ENV_SETTINGS`

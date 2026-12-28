@@ -65,7 +65,7 @@ CDPATH= cd -- "$PROD"
 # (HB-1634): mark_rolled_back, rolled_back_note (the rollback's note),
 # systemd_major, env_named (.env as the service reads it), service_port
 # (the listener's port), schema_work_wait (a start busy with the database).
-HELPERS_BLOB=916f0bad8f13aa09b3dc522f30b285c5020ef5f4
+HELPERS_BLOB=2d0ce85445b1116da8242ac3b420ded582e6cf9d
 SERVICE_ENV_BLOB=b29487697d4feed52ad370824b3445f5e08a9f36
 # Read once, to the byte (the x keeps the newlines a $(…) drops at its end),
 # and those bytes judged by their id before they are run.
@@ -107,7 +107,8 @@ REPAIR_FAILED=0   # 1 once this run's repair of a deploy cut off failed, before 
 finish() {
   local rc=$?
   set +e
-  if [ "$rc" != 0 ] && [ "$CHANGING" = 1 ]; then CHANGING=0; rc=3; echo "The deploy stopped part-way — putting $CUR back."; rollback; fi
+  hold_signals
+  if [ "$rc" != 0 ] && [ "$CHANGING" = 1 ]; then CHANGING=0; rc=3; echo "The deploy stopped part-way — putting $CUR back. Let it finish: it cannot be stopped now."; rollback; fi
   # Stopped once the new release was serving (removing the old dependencies):
   # it is deployed, not a failure to try again (HB-0266). A node_modules.prev
   # left half removed goes with the next deploy.
@@ -136,7 +137,7 @@ trap finish EXIT
 # install left prod on the new tag with half its dependencies and the old ones
 # in node_modules.prev (HB-0266). Ended through exit, finish puts the old one
 # back, as upgrade.sh does (HB-0043).
-trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+trap 'hold_signals; exit 130' INT; trap 'hold_signals; exit 143' TERM; trap 'hold_signals; exit 129' HUP
 # A full disk, or a folder it cannot write, is this machine's, not the tag's:
 # 5, which follow-latest.sh waits on and never sets a tag aside for. It said 3,
 # and a disk that stayed full set a good release aside after eight ticks
@@ -409,11 +410,13 @@ back_to_cur() {
   checkout_recorded --quiet --force "$CUR"
 }
 rollback() {
+  hold_signals
   echo "Rolling back to ${CUR}…"
   # The dependencies go back whether or not the checkout could: left aside, the
   # running service had none until someone came. The record stays for the repair.
+  # The checkout twice, as upgrade.sh's: a signal ends git all the same.
   local back=0
-  back_to_cur || back=1
+  back_to_cur || back_to_cur || back=1
   restore_deps || back=1
   [ "$back" = 0 ] || return 1
   # Written down only if the new release really ran (left_ran); a note this

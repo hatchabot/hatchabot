@@ -116,7 +116,6 @@ function world(over: Partial<Inputs> = {}): World {
     swapViewOf: async () => ({}),
     defaultAliasesFor: async () => new Set<string>(),
     conversations: { sessionsFor: async () => undefined, newestActivity: () => undefined, lastActivityFor: async () => undefined, unreadFrom: () => false },
-    botDisplayNameFor: async () => undefined,
     warmLocalModels: async () => [],
     peakSinceClear: () => undefined,
     capHitsSince: () => undefined,
@@ -712,10 +711,9 @@ describe('the agent caps', () => {
 });
 
 describe('the agent list', () => {
-  it('omits a replaced Telegram bot’s observed name while a sibling machine waits', async () => {
+  it('shows a Telegram bot replaced while a sibling machine waits', async () => {
     const pause = gate();
-    const readName = vi.fn(async () => 'Garden helper');
-    const w = world({ botDisplayNameFor: readName, swapViewOf: async a => {
+    const w = world({ swapViewOf: async a => {
       if (a.name === 'slow') { pause.reach(); await pause.held; }
       return {};
     } });
@@ -724,20 +722,16 @@ describe('the agent list', () => {
       secretRef: 'fixture/' + accountId, deepLink: 'https://example.invalid/' + accountId, createdAt: 'now' });
     bind('first');
     const list = () => w.life.list.view(OWNER, { all: false, machineOwner: () => true });
-    expect((await list())?.[0]?.botDisplayName).toBe('Garden helper');
-    readName.mockClear();
     w.agent('slow');
     const pending = list();
     await pause.reached;
     try {
       await new Promise<void>(resolve => setImmediate(resolve));
-      expect(readName).toHaveBeenCalledWith(garden.id, 'fixture/first');
       w.store.deleteChannelForAgent(garden.id);
       bind('second');
     } finally { pause.open(); }
     const tile = (await pending)?.find(r => r.id === garden.id);
     expect(tile).toMatchObject({ botUsername: 'second', deepLink: 'https://example.invalid/second' });
-    expect(tile?.botDisplayName).toBeUndefined();
   });
 
   it('lists the viewer\'s agents with their progress and queue mark, and skips a machine that does not answer', async () => {
@@ -847,7 +841,7 @@ it('hands list and capacity only their declared inputs', () => {
   const listInputs = list.mock.calls[0]![0];
   expect(Object.keys(listInputs).sort()).toEqual([
     'store', 'providerFor', 'channel', 'publicAgent', 'rebuildNeedOf', 'isQueued', 'progressOf', 'noteSelfRestart',
-    'swapViewOf', 'defaultAliasesFor', 'conversations', 'botDisplayNameFor',
+    'swapViewOf', 'defaultAliasesFor', 'conversations',
     'warmLocalModels', 'peakSinceClear', 'capHitsSince', 'machineBudgetView',
   ].sort());
   expect(Object.keys(listInputs.channel)).toEqual(['pool']);

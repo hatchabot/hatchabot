@@ -25,12 +25,14 @@ export const CHECKPOINT_TIMEOUT_MS = envSettings.checkpointTimeoutMs.read();
  * names and sizes under memory/. Two readings around a checkpoint tell "it
  * wrote something" from "the turn merely ended" — a turn that exits 0 has
  * saved nothing if it found nothing worth saving (2026-09-30). One cheap
- * exec; undefined when it could not be read.
+ * exec; undefined when it could not be read. A MEMORY.md that is no plain file
+ * is left unread: a pipe held the read, and the rebuild waiting on it, for the
+ * exec's whole minute (HB-2069).
  */
 export async function memoryFingerprint(provider: RuntimeProvider, runtimeRef: string, slug: string): Promise<string | undefined> {
   const res = await provider.execShell(
     runtimeRef,
-    `cd ${JSON.stringify(workspacePath(slug, '.'))} && { cat MEMORY.md 2>/dev/null | sha256sum; find memory -type f -printf '%P %s\\n' 2>/dev/null | LC_ALL=C sort; } | sha256sum | cut -c1-64`,
+    `cd ${JSON.stringify(workspacePath(slug, '.'))} && { { [ ! -f MEMORY.md ] || cat MEMORY.md; } 2>/dev/null | sha256sum; find memory -type f -printf '%P %s\\n' 2>/dev/null | LC_ALL=C sort; } | sha256sum | cut -c1-64`,
   ).catch(() => undefined);
   const fp = res?.code === 0 ? res.stdout.trim() : '';
   return /^[0-9a-f]{64}$/.test(fp) ? fp : undefined;

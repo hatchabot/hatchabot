@@ -2,6 +2,7 @@ import { notifyAgentChat } from '../../channels/notify.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
+import { noteSeen } from '../../store/lastUse.js';
 import type { Store } from '../../store/store.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { refused, said, type Answer } from '../consult/answers.js';
@@ -128,7 +129,7 @@ export function createMemoryTurns(deps: MemoryTurnsDeps): MemoryTurns {
       // when nothing was unread before it: the mark moved over Telegram chats,
       // members' chats and task output the owner never opened (HB-1337). The
       // dot then covers this answer too, until the console is opened once.
-      if (hadUnread === false) store.setAgentSeen(ownerId, agent.id, Date.now());
+      if (hadUnread === false) noteSeen(() => { store.setAgentSeen(ownerId, agent.id, Date.now()); });
       return said({ reply: res.stdout.trim().slice(0, 50_000) || '(no reply)' });
     } finally {
       turn();

@@ -208,7 +208,7 @@ describe('snapshots', () => {
 });
 
 describe('backup sets', () => {
-  it('doctor and both app listings recognize the legacy registry and name newer unreadable folders (HB-1351)', () => {
+  it('doctor and both app listings recognize the legacy registry and name newer unreadable folders (HB-1351)', async () => {
     const w = world();
     const own = '2026-11-20';
     const dir = join(base, own);
@@ -219,19 +219,19 @@ describe('backup sets', () => {
     mkdirSync(join(base, '2026-11-22', 'hatchabot.sqlite'), { recursive: true });
     // ELOOP makes directory reads fail even if the test runs as root.
     for (const date of ['2026-11-19', '2026-11-23']) symlinkSync(date, join(base, date));
-    const check = (dates: string[], unreadable: string[]) => {
+    const check = async (dates: string[], unreadable: string[]) => {
       const facts = backupFacts(base, Date.now(), undefined);
       expect(facts.lastSet).toBe(dates[0]);
       expect(facts.unreadable).toEqual(unreadable);
       for (const latest of [true, false]) {
-        const listed = w.backups.sets.list({ latest });
+        const listed = await w.backups.sets.list({ latest });
         expect(listed.backups.map(b => b.date)).toEqual(dates);
         expect(listed.unreadable).toEqual(unreadable);
       }
     };
-    check([own], ['2026-11-23']);
+    await check([own], ['2026-11-23']);
     rmSync(join(dir, 'agentclaw.sqlite'));
-    check([], ['2026-11-23', '2026-11-19']);
+    await check([], ['2026-11-23', '2026-11-19']);
   });
 
   it('lists a failed database copy and offers an archive-only set for the agent (HB-1351)', async () => {
@@ -245,7 +245,7 @@ describe('backup sets', () => {
     set(failed, [], { state: 'incomplete' });
     rmSync(join(base, failed, 'hatchabot.sqlite'));
     expect(backupFacts(base, Date.now(), undefined)).toMatchObject({ lastSet: failed, complete: false, hasDb: false });
-    expect(w.backups.sets.list({ latest: false }).backups).toMatchObject([
+    expect((await w.backups.sets.list({ latest: false })).backups).toMatchObject([
       { date: failed, complete: false, hasDb: false }, { date: archive, hasDb: false },
     ]);
     expect(await w.backups.drills.readiness({ admin: true, ownerId: OWNER, agentId: 'a1' })).toMatchObject({
@@ -253,14 +253,14 @@ describe('backup sets', () => {
     });
   });
 
-  it('lists the sets with each volume matched to a live agent of any owner, and who the newest leaves out', () => {
+  it('lists the sets with each volume matched to a live agent of any owner, and who the newest leaves out', async () => {
     const w = world();
     w.agent('a1');
     w.agent('n1', { owner: NEIGHBOUR });
     w.agent('r1', { hostId: 'h2' });
     set('2026-11-20', ['hatchabot-a1-vol', 'hatchabot-gone-vol']);
     set('2026-11-21', ['hatchabot-a1-vol', 'hatchabot-n1-vol']);
-    const full = w.backups.sets.list({ latest: false }) as { dir: string; backups: Array<{ date: string; volumes: Array<{ file: string; agentId?: string }> }>; missing: Array<{ agentId: string; host?: string }> };
+    const full = await w.backups.sets.list({ latest: false }) as { dir: string; backups: Array<{ date: string; volumes: Array<{ file: string; agentId?: string }> }>; missing: Array<{ agentId: string; host?: string }> };
     expect(full.dir).toBe(base);
     expect(full.backups.map((b) => b.date)).toEqual(['2026-11-21', '2026-11-20']);
     const newest = full.backups[0]!.volumes;
@@ -268,7 +268,7 @@ describe('backup sets', () => {
     expect(full.backups[1]!.volumes.find((v) => v.file === 'hatchabot-gone-vol')?.agentId).toBeUndefined();
     expect(full.missing).toEqual([expect.objectContaining({ agentId: 'r1', host: 'Laptop runner' })]);
 
-    const latest = w.backups.sets.list({ latest: true }) as { backups: Array<{ date: string; volumes: unknown[] }>; missing: Array<{ agentId: string }> };
+    const latest = await w.backups.sets.list({ latest: true }) as { backups: Array<{ date: string; volumes: unknown[] }>; missing: Array<{ agentId: string }> };
     expect(Object.keys(latest).sort()).toEqual(['backups', 'missing']);
     expect(latest.backups).toEqual([expect.objectContaining({ date: '2026-11-21', volumes: [] })]);
     expect(latest.missing.map((m) => m.agentId)).toEqual(['r1']);
@@ -341,17 +341,17 @@ describe('restore drills', () => {
     writeFileSync(process.env.HATCHABOT_ENV_FILE, 'PORT=8080\n');
     process.env.HATCHABOT_DRILL_EVERY = 'off';
     const five = new Date(); five.setHours(5, 30, 0, 0);
-    expect(w.backups.drills.drillSweep(five)).toBe(false);
+    expect(await w.backups.drills.drillSweep(five)).toBe(false);
     expect(await w.backups.drills.setDrillEvery('weekly')).toMatchObject({ ok: true });
     expect(readFileSync(process.env.HATCHABOT_ENV_FILE, 'utf8')).toMatch(/^HATCHABOT_DRILL_EVERY=weekly$/m);
     expect(drillEvery()).toBe('weekly');
     expect(drillEvery(envMap(process.env.HATCHABOT_ENV_FILE))).toBe('weekly');
     expect(w.traced).toContain('backup.drill_schedule_set');
     const noon = new Date(five); noon.setHours(12);
-    expect(w.backups.drills.drillSweep(noon)).toBe(false); // not in the quiet hours
+    expect(await w.backups.drills.drillSweep(noon)).toBe(false); // not in the quiet hours
   });
 
-  it("schedules after today's finished database-copy failure with yesterday's complete set available", () => {
+  it("schedules after today's finished database-copy failure with yesterday's complete set available", async () => {
     const w = world();
     process.env.HATCHABOT_DRILL_EVERY = 'daily';
     const now = new Date(2026, 10, 21, 5, 30);
@@ -363,11 +363,11 @@ describe('restore drills', () => {
     const finished = readFileSync(status);
     rmSync(status);
     writeFileSync(join(dir, 'hatchabot-a1-vol.tgz'), 'archive');
-    expect(w.backups.drills.drillSweep(now)).toBe(false);
+    expect(await w.backups.drills.drillSweep(now)).toBe(false);
     writeFileSync(status, finished);
     // A future date from an earlier clock setting cannot hide today's run.
     set('2026-11-22', []);
-    expect(w.backups.drills.drillSweep(now)).toBe(true);
+    expect(await w.backups.drills.drillSweep(now)).toBe(true);
     expect(w.store.listMachineOperations(['h1'])).toContainEqual(expect.objectContaining({ params: { trigger: 'scheduled' } }));
   });
 

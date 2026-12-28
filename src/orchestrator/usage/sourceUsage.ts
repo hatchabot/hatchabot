@@ -4,9 +4,10 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Agent } from '../../domain/types.js';
 import { agentUsage, ReadingRefused, type TokenHealthRaw } from './usage.js';
 import { estimateCost } from './pricing.js';
+import { firstOwnHour } from './budgets.js';
 import { parseLoopLines } from '../../domain/loopLines.js';
 import { instructionAlertOf, instructionClearHolds, instructionClearOf } from './tokenHealth.js';
-import { CALL_RE, logKey, stampKey } from '../../domain/modelCallLines.js';
+import { logKey, readCallLine, stampKey } from '../../domain/modelCallLines.js';
 import { hourOfMs, OWN_BRAVE, ownSearchKey } from '../settings/searchUsage.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import { keyedLock, type KeyedLock } from '../../util/queues.js';
@@ -33,19 +34,19 @@ export interface ModelCall {
   provider: string; model: string; status: number;
 }
 
-// The cursor's key and which lines are calls (CALL_RE, HB-0005) are in
+// The cursor's key and which lines are calls (readCallLine, HB-0005) are in
 // src/domain/modelCallLines.ts: the provider's log read counts by them too.
 export { logKey };
 
 export function parseModelCalls(text: string): ModelCall[] {
   const out: ModelCall[] = [];
   for (const line of text.split('\n')) {
-    const m = CALL_RE.exec(line);
-    if (!m) continue;
+    const call = readCallLine(line);
+    if (!call) continue;
     // Buckets take milliseconds; the cursor keeps docker's nanoseconds, or a
     // later line in the cursor's millisecond was skipped for good (#108).
-    const at = new Date(m[1]!).toISOString();
-    out.push({ at, key: stampKey(m[1]!), provider: m[2]!, model: m[3] ?? '', status: Number(m[4]) });
+    const { stamp, provider, model, status } = call;
+    out.push({ at: new Date(stamp).toISOString(), key: stampKey(stamp), provider, model, status });
   }
   return out;
 }
@@ -334,7 +335,10 @@ async function sampleOnce(deps: SampleDeps, a: Agent, now: number): Promise<{ ca
     // Its web searches from the same read (storeSearchHours).
     if (u.searches) {
       const savedIsOwn = store.appliedSearchKey(a.id) ? undefined : await ownSearchKey(store, deps.secrets, a.id);
-      storeSearchHours(store, a.id, u.searches, savedIsOwn);
+      // An agent that came from a copy: the ones it made here, the others are counted already (HB-2169).
+      const importedAt = store.usage.importedAt([a.id]).get(a.id);
+      const from = importedAt && u.searches.from ? Math.max(u.searches.from, Date.parse(`${firstOwnHour(importedAt)}:00:00Z`)) : u.searches.from;
+      storeSearchHours(store, a.id, { ...u.searches, from }, savedIsOwn);
     }
     // Successful calls per slot, from the transcripts: the whole 8 days the
     // first time (replacing the log's partial counts), then from an hour
@@ -464,7 +468,7 @@ export interface SourceUsage {
  * limit hits, token samples and practice runs; nothing else.
  */
 export type SourceUsageSummaryStore = Pick<Store, 'listAgents' | 'listAllActiveAgents' | 'listAIProfiles' | 'usageCursor'
-  | 'practiceUsageFor' | 'modelCallHoursFor' | 'modelCallSlotsFor' | 'tokenIncreases' | 'tokenIncreasesByAgent' | 'limitHitsFor' | 'firstTokenSampleAt'>;
+  | 'practiceUsageFor' | 'modelCallHoursFor' | 'modelCallSlotsFor' | 'tokenIncreases' | 'limitHitsFor' | 'firstTokenSampleAt'>;
 /** Per-source usage for one viewer: their own agents, plus other accounts' totals on sources they own. */
 export function summarizeSourceUsage(store: SourceUsageSummaryStore, ownerId: string, now = Date.now()): SourceUsage[] {
   const mine = store.listAgents(ownerId).filter((a) => a.state !== 'DELETED');
@@ -485,10 +489,15 @@ export function summarizeSourceUsage(store: SourceUsageSummaryStore, ownerId: st
   const cursorOf = (id: string) => { if (!cursors.has(id)) cursors.set(id, store.usageCursor(id)); return cursors.get(id); };
   // Practice runs' calls, which the logs these counts come from do not hold,
   // on the source each recorded: counted in the requests as their tokens are
-  // (Store.tokenIncreasesByAgent), and the calls it refused in them as
+  // (Store.tokenIncreases), and the calls it refused in them as
   // refused (HB-1497), never as the source's last success or as a refusal
   // that makes it rate-limited (HB-1270), which come from its own hits.
   const practice = store.practiceUsageFor(new Set([...mine, ...all].map((a) => a.id)), t7).filter((r) => r.profileId && (r.calls > 0 || (r.refused ?? 0) > 0));
+  const myIds = new Set(mine.map((a) => a.id));
+  // The viewer's tokens by source in each window, and when their counting
+  // began: one read of the samples each, not one more for every source (HB-2213).
+  const [in1h, in5h, in24h, in7d] = store.tokenIncreases([t1, t5, t24, t7], myIds);
+  const tokensSince = store.firstTokenSampleAt(myIds);
   for (const p of store.listAIProfiles(ownerId)) {
     // Agents CURRENTLY on this source — what "8 agents" means.
     const my = mine.filter((a) => a.aiProfileId === p.id);
@@ -497,14 +506,13 @@ export function summarizeSourceUsage(store: SourceUsageSummaryStore, ownerId: st
     // agent happens to sit now: an agent that moved off after being rate-limited
     // used to erase that hit from BOTH sources' views — the one moment someone
     // would go looking for it (audit 2026-09-16).
-    const myIds = new Set(mine.map((a) => a.id));
     const nameOf = new Map(mine.map((a) => [a.id, a.name]));
     const practiceHere = practice.filter((r) => r.profileId === p.id && r.at <= new Date(now).toISOString());
     const rows = [...store.modelCallHoursFor(p.id, d7), ...practiceHere.map((r) => ({ agentId: r.agentId, hour: hourOf(r.at), ok: r.calls, limited: r.refused ?? 0, failed: 0 }))];
     const mineRows = rows.filter((r) => myIds.has(r.agentId));
     const w = (from: string, list = mineRows): Omit<SourceWindow, 'tokens'> => list.filter((r) => r.hour >= from)
       .reduce((s, r) => ({ requests: s.requests + r.ok + r.limited + r.failed, limited: s.limited + r.limited, failed: s.failed + r.failed }), { requests: 0, limited: 0, failed: 0 });
-    const tokensFor = (agentIds: Set<string>, fromIso: string) => store.tokenIncreases(p.id, fromIso, agentIds);
+    const tokensOf = (window: typeof in7d) => [...(window?.get(p.id)?.values() ?? [])].reduce((s, n) => s + n, 0);
     // Windows of a day or less count five-minute slots: whole hours made
     // "last 5 h" reach back up to six, and disagree with the tokens beside
     // them, which use the exact time (night review, 2026-09-27).
@@ -553,8 +561,7 @@ export function summarizeSourceUsage(store: SourceUsageSummaryStore, ownerId: st
       b.requests += r.ok + r.limited + r.failed; b.limited += r.limited;
       byAgent.set(r.agentId, b);
     }
-    const perAgentTokens = store.tokenIncreasesByAgent(p.id, t7, myIds);
-    const topAgents = mine.map((a: Agent) => ({ name: nameOf.get(a.id) ?? a.name, requests: byAgent.get(a.id)?.requests ?? 0, limited: byAgent.get(a.id)?.limited ?? 0, tokens: perAgentTokens.get(a.id) ?? 0 }))
+    const topAgents = mine.map((a: Agent) => ({ name: nameOf.get(a.id) ?? a.name, requests: byAgent.get(a.id)?.requests ?? 0, limited: byAgent.get(a.id)?.limited ?? 0, tokens: in7d?.get(p.id)?.get(a.id) ?? 0 }))
       .filter((x) => x.requests || x.tokens)
       .sort((x, y) => y.requests - x.requests || y.tokens - x.tokens)
       .slice(0, 5);
@@ -575,12 +582,12 @@ export function summarizeSourceUsage(store: SourceUsageSummaryStore, ownerId: st
     const slotsList = Array.from({ length: 288 }, (_, i) => slotOf(new Date(now - (287 - i) * 300_000).toISOString()));
     const entry: SourceUsage = {
       id: p.id, name: p.name, agents: my.length, liveAgents: my.filter((a) => a.state !== 'ARCHIVED').length,
-      window1h: { ...ws(t1), tokens: tokensFor(myIds, t1) },
-      window5h: { ...ws(t5), tokens: tokensFor(myIds, t5) },
-      window24h: { ...ws(t24), tokens: tokensFor(myIds, t24) },
-      window7d: { ...w(d7), tokens: tokensFor(myIds, t7) },
+      window1h: { ...ws(t1), tokens: tokensOf(in1h) },
+      window5h: { ...ws(t5), tokens: tokensOf(in5h) },
+      window24h: { ...ws(t24), tokens: tokensOf(in24h) },
+      window7d: { ...w(d7), tokens: tokensOf(in7d) },
       status, mine: p.ownerId === ownerId, limitedSince, lastLimitAt, lastOkAt, limitHits7d: hits.length, topAgents,
-      tokensSince: store.firstTokenSampleAt(p.id, myIds),
+      tokensSince: tokensSince.get(p.id),
       hourly: hours.map((hour) => ({ hour, ...(hourMap.get(hour) ?? { ok: 0, limited: 0 }) })),
       slots: slotsList.map((slot) => ({ slot, ...(slotMap.get(slot) ?? { ok: 0, limited: 0 }) })),
     };

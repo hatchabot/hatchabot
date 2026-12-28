@@ -166,7 +166,7 @@
     recoveryRow: async () => {
       const ready = { agentId: 'a1', name: 'Homework Helper', hostId: 'h1', status: 'ready', line: 'Recoverable from 2026-10-08 · last drill 2026-10-05 passed',
         latestUsable: { date: '2026-10-08', ageDays: 1, sizeBytes: 2048, complete: true }, leftOut: { count: 0, of: 3, asleep: 0, failed: 0, missing: 0, other: 0 },
-        drill: { at: '2026-10-05T05:20:00Z', set: '2026-10-05', passed: true, restored: true, checks: ['archive read whole'] },
+        drill: { at: new Date('2026-10-04T22:20:00').toISOString(), day: '2026-10-05', set: '2026-10-05', passed: true, restored: true, checks: ['archive read whole'] },
         restorable: [{ date: '2026-10-08', sizeBytes: 2048, complete: true, drill: 'passed' }, { date: '2026-10-07', sizeBytes: 1024, complete: false, hasDb: false, otherKey: true }] };
       const answer = (over, rest = {}) => ({ agents: [{ ...ready, ...over }], newestSet: '2026-10-08', newestFresh: true, staleDays: 2, canRestore: true, drill: { every: 'off', hours: { from: 5, to: 7 } }, ...rest });
       window.__override['/v1/backups/readiness'] = answer({});
@@ -263,6 +263,77 @@
         delete window.__override['/v1/backups/readiness']; v2Readiness = null; v2ReadinessAt = 0;
       }
     },
+    // Forty nights kept: the newest 14, then the other 26 one press away, each to be chosen and restored from (HB-2214).
+    recoveryOlderNights: async () => {
+      const night = (back) => new Date(Date.UTC(2026, 9, 8 - back)).toISOString().slice(0, 10);
+      const agent = { agentId: 'a1', name: 'Homework Helper', hostId: 'h1', status: 'ready', line: 'Recoverable from 2026-10-08 · last drill 2026-10-05 passed',
+        latestUsable: { date: night(0), ageDays: 1, sizeBytes: 2048, complete: true }, ownLatest: { date: night(0), ageDays: 1, sizeBytes: 2048, complete: true },
+        leftOut: { count: 0, of: 7, asleep: 0, failed: 0, missing: 0, other: 0 },
+        restorable: Array.from({ length: 40 }, (_, i) => ({ date: night(i), sizeBytes: 2048, complete: true })) };
+      const answer = (nights) => ({ agents: [{ ...agent, restorable: agent.restorable.slice(0, nights) }], newestSet: night(0), newestFresh: true, staleDays: 2, canRestore: true, drill: { every: 'off', hours: { from: 5, to: 7 } } });
+      const dates = () => [...document.querySelectorAll('#v2RecoveryPick input[name="v2RecDate"]')].map((i) => i.value);
+      const open = async (nights) => {
+        window.__override['/v1/backups/readiness'] = answer(nights);
+        await v2LoadReadiness(true);
+        openV2Agent('a1', 'advanced');
+        await until(() => document.getElementById('v2RecoveryBtn'));
+        document.getElementById('v2RecoveryBtn').click();
+        await until(() => dates().length);
+      };
+      window.__calls.length = 0;
+      try {
+        await open(40);
+        eq('the newest 14 first', dates(), Array.from({ length: 14 }, (_, i) => night(i)));
+        const older = byText('#v2RecoveryPick button', 'Show 26 older');
+        ok('and it says how many older ones there are', !!older);
+        older.focus(); older.click();
+        await until(() => dates().length > 14);
+        eq('every night kept is a choice', dates(), Array.from({ length: 40 }, (_, i) => night(i)));
+        ok('the button has gone, and the keyboard is on the first older night', !byText('#v2RecoveryPick button', 'older') && document.activeElement.value === night(14));
+        eq('the choice is still the newest', document.querySelector('#v2RecoveryPick input[name="v2RecDate"]:checked').value, night(0));
+        const oldest = [...document.querySelectorAll('#v2RecoveryPick input[name="v2RecDate"]')].at(-1);
+        oldest.checked = true; oldest.dispatchEvent(new Event('change', { bubbles: true }));
+        const go = await until(() => byText('#v2RecoveryPick button', 'Restore from ' + night(39)));
+        eq('they stay shown once one is chosen', dates().length, 40);
+        window.__promptAnswer = 'Homework Helper';
+        window.__answer = { 'POST /v1/backups/restore': [{ status: 200, body: { date: night(39), running: true } }] };
+        go.click();
+        eq('the restore is from the oldest night', (await until(() => calls('POST', /\/v1\/backups\/restore$/)[0])).body, { agentId: 'a1', date: night(39) });
+        v2Close();
+        // No more than 14: nothing to unfold.
+        await open(14);
+        eq('fourteen nights are all shown', dates().length, 14);
+        ok('with no button for older ones', !byText('#v2RecoveryPick button', 'older'));
+      } finally {
+        v2Close(); window.__promptAnswer = null; window.__answer = {};
+        delete window.__override['/v1/backups/readiness']; v2Readiness = null; v2ReadinessAt = 0;
+      }
+    },
+    // The backup folder does not answer (a NAS asleep or off): the setup guide keeps what the last look said, and with
+    // nothing known gives the server's words, never "Nothing has been backed up yet" (HB-2215).
+    setupGuideSilentBackupFolder: async () => {
+      const words = 'The backup folder is not answering, for the test.', silent = { status: 503, body: { error: words } };
+      const setup = () => document.getElementById('setup').textContent.replace(/\s+/g, ' ');
+      const look = async (answer) => {
+        window.__answer = { 'GET /v1/backups': [answer] };
+        await loadBackupAge(); setupRedraw();
+      };
+      try {
+        openSetupGuide();
+        await look({ body: { backups: [{ date: new Date().toISOString().slice(0, 10), hasDb: true, complete: true, volumes: [] }], missing: [] } });
+        ok('a set of today: ' + setup().slice(0, 400), setup().includes('Backups are running'));
+        await look(silent);
+        ok('the folder is silent, and what was known stands', setup().includes('Backups are running') && !setup().includes(words));
+        backupAgeH = null; // a page opened while it is silent
+        await look(silent);
+        ok('nothing known: the server says why: ' + setup().slice(0, 900), setup().includes(words) && !setup().includes('Nothing has been backed up yet'));
+        await look({ body: { backups: [], missing: [] } });
+        ok('it answers again, and holds nothing', setup().includes('Nothing has been backed up yet.') && !setup().includes(words));
+      } finally {
+        window.__answer = {};
+        backupAgeH = null; backupIncomplete = false; backupSilent = ''; setupOpen = false; renderSetup();
+      }
+    },
     // The Latest usable column is this install's own, as the Status reads it; another install's newer copy is named beside it (ninth review).
     readinessTableOwnFirst: async () => {
       window.__override['/v1/backups'] = { dir: '/backups', keepDays: 14, run: { status: 'idle' }, backups: [], missing: [] };
@@ -285,13 +356,14 @@
       }
     },
     readinessTable: async () => {
+      // A drill's day is the server's, as the backup's is (HB-2196): here it ended at 22:20 the evening before by this browser's clock.
       window.__override['/v1/backups'] = { dir: '/backups', keepDays: 14, run: { status: 'idle' }, backups: [], missing: [] };
       window.__override['/v1/backups/readiness'] = { newestSet: '2026-10-08', newestFresh: true, staleDays: 2, canRestore: true,
-        drill: { every: 'weekly', hours: { from: 5, to: 7 }, run: { status: 'idle' }, last: { at: '2026-10-05T05:20:00Z', set: '2026-10-05', passed: true, checked: 12, failed: 0, restored: 12, database: 'ok', key: 'ok' } },
+        drill: { every: 'weekly', hours: { from: 5, to: 7 }, run: { status: 'idle' }, last: { at: new Date('2026-10-04T22:20:00').toISOString(), day: '2026-10-05', set: '2026-10-05', passed: true, checked: 12, failed: 0, restored: 12, database: 'ok', key: 'ok' } },
         agents: [
           { agentId: 'a1', name: 'Homework Helper', hostId: 'h1', status: 'ready', line: 'Recoverable from 2026-10-08 · last drill 2026-10-05 passed',
             latestUsable: { date: '2026-10-08', ageDays: 1, sizeBytes: 2048, complete: true }, leftOut: { count: 0, of: 3, asleep: 0, failed: 0, missing: 0, other: 0 },
-            drill: { at: '2026-10-05T05:20:00Z', set: '2026-10-05', passed: true, restored: true, checks: [] } },
+            drill: { at: new Date('2026-10-04T22:20:00').toISOString(), day: '2026-10-05', set: '2026-10-05', passed: true, restored: true, checks: [] } },
           { agentId: 'a2', name: 'Soccer Schedule', hostId: 'h2', runner: { name: 'Laptop runner', reachable: false }, status: 'stale', line: 'Its newest backup is from 2026-10-01 (8 days ago).',
             latestUsable: { date: '2026-10-01', ageDays: 8, sizeBytes: 1024, complete: true }, leftOut: { count: 7, of: 7, asleep: 7, failed: 0, missing: 0, other: 0 } },
         ] };
@@ -342,7 +414,7 @@
       window.__override['/v1/backups'] = { backups: [{ date: today, hasKey: true, hasDb: true, complete: true, sizeBytes: 1024, volumes: [] }], keepDays: 14,
         missing: [{ agentId: 'a2', name: 'Soccer Schedule', host: 'Laptop runner' }, { agentId: 'b9', name: 'Garden Planner', host: 'Laptop runner' }] };
       window.__override['/v1/backups/readiness'] = { newestSet: today, newestFresh: true, staleDays: 2, canRestore: true,
-        drill: { every: 'off', hours: { from: 5, to: 7 }, run: { status: 'idle' }, last: { at: today + 'T05:20:00Z', set: today, passed: false, checked: 12, failed: 1, restored: 11, database: 'ok', key: 'ok' } },
+        drill: { every: 'off', hours: { from: 5, to: 7 }, run: { status: 'idle' }, last: { at: new Date(Date.parse(today + 'T00:00:00') - 6000_000).toISOString(), day: today, set: today, passed: false, checked: 12, failed: 1, restored: 11, database: 'ok', key: 'ok' } },
         agents: [{ agentId: 'a2', name: 'Soccer Schedule', hostId: 'h2', status: 'stale', line: 'Its newest backup is from 2026-10-01 (8 days ago).',
           latestUsable: { date: '2026-10-01', ageDays: 8, sizeBytes: 1024, complete: true }, leftOut: { count: 7, of: 7, asleep: 7, failed: 0, missing: 0, other: 0 },
           alert: { key: 'recovery:2026-10-01', why: 'Its newest backup is from 2026-10-01 (8 days ago) (its settings → Advanced → Recovery)' } }] };

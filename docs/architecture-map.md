@@ -4,7 +4,7 @@ Where the code for each part of Hatchabot lives, so a diagnosis can go
 straight to the right file. Each feature's HTTP routes are a file in
 a folder of `src/api/` (`registerXRoutes`), and its rules a service in a folder of
 `src/orchestrator/` (`createX`), which knows nothing of HTTP. The web app's
-code is 20-odd files in `web/app/` of up to 1,400 lines each. Do not read
+code is some 35 files in `web/app/` of up to 1,750 lines each. Do not read
 them top to bottom: search for the route string or function name listed
 below, then read around the hit.
 

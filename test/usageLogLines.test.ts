@@ -8,6 +8,7 @@ import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { parseModelCalls, sampleAgentUsage } from '../src/orchestrator/usage/sourceUsage.js';
+import { parseLoopLines } from '../src/domain/loopLines.js';
 
 const OWNER = 'dev-owner';
 // A line as OpenClaw writes it, behind docker's --timestamps stamp.
@@ -170,5 +171,66 @@ describe('a log read Docker broke off (HB-1064)', () => {
     const whole = await pass(logs([COMPACT], 0));
     expect(whole.usageCursor('a')?.lastTs).toBe('2026-09-15T15:55:00.000000000Z');
     expect(whole.loopMarks(['a'], '2026-09-15T00:00:00Z').map((m) => m.kind)).toEqual(['compactFail']);
+  });
+});
+
+describe('a line any program in the container can write to the log (HB-2160)', () => {
+  /** A pass at 16:00, its cursor at 15:00, over a docker whose `logs` writes these pieces, each read before the next: the store, and the CPU time it took. */
+  async function pass(...pieces: string[]) {
+    const real = dockerFixture([], `#!${process.execPath}
+const write = (left) => { if (left.length) process.stdout.write(left[0], () => setTimeout(write, 150, left.slice(1))); };
+write(${JSON.stringify(pieces)});
+`);
+    const { store, provider } = await world();
+    provider.modelCallLog = ((ref: string, since: string) => real.modelCallLog(ref, since)) as never;
+    store.setUsageCursor('a', '2026-09-15T15:00:00.000000000Z');
+    const before = process.cpuUsage();
+    await sampleAgentUsage({ store, providerFor: () => provider }, store.getAgent('a')!, Date.parse('2026-09-15T16:00:00Z'));
+    const spent = process.cpuUsage(before);
+    return { store, cpu: (spent.user + spent.system) / 1000 };
+  }
+  const at = (n: number, text: string) => `2026-09-15T15:${10 + n}:00.000000000Z ${text}\n`;
+  const GOOD = '2026-09-15T15:50:00.000000000Z';
+
+  it.each([
+    ['an update that never reaches its retry limit', 'spooled update 1 on lane a reached retry limit '.repeat(425) + 'keeping for retry'],
+    ['an event whose wait never ends', 'keeping for retry ' + 'stalled for event 1 on lane a after 1ms; '.repeat(10_000)],
+    ['a call with no status', `[model-fetch] response provider=${'o'.repeat(120_000)}`],
+    ['a call naming models and no status', `[model-fetch] response provider=${'x'.repeat(3_200)}${' model=a'.repeat(600)}`],
+    ['compactions that end, and never fail', 'compaction-diag] end '.repeat(10_000)],
+    ['many shorter lines', Array.from({ length: 300 }, () => `[model-fetch] response provider=${'x'.repeat(800)}${' model=a'.repeat(150)}`).join(`\n${GOOD} `)],
+  ])('%s costs the pass next to nothing, and the call after it is counted', async (_what, text) => {
+    const { store, cpu } = await pass(at(0, text), `${line(GOOD, 429)}\n`);
+    // The server answers nobody meanwhile: these held it for one to twenty seconds each.
+    expect(cpu).toBeLessThan(500);
+    expect(store.limitHitsFor('max', '2026-09-15T15').map((h) => h.at)).toEqual(['2026-09-15T15:50:00.000Z']);
+  }, 60_000);
+
+  it('a line too long is read by its start, and its rest never passes for a line of its own', async () => {
+    // A million characters and one: there the read began the line anew, at the container's own words.
+    const long = (n: number, text: string) => at(n, text).trimEnd().padEnd(1_000_001, 'x');
+    const forged = 'Z [model-fetch] response provider=anthropic model=claude-opus-4-8 status=429 \n';
+    const { store } = await pass(long(0, '[agent] Auto-compaction failed: '), `2099-01-01T00:00:00.000000000${forged}`,
+      long(1, 'a long answer '), `2026-13-45T99:99:99${forged}`, `${line(GOOD, 429)}\n`);
+    expect(store.loopMarks(['a'], '2026-09-15T00:00:00Z').map((m) => [m.kind, m.at])).toEqual([['compactFail', '2026-09-15T15:10:00.000Z']]);
+    // Taken for docker's own stamp, the first put the cursor in 2099 and no later call was counted; the second threw, so no pass got past it.
+    expect(store.usageCursor('a')?.lastTs).toBe(GOOD);
+    expect(store.limitHitsFor('max', '2026-09-15T15').map((h) => h.at)).toEqual(['2026-09-15T15:50:00.000Z']);
+  }, 60_000);
+
+  it('a stamp that is no date is passed over, by both readers', () => {
+    const text = [line('2026-13-45T99:99:99.000000000Z', 200), '2026-13-45T99:99:99Z [agent] Auto-compaction failed', line(GOOD, 200), `${GOOD} [agent] Auto-compaction failed`].join('\n');
+    expect(parseModelCalls(text).map((c) => c.at)).toEqual(['2026-09-15T15:50:00.000Z']);
+    expect(parseLoopLines(text).map((m) => m.at)).toEqual(['2026-09-15T15:50:00.000Z']);
+  });
+
+  it('a call takes the first model that has a status after it, or the first status alone', () => {
+    const calls = (fields: string) => parseModelCalls(`${GOOD} [model-fetch] response provider=anthropic${fields}`).map((c) => [c.provider, c.model, c.status]);
+    expect(calls(' api=anthropic-messages model=claude-opus-4-8 status=200 elapsedMs=10')).toEqual([['anthropic', 'claude-opus-4-8', 200]]);
+    expect(calls(' model=claude-opus-4-8 model=claude-sonnet-5 status=200 status=429')).toEqual([['anthropic', 'claude-opus-4-8', 200]]);
+    expect(calls(' status=503 model=claude-opus-4-8')).toEqual([['anthropic', '', 503]]);
+    expect(calls(' model= status=200')).toEqual([['anthropic', '', 200]]);
+    expect(calls(' mymodel=x httpstatus=500 status=2001 status=20 model=claude-opus-4-8')).toEqual([]);
+    expect(calls(' model=claude-opus-4-8')).toEqual([]);
   });
 });

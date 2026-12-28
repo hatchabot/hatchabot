@@ -26,3 +26,7 @@ Money
 Guest
 # An everyday word that a test's made-up name used in older versions (HB-1612).
 diary
+# A bot's display name is read too (HB-2122): the one Hatchabot gives a spare
+# (src/channels/telegramPool.ts, IDLE_NAME), and OpenClaw's own.
+Hatchabot (unassigned)
+OpenClaw

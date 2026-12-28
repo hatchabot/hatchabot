@@ -1,10 +1,11 @@
-import { applyLegacyEnv, defaultDbPath } from './envCompat.js'; // Install legacy aliases before evaluating the services.
+import { applyLegacyEnv, defaultBackupsDir, defaultDbPath } from './envCompat.js'; // Install legacy aliases before evaluating the services.
 import { sweepMoveCopies } from './orchestrator/backups/backupFiles.js';
+import { lostKey, LostKeyError } from './orchestrator/backups/lostKey.js';
 import { bootHandoffs, managementBootPhases, type ManagerRefreshTiming } from './api/bootManagement.js';
 import { routeFactoryStartup } from './api/bootFactories.js';
 import { StartPlan, runStartPhases, startPhase } from './util/startPhases.js';
 import { requestLogSerializer } from './api/requestLog.js';
-import { chmodSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { listenerPhase } from './api/bootListeners.js';
 import { fileURLToPath } from 'node:url';
@@ -34,6 +35,7 @@ import { TelegramPoolProvisioner } from './channels/telegramPool.js';
 import { TelegramManualProvisioner, verifyBotToken } from './channels/telegramManual.js';
 import { CompositeTelegramProvisioner } from './channels/composite.js';
 import { waitAtMost } from './util/appShutdown.js';
+import { serviceLog } from './util/serviceLog.js';
 import { installAppShutdown } from './api/appShutdown.js';
 import type { PublicAccessApi } from './api/publicAccess.js';
 import { registerInstallSignIn, registerRoutes, type RoutesHandle } from './api/routes.js';
@@ -143,7 +145,7 @@ async function startInstall(deps: StartDeps): Promise<StartedApp> {
     // A failure can precede installation of the shutdown owner.
     try { if (db?.open) db.close(); } finally { releaseLock(); }
     if (err instanceof InstanceLockedError || err instanceof InstanceLockUnwritableError ||
-        err instanceof SchemaTooNewError || err instanceof SchemaCopyError || err instanceof IdentityOwnedDataError) {
+        err instanceof SchemaTooNewError || err instanceof SchemaCopyError || err instanceof IdentityOwnedDataError || err instanceof LostKeyError) {
       console.error(err.message);
       deps.exit?.(1);
     }
@@ -196,6 +198,11 @@ async function startOnDatabase(deps: StartDeps, env: NodeJS.ProcessEnv, dbPath: 
   const rolledBack: RollbackTaken | undefined = (() => {
     try { return takeRollbackMark(store, dbPath); } catch (err) { return { dropped: [], failed: String((err as Error)?.message ?? err) }; }
   })();
+  // No key, on a database whose credentials need the one it had: said with where that one is, never "make a key" (HB-2190).
+  if (!envSettings.secretKey.read(env)) {
+    const lost = await lostKey(dbPath, env.HATCHABOT_BACKUP_DIR || defaultBackupsDir());
+    if (lost) throw new LostKeyError(lost, existsSync(envPath));
+  }
   const secrets = new LocalSecretStore(db, LocalSecretStore.keyFromEnv(env));
   // The log callback is deferred on purpose: `app` is built further down, and
   // nothing here logs before then. Rename outcomes are worth having — a lease
@@ -247,7 +254,7 @@ async function startOnDatabase(deps: StartDeps, env: NodeJS.ProcessEnv, dbPath: 
   // the runtime behaviour is identical.
   // The request log keeps method and path but never a query string: media
   // capability tickets rode there into the journal (review, 2026-09-29).
-  const serverOptions: FastifyServerOptions = { logger: { serializers: { req: requestLogSerializer as never } } };
+  const serverOptions: FastifyServerOptions = { logger: { stream: serviceLog(), serializers: { req: requestLogSerializer as never } } };
   if (tls) (serverOptions as FastifyServerOptions & { https: unknown }).https = tls;
   const app = Fastify(serverOptions);
   app.addHook('onRequest', bindLiveSettings((_req, _reply, next: () => void) => next()));
@@ -625,9 +632,10 @@ async function startOnDatabase(deps: StartDeps, env: NodeJS.ProcessEnv, dbPath: 
       listenerPhase(plan, () => ({
         app, shutdown, publicAccess: signIn.sessions.publicAccess, routes, port, ports, bindHost, env, appPortWatch,
         bindFailed: () => { startupFailed = true; }, exit: deps.exit,
-        notifyOwners(warning) {
+        notifyOwners(warning, once) {
           for (const ownerId of store.machineOwners()) {
-            store.addSecurityNotice({ id: randomUUID(), ownerId, kind: 'public.recover_failed', text: warning });
+            if (once && store.listSecurityNotices(ownerId).some((n) => n.kind === once && warning.startsWith(n.text))) continue;
+            store.addSecurityNotice({ id: randomUUID(), ownerId, kind: once ?? 'public.recover_failed', text: warning });
           }
         },
       })),

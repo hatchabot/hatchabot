@@ -73,6 +73,9 @@ export class HttpApiClient implements ApiClient {
       // The end_base_trial guard reads it: dropped here, it never fired for
       // the real client and the manager's own pin could be ended (B006).
       ...(a.ops ? { ops: true } : {}),
+      ...(a.lastActiveAt ? { lastActiveAt: a.lastActiveAt } : {}),
+      ...(a.notAnsweringSince ? { notAnsweringSince: a.notAnsweringSince } : {}),
+      ...(a.hostUnreachable ? { hostUnreachable: true, ...(a.dockerDown ? { dockerDown: true } : {}) } : {}),
     }));
   }
   async getAgent(id: string): Promise<AgentSummary> {
@@ -190,14 +193,14 @@ export class HttpApiClient implements ApiClient {
   }): Promise<AgentSummary> {
     return (await this.#req('POST', '/v1/agents', body)) as AgentSummary;
   }
-  async getFile(id: string, name: string): Promise<string> {
+  async getFile(id: string, name: string): Promise<{ content: string; revision?: string | null }> {
     const r = (await this.#req('GET', `/v1/agents/${id}/files/${encodeURIComponent(name)}`)) as {
-      content?: string;
+      content?: string; revision?: string | null;
     };
-    return r.content ?? '';
+    return { content: r.content ?? '', revision: r.revision };
   }
-  async putFile(id: string, name: string, content: string): Promise<void> {
-    await this.#req('PUT', `/v1/agents/${id}/files/${encodeURIComponent(name)}`, { content });
+  async putFile(id: string, name: string, content: string, expected?: string | null): Promise<void> {
+    await this.#req('PUT', `/v1/agents/${id}/files/${encodeURIComponent(name)}`, { content, ...(expected === undefined ? {} : { expectedRevision: expected }) });
   }
   async patchAgent(
     id: string,

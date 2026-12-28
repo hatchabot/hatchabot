@@ -95,12 +95,13 @@ adopting, backing up, and operating a fleet of agents.
   in place; sort by age, name or activity, or by **My order** — the order you
   arrange by dragging within a group or with Move earlier / later on the agent's
   page. A **Planned** group keeps agents you mean to make, one click from New agent.
-- **Manage scheduled tasks.** See an agent's cron jobs (⏰ Tasks), enable or
-  disable them, run one now to test, or delete one — no shelling into the
-  container. Tasks live on the agent's durable volume and survive rebuilds.
+- **Manage scheduled tasks.** See an agent's cron jobs (its **Schedule** tab),
+  enable or disable them, run one now to test, or delete one — no shelling into
+  the container. Tasks live on the agent's durable volume and survive rebuilds.
 - **Give an agent its own secrets.** Set per-agent environment variables (an API
-  key a script needs) in ⚙ Settings — stored encrypted, write-only, and injected on
-  the next rebuild. Hatchabot's own AI credentials always take precedence.
+  key a script needs) on its **Advanced** tab — stored encrypted, write-only,
+  and injected on the next rebuild. Hatchabot's own AI credentials always take
+  precedence.
 - **See what each agent costs.** Tokens are summed call by call from each
   agent's own transcripts and priced at the model's list API price: a chip on
   every tile ("$4/wk"), **Usage** for all your agents or any you pick (what
@@ -116,7 +117,7 @@ adopting, backing up, and operating a fleet of agents.
 - **Many conversations, one window.** Each agent you open gets a tab in the
   console; ⌘K / Ctrl+K finds one by name, and every console has an address
   you can bookmark.
-- **Know it's really answering.** A per-agent **❤️ Health** check checks its
+- **Know it's really answering.** **❤️ Check health** on an agent's page checks its
   gateway and chat connection, and when its AI source last answered — event
   loop, Telegram connection (with last error), plugin errors, and whether the
   AI source has refused or failed since its last answer — so you can tell a
@@ -124,9 +125,9 @@ adopting, backing up, and operating a fleet of agents.
   stopped responding.
 - **A running history.** The app shows what has actually happened — agents
   rebuilt, members admitted, snapshots taken, runtimes that stopped answering.
-  Overview → Checks → Logs and each agent's Setup log show it, filterable by
-  agent with each event's recorded detail. The Hatchabot agent can read the same
-  timeline (`list_events`).
+  **Activity**, at the foot of the home screen, shows it (**See all**: filterable by
+  agent, with each event's recorded detail), and each agent's own **Setup log** is
+  on its Overview. The Hatchabot agent can read the same timeline (`list_events`).
 - **Shared memory, said out loud.** An agent has one memory (that is how
   OpenClaw works): it remembers what everyone who uses it tells it, and
   everyone it lets in is told so. For something private, give that person
@@ -181,7 +182,7 @@ curl -fsSL https://hatchabot.com/install.sh | bash
 The script makes sure Docker is there (and adds you to its group without a log-out), downloads the release's prebuilt bundle where one fits — Hatchabot with its own Node and database driver, nothing to compile ([docs/install-bundle.md](docs/install-bundle.md)) — or else clones it and installs dependencies, generates a `.env`
 (asking how people will sign in — an account for each person is the default, a single shared password the other choice), pulls the pre-built agent runtime image (or builds it if the pull fails),
 installs a background service, links the `hatchabot` CLI (also `hbt`, when that name is free), and ends with the link to open — and a QR code for your phone. `hatchabot doctor` checks the result. It's safe to
-re-run. To **upgrade** later: `hatchabot upgrade` (the newest release on your channel; `hatchabot upgrade v2.31.3` rolls back). When a release moves to a newer OpenClaw, the upgrade also fetches that runtime image and agents move to it on their next rebuild (`HATCHABOT_UPGRADE_IMAGE=0` to skip; Settings → Advanced → Runtime images does the same on demand). A release that changes the database in a way the one before it cannot read saves a copy of the database beside it at its first start, before it changes anything (`hatchabot.sqlite.from-<release>.<time>`, the newest three kept), and its log says where; going back to the release before starts from that copy (docs/troubleshooting/install-and-upgrade-2.md, "Going back past an upgrade that changed the database's form").
+re-run. To **upgrade** later: `hatchabot upgrade` (the newest release on your channel; `hatchabot upgrade v2.31.3` rolls back). When a release moves to a newer OpenClaw, the upgrade also fetches that runtime image and agents move to it on their next rebuild (`HATCHABOT_UPGRADE_IMAGE=0` to skip; `./scripts/build-runtime-image.sh` in the install folder fetches it later). A release that changes the database in a way the one before it cannot read saves a copy of the database beside it at its first start, before it changes anything (`hatchabot.sqlite.from-<release>.<time>`, the newest three kept), and its log says where; going back to the release before starts from that copy (docs/troubleshooting/install-and-upgrade-2.md, "Going back past an upgrade that changed the database's form").
 
 **Release channels.** The installer takes the **`stable`** release unless told
 otherwise, and remembers the channel so an upgrade stays on it:
@@ -221,7 +222,7 @@ be deleted at @BotFather → `/mybots` → `/deletebot`.
 
 Then open **http://localhost:8080** on that machine — with accounts you create your own there and become its owner; with a shared password you unlock with it — and:
 
-1. **Connect an AI source** (the Welcome card, or ⚙ Settings → AI sources).
+1. **Connect an AI source** (the Welcome card, or ⚙ Settings → AI).
    For a Claude subscription, run `claude setup-token` (after logging in to
    the `claude` CLI once) and paste the token; it is stored encrypted and
    injected into each agent, and nothing is mounted (see
@@ -282,7 +283,7 @@ All via `.env` in the repo root (generated by `setup-host.sh`, never committed):
 
 | Variable | Purpose |
 |---|---|
-| `HATCHABOT_SECRET_KEY` | **Required.** Encrypts stored credentials. Losing it means re-entering every token. |
+| `HATCHABOT_SECRET_KEY` | **Required.** Encrypts stored credentials. Losing it means re-entering every token, so never replace it. If it is gone, `hatchabot doctor` names the backup set that has it (`secret-key.env`). |
 | `HATCHABOT_PASSWORD` | App password (password auth mode). |
 | `PORT` | HTTP port, default `8080`. |
 | `HATCHABOT_PROXY_PORT` | The port `tailscale serve` (or another proxy on this machine) is pointed at, default `8094`, on 127.0.0.1 only. Only there is `X-Forwarded-For` read, so each device has its own sign-in limit, and only from a program of a user other than Hatchabot's own (tailscaled as root, Caddy). |
@@ -298,22 +299,22 @@ All via `.env` in the repo root (generated by `setup-host.sh`, never committed):
 | `HATCHABOT_HIBERNATE_AFTER` | Put an agent to sleep (stopped, volume kept) after this long without activity — `90m`, `6h`, `2d`; unset = never. A Telegram message, opening its console, or `hatchabot ask` wakes it; Discord/Slack agents and agents with scheduled tasks are never put to sleep. Per agent: `PATCH … {"hibernate":"never"}` or `hatchabot hibernate/wake`. |
 | `HATCHABOT_CONTAINERS_ON_LOOPBACK` | `1` when agent containers reach this Hatchabot from 127.0.0.1 (a rootless Docker daemon): loopback is then not "this machine", and the first account needs the setup code (with sign-in off, Hatchabot refuses to start). Detected once Docker answers: until then loopback is not "this machine" either, and with sign-in off Hatchabot waits for Docker before it starts. Set it to be explicit. Docker Desktop (`HATCHABOT_DOCKER_DESKTOP`, detected; macOS and Windows count as Desktop) is treated the same way. A machine that should not wait for Docker sets both `HATCHABOT_DOCKER_ROOTLESS` and `HATCHABOT_DOCKER_DESKTOP` (`0` or `1`). One alone still waits for Docker to answer the other, except `HATCHABOT_DOCKER_ROOTLESS=1` (while this setting is unset or `1`; at anything else Docker is still asked whether it is Docker Desktop), `HATCHABOT_DOCKER_DESKTOP=1` or this setting at `1`: loopback is then never "this machine", and nothing waits (with sign-in off, Hatchabot refuses to start). |
 | `HATCHABOT_HOST_ALIAS_IP`, `HATCHABOT_DOCKER_ROOTLESS` | Rootless Docker is detected (`docker info`) and handled: agents are probed on their published ports and reach this machine at `10.0.2.2` (slirp4netns, with host loopback on). These override the address and the detection. See docs/shared-host.md. |
-| `HATCHABOT_YES`, `HATCHABOT_SETUP_SIGNIN`, `HATCHABOT_SETUP_PASSWORD`, `HATCHABOT_SETUP_PORT`, `HATCHABOT_SETUP_ENV` | Unattended install: `HATCHABOT_YES=1` answers the installer's offers, the `SETUP_*` values answer setup-host.sh (sign-in `accounts`/`password`, the port, extra .env lines). |
+| `HATCHABOT_YES`, `HATCHABOT_SETUP_SIGNIN`, `HATCHABOT_SETUP_PASSWORD`, `HATCHABOT_SETUP_PORT`, `HATCHABOT_SETUP_ENV` | Unattended install: `HATCHABOT_YES=1` answers the installer's offers, the `SETUP_*` values answer setup-host.sh (sign-in `accounts`/`password`, the port, extra .env lines). With a database already here and no `.env`, setup stops and says which backup set has its key; `HATCHABOT_SETUP_NEW_KEY=1` goes on with a new one, which loses every stored credential. |
 | `HATCHABOT_GATEWAY_PORT_BASE` | First debug-UI port, default `19100`. Also for multi-install. |
 | `HATCHABOT_BACKUP_DIR` | Nightly backups, default `~/hatchabot-backups`. |
 | `HATCHABOT_BACKUP_KEEP_DAYS` | Backup retention, default `14`: a whole number of days above 0, anything else means 14; an agent's newest copy is kept however old. |
-| `HATCHABOT_AGENT_MEMORY` | The fleet-default memory cap on an agent's container, default `3g` (was `2g` before OpenClaw 2026.9, whose gateway idles near 1 GB). A class or an agent can carry its own cap (agent sheet → Runtime → Memory cap; `hatchabot memory`), applied right away and kept across rebuilds. Resources shows each container's peak and how often it hit its cap. |
+| `HATCHABOT_AGENT_MEMORY` | The fleet-default memory cap on an agent's container, default `3g` (was `2g` before OpenClaw 2026.9, whose gateway idles near 1 GB). A class or an agent can carry its own cap (the agent's Advanced tab → Memory cap; `hatchabot memory`), applied right away and kept across rebuilds. Resources shows each container's peak and how often it hit its cap. |
 | `HATCHABOT_AGENT_MEMORY_MAX` | The most a member may give one of their agents, default `8g` (never below the default). The machine's owner is not bound by it. |
 | `HATCHABOT_AGENT_SWAP` | Compressed swap each agent may use on top of its memory cap, default `off` (e.g. `2g`; docker is given cap + allowance as `--memory-swap`). Given only where the machine compresses swap — zswap or zram, turned on by `sudo scripts/enable-compressed-swap.sh` — never plain disk swap; never more than the agent's cap. A class or an agent can carry its own (`hatchabot swap <agent> 2g`). See docs/features.md → Compressed swap. |
 | `HATCHABOT_REBUILD_CONCURRENCY` | How many rebuilds run at once (1–12), default `6`; also set from Settings → Hosts → Automatic rebuilds → Rebuild at once, or `hatchabot rebuild-policy --at-once N`. Beyond it, rebuilds wait their turn. |
 | `HATCHABOT_FILE_MAX_MB` | Largest single download or upload through an agent's Files tab (a file, or a folder as `.tar.gz`), default `512`. |
-| `HATCHABOT_REBUILD_POLICY` | What the machine rebuilds on its own: `required-only` (default), `auto` (recommended ones too, in `HATCHABOT_REBUILD_QUIET_HOURS`, default `3-5`), or `manual`. Settings → Hosts → Automatic rebuilds. |
+| `HATCHABOT_REBUILD_POLICY` | What the machine rebuilds on its own: `required-only` (default), `auto` (recommended ones too, in `HATCHABOT_REBUILD_QUIET_HOURS`, default `3-5`, in the agents' time zone), or `manual`. Settings → Hosts → Automatic rebuilds. |
 | `HATCHABOT_REBUILD_MAX_AGE_DAYS` | Days after which an agent is rebuilt on its own, in the quiet hours, whatever else it needs; default `30`, `0` for never. Also Settings → Hosts → Automatic rebuilds → Rebuild every, or `hatchabot rebuild-policy --max-age <days>`. Not under the `manual` policy. |
 | `HATCHABOT_IMPORT_MAX_GB` | How much an imported `.hatchabot` file may expand to on the volume, default `8`. |
 | `HATCHABOT_EMBED_DEFAULT` | Which memory search engine new agents get: `baked` (their own, default) or `shared` (the machine's service). Settings → Hosts → Memory search service sets it. |
 | `HATCHABOT_EMBED_PORT`, `HATCHABOT_EMBED_BIND`, `HATCHABOT_EMBED_PER_MIN`, `HATCHABOT_EMBED_MB_PER_MIN` | The machine's embedding service for agents' semantic memory search (Settings → Hosts): the door's port (`8093`), the address it is published on (the docker bridge gateway), calls a minute per agent (`600`) and text a minute per agent (`8` MB). `HATCHABOT_EMBED_URL` (with `HATCHABOT_EMBED_KEY`, `HATCHABOT_EMBED_MODEL`) points switched agents at a server you already run instead, and starts no container. `HATCHABOT_EMBEDDER_MEMORY` (`2g`), `HATCHABOT_EMBEDDER_IMAGE`, `HATCHABOT_EMBED_HEALTH_MS` (5 min) tune the service. |
 | `HATCHABOT_ALLOW_MACHINE_LOGIN` | Set to `1` to allow new Claude sources that mount this machine's `~/.claude` into agents (off since v2.39.0; use `claude setup-token`). |
-| `HATCHABOT_CHECKPOINT_CONCURRENCY` | How many of those may summarise the agent's conversation first, default `2` — each is an AI call on the agent's own source. |
+| `HATCHABOT_CHECKPOINT_CONCURRENCY` | How many rebuilds at once may first have the agent save its conversation to memory, default `2` — each is an AI call on the agent's own source. |
 | `HATCHABOT_AGENT_PIDS` | Per-agent process limit, default `512`. |
 | `HATCHABOT_OPS_PORT` | Port of the small server the management agent talks to (its tools and its filtered route to its AI provider), default `8091`. It listens on loopback or the docker bridge gateway (`HATCHABOT_OPS_BIND`), reached only through the agent's doorman container. |
 | `HATCHABOT_OPS_DRIFT_MS` | How often the management agent's tool lockdown is checked, default 10 minutes. |
@@ -380,7 +381,7 @@ sudo systemctl restart ollama
 ollama pull qwen3.6:27b-q8_0
 ```
 
-Then add the AI source in **⚙ Settings → AI sources** (pick **Local model
+Then add the AI source in **⚙ Settings → AI** (pick **Local model
 server**), using the docker bridge address (`http://172.17.0.1:11434/v1`) —
 *not* `localhost`. Hatchabot
 checks reachability and that the model exists before saving.
@@ -396,7 +397,8 @@ local. Details and tuning: [docs/ai-profiles.md](docs/ai-profiles.md).
 ```
 src/
   domain/       Agent, AIProfile, Membership + the state machine
-  store/        SQLite persistence (one file to swap for Postgres)
+  store/        SQLite persistence: store.ts, the schema's steps, and a file per
+                family of records
   secrets/      SecretStore interface; local AES-256-GCM implementation
   providers/    RuntimeProvider interface + Mock and LocalDocker providers
   channels/     ChannelProvisioner: bot pool → paste-token composite
@@ -470,6 +472,11 @@ directory under `HATCHABOT_BACKUP_DIR` holding the control-plane database
 (agent registry, memberships, encrypted credentials, memory snapshots), a copy
 of `HATCHABOT_SECRET_KEY` — without which those credentials can't be decrypted
 — and one tarball per agent volume (the agent's memory and OpenClaw state).
+Agents keep running meanwhile: each SQLite database in a volume goes in as
+SQLite's own snapshot, made in Docker's temporary space first (for a 1 GB
+database that is 1 GB for a while, and some seconds more). One that cannot be
+snapshotted is copied as it is and checked, and the set's record names the
+agent; if that copy is damaged twice, the set says incomplete.
 The run tries the saved key on the copied credentials: if it reads none of
 them back, the set says incomplete and no older set is removed.
 Restoring the database alone brings back everything Hatchabot knows; restoring
@@ -486,9 +493,11 @@ copy goes by age like the rest. Each install needs its own
 `HATCHABOT_BACKUP_DIR`: two installs under one user would write the same
 dated sets.
 
-**Restoring from backup.** Stop the service first (`./scripts/restart.sh`
-knows how to start it again afterwards; agent containers should be stopped
-too). Then, from the dated backup directory you want:
+**Restoring from backup.** Stop the service first: `systemctl --user stop
+hatchabot` (Linux) or `launchctl unload
+~/Library/LaunchAgents/com.hatchabot.control-plane.plist` (macOS).
+`./scripts/restart.sh` starts it again afterwards; agent containers should be
+stopped too. Then, from the dated backup directory you want:
 
 1. Put `hatchabot.sqlite` in place of `data/hatchabot.sqlite` (or wherever
    `HATCHABOT_DB` points), removing the old write-ahead files first. Left

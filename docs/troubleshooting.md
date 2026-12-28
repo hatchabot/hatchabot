@@ -74,7 +74,7 @@ Covers: the Hatchabot agent (the manager): its tools, search_source and check_kn
 
 ## [Docker, disk and memory](troubleshooting/docker-disk-and-memory.md)
 
-Covers: Docker, free disk space, the machine's memory and swap, agents' memory caps, and Status → Resources.
+Covers: Docker, free disk space, the machine's memory and swap, agents' memory caps, and Resources.
 
 ## [Browser voice and Telegram voice notes](troubleshooting/browser-voice-and-telegram-voice-notes.md)
 

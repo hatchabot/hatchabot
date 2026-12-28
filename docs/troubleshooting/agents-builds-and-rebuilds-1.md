@@ -11,14 +11,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** on the Docker host running the agent, run `docker inspect --format '{{.HostConfig.NanoCpus}}' <container>`. Divide by one billion to get its CPU ceiling. Zero means unlimited. Compare with `docker info --format '{{.NCPU}}'` on that same host.
 - **Cause:** by default each new or rebuilt agent can use half that daemon’s CPUs, with a minimum of one. A six-CPU runner gets a ceiling of three. A one-CPU daemon gets one. If Docker cannot report its count or enforce quotas, Hatchabot omits the limit and logs the reason under `runtime.cpu_limit`. A requested ceiling above the host count is clamped and logged there.
 - **Fix:** set `HATCHABOT_AGENT_CPUS` in the Hatchabot installation settings to a larger CPU count (for example, `4.5` on the six-CPU runner), or `0` to remove the limit. Restart Hatchabot and rebuild the affected agent when ready. Other agents take the setting at their next rebuild.
-- **Fixed in:** — (unreleased, HB-0081).
+- **Fixed in:** — (a setting; the CPU share is new in `v2.208.0`, HB-0081).
 - **Code:** `src/providers/localDockerProvider.ts` — `provision`, `agentCpuLimit`.
 
 ### Ping reports “Operation not permitted” when launched in a rebuilt agent
 - **Check:** on the agent’s Docker host, inspect its image with `docker image inspect --format '{{ index .Config.Labels "org.hatchabot.caps-free" }}' <image>`. An older image has no label. Check whether `docker exec <container> ping -c1 127.0.0.1` exits 126.
 - **Cause:** an older runtime ships ping with a file capability. The kernel refuses to execute that file when Docker drops the capability from the container’s bounding set.
 - **Fix:** upgrade Hatchabot and rebuild the agent. Older and pinned images get the bounding-set entry needed to execute ping. To drop every capability, rebuild or update the runtime image on the agent’s host, select the updated image if the agent is pinned, then rebuild the agent.
-- **Fixed in:** — (unreleased, HB-0081).
+- **Fixed in:** `v2.208.0` (HB-0081).
 - **Code:** `docker/Dockerfile.runtime`; `src/providers/localDockerProvider.ts` — `provision`.
 
 ### An agent I had stopped, or one asleep, came back up after I moved it to another source or changed a setting
@@ -57,18 +57,26 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/provisioning/rebuild.ts` — `rebuildAgentInner`, `renderedEarly`; `src/orchestrator/lifecycle/power.ts` — `startStopped`, `renderRefusedRecently`
 
 ### I pinned a stopped agent to an image, pressed Start, and it still runs the old image
-- **Check:** the Pinned view names the new image, but `hatchabot list` or the agent's Runtime tab shows the old OpenClaw version; the note under Image said a stopped agent "moves when it starts".
+- **Check:** the Pinned view names the new image, but `hatchabot list` or the tooltip of the agent's icon shows the old OpenClaw version; the note under Image said a stopped agent "moves when it starts".
 - **Cause:** a plain Start boots the existing container, and a pinned agent was never counted as behind, so nothing rebuilt it.
 - **Fix:** upgrade: Start or a wake now rebuilds an agent onto its pin when the container runs another image. On an older version, press Rebuild.
 - **Fixed in:** `v2.173.0`
 - **Code:** `src/orchestrator/lifecycle/power.ts` — `pinNotRunYet`, `startStopped`
 
 ### Asked to install a tool, an agent tries `sudo` or `apt-get`, or says it cannot install anything
-- **Check:** the agent runs OpenClaw 2026.9 (its Runtime tab), and its `TOOLS.md` (the agent's files) holds "Installing tools (managed by Hatchabot)" while its `AGENTS.md` does not. Typing `/context` in its console lists the files put in every turn: on 2026.9 `TOOLS.md` is not among them.
+- **Check:** the agent runs OpenClaw 2026.9 (its icon's tooltip says), and its `TOOLS.md` (the agent's files) holds "Installing tools (managed by Hatchabot)" while its `AGENTS.md` does not. Typing `/context` in its console lists the files put in every turn: on 2026.9 `TOOLS.md` is not among them.
 - **Cause:** Hatchabot wrote the rules for installing tools (into HOME: `~/.local/bin`, `npm install -g`, `pip install --target ~/.openclaw/pylibs`, `on-rebuild.sh`) into `TOOLS.md`. OpenClaw 2026.9 no longer puts `TOOLS.md` in the prompt (its doctor merges the file into `AGENTS.md` instead), so the agent only knew them if it thought to open the file.
 - **Fix:** upgrade, then rebuild the agent (or wait for its next rebuild). The section is now kept in `AGENTS.md`, which every OpenClaw version reads, once; Hatchabot's copy leaves `TOOLS.md`, and a `TOOLS.md` with nothing else in it is removed. Your own notes in either file stay, including ones the doctor already moved into `AGENTS.md`; OpenClaw's unedited `TOOLS.md` template, if the doctor moved that too, is taken out. On an older version, tell the agent in chat to read its `TOOLS.md` before installing anything.
 - **Fixed in:** `v2.174.0`
 - **Code:** `src/openclaw/workspace.ts` — `withInstallSection`, `toolsMdWithoutInstallSection`, `installConventionsSection`; `src/orchestrator/files/agentsMd.ts` — `syncDataSourceDocs`, `syncInstallDocs`
+
+### An agent installs a Python library, and its script says "No module named …"
+- **Symptom:** the agent ran `pip install --target ~/.openclaw/pylibs …`, as its AGENTS.md tells it to, and the library is in that folder, but its own scripts do not find it. A scheduled shell-command task may, once the agent has restarted.
+- **Check:** ask the agent to run `ls ~/.local/lib/python3*/site-packages/hatchabot-pylibs.pth`: no such file. Its script works with `PYTHONPATH=~/.openclaw/pylibs` in front of the command.
+- **Cause:** the folder was only on `PYTHONPATH`, which OpenClaw takes out of the environment of every command an agent runs, and only once a container had started with the folder there (HB-2201).
+- **Fix:** upgrade, then rebuild the agent: the build tells the image's Python of the folder, whatever image the agent runs, and libraries already installed are found. Until then, put `PYTHONPATH=~/.openclaw/pylibs` in front of the command. A virtual environment does not get them this way: install into it. After a new image, a PDF tool that says `cannot import name …` has met libraries made for the Python before: empty `~/.openclaw/pylibs` and install them again.
+- **Fixed in:** `v2.212.0` (HB-2201).
+- **Code:** `src/openclaw/seedScript.ts` — `renderSeedScript`; `src/openclaw/workspace.ts` — `installConventionsSection`; `docker/entrypoint.sh`
 
 ### A rebuild stops with "A shared folder is no longer safe to mount", for a folder brought in from OpenClaw
 - **Check:** the agent's Data lists a folder shared at its own path (brought in with "Bring in from OpenClaw"); the message names it, and says it is a symlink, is or holds a folder that may not be shared, or "would cover" a path such as `/usr`, `/opt` or `/home/node`.
@@ -148,10 +156,10 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/lifecycle/operationsResume.ts` — `resumeBackground`; `src/orchestrator/provisioning/setup.ts` — `runProvisionSteps`
 
 ### An agent stays "Setting up" or "Rebuilding" for good after a restart
-- **Check:** `docker inspect -f '{{.State.Status}}' <container>` says `dead` (or another state that is neither running, stopped nor restarting), and the agent's operation failed with "was interrupted by a restart".
-- **Cause:** reconcile handled a runtime error only for a RUNNING agent; one cut off in setup or a rebuild was left in its busy state, and every sweep judged nothing.
-- **Fix:** upgrade: it is marked FAILED "… was interrupted and its runtime reported an error — tap Retry". Then tap Retry (or `docker rm -f` the dead container first if Docker keeps it).
-- **Fixed in:** `v2.168.0`
+- **Check:** `docker inspect -f '{{.State.Status}}' <container>` says `dead`, `restarting` (its gateway keeps quitting) or another state that is neither running nor stopped, and the agent's operation failed with "was interrupted by a restart".
+- **Cause:** reconcile handled a runtime error only for a RUNNING agent; one cut off in setup or a rebuild was left in its busy state, and every sweep judged nothing. One that keeps quitting was judged only when a sweep happened to find it up.
+- **Fix:** upgrade: it is marked FAILED "… was interrupted and its runtime reported an error — tap Retry" (`restarting`: stopped after a few minutes, and "… was interrupted — tap Retry"). Then tap Retry (or `docker rm -f` the dead container first if Docker keeps it).
+- **Fixed in:** `v2.168.0`; `restarting` — `v2.212.0` (HB-2095).
 - **Code:** `src/orchestrator/lifecycle/reconcile.ts` — `applyReconcileRule`
 
 ### A rebuild hook stops after about one minute
@@ -178,10 +186,39 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.205.0` (HB-1665).
 - **Code:** `src/orchestrator/lifecycle/operationsResume.ts` — `resumeBackground`. `src/orchestrator/provisioning/rebuild.ts` — `markRebuilt`. `src/orchestrator/provisioning/runtimeSpec.ts` — `recordApplied`.
 
+### Rebuild does nothing for an agent whose gateway keeps quitting: "The current container could not be identified"
+- **Symptom:** an agent does not answer because its gateway quits as it starts, and Rebuild, the button for that, changes nothing: the agent stays Running and its rebuild failed with "The current container could not be identified. Try again when the runtime answers." Trying again says the same.
+- **Check:** `docker inspect -f '{{.State.Status}}' <container>` says `restarting` (or `paused` or `dead`).
+- **Cause:** Docker starts such a container again and again, so it is neither running nor stopped for most of the time, and Hatchabot read which container it is only for one that is.
+- **Fix:** upgrade: Rebuild replaces the agent's container whatever it is doing. On an older version, press Stop, then Rebuild. A machine that does not answer still stops a rebuild before anything is changed.
+- **Fixed in:** `v2.212.0` (HB-2095).
+- **Code:** `src/providers/provider.ts` — `containerIn`; `src/providers/localDockerProvider.ts` — `status`; `src/orchestrator/provisioning/rebuild.ts` — `rebuildAgentInner`
+
+### Try again on a failed rebuild says "The container at this name could not be identified" every time
+- **Check:** the agent is FAILED with those words, and the `rebuild.failed` line in its Setup log names another reason (a full disk, an image that is not there).
+- **Cause:** a rebuild tried again compared the agent's container with one it had not noted, so whatever had failed was told as a container it did not know.
+- **Fix:** upgrade: the card says why the rebuild failed, and the container is stopped. On an older version, go by the `rebuild.failed` line.
+- **Fixed in:** `v2.212.0` (HB-2096).
+- **Code:** `src/orchestrator/provisioning/rebuild.ts` — `rebuildAgentInner`
+
+### A rebuild failed with "We stopped it so it will not keep billing", but its container goes on restarting
+- **Check:** the agent is FAILED with those words, and `docker ps` shows its container as "Restarting".
+- **Cause:** a rebuild that failed stopped its new container only when it saw it running or stopped. One whose gateway kept quitting was in between, and Docker went on starting it, each time with the agent's bot and AI source.
+- **Fix:** upgrade: it is stopped as the message says. On an older version, `docker stop <container>`. Then see why its gateway quits (`docker logs --tail 50 <container>`: often a setting or an image it cannot run) and press Retry.
+- **Fixed in:** `v2.212.0` (HB-2096).
+- **Code:** `src/orchestrator/provisioning/rebuild.ts` — `rebuildAgentInner`; `src/orchestrator/provisioning/readiness.ts` — `waitForHealthy`
+
+### A rebuild failed with "The container at this name could not be identified", but the agent is up and answers
+- **Check:** the agent is FAILED with those words, its Setup log ends with `runtime.rebuilt`, and `docker ps` shows its container up, made at that time.
+- **Cause:** a rebuild's last look at the new container was one question to its gateway. One too busy to answer at that moment, or one that had quit during the last steps (out of memory while its memory was indexed, or in the rebuild hook) and was starting again, failed the rebuild, and the container ran on under a FAILED card.
+- **Fix:** upgrade: the gateway is waited for, for as long as after its start (a few minutes). One that stays away is stopped, and the card says so: "It was rebuilt, but its gateway stopped answering before the rebuild was finished. We stopped it." See then why it quits (`docker logs --tail 50 <container>`) and choose Try again. One that Docker does not stop leaves the rebuild held, with Try again on the agent's page. On an older version, Try again is the way out too: it rebuilds the agent on its saved volume.
+- **Fixed in:** `v2.212.0` (HB-2098).
+- **Code:** `src/orchestrator/provisioning/rebuild.ts` — `markRebuilt`, `unidentifiedRebuild`
+
 ### An agent restarts on its own: "its OpenClaw process quit on its own — killed for memory (exit 137)"
 - **Check:** the ↻ note on the agent and `runtime.self_restarted` in its Setup log; Resources shows cap hits for its container.
 - **Cause:** the container reached its memory cap. An OpenClaw 2026.9 gateway idles near 1 GB and peaks well above.
-- **Fix:** give the agent more memory (its sheet → Runtime → Memory cap, applied at once, or `hatchabot memory <agent> <cap>`), or the machine default (`HATCHABOT_AGENT_MEMORY`, 3g).
+- **Fix:** give the agent more memory (its Advanced tab → Memory cap, applied at once, or `hatchabot memory <agent> <cap>`), or the machine default (`HATCHABOT_AGENT_MEMORY`, 3g).
 - **Fixed in:** —
 - **Code:** `src/orchestrator/health/eventLabels.ts` — `runtime.self_restarted`; `src/config/envCatalog.ts` — `HATCHABOT_AGENT_MEMORY`
 
@@ -228,17 +265,36 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/definition/definitionPush.ts` — `readCapped`, `push`; `src/orchestrator/definition/setupValues.ts` — `prepare`; `src/orchestrator/files/snapshots.ts` — `readCoreFile`, `CoreFileLinkError`, `putFileInPlace`
 
 ### "AGENTS.md is a link, which Hatchabot does not read, so the sections it keeps there … were not brought up to date"
-- **Check:** the agent's timeline (Activity) has that line ("a hard link (a second name of another file)", "a folder", "a link to a folder" or "not a plain file" in place of "a link"), after a rebuild or a change of its data sources, accounts, peers or operator profile; or "…, so its memory budget could not be checked or written there", which comes with the agent's first start or wake after each start of Hatchabot (and Hatchabot's own pass over the running agents when it starts), not only after a change of its memory cap. Each is said once while it stays so. Or a rebuild's timeline says "TOOLS.md is a link, which Hatchabot does not read, so the old install notes in it were left as they are". In the agent's Files tab, open **Workspace**: AGENTS.md (or TOOLS.md) shows with 🔗, or is a folder. An agent adopted before this release from an existing OpenClaw workspace where AGENTS.md and another file (CLAUDE.md, say) were two names of one file may have AGENTS.md a hard link, with nothing done by the agent: the adopt's copy kept the pair. Before this release the next sync read it (the agent's own text, as both names are one file) and wrote AGENTS.md back by replacing the name, which made it a file of its own: such an agent was not left broken. Since this release that sync refuses a hard link, so one still a pair stays so until it is replaced (Fix). Its "Data sources", "Memory budget", "Operator", "Google accounts" and "Peers" sections are not brought up to date while it is so. Before the fix the sync read the file the link led to (another file of the agent's home, its settings among them) and, on its next rebuild, start, or change of data sources, accounts, peers or operator profile, wrote that file's text back with the sections as the agent's own plain AGENTS.md, which the editor, snapshots and Apply values then took for its own (a fifo there held the sync until its call timed out, and every rebuild and setup waited a minute more on the install notes' read of it).
+- **Check:** the agent's timeline (Activity) has that line ("a hard link (a second name of another file)", "a folder", "a link to a folder" or "not a plain file" in place of "a link"), after a rebuild or a change of its data sources, accounts, peers or operator profile; or "…, so its memory budget could not be checked or written there", which comes with the agent's first start or wake after each start of Hatchabot (and Hatchabot's own pass over the running agents when it starts), not only after a change of its memory cap. Each is said once while it stays so. Or a rebuild's timeline says "TOOLS.md is a link, which Hatchabot does not read, so any old install notes in it were left as they are". In the agent's Files tab, open **Workspace**: AGENTS.md (or TOOLS.md) shows with 🔗, or is a folder. An agent adopted before this release from an existing OpenClaw workspace where AGENTS.md and another file (CLAUDE.md, say) were two names of one file may have AGENTS.md a hard link, with nothing done by the agent: the adopt's copy kept the pair. Before this release the next sync read it (the agent's own text, as both names are one file) and wrote AGENTS.md back by replacing the name, which made it a file of its own: such an agent was not left broken. Since this release that sync refuses a hard link, so one still a pair stays so until it is replaced (Fix). Its "Data sources", "Memory budget", "Operator", "Google accounts" and "Peers" sections are not brought up to date while it is so. Before the fix the sync read the file the link led to (another file of the agent's home, its settings among them) and, on its next rebuild, start, or change of data sources, accounts, peers or operator profile, wrote that file's text back with the sections as the agent's own plain AGENTS.md, which the editor, snapshots and Apply values then took for its own (a fifo there held the sync until its call timed out, and every rebuild and setup waited a minute more on the install notes' read of it).
 - **Cause:** the docs sync, the memory budget's own and the install notes' (which moves Hatchabot's old notes out of TOOLS.md) read AGENTS.md and TOOLS.md with `cat`, which follows a link. They now read them as the editor does, whole, never through a link (HB-2033's rule), and leave anything but a plain file of the agent's own as it is, writing nothing into it. The line is said once while it stays so (again after a restart of Hatchabot, or once it changes). The agent's peers' tool is still kept in step. An adopt now gives each name of such a pair a file of its own as it copies the files in, whatever the machine's `tar` (a Mac's keeps hard links in the copy): an ordinary AGENTS.md, a plain file of the agent's own, syncs as before.
 - **Fix:** upgrade. Put a file of its own in its place: in the Files tab's **Workspace**, upload a file named AGENTS.md (or TOOLS.md) and choose to replace it (for a folder, ask the agent to move it aside), then rebuild the agent, which writes the sections into it. For an adopted hard-linked pair, download AGENTS.md's text first (the Files tab, or its other name, CLAUDE.md say, which keeps it), and upload it under AGENTS.md with replace: the upload renames a file of its own over the name, and the other name keeps what it held. An AGENTS.md that became a plain copy of another file before the upgrade stays so: open it in the editor and put back the text it should hold, or restore a snapshot taken before.
 - **Fixed in:** `v2.211.0` (HB-2061).
 - **Code:** `src/orchestrator/files/agentsMd.ts` — `syncDataSourceDocs`, `syncMemoryBudget`, `syncInstallDocs`, `sayOnce`; `src/orchestrator/files/snapshots.ts` — `readWholeCoreFile`, `checkedCoreWhole`, `notPlainWords`; `src/orchestrator/health/eventLabels.ts` — `agentsmd.sync_skipped`, `installdocs.skipped`; `src/providers/localDockerProvider.ts` — `workspaceExtractScript`, `importWorkspace`
 
+### "AGENTS.md is larger than 512 KB, which Hatchabot does not read, so the sections it keeps there … were not brought up to date"
+
+- **Symptom:** the agent's timeline (Activity) has that line after a rebuild, a start, or a change of its accounts, repos, peers or "About you"; its AGENTS.md goes on naming what it had before.
+- **Check:** `docker exec <container> sh -c 'wc -c ~/.openclaw/agents/*/agent/AGENTS.md'` prints more than 524288.
+- **Cause:** Hatchabot goes over the whole file for each section it keeps there, and answers nobody meanwhile, so it reads at most 512 KB. It leaves a larger file exactly as it is: it never writes back a part of one. Its own sections (about 5 KB) count too, so a file just under the limit can get them once and be too large after. Before this release it read up to 8 MB.
+- **Fix:** ask the agent to shorten its AGENTS.md (what it seldom needs goes in a file of its own, which AGENTS.md names), then rebuild the agent, which writes the sections again.
+- **Fixed in:** `v2.212.0` (HB-2162).
+- **Code:** `src/orchestrator/files/snapshots.ts` — `readWholeCoreFile`, `notPlainWords`; `src/orchestrator/files/agentsMd.ts` — `syncDataSourceDocs`, `syncMemoryBudget`; `src/orchestrator/health/eventLabels.ts` — `agentsmd.sync_skipped`.
+
+### Saving "About you", or rebuilding one agent, stops Hatchabot for everyone for seconds
+
+- **Symptom:** after a save of "About you", a rebuild, or an account, repo or peer added to or taken from an agent, nobody gets an answer from Hatchabot for some seconds or longer; its own process uses a full CPU core.
+- **Check:** the version is `v2.174.0` to `v2.211.1`, and one agent's AGENTS.md has a line of thousands of backticks or tildes: `docker exec <container> sh -c 'awk "length > 5000" ~/.openclaw/agents/*/agent/AGENTS.md | cut -c1-80'` shows it. Or that file has OpenClaw's TOOLS.md template in it many times (`grep -c "## Why Separate?"` counts them) under "Local notes (migrated from TOOLS.md)".
+- **Cause:** Hatchabot looks for code fences in AGENTS.md before it writes its own sections there. For such a line with a line separator (a lone carriage return, U+2028 or U+2029) later on it, it tried every shorter run of backticks too, so the time grew with the square of the run: 20,000 of them held the server for eleven seconds. Each word-for-word copy of the template was cut out on its own as well, the whole file read again for each: 320 copies held it for 23 seconds.
+- **Fix:** upgrade: a run is read once, whatever its length, and all the copies are cut in one read. Until then take that line, or the copies, out of the file (the agent's Files tab).
+- **Fixed in:** `v2.212.0` (HB-2162, HB-2221).
+- **Code:** `src/openclaw/workspace.ts` — `fenceMask`, `readFences`, `withInstallSection`, `removeInstallSections`.
+
 ### A folder (or a fifo) named like a core file stopped Restore, Finish and Revert ("cannot overwrite directory"), and every snapshot
 - **Check:** in the agent's Files tab, **Workspace**, MEMORY.md (or SOUL.md, AGENTS.md) is a folder, or a fifo or a socket (the agent made it). Before the fix, **Restore** said "Its current files could not be snapshotted first (MEMORY.md is a folder, which a snapshot does not read) … nothing was changed" ("is not a plain file" for a fifo or a socket, with "Ask the agent to move it aside"), and with a folder a held restore's **Finish** or **Revert to the copy taken before** said "Couldn't write MEMORY.md: mv: cannot overwrite directory …" or "Couldn't remove MEMORY.md: … Is a directory", with no way in the app to clear the folder. Since the fix the restore goes ahead and its outcome ends "MEMORY.md was a folder: moved aside to MEMORY.md.aside-20261223-101500, not deleted" (for a fifo or a socket, "MEMORY.md was not a plain file; the copy taken before leaves it out, so reverting to it removes MEMORY.md"); the agent's timeline says "MEMORY.md was a folder: a restore moved it aside to …", and the copy taken before is named "… — MEMORY.md was a folder, not kept" ("was not a plain file, not kept"). A restore, Finish or Revert that moved a folder and then failed says the move in its answer too, and one cut off by a restart after moving a folder is held for Finish or Revert, naming where the folder went (not "nothing was changed"), the restart coming as the move answered included (HB-2062: the name is recorded before the move runs, once a look has found a folder there, and the move is taken as made only when a folder is at that name; when it cannot look, the hold says where the folder may be, "if it is not at MEMORY.md, it is there, not deleted", and Finish or Revert looks again, saying it either way). "MEMORY.md is a folder, and it could not be moved aside: …" gives mv's reason (another entry the agent made at that name in the same moment, say): try again.
 - **Cause:** a restore replaces each core file by renaming a file of its own over it, and removes one the snapshot lacks with `rm -f`; neither works on a folder, and the Files tab can neither remove nor rename one. A restore, Finish and Revert now move such a folder aside, to the file's name with `.aside-` and the date and time (UTC) in the same folder (with a random end when that name is taken, by anything, a link that leads nowhere included), never deleting it, then write or remove the file. A link to a folder is replaced, as any link is. A fifo or a socket holds no text: the copy taken before leaves it out, and the write renames a file over it, as over a link.
 - **Fix:** upgrade, then restore the snapshot (or choose Finish or Revert). The folder is kept whole at its new name: download it from the Files tab's Workspace, or ask the agent to use or remove it. Reverting to the copy taken before removes the restored file; it does not move the folder back. A fifo or a socket also gives way to an upload of a file of that name in the Files tab's **Workspace** (choose to replace it). Before HB-2062 a snapshot by hand was refused while such an entry was there ("MEMORY.md is a folder, which a snapshot does not read"), and one taken automatically (before an edit, Apply values, a push or a rebuild) was skipped, the timeline saying only "the snapshot … could not be taken"; now each is taken, leaves the entry out and names it ("— MEMORY.md was a folder, not kept"), and the timeline says "a snapshot left out what it could not read: …". Restoring such a snapshot later removes that file (moving a folder there aside), as for a file the snapshot lacks: its name says so. While a core file is left out, the newest snapshot that still holds its text is kept past the 20 automatic ones (they go on now, and would age it out), until a later snapshot holds that file again; restore it, or copy the text out of it, to get the file back.
-- **Fixed in:** `v2.211.0` (HB-2058 and HB-2062).
+- A MEMORY.md that is a fifo also held each rebuild that saves the memory first for a minute, twice, since the check whether anything was saved waited on it; it is left unread now (HB-2069).
+- **Fixed in:** `v2.211.0` (HB-2058 and HB-2062); the wait: `v2.212.0` (HB-2069).
 - **Code:** `src/orchestrator/files/snapshots.ts` — `restoreSnapshot`, `recoverSnapshotRestore`, `resumeSnapshotRestore`, `writeSnapshotFiles`, `putSnapshotFile`, `moveFolderAside`, `movedAsideOf`, `movingAsideOf`, `settleMovingAside`, `captureSnapshot`, `notKeptNote`, `readCoreFiles`, `putFileInPlace`; `src/store/store.ts` — `pruneAutoSnapshots`; `src/orchestrator/health/eventLabels.ts` — `snapshot.moved_aside`, `snapshot.left_out`
 
 ### `hatchabot doctor`: "N running agents are still on the shared network"
@@ -247,6 +303,18 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** `hatchabot rebuild --outdated`, or wait: unless the rebuild policy is manual, the machine rebuilds each once it is idle.
 - **Fixed in:** —
 - **Code:** `src/doctor.ts` — `sharedNetwork`
+
+### `hatchabot doctor`: "Agents can reach each other on their network, hatchabot-agents"
+- **Check:** `docker network inspect hatchabot-agents --format '{{index .Options "com.docker.network.bridge.enable_icc"}}'` prints nothing, or `true`. It prints `false` for a network Hatchabot made. The doctor looks at this machine only: for a runner, ask its Docker (`docker -H ssh://<user>@<runner> network inspect …`).
+- **Cause:** the network was made by hand. Two entries of this playbook said to run a plain `docker network create hatchabot-agents` after a prune, which leaves out the option that keeps agents apart, and Hatchabot uses a network that is there as it is. Each agent's gateway still asks for its own key; an app that an agent serves may ask for nothing.
+- **Fix:** Docker cannot change this on a network that exists, so it is made again.
+  1. Only on rootless Docker (`docker info` lists `rootless` under Security Options), first, as root: `modprobe br_netfilter && echo br_netfilter > /etc/modules-load.d/br_netfilter.conf`. Without that module it refuses the network Hatchabot makes, and with the old one gone no agent would start.
+  2. Stop every running agent on that machine (⚡ Bulk actions → Stop, each account its own; or all at once, `docker stop $(docker ps -q --filter network=hatchabot-agents)`), and run `docker network rm hatchabot-agents`. If Docker says the network has active endpoints, it names a container that is still running on it.
+  3. Start the agents again: Hatchabot makes the network itself, with them kept apart.
+
+  If `HATCHABOT_AGENT_NETWORK` names a network that other containers use on purpose, leave that one: name another for the agents, which Hatchabot then makes, restart the service and Rebuild them.
+- **Fixed in:** `v2.212.0` (HB-2131: the doctor says so, and the playbook no longer has you make the network).
+- **Code:** `src/doctor.ts` — `openAgentNetwork`; `src/providers/localDockerProvider.ts` — `#agentNetworkArgs`
 
 ### `hatchabot rebuild --outdated` said "N rebuild(s) queued", but the agents were not rebuilt
 - **Check:** the output has "not started: …" lines (an agent busy with another change, for example), and those agents still say they need a rebuild.
@@ -294,7 +362,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Hatchabot stopped or the machine lost power (or its disk filled) just as you changed the agent's peers, and since then every consult it makes is refused with HTTP 401 "Agent call token required.", even after a rebuild.
 - **Cause:** a new call token was saved in two steps: the old one was removed, then the new one written. A stop between the two left the agent with no token at all, while the secret its container is given already held the new one.
 - **Fix:** upgrade, change the agent's peers once (that mints a fresh token), then rebuild it. A new token now replaces the old one in one step, so a failure part-way leaves the old one working.
-- **Fixed in:** — (unreleased, HB-1660)
+- **Fixed in:** `v2.204.0` (HB-1660)
 - **Code:** `src/store/agentCallStore.ts` — `createAgentCallToken`; `src/orchestrator/consult/peers.ts` — `ensureAgentCallToken`
 
 ### An agent you disconnected from a peer still got a consult answered
@@ -346,6 +414,15 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.153.0`
 - **Code:** `web/app/sheet.js` — `appGo`
 
+### A new agent is refused with "You already have an agent called …", naming an agent that is called something else
+
+- **Symptom:** you make, import, clone or accept an agent called "Кухня" (or "庭", or only an emoji) and it is refused as the name of "Сад"; or "Kitchen" is refused as the name of "Cooking", which was called Kitchen before you renamed it.
+- **Check:** the name you gave and the agent in the message are not the same.
+- **Cause:** an agent's folders are filed under a short name of Latin letters and digits, made from the name it had first. A name wholly in another alphabet, or of emoji only, always came to the short name `agent`, so there could be one such agent; and a renamed agent keeps the short name it was made with, while the message gave its new name.
+- **Fix:** upgrade. A name with letters or digits that the short name cannot hold gets one of its own (`agent-2`), so only the name itself must be free. "Kitchen" is still refused while "Cooking" has the short name `kitchen`, in words that say so: make the agent under another name, then rename it to Kitchen. In a command, or to the Hatchabot agent, `kitchen` then fits both agents and is refused with their two names: write the name as it is shown. On an older version, do the same for a name in another alphabet: make it with a Latin word in the name ("Кухня kitchen"), then rename it.
+- **Fixed in:** `v2.212.0` (HB-2185).
+- **Code:** `src/orchestrator/coordination/agentName.ts` — `newNameRefusal`, `slugForNew`; `src/domain/slug.ts` — `slugLosesPart`, `freeSlug`
+
 ### A git data source added again still holds the old repo, or a writable one cannot push ("PUSH-DISABLED-read-only-public-clone")
 - **Check:** in the agent, `git -C ~/.openclaw/<mount> remote -v` shows another repo than the source's card, or a push URL of `PUSH-DISABLED-read-only-public-clone` for a source added with a deploy key.
 - **Cause:** removing a git source kept its clone on the volume (until v2.167.0, which deletes it). A source added again at the same mount found that clone and skipped cloning, keeping its old address and, from a public source, its disabled push URL.
@@ -396,7 +473,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/files/docsSync.ts` — `syncDocsHeld`; `src/api/agents/definitionRoutes.ts` — `'/v1/agents/:id/push-definition'`; `src/api/machine/machineSettingsRoutes.ts` — `'/v1/machine-defaults'`; `src/orchestrator/settings/defaults.ts` — `createDefaults`; `src/api/ops/opsAgentRoutes.ts` — `'/v1/operator-profile'`; `src/orchestrator/ops/hatchabotAgent.ts` — `setOperatorProfile`; `src/orchestrator/files/agentsMd.ts` — `syncDataSourceDocs`
 
 ### An agent's template or downloaded copy will not import: "That template file is malformed or from an incompatible version" or "That export is malformed … (agent.dataSources)"
-- **Check:** the agent has more than 32 data sources (Settings → Data lists them).
+- **Check:** the agent has more than 32 data sources (its Data tab lists them).
 - **Cause:** a template and a full copy carry at most 32 data sources, but adding a source had no limit, so an agent could hold more and its own export could not be read back.
 - **Fix:** upgrade, then remove data sources until it has 32 or fewer and export again. Since this release adding a 33rd source is refused ("already has 32 data sources").
 - **Fixed in:** `v2.168.0`
@@ -404,7 +481,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 
 ### A template made here will not import ("That template file is malformed or from an incompatible version"), though the agent has 32 data sources or fewer
-- **Check:** in Settings → Data, a folder or repo of the agent has a name over 128 characters; or Advanced → Extra credentials lists more than 64 variables.
+- **Check:** on the agent's Data tab, a folder or repo has a name over 128 characters; or Advanced → Extra credentials lists more than 64 variables.
 - **Cause:** a template carries names of at most 128 characters and at most 64 variables. A folder or repo with a longer name was accepted, and two variables added at the same moment (two tabs) could each take the 64th place.
 - **Fix:** upgrade, then remove the long-named source (rename the folder, or share it at its own path, and add it again) or the extra variables, and share again. Since this release a longer name is refused when added, and a variable past the 64th is refused even when two arrive together.
 - **Fixed in:** `v2.171.0`
@@ -415,11 +492,11 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Advanced → Extra credentials lists 65 variables, or the server log shows `UNIQUE constraint failed: agent_env.agent_id, agent_env.name` for the add. One Hatchabot process alone never runs anything between the add's last look and its insert, so with one process this is not the problem.
 - **Cause:** the add's last look at the name and the limit and its insert were two statements, and a Remove ignored what its delete found (HB-1754).
 - **Fix:** upgrade. Remove the extra variable (its template cannot be imported with 65), and add again any that failed. Since the fix the look and the insert are one statement: a name another writer added first answers 409 "is already set", the 65th is refused, and a Remove of a variable already gone answers "No such variable."
-- **Fixed in:** — (HB-1754, unreleased)
+- **Fixed in:** `v2.205.0` (HB-1754)
 - **Code:** `src/orchestrator/agentSecrets/envValues.ts` — `createEnvValues`; `src/store/agentEnvStore.ts` — `addAgentEnv`, `deleteAgentEnv`
 
 ### Two private repos with the same name are both data sources of one agent, and each sync swaps which one it holds
-- **Check:** Settings → Data lists two git sources with the same name (the last part of their addresses), and the agent's `~/.openclaw/<name>` holds whichever synced last.
+- **Check:** the agent's Data tab lists two git sources with the same name (the last part of their addresses), and the agent's `~/.openclaw/<name>` holds whichever synced last.
 - **Cause:** both were added at almost the same moment (two tabs): the name check ran before each saved its deploy key, and neither saw the other.
 - **Fix:** upgrade, remove one of the two sources, and rebuild the agent so its clone is the one kept. Since this release a name being added is held until its source is saved, and the second add is refused.
 - **Fixed in:** `v2.168.0`
@@ -449,7 +526,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### "I used the classic look — where is X?" (no card, no ⋯ menu, no jump legend)
 - **Check:** the version is v2.155.0 or later, and the account menu has no "Classic look".
 - **Cause:** v2.155.0 removed the classic card view; its controls moved into each agent's page.
-- **Fix:** click the agent's icon. Settings → the page's tabs; Tasks → Schedule; Invite and members → Sharing; Clone, Share, Send, Proposals → Sharing → Copy or share; Sync name and Telegram Web → Telegram; Chat → Memory and Recover context → Personality → Memory; History → Data → History; Wake, Start, Retry, Restore → the bar at the top of the page; Rebuild, Group and order → Overview; Stop, Health and Logs → Overview → Checks; Move, Download copy, Archive and Delete → Advanced. Header items: Health (all) → Bulk actions → ❤️ Check all; Sources and the Jump legend → View by; Import and Templates → New. The one-time map on the home screen shows the same list.
+- **Fix:** click the agent's icon. Settings → the page's tabs; Tasks → Schedule; Invite and members → Sharing; Clone, Share, Send, Proposals → Sharing → Copy or share; Sync name and Telegram Web → Telegram; Chat → Memory and Recover context → Personality → Memory; History → Data → History; Wake, Start, Retry, Restore → the bar at the top of the page; Rebuild, Group and order → Overview, with Archive and Delete at its foot; Stop, Health and Logs → Overview → Checks; Move and Download copy → Advanced. Header items: Health (all) → Bulk actions → ❤️ Check all; Sources and the Jump legend → View by; Import and Templates → New. The one-time map on the home screen shows the same list.
 - **Fixed in:** `v2.155.0`
 - **Code:** `web/app/core.js` — `takeClassicChoice`, `v2DismissClassicMap`
 
@@ -470,7 +547,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### An agent fails to build after an environment variable was saved ("must be a string without null bytes")
 - **Check:** the build error says an argument "must be a string without null bytes" (ERR_INVALID_ARG_VALUE); a variable's value was pasted from a file or a program.
 - **Cause:** the value held a NUL character, which a program's environment cannot carry. The setting stored it; the next build could not hand it to Docker.
-- **Fix:** upgrade: such a value is refused when it is set, and an archive carrying one is refused on import with the variable's name. Remove that variable (Environment tab) and set it again without the NUL, then rebuild.
+- **Fix:** upgrade: such a value is refused when it is set, and an archive carrying one is refused on import with the variable's name. Remove that variable (Advanced → Environment) and set it again without the NUL, then rebuild.
 - **Fixed in:** `v2.160.0` (#142)
 - **Code:** `src/domain/envPolicy.ts` — `envValueProblem`; `src/api/agents/agentSecretRoutes.ts` — `'/v1/agents/:id/env'`
 

@@ -195,7 +195,11 @@ tested, so holding `latest` back for them would hold back the tests
 themselves. `latest` is the channel of what was released (`release.sh`
 tagged it once CI passed), not yet what passed the live tests; the gate on those is the move of `beta` and
 `stable`, which `promote.sh` refuses while a live test is due or failed on
-the release (docs/live-tests.md; the `telegram` test gates nothing). An install that chose `latest` takes a
+the release (docs/live-tests.md; the `telegram` test gates nothing). When the
+release ships a new OpenClaw, the tests that run an agent on the main machine
+are due until they have passed on that OpenClaw or a newer one: a deploy does
+not move the main machine to it, and an upgrade moves everyone else (HB-2121,
+docs/live-tests.md, "A release that ships a new OpenClaw"). An install that chose `latest` takes a
 release as soon as it is out, as the main machine does.
 
 Promote from a `main` that matches `origin/main` exactly (it refuses
@@ -219,7 +223,10 @@ on in silence: a promote that skips CI or the live tests, by an override or
 by moving back, is refused unless `HATCHABOT_PROMOTE_REASON='<one line>'`
 says why, which it prints and keeps in the promote commit's message
 (`Not checked: … Why: …`), so `git log -- channels.json` is the record of
-every check skipped (HB-1630). It stops
+every check skipped (HB-1630). `HATCHABOT_PROMOTE_IGNORE_PENDING=1` (above)
+and `HATCHABOT_PROMOTE_IGNORE_WAITING=1` (below) are kept there too, and ask
+for no reason (HB-2126); a run that only asks for the fast lane again lands no
+commit, so its override is printed and no more. It stops
 (exit 4) when `publish.toml` on `main` has changed since the last release
 tag (`publish.toml at <sha> has changed since vA.B.C, the last release
 tag`): the fast-lane tag goes on `main`, and the publisher's gate holds it
@@ -370,7 +377,7 @@ fetches it from the release `stable` names, not from `main`. A change to
 
 ## Trying a newer OpenClaw
 
-Build the candidate (Settings → Advanced → Runtime images, `hatchabot upgrade-image --candidate
+Build the candidate (ask the Hatchabot agent, `hatchabot upgrade-image --candidate
 --version X`, or `OPENCLAW_VERSION=X NO_LATEST=1 ./scripts/build-runtime-image.sh`
 — 2026.8 and later come out engine-free and need the shared memory search
 service running), then run the gate on the host:
@@ -402,6 +409,11 @@ gateway (`scripts/gateway-tool.cjs`), which must be answered by Brave when the
 fleet has a key (one query). Without a key it is DuckDuckGo's, and DuckDuckGo
 not answering is a warning only. A plugin added to what the config writer
 sets goes in that list; `test/coreLiveHelpers.test.ts` says when one is not.
+
+One such thing the gate does not check, so do it by hand: compare `HIDDEN_ENV`
+in `src/openclaw/compatibility.ts`, the names OpenClaw keeps from the commands
+an agent runs, with the candidate's `dist/host-env-security-*` (the comment
+there says how to list them), and change it where they differ (HB-2202).
 
 The gate also runs **one practice turn** (a second model turn,
 `scripts/practice-check.ts`). Practice runs on one OpenClaw release only,
@@ -687,8 +699,10 @@ its result on the release and says so (a ⚠ line, not a gate: `public_ci_note`)
 
 The repository is public. `scripts/privacy-check.mjs` keeps this household's
 private values out of it: every agent's name and slug, people's names, ids and
-emails, bot usernames, machine, tailnet and IP names, and the secret values in
-`.env`. It reads them from the live install each time it runs (the script and
+emails, bot usernames (the pool's, and those given to an agent by their token),
+machine, tailnet and IP names, and the secret values in `.env`. A new column
+that may hold a name is read too, or listed with why not
+(`test/privacyNames.test.ts`). It reads them from the live install each time it runs (the script and
 `scripts/privacy-ignore.txt` hold nothing private) and prints a hit masked.
 A pattern scanner cannot do this: a real agent's name is just words.
 
@@ -909,7 +923,9 @@ oversight. On 2026-10-27 the maintainer extended it to commit `9673997`
 (2026-10-12) and five pull request branches of that time (#36, #186, #187,
 #188, #229; `ACCEPTED_HISTORY` and `ACCEPTED_PULL_HEADS` in
 `scripts/privacy-check.mjs`): their files name agents split across two lines,
-which the check could not see before v2.164.3. `--public`
+which the check could not see before v2.164.3. On 2026-12-28 the maintainer
+extended it to commit `9a8682c` (v2.211.1) and the branch of pull request #197,
+whose older files hold a value the check did not know before v2.212.0. `--public`
 checks main's files as they are now and everything after that commit, and
 reports the commits before it separately ("N accepted historical commits not
 checked (retained by decision, docs/releasing.md)") instead of calling the

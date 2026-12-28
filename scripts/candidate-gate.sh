@@ -89,25 +89,60 @@ json() { node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{co
 # `docker exec` in the agent's container, as the agent (uid 1000, HOME on the volume).
 inagent() { docker exec "$CONTAINER" bash -lc "$1" 2>&1; }
 
-AGENT_ID=""; CREATE_OUT=""; create_pid=""
+AGENT_ID=""; CREATE_OUT=""; creating=""
 # The agent's ID, from the first line create printed (created-id <id>).
 created_id() {
   local first=""
   IFS= read -r first <"$CREATE_OUT" 2>/dev/null || [ -n "$first" ] || return 1
   [[ "$first" =~ ^created-id\ ([a-zA-Z0-9-]+)$ ]] && AGENT_ID="${BASH_REMATCH[1]}"
 }
+# Stopped before create had the server's answer: the server makes the agent all
+# the same, and no ID came. Its name has this run's nonce, so no other agent has
+# it (HB-1803): found by that, it is deleted by its ID; not found, it is named,
+# for whoever finds it later (HB-2123).
+created_meanwhile() {
+  echo; echo "Stopped while $NAME was being created: looking for it."
+  for _ in 1 2 3; do
+    AGENT_ID="$("$HB" list --json | json "v=>(v.find(a=>a.name==='$NAME')||{}).id")"
+    [ -z "$AGENT_ID" ] || return 0
+    sleep 1
+  done
+  echo "Could not find it. If $NAME turns up in the app, delete it there, or with: hatchabot delete $NAME --yes"
+}
 cleanup() {
-  # Ended during create's readiness wait: create is ended too (a background job
-  # does not get the terminal's Ctrl-C; not yet waited for, its pid is still
-  # its own), and the ID is in what it has printed so far.
-  [ -z "$create_pid" ] || kill "$create_pid" 2>/dev/null || true
+  # Nothing ends the clean-up part-way: not a second Ctrl-C, nor the SIGHUPs of a
+  # closed terminal, nor SIGPIPE, for the pipe this writes to is gone when its
+  # reader (live.mjs, tee) died of the same Ctrl-C. Each left the agent, and
+  # nothing said so (HB-2123).
+  trap '' INT TERM HUP PIPE
+  # Stopped before create had ended: create is ended too (a background job does
+  # not get the terminal's Ctrl-C), and the ID is in what it has printed so far.
+  # Every job, not a pid kept in a variable: stopped just after it started
+  # create, its pid not yet taken, the gate left create running (HB-2123).
+  kill $(jobs -p) 2>/dev/null || true
   if [ -z "$AGENT_ID" ] && [ -n "$CREATE_OUT" ]; then created_id || true; fi
   [ -z "$CREATE_OUT" ] || rm -f "$CREATE_OUT" 2>/dev/null || true
+  if [ -z "$AGENT_ID" ] && [ -n "$creating" ]; then created_meanwhile; fi
   [ -n "$AGENT_ID" ] || return 0
   if [ "$KEEP" = 1 ]; then echo "kept: $NAME"; return; fi
-  "$HB" delete "$AGENT_ID" --yes && echo "cleaned up: $NAME deleted"
+  # The CLI can still be ended: node takes again the signals this shell ignores.
+  # Then it is asked again, as the list above is.
+  local rc
+  for _ in 1 2 3; do
+    rc=0; "$HB" delete "$AGENT_ID" --yes || rc=$?
+    [ "$rc" -gt 128 ] || break
+    sleep 1
+  done
+  if [ "$rc" = 0 ]; then echo "cleaned up: $NAME deleted"
+  else
+    echo "Its delete did not finish. If $NAME is still in the app, delete it there, or with: hatchabot delete $AGENT_ID --yes"
+    return 1 # no pass for a gate that leaves its agent behind
+  fi
 }
-trap cleanup EXIT
+# The first signal ends the gate through that clean-up, and holds off the next
+# before it starts: bash's own end, with no trap, ran it open to them.
+stopped() { trap '' INT TERM HUP PIPE; exit "$1"; }
+trap cleanup EXIT; trap 'stopped 130' INT; trap 'stopped 143' TERM; trap 'stopped 129' HUP
 
 echo "Candidate gate — image $TAG, agent $NAME, nonce $NONCE"
 echo
@@ -138,12 +173,13 @@ step "create a web-only agent from the CLI"
 # the agent was left behind (HB-2029).
 CREATE_OUT="${TMPDIR:-/tmp}/candidate-gate.$$.$NONCE"
 if ! (set -C; : >"$CREATE_OUT") 2>/dev/null; then CREATE_OUT=""; bad "could not make a file for create's output in ${TMPDIR:-/tmp}"; exit 1; fi
+creating=1
 "$HB" create "$NAME" --print-id --no-telegram --timeout 10 ${PROFILE:+--profile "$PROFILE"} \
   --persona "You are a gate-test agent. Follow instructions exactly. Answer with only what is asked, no extra words." >"$CREATE_OUT" &
 create_pid=$!
 create_status=0
 wait "$create_pid" || create_status=$?
-create_pid=""
+creating=""
 created_id || true
 if [ "$create_status" != 0 ]; then bad "could not create a running agent"; exit 1; fi
 if [ -z "$AGENT_ID" ]; then bad "create did not return an agent ID"; exit 1; fi

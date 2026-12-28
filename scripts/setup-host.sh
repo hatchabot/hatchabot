@@ -47,7 +47,7 @@ if [ -f .env ]; then NAMED_IN=.env; env_named $DAEMON_SETTINGS
 else
   NAMED_IN=HATCHABOT_SETUP_ENV; SETUP_DIR="$PWD"
   ENV_TMP="$(mktemp -d)" && printf '%s\n' "${HATCHABOT_SETUP_ENV:-}" > "$ENV_TMP/.env" || { echo "Could not write a temporary file to read HATCHABOT_SETUP_ENV from (a full disk?), so nothing was set up."; exit 1; }
-  CDPATH= cd -- "$ENV_TMP"; env_named $DAEMON_SETTINGS; CDPATH= cd -- "$SETUP_DIR"; rm -rf "$ENV_TMP"
+  CDPATH= cd -- "$ENV_TMP"; env_named $DAEMON_SETTINGS HATCHABOT_DB HATCHABOT_BACKUP_DIR HATCHABOT_SECRET_KEY; CDPATH= cd -- "$SETUP_DIR"; rm -rf "$ENV_TMP"
 fi
 [ -n "$ENV_READ" ] || echo "⚠ Could not read $NAMED_IN as the service reads it, so this shell's Docker daemon is checked, which may not be the service's."
 # The daemon is the service's alone, read from .env as upgrade.sh reads it
@@ -92,6 +92,18 @@ say "Installing dependencies…"
 ./scripts/ensure-deps.sh
 
 if [ ! -f .env ]; then
+  # A database already here (the folder came back without its hidden files, or
+  # .env was deleted) needs the key its credentials were stored with. A new one
+  # was written over their only way back without a word (HB-2190): now nothing
+  # is, until that key is given in HATCHABOT_SETUP_ENV, or a new one is asked
+  # for on purpose.
+  DB_HERE="$ENV_HATCHABOT_DB"
+  for f in data/hatchabot.sqlite data/agentclaw.sqlite; do [ -n "$DB_HERE" ] || [ ! -e "$f" ] || DB_HERE="$f"; done
+  if [ -n "$DB_HERE" ] && [ -e "$DB_HERE" ] && [ "${HATCHABOT_SETUP_NEW_KEY:-}" != 1 ]; then
+    lost=0; HATCHABOT_SECRET_KEY="$ENV_HATCHABOT_SECRET_KEY" ./node_modules/.bin/tsx scripts/lost-key.ts "$DB_HERE" "$ENV_HATCHABOT_BACKUP_DIR" || lost=$?
+    [ "$lost" = 0 ] || [ "$lost" = 3 ] || echo "✗ It could not be told whether the database here, $DB_HERE, holds stored credentials (above). A new key would lose them; to go on with one all the same: cd $(printf %q "$PWD") && HATCHABOT_SETUP_NEW_KEY=1 ./scripts/setup-host.sh" >&2
+    [ "$lost" = 0 ] || { echo "Nothing was set up." >&2; exit 1; }
+  fi
   say "Creating .env…"
   # Family accounts are the default: a home box is usually shared, and one
   # password means one owner of everything and a terminal trip to reset it.
@@ -126,7 +138,8 @@ if [ ! -f .env ]; then
     esac
   fi
   {
-    echo "HATCHABOT_SECRET_KEY=$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
+    # The key HATCHABOT_SETUP_ENV gives, below, is the one: no second line of it.
+    [ -n "$ENV_HATCHABOT_SECRET_KEY" ] || echo "HATCHABOT_SECRET_KEY=$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
     if [ "$SIGNIN" = "2" ]; then
       # Two parsers read this line: the macOS launchd wrapper sources .env as
       # shell, and systemd's EnvironmentFile parses it itself. Single quotes are
@@ -213,10 +226,10 @@ elif docker image inspect "$LATEST" >/dev/null 2>&1; then
     # image Hatchabot builds or publishes carries one, so it counts as older
     # (HB-0041). Kept, it left new agents building on whatever it holds.
     say "Runtime image here carries no OpenClaw version label; this release's default is $WANT — fetching it…"
-    ./scripts/build-runtime-image.sh || echo "⚠ Could not fetch the $WANT image now — run ./scripts/build-runtime-image.sh later, or Settings → Images."
+    ./scripts/build-runtime-image.sh || echo "⚠ Could not fetch the $WANT image now — run ./scripts/build-runtime-image.sh later."
   elif [ "$(node scripts/runtime-pins.mjs version-behind "$HAVE" "$WANT")" = older ]; then
     say "Runtime image here carries OpenClaw $HAVE; this release's default is $WANT — fetching it…"
-    ./scripts/build-runtime-image.sh || echo "⚠ Could not fetch the $WANT image now — run ./scripts/build-runtime-image.sh later, or Settings → Images."
+    ./scripts/build-runtime-image.sh || echo "⚠ Could not fetch the $WANT image now — run ./scripts/build-runtime-image.sh later."
   else
     say "Runtime image already present — keeping the existing :latest."
   fi

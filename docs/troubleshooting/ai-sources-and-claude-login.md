@@ -19,7 +19,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Look for a Set class request that answered “No such class” while the owner deleted the class's AI source. Confirm that no agent was being assigned to that source by its owner.
 - **Cause:** A refused assignment could hold the destination class's AI source and enter its class queue before checking ownership. The source owner could see a temporary refusal, and class deletion could wait for the assignment.
 - **Fix:** Retry the deletion. After upgrading, Set class checks ownership before taking the hold or entering the queue.
-- **Fixed in:** — (unreleased, HB-1829).
+- **Fixed in:** `v2.205.0` (HB-1829).
 - **Code:** `src/api/agents/classRoutes.ts` — `registerClassRoutes`. `src/store/classMembership.ts` — `ownedAgentClass`. `src/orchestrator/lifecycle/sourceHolds.ts` — `createSourceHolds`.
 
 ### An unused encrypted key remains after adding or deleting an AI source
@@ -34,7 +34,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 - **Cause:** Add stored the key before inserting the source. Delete could finish removing the source even when deleting its key failed. The startup sweep overlooked both cases.
 - **Fix:** upgrade and restart Hatchabot. The count should drop to zero. The sweep keeps every key still referenced by a source. If the startup log reports `AI source key sweep failed`, check the accompanying SQLite error, correct the storage problem and restart to retry. New local credentials commit with the profile, so a concurrent sweep cannot remove a key during Add.
-- **Fixed in:** — (unreleased, HB-1711).
+- **Fixed in:** `v2.204.0` (HB-1711).
 - **Code:** `src/store/aiSourceStore.ts` — `sweepOrphanKeys`. `src/orchestrator/sources/sourceChanges.ts` — `createSourceChanges`.
 
 ### Applying a default model changes an agent on another source or loses a menu edit
@@ -42,7 +42,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** reopen the source's model list and the affected agent's AI settings. Look for an agent that switched sources, or a model added to or removed from the menu, while Apply was running.
 - **Cause:** Apply decided which pins and menu to write before locking the database. Another connection could commit a change between that decision and the writes.
 - **Fix:** restore the affected pin or menu entry. After upgrading, Apply reads current membership, pins and the menu under the writer lock. An agent that moved keeps its pin. If its runtime changed during the check, Apply holds its model. Check the replacement runtime before applying again. For a menu edited before Save, reopen the dialog to pick up the latest list.
-- **Fixed in:** — (unreleased, HB-1711).
+- **Fixed in:** `v2.204.0` (HB-1711).
 - **Code:** `src/orchestrator/sources/aiSources.ts` — `applyDefaultModel`.
 
 ### A bulk switch overwrites a newer source choice or the agent cannot use the new source
@@ -50,7 +50,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** compare the source owner with the agent owner in AI settings and check whether the source is shared. Check whether the agent moved to another source or machine during the switch. For a stopped agent, check whether Start reused its container after an interrupted switch.
 - **Cause:** the target could become private while the bulk switch was checking an agent's runtime. The assignment could also use an earlier model or runtime check, overwrite a newer choice, or commit just before a stopped agent's rebuild marker.
 - **Fix:** select a source owned by the agent's account or shared with it, then rebuild. After upgrading, a switch skips agents whose owner, source or checked runtime changed. A stopped agent switched with Rebuild selected takes the new source at its next Start, including after a restart.
-- **Fixed in:** — (unreleased, HB-1711).
+- **Fixed in:** `v2.204.0` (HB-1711).
 - **Code:** `src/orchestrator/sources/aiSources.ts` — `switchAgentToSource`.
 
 ### A newly created management agent points to a missing or unusable source
@@ -58,7 +58,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** compare the management agent's selected source with the current list in AI settings. Check whether someone deleted or unshared that source during creation, or restored an older shared Claude source that uses another account’s machine login.
 - **Cause:** deleting an unused source and creating the agent could both succeed between the final source lookup and the agent insert. An older shared flag could also make a foreign machine login appear available.
 - **Fix:** select your own machine login or an available cloud source with its own credential, then retry setup. After upgrading, creation reports a conflict if deletion finishes first. When creation finishes first, Delete reports that the source is in use.
-- **Fixed in:** — (unreleased, HB-1711).
+- **Fixed in:** `v2.204.0` (HB-1711).
 - **Code:** `src/orchestrator/ops/hatchabotAgent.ts` — `createHatchabotAgent`. `src/orchestrator/sources/sourceChanges.ts` — `createSourceChanges`.
 
 ### A source disappears just after an installation handover
@@ -66,56 +66,56 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** confirm that the previous owner requested deletion before the handover finished and the source is missing from the new owner's list.
 - **Cause:** Delete used the previous ownership check when it removed the row and credential.
 - **Fix:** add the missing source and credential again. After upgrading, a pending deletion checks the owner under the writer lock and leaves a transferred source intact.
-- **Fixed in:** — (unreleased, HB-1711).
+- **Fixed in:** `v2.204.0` (HB-1711).
 - **Code:** `src/orchestrator/sources/sourceChanges.ts` — `createSourceChanges`.
 
 ### Deleting an AI source while an agent switches can leave the agent without its source
 - **Check:** refresh AI sources and the agent's AI tab. Check both the selected source and the source its runtime still uses pending a rebuild.
 - **Cause:** a second database connection could assign the source after Delete counted its agents and before it removed the source and key.
 - **Fix:** if the source was already deleted, select a working source and rebuild the agent. After upgrading, Delete rechecks usage under the SQLite writer lock. If the source is now in use, move its agents and finish their rebuilds before retrying.
-- **Fixed in:** — (unreleased, HB-1660).
+- **Fixed in:** `v2.204.0` (HB-1660).
 - **Code:** `src/orchestrator/sources/sourceChanges.ts` — `createSourceChanges`. `src/orchestrator/sources/aiSources.ts` — `usesSource`.
 
 ### Saving a source fails but changes its sharing or default model, or an overlapping apply skips an agent
 - **Check:** reopen the source after a failed save. Check sharing, the default, the menu and the affected agents' pins. The server log may say `model.changed` even though the model stayed the same. A save that overlaps an Activity write may report `SQLITE_BUSY_SNAPSHOT`.
 - **Cause:** after a ledger error rolled back the edit, PATCH could continue and commit the sharing flag by itself. It also read followers before taking the writer lock and dispatched model notifications before commit. An early default write or a model generation advanced during a failed apply could leave the menu or pins inconsistent.
 - **Fix:** turn sharing back off if the source should be private, restore the intended model settings and reapply them to the affected agents. After upgrading, PATCH locks before reading followers and a ledger failure rolls back the edit. The log entry, context-cap sync, runtime menu update and model generations follow commit.
-- **Fixed in:** — (unreleased, HB-1660).
+- **Fixed in:** `v2.204.0` (HB-1660).
 - **Code:** `src/orchestrator/sources/sourceChanges.ts` — `createSourceChanges`. `src/store/store.ts` — `setAgentModel`, `modelGeneration`.
 
 ### A model pin was saved even though the edit reported an error
 - **Check:** reopen the agent's model picker before retrying. If the new pin is present, the database committed the edit. Check the server log for an error from work that followed the commit.
 - **Cause:** one callback could throw after commit, making the request fail and skipping the callback that advances the pin's generation.
 - **Fix:** after upgrading, the edit returns its committed result and the remaining callbacks run. The server logs the failed callback as `[store] post-commit effect failed` with its error.
-- **Fixed in:** — (unreleased, HB-1660).
+- **Fixed in:** `v2.204.0` (HB-1660).
 - **Code:** `src/store/commitEffects.ts` — `CommitEffects`. `src/store/store.ts` — `setAgentModel`, `modelGeneration`.
 
 ### Joining a class reports that the agent changed while a budget switched it to a cheaper model
 - **Check:** look for an edit of the agent's old class followed by a budget switch while the join was waiting. The join returns 409 although the owner made no change to the agent.
 - **Cause:** the class edit cached the new model with its previous generation. The join then mistook the budget's switch for an owner edit.
 - **Fix:** retry the join. After upgrading, the class records the generation when its edit commits, so the waiting join can recheck and proceed.
-- **Fixed in:** — (unreleased, HB-1660).
+- **Fixed in:** `v2.204.0` (HB-1660).
 - **Code:** `src/orchestrator/lifecycle/classChanges.ts` — `applyClassToAgent`, `asItsClassWroteIt`.
 
 ### Turning off the old source clears a newer household or management selection
 - **Check:** reopen AI sources after two editors change the same selection. The newly selected source has lost its flag after the other editor turned off the old one.
 - **Cause:** deselection cleared the current pick using a stale copy of the old profile.
 - **Fix:** select the intended source again. After upgrading, turning a flag off checks which profile still holds it and, for the management assistant, who owns it.
-- **Fixed in:** — (unreleased, HB-1660).
+- **Fixed in:** `v2.204.0` (HB-1660).
 - **Code:** `src/store/aiSourceStore.ts` — `setAIProfileDefault`, `setAIProfileMgmtLlm`.
 
 ### Moving a source up one place sends it past several neighbours
 - **Check:** compare the list before and after a single arrow click. On affected installations several sources have the same stored sort order.
 - **Cause:** separating two equal sort keys could move a source past every other profile sharing the key.
 - **Fix:** upgrade and use the arrows to restore the intended order. A move now puts tied keys in display order before swapping the two visible neighbours.
-- **Fixed in:** — (unreleased, HB-1660).
+- **Fixed in:** `v2.204.0` (HB-1660).
 - **Code:** `src/store/aiSourceStore.ts` — `moveAIProfile`.
 
 ### Choosing a model while the agent is stopped drops an apostrophe from its ID
 - **Check:** select a model whose ID contains an apostrophe while the agent is stopped. After starting the agent, compare its primary model in OpenClaw with the ID on its AI source.
 - **Cause:** the command that staged the selection on the stopped volume stripped apostrophes from the model reference.
 - **Fix:** select the model again while the agent is running, or upgrade to the fixed version and select it again while stopped.
-- **Fixed in:** — (unreleased, HB-1667)
+- **Fixed in:** `v2.204.0` (HB-1667)
 - **Code:** `src/orchestrator/lifecycle/modelRuntime.ts` — `applyModelNow`
 
 ### An agent answers "Your model provider needs a new login" or "Not logged in · Please run /login", while the same source works for other agents
@@ -147,14 +147,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `docker/Dockerfile.runtime` — `OPENCLAW_VERSION`; `src/openclaw/modelCompatibility.ts` — `SUBSCRIPTION_MIN_OPENCLAW`, `subscriptionModelProblem`
 
 ### An AI source shows "rate-limited" hours after the plan's limit reset
-- **Check:** Settings → AI sources shows the source limited with no refused call since.
+- **Check:** Settings → AI shows the source limited with no refused call since.
 - **Cause:** a refusal counted as current until some agent called again.
 - **Fix:** upgrade: a refusal now counts only within the limit's own window (5 hours for a Claude plan, 15 minutes for an API key).
 - **Fixed in:** `v2.80.4`
 - **Code:** `src/orchestrator/usage/sourceUsage.ts` — `stillCounts`
 
 ### Several agents on one AI source stop answering at about the same time
-- **Check:** Usage's top line "Requests that did not go through" (refused = rate limits), the source's status in Settings → AI sources, and which agents made the most calls in the last 5 hours.
+- **Check:** Usage's line "⛔ Last 24 hours: … refused (rate limits)", the source's status in Settings → AI, and which agents made the most calls in the last 5 hours.
 - **Cause:** usually the plan's limit was reached, often because one agent loops (a frequent scheduled task, two agents consulting each other, a huge conversation). A setup token can also expire.
 - **Fix:** find and calm the heaviest agent (pause its task, compact its conversation, move it to another source). An expired token: run `claude setup-token` again and paste it into the source. The exact plan percentage is only shown in the Claude app: setup tokens cannot read it.
 - **Fixed in:** —
@@ -173,6 +173,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** set the source's address to the docker bridge (the address the error message suggests, port 11434, path `/v1`) and make Ollama listen beyond loopback (`OLLAMA_HOST=0.0.0.0:11434`).
 - **Fixed in:** —
 - **Code:** `src/orchestrator/sources/aiSources.ts` — `checkLocalServer`, `OLLAMA_HOST`
+
+### Agents on a local model server never answer, though the source was added without a complaint
+- **Symptom:** the source (Ollama or a server like it) was accepted when it was added, and an agent on it is created and runs, but it never answers.
+- **Check:** the address the source was added with ends at the port (`http://<address>:11434`), with no `/v1` after it: `sqlite3 data/hatchabot.sqlite "SELECT name, base_url FROM ai_profiles WHERE vendor = 'local'"` (or the database `HATCHABOT_DB` names).
+- **Cause:** Ollama prints its address without `/v1` and answers a chat only under it. Hatchabot checked the server at its own address, found the model, and gave the agents the address as it was typed.
+- **Fix:** upgrade, then Rebuild the agents on that source: an address with no path of its own gets `/v1`. Before the upgrade: add the source again with `/v1` at the end and move the agents to it.
+- **Fixed in:** `v2.212.0` (HB-2172).
+- **Code:** `src/domain/sourceRules.ts` — `localModelUrl`; `src/orchestrator/sources/aiSources.ts` — `checkLocalServer`
 
 ### On a shared AI source, my agent's chosen model changed when the source's owner changed its default
 - **Check:** the agent's AI tab still names the model you picked, but it answers as the source's new default; ⚙ Settings → AI shows that model is no longer on the source's list.
@@ -196,7 +204,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/lifecycle/modelRuntime.ts` — `applyModelToRuntime`
 
 ### Right after switching an agent's AI source, the new source shows "ok" although it refuses the agent
-- **Check:** Settings → AI sources shows the new source as working, and the agent's page as answering, while its event log or Usage shows 429 refusals on that source since the switch.
+- **Check:** Settings → AI shows the new source as working, and the agent's page as answering, while its event log or Usage shows 429 refusals on that source since the switch.
 - **Cause:** an agent's last successful call was kept per agent, not per source, so its success on the old source counted as one on the new source and hid the new source's refusals.
 - **Fix:** upgrade. Since v2.160.0 a success counts only for the source it was on; the status corrects itself at the next usage reading.
 - **Fixed in:** `v2.160.0`
@@ -224,7 +232,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/health/health.ts` — `aiSourceHealth`
 
 ### An AI source shows "rate-limited" again right after one of its agents was moved to another source
-- **Check:** Settings → AI sources shows the old source limited since a refusal that was followed by a successful call on that same source (its Usage chart has answered calls after the refusal); the agent was switched to another source after that.
+- **Check:** Settings → AI shows the old source limited since a refusal that was followed by a successful call on that same source (its Usage chart has answered calls after the refusal); the agent was switched to another source after that.
 - **Cause:** the source's status compared every refusal it had with successes only from agents still on it, so moving the agent away took its later success with it.
 - **Fix:** upgrade; a source keeps the successes made on it, whichever source the agent is on now. Otherwise the warning ends by itself when the limit's window passes (5 hours for a Claude plan, 15 minutes for an API key).
 - **Fixed in:** `v2.168.0`
@@ -238,7 +246,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/cli.ts` — `agentsFilter`; `src/api/usage/aiSourceRoutes.ts` — `'/v1/ai-profiles/:id/adopt-agents'`
 
 ### `hatchabot adopt` put the new agent on a source other than your ⭐ default
-- **Check:** ⚙ Settings → AI sources has the ⭐ default below another source; the adopted agent's AI tab names the source at the top of the list; no `--profile` was given.
+- **Check:** ⚙ Settings → AI has the ⭐ default below another source; the adopted agent's AI tab names the source at the top of the list; no `--profile` was given.
 - **Cause:** adopt took the first source in the list, not the default, unlike `hatchabot create`.
 - **Fix:** upgrade; adopt picks the ⭐ default as create does (`--profile` still chooses). Move an agent adopted onto the wrong source on its AI tab, then rebuild it.
 - **Fixed in:** `v2.168.0`
@@ -451,7 +459,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/openclaw/configWriter.ts` — `switchableModelCommands`, `buildConfigCommands`; `src/openclaw/compatibility.ts` — `supportsModelPolicy`; `src/orchestrator/lifecycle/modelRuntime.ts` — `switchableModelsFor`, `applyModelNow`, `applyModelToRuntime`
 
 ### A model added to an AI source does not show in a running agent's model picker until it is rebuilt
-- **Check:** the source's list in Settings → AI sources has the model; the agent's `/model` menu, or `openclaw config get agents.defaults.models --json` in its console, does not.
+- **Check:** the source's list in Settings → AI has the model; the agent's `/model` menu, or `openclaw config get agents.defaults.models --json` in its console, does not.
 - **Cause:** saving a source's list only stored it. The agent's own list was written when it was built.
 - **Fix:** upgrade. A saved list is now written to each of the source's agents at once, running or stopped, one agent after another. An agent whose model is about to change (its pin was dropped from the list, or a source switch waits) gets the list with the rebuild that change waits for, which its page shows. Its Setup log shows `model.list_set`, or `model.list_set_failed` when the write failed; then it gets the list at its next rebuild.
 - **Fixed in:** `v2.179.1`
@@ -528,7 +536,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/lifecycle/sourceHolds.ts` — `createSourceHolds`, `withSourceHold`, `sourceHeld`; `src/api/usage/aiSourceRoutes.ts` — `'/v1/ai-profiles/:id'` (DELETE)
 
 ### A local source's default model is listed twice, with and without :latest
-- **Symptom:** Settings → AI sources, a local (Ollama) source's default model list shows `llama3` and `llama3:latest` as two models.
+- **Symptom:** Settings → AI, a local (Ollama) source's default model list shows `llama3` and `llama3:latest` as two models.
 - **Check:** the source's model is set with no tag, and Ollama lists it as `:latest`.
 - **Cause:** Ollama takes a name with no tag as its `:latest`, and the list took them as two names.
 - **Fix:** upgrade: the model is listed once, as the source has it set. Before upgrading, either one is the same model.
@@ -572,7 +580,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### On a Claude plan, a switched agent is rebuilt onto a default image changed while its rebuild waited, and fails with a model error
 
 - **Symptom:** An agent with no image of its own is switched to a Claude plan source, with a model that needs a newer OpenClaw on a plan (today Claude Opus 5.5). Its rebuild waits its turn (other rebuilds are running, or Hatchabot restarted). Meanwhile the machine's default OpenClaw image is changed, rolled back say. Once rebuilt, its messages fail with a model error ("request format rejected", HTTP 400).
-- **Check:** In Activity, the default image changed between the switch and its rebuild's start. Settings → Images shows the default now on an OpenClaw older than the model needs.
+- **Check:** In Activity, the default image changed between the switch and its rebuild's start. Settings → Advanced → Runtime images shows the default now on an OpenClaw older than the model needs.
 - **Cause:** The switch checked the image its rebuild would use, and then the rebuild used whatever the default named when it ran.
 - **Fix:** Set the agent's model by hand to one its runtime can use, or give it a newer image and rebuild it. On a release containing the fix, the switch keeps the image it checked with its rebuild, a restart included. If the image has moved by the time the rebuild runs, the new one is checked first. One that cannot run the agent's model refuses the rebuild with nothing changed: the agent keeps running as it was built, with its old source's settings, until a rebuild onto an image that can run its model, and the rebuild's operation says "The runtime image it would be rebuilt on changed after its source switch was checked". Activity shows `rebuild.failed` with `imageMoved`. An image that can run the model is rebuilt onto as before. A switch made from the agent's own settings or by a class, a switch of a stopped agent, and a Rebuild pressed later are the next entry.
 - **Fixed in:** `v2.205.0` (HB-1763).
@@ -581,7 +589,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### On a Claude plan, an agent switched from its own settings, by a class, or while stopped is rebuilt onto a default image changed since, and fails with a model error
 
 - **Symptom:** An agent with no image of its own is switched to a Claude plan source, with a model that needs a newer OpenClaw on a plan (today Claude Opus 5.5): from its own settings (Use this, then Rebuild), by putting it in a class with that source or changing its class's source, or while it is stopped (it is rebuilt at its next start). Meanwhile the machine's default OpenClaw image is changed, rolled back say. After the rebuild (the one the page offers, the one the class says it needs, a later Rebuild, or the start), its messages fail with a model error ("request format rejected", HTTP 400).
-- **Check:** In Activity, the default image changed after the switch and before its rebuild. Settings → Images shows the default now on an OpenClaw older than the model needs.
+- **Check:** In Activity, the default image changed after the switch and before its rebuild. Settings → Advanced → Runtime images shows the default now on an OpenClaw older than the model needs.
 - **Cause:** Only the switch from Settings → AI (Move agents here) read the image again before writing the switch and handed it to its rebuild. These switches write the source alone and leave the rebuild for later (a separate request, or the next start), which used whatever the default named then. A switch from the agent's settings or a class did not read the image again before its write either.
 - **Fix:** Set the agent's model by hand to one its runtime can use, or give it a newer image and rebuild it. On a release containing the fix, every source switch reads the image it checked again just before it is written: one whose tag now names another image is refused with nothing changed (from the agent's settings, 409 "The runtime image it would be rebuilt on changed during the check. Nothing was changed; try again."; a class says "the runtime image it would be rebuilt on changed during the check; try again" for that agent, which keeps its source, a join answering 409). An agent moved to another machine, or given or cleared an image of its own, while its switch was checked is refused too: 409 "It was moved to another machine, or its image was changed, during the check. Nothing was changed; try again." Asking again checks it as it is then. Once written, the image checked is kept on the agent for its rebuild, however it comes, a restart included. That rebuild checks the image it would land on against the model the agent runs then, and refuses one that cannot run it, nothing changed, as in the entry above (a stopped agent stays stopped with its rebuild still owed). On the image checked, that refusal says "Its model changed after its source switch was checked", with `imageMoved: false` in Activity: a model chosen after the switch, before its rebuild, that this image cannot run. A rebuild that made its container lets go of the image; so does a switch to a source or model that needs no particular OpenClaw.
 - **Fixed in:** `v2.205.0` (HB-1772).
@@ -632,6 +640,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Apply the new default again. On a release containing the fix, Save sends the default as the row was drawn with the one it wants (`modelWas`). When they are the same and the server's default has changed since, the server keeps its default and the agents on it, and the default kept stays on the list. A Save that changes the default from the one drawn writes it, as before.
 - **Fixed in:** `v2.205.0` (HB-1776).
 - **Code:** `web/app/sources.js` — `saveAiProfile`; `src/orchestrator/sources/sourceChanges.ts` — `edit`; `src/api/usage/aiSourceRoutes.ts` — `/v1/ai-profiles/:id`
+
 ### Applying a source's new default ends in an error when the source was deleted meanwhile
 - **Symptom:** in Settings → AI, saving a source's new default for its agents ends in a server error (500), and the source is gone from the list.
 - **Check:** the source was deleted, after its agents were moved to another, while the apply was still checking their runtimes.

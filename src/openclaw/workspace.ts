@@ -129,10 +129,13 @@ function closersAfter(found: Array<{ m: RegExpExecArray | null }>, exact: boolea
  * A line that opens or closes a code fence. Anchored, one pass a line. At
  * most 3 spaces in, as CommonMark has it: 4 or more (or a tab) is an indented
  * code block, and a ``` there is text, not a fence (fourth review of HB-0520).
+ * The run is taken whole or not at all: with a lone CR or a U+2028 later on
+ * the line, which `.` does not match, each shorter run was tried too, and
+ * 20,000 backticks held the server for eleven seconds (HB-2162).
  */
-const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_LINE = /^ {0,3}(`{3,}(?!`)|~{3,}(?!~))(.*)$/;
 /** One indented any amount, by spaces or tabs: a fence in a list item may be (ninth review). */
-const ANY_FENCE_LINE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
+const ANY_FENCE_LINE = /^[ \t]*(`{3,}(?!`)|~{3,}(?!~))(.*)$/;
 /** Where a managed section ends: a fence line at any indent (no managed section holds one). */
 const isFenceLine = (l: string): boolean => ANY_FENCE_LINE.test(l.replace(/\r$/, ''));
 
@@ -247,13 +250,16 @@ export function removeSection(content: string, heading: string, read = readFence
  * identity, addresses or folders because the agent's fences do not balance.
  * Each cut ends before the next heading or fence line, so it holds no fence,
  * and what is left reads as it did; one pass, whatever the number of copies.
+ * `sureOnly`: an agent's own file, so only up to the first copy the readings
+ * disagree on, as removeSection called again and again.
  */
-export function removeSectionEverywhere(content: string, heading: string): string {
+export function removeSectionEverywhere(content: string, heading: string, sureOnly = false): string {
   const { lines, loose, exact, indented } = readFences(content);
   const out: string[] = [];
-  let cut = false;
+  let cut = false, unsure = false;
   for (let i = 0; i < lines.length; i++) {
-    if ((!loose[i] || !exact[i] || !indented[i]) && lines[i]!.trimEnd() === heading) {
+    if (!unsure && (!loose[i] || !exact[i] || !indented[i]) && lines[i]!.trimEnd() === heading) {
+      if (sureOnly && (loose[i] !== exact[i] || loose[i] !== indented[i])) { unsure = true; out.push(lines[i]!); continue; }
       cut = true;
       while (i + 1 < lines.length && !/^#{1,6} /.test(lines[i + 1]!) && !isFenceLine(lines[i + 1]!)) i++;
       // The blank line before it and the one that ended it meet: one is enough.
@@ -489,14 +495,11 @@ correct them.`;
 /**
  * A file without any of the install sections Hatchabot (or AgentClaw before
  * it) wrote: every copy of either heading goes. 34 agents once carried 2 or 3
- * copies in AGENTS.md, re-sent with every call (review, 2026-09-29).
+ * copies in AGENTS.md, re-sent with every call (review, 2026-09-29). In one
+ * pass each: a read of the file a copy took seconds for thousands (HB-2221).
  */
 export function removeInstallSections(content: string): string {
-  let out = content;
-  for (const heading of ['## Installing tools (managed by AgentClaw)', INSTALL_HEADING]) {
-    for (;;) { const next = removeSection(out, heading); if (next === out) break; out = next; }
-  }
-  return out;
+  return ['## Installing tools (managed by AgentClaw)', INSTALL_HEADING].reduce((out, heading) => removeSectionEverywhere(out, heading, true), content);
 }
 
 /** The title Hatchabot gave a TOOLS.md it created (OpenClaw's template starts with it too). */
@@ -618,15 +621,16 @@ export function withInstallSection(content: string, read = readFences(content)):
   let inFence = read.loose;
   const migrated = lines.findIndex((l, i) => !inFence[i] && l.trimEnd() === MIGRATED_TOOLS_HEADING);
   if (migrated !== -1) {
-    // OpenClaw's template, word for word, after the migrated heading.
+    // OpenClaw's template, word for word, after the migrated heading: every
+    // copy in one cut, as each on its own read the whole file again (300 of
+    // them held the server for 20 seconds, HB-2221). Its own fence closes, so
+    // the lines after a copy read the same with it and without.
     const t = OPENCLAW_TOOLS_TEMPLATE_BODY;
+    const copies: Array<[number, number]> = [];
     for (let i = migrated + 1; i + t.length <= lines.length; i++) {
-      if (!inFence[i] && t.every((k, n) => lines[i + n]!.trimEnd() === k)) {
-        lines = cutBlocks(lines, [[i, i + t.length]]);
-        inFence = fenceMask(lines);
-        i--;
-      }
+      if (!inFence[i] && t.every((k, n) => lines[i + n]!.trimEnd() === k)) { copies.push([i, i + t.length]); i += t.length - 1; }
     }
+    if (copies.length) { lines = cutBlocks(lines, copies); inFence = fenceMask(lines); }
   }
   const mark = `${INSTALL_HEADING}\u0000`;
   lines = cutBlocks(lines, installBlocks(lines, inFence), mark);
@@ -698,7 +702,7 @@ export function toolsMdWithoutInstallSection(content: string): string | null {
  * TOOLS.md, which OpenClaw 2026.9 no longer reads: withInstallSection).
  *
  * Every mechanism here has existed for a while ($HOME survives rebuilds,
- * ~/.local/bin is on PATH, pylibs on PYTHONPATH, on-rebuild.sh runs after every
+ * ~/.local/bin is on PATH, Python finds pylibs, on-rebuild.sh runs after every
  * rebuild) — but the only place they were written down was comments in our own
  * source. An agent asked "install ffmpeg" would try apt, fail, and the request
  * escalated to a human. The whole point of the volume layer is that adding a
@@ -720,7 +724,7 @@ HOME, never into the system:
   Most CLIs ship a static Linux build (jq, ripgrep, ffmpeg static builds, ...).
 - **npm CLIs** -> \`npm install -g <pkg>\` (lands in \`~/.npm-global\`, on PATH).
 - **Python libraries** -> \`pip install --target ~/.openclaw/pylibs <pkg>\`
-  (that directory is on PYTHONPATH automatically).
+  (Python looks in that directory by itself).
 - **OpenClaw skills** -> \`openclaw skills install <name>\`.
 - **Anything you had to place outside HOME** must be reinstalled after a
   rebuild: append the install command to \`~/.openclaw/on-rebuild.sh\` and make

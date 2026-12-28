@@ -40,12 +40,14 @@ async function loadBackups() {
       // Left out while their files were replaced (a restore, an import, a move) is no failure: the next backup
       // takes them (HB-1205). Such a volume is in failedVolumes too, for a reader from before the list.
       const replacing = b.replacing ?? [];
-      const failedN = (b.failedVolumes ?? []).filter(v => !replacing.includes(v)).length, skippedN = (b.skipped ?? []).length;
+      // Nor is one with a damaged database in it gone: its archive is in the set, and can be restored (HB-2134).
+      const damaged = b.damaged ?? [];
+      const failedN = (b.failedVolumes ?? []).filter(v => !replacing.includes(v) && !damaged.includes(v)).length, skippedN = (b.skipped ?? []).length;
       // Why it is incomplete, as its record says: "the run did not finish" was said of every set with no failed
       // volume, one whose run ended refusing (the saved key reads none of the secrets, every runner asleep) among
       // them (HB-1451). A run with no end written was cut off.
-      const why = failedN || replacing.length
-        ? [failedN ? `${failedN} agent${failedN === 1 ? '' : 's'} failed` : '', replacing.length ? `${replacing.length} left out while their files were replaced` : ''].filter(Boolean).join(', ')
+      const why = failedN || damaged.length || replacing.length
+        ? [failedN ? `${failedN} agent${failedN === 1 ? '' : 's'} failed` : '', damaged.length ? `${damaged.length} with a damaged database` : '', replacing.length ? `${replacing.length} left out while their files were replaced` : ''].filter(Boolean).join(', ')
         : skippedN ? `${skippedN} left out: ${skippedN === 1 ? 'its runner' : 'their runners'} did not answer`
         : b.finishedAt ? 'the run ended with a problem' : 'the run did not finish';
       const registry = b.hasDb === false ? html`<span style="color:var(--warn)"> · ⚠ no registry</span>` : '';
@@ -193,8 +195,10 @@ async function v2LoadReadinessPaint(force = false) {
   const row = $('v2RecoveryRow'); if (row) void v2PaintRecovery(row.dataset.agent);
 }
 const RECOVERY_BAD = ['stale', 'not covered', 'drill failed'];
+/** How many nights the guided restore shows before "Show N older": with 90 kept, its button was a long scroll away on a phone. */
+const RECOVERY_NIGHTS = 14;
 
-/** The guided restore open in the agent's Recovery row: { id, date, sets } (sets: the ones a restore can use). */
+/** The guided restore open in the agent's Recovery row: { id, date, sets, older } (sets: the ones a restore can use; older: those past RECOVERY_NIGHTS are shown too). */
 
 async function v2PaintRecovery(id) {
   const session = sheetSession;
@@ -214,10 +218,12 @@ async function v2PaintRecovery(id) {
     const sets = pick.sets || [];
     if (!sets.length) return html`<div class="sub" style="flex-basis:100%">Loading the backups that hold it…</div>`;
     const s = sets.find(x => x.date === pick.date) || sets[0];
+    const older = pick.older ? 0 : Math.max(0, sets.length - RECOVERY_NIGHTS);
     return html`<div id="v2RecoveryPick" style="flex-basis:100%;margin-top:6px">
       <fieldset style="border:0;padding:0;margin:0"><legend class="sub">Restore it from the backup of</legend>
-      ${sets.map(x => html`<label style="display:block;margin:2px 0"><input type="radio" name="v2RecDate" value="${x.date}"${x.date === s.date ? html` checked` : ''} ${onAction('change', 'v2RecoveryChoose', [`${id ?? ''}`, { $: 'value' }])}>
+      ${sets.slice(0, sets.length - older).map(x => html`<label style="display:block;margin:2px 0"><input type="radio" name="v2RecDate" value="${x.date}"${x.date === s.date ? html` checked` : ''} ${onAction('change', 'v2RecoveryChoose', [`${id ?? ''}`, { $: 'value' }])}>
         ${x.date} <span class="sub">· ${fmtBytes(x.sizeBytes)}${x.hasDb === false ? ' · no registry' : ''}${x.complete === false ? ' · a set that was not complete; its own copy is whole' : ''}${x.otherKey ? ' · made by another install, or under an earlier key' : ''}${x.drill ? ` · drill ${x.drill === 'passed' ? 'passed' : 'failed'}` : ''}</span></label>`)}
+      ${older ? html`<button type="button" class="linkish" ${onAction('click', 'v2RecoveryOlder', [`${id ?? ''}`])}>Show ${older} older</button>` : ''}
       </fieldset>
       <div class="sub" style="margin:6px 0">What it holds: its whole memory, files and OpenClaw settings as they were that night.
         What is undone: everything it learned or changed since ${s.date}. Its current Telegram bot, the people who may use it and its model stay as they are now.
@@ -267,6 +273,14 @@ async function v2RecoveryChoose(id, date) {
   await v2PaintRecovery(id);
   [...session.root.querySelectorAll('#v2RecoveryPick input[name="v2RecDate"]')].find(i => i.value === date)?.focus(); // the keyboard stays on the choice
 }
+/** The nights past the first RECOVERY_NIGHTS, shown under them; the keyboard goes to the first of them. */
+async function v2RecoveryOlder(id) {
+  const session = sheetSession;
+  if (session?.id !== id || session.recoveryChoice?.id !== id) return;
+  session.recoveryChoice.older = true;
+  await v2PaintRecovery(id);
+  session.root.querySelectorAll('#v2RecoveryPick input[name="v2RecDate"]')[RECOVERY_NIGHTS]?.focus();
+}
 /** The chosen date into the existing restore (its typed-name confirm and /v1/backups/restore). */
 async function v2RecoveryGo(id) {
   const session = sheetSession;
@@ -292,7 +306,7 @@ async function loadReadiness() {
   const lo = (x) => {
     const l = x.leftOut || {};
     if (!l.count) return '—';
-    const why = [l.asleep ? 'machine asleep' : '', l.replacing ? 'files being replaced' : '', l.failed ? 'failed' : '', l.missing ? 'volume missing' : '', l.other ? 'not taken' : ''].filter(Boolean).join(', ');
+    const why = [l.asleep ? 'machine asleep' : '', l.replacing ? 'files being replaced' : '', l.damaged ? 'a damaged database' : '', l.failed ? 'failed' : '', l.missing ? 'volume missing' : '', l.other ? 'not taken' : ''].filter(Boolean).join(', ');
     return html`${l.count} of ${l.of} <span class="sub">(${why})</span>`;
   };
   const cell = html`style="padding:4px 8px 4px 0;border-top:1px solid var(--line);vertical-align:top"`;
@@ -310,7 +324,7 @@ async function loadReadiness() {
       <td ${cell}>${x.name}${x.runner ? html` <span class="sub">(${x.runner.name}${x.runner.reachable === false ? ', not answering' : ''})</span>` : ''}</td>
       <td ${cell}>${latest(x)}</td>
       <td ${cell}>${lo(x)}</td>
-      <td ${cell}>${x.drill ? html`${x.drill.at.slice(0, 10)} ${x.drill.passed ? 'passed' : html`<span class="warn">failed</span>`}` : 'never'}</td>
+      <td ${cell}>${x.drill ? html`${x.drill.day} ${x.drill.passed ? 'passed' : html`<span class="warn">failed</span>`}` : 'never'}</td>
       <td ${cell} title="${x.line}"${RECOVERY_BAD.includes(x.status) ? html` class="warn"` : ''}>${x.status}</td>
     </tr>`)}</tbody></table>`;
 }
@@ -338,7 +352,7 @@ function renderDrillRun(d) {
   const runFailed = run?.status === 'error' && (!last || !run.startedAt || !(Date.parse(last.at) >= run.startedAt - 5000));
   const failedRun = runFailed && !last ? ` ${tail}` : '';
   const words = (runFailed && last ? `The latest restore drill failed${tail ? `: ${tail}${/[.!?]$/.test(tail) ? '' : '.'}` : '.'} Before it: ` : '') + (last
-    ? `Last drill ${last.at.slice(0, 10)}${last.set ? ` on the ${last.set} backup` : ''}: ${last.passed ? 'passed' : 'failed'} — ${last.checked} agent${last.checked === 1 ? '' : 's'} checked, ${last.restored} restored into a throwaway volume${last.failed ? `, ${last.failed} did not pass` : ''}${last.database !== 'ok' ? ', the database copy did not pass' : ''}${last.key !== 'ok' ? ', the saved key did not pass' : ''}.`
+    ? `Last drill${last.day ? ` ${last.day}` : ''}${last.set ? ` on the ${last.set} backup` : ''}: ${last.passed ? 'passed' : 'failed'} — ${last.checked} agent${last.checked === 1 ? '' : 's'} checked, ${last.restored} restored into a throwaway volume${last.failed ? `, ${last.failed} did not pass` : ''}${last.database !== 'ok' ? ', the database copy did not pass' : ''}${last.key !== 'ok' ? ', the saved key did not pass' : ''}.`
     : 'No restore drill has run yet.');
   el.style.color = runFailed || (last && !last.passed) ? 'var(--warn)' : '';
   el.textContent = words + when + failedRun;
@@ -367,5 +381,5 @@ registerPageHooks('backups', {
 
 registerActions({
   pruneBackup, restoreFromBackup, runBackupNow, runDrillNow, setDrillEvery, v2RecoveryChoose,
-  v2RecoveryGo, v2RecoveryToggle,
+  v2RecoveryGo, v2RecoveryOlder, v2RecoveryToggle,
 });

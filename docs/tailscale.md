@@ -94,7 +94,11 @@ network, `127.0.0.1:8080` is another program's. The setup guide and
 the command that serves Hatchabot beside it on another HTTPS port,
 `tailscale serve --bg --https=8444 http://127.0.0.1:8094`; Hatchabot's tailnet
 address is then `https://<its name>:8444`. 8444 is a port Funnel cannot
-publish, so public access (on 8443) never touches it. An entry of the other
+publish, so public access (on 8443) never touches it. The same goes for any
+other program that has your tailnet address itself (443, `/`), whatever port of
+this machine it answers at, and for what Tailscale Funnel publishes on 443:
+**Turn on HTTPS** names it and leaves it there (HB-2057). It is refused too
+while `tailscale serve status --json` does not answer. An entry of the other
 program's on another port or under a path leaves 443 free, and **Turn on
 HTTPS** serves Hatchabot there as before. Where Tailscale refuses (a Linux user who
 is not its operator), the log, `hatchabot doctor` and the setup guide say so

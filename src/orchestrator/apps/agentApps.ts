@@ -39,7 +39,7 @@ import {
 import { AgentBusyError, freedWithin, heldFor, OWED_BUSY_WAIT_MS, OWED_BUSY_WAITS, whileBusy } from '../coordination/busy.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { beginOperation, rethrowIfCrash, SimulatedCrash, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
-import { slugify } from '../../domain/slug.js';
+import { slugForNew } from '../coordination/agentName.js';
 import { agentTimeZone } from '../schedules/timezone.js';
 import { cachedReads, keyedLock, rounds } from '../../util/queues.js';
 
@@ -78,7 +78,7 @@ export interface AgentApps {
   /** The live settings compared with the facts that fill them, for the owner's App row. */
   settingsStatus(a: Agent): Promise<'current' | 'update-needed' | 'unknown' | undefined>;
   /** What a repo's manifest says, and what it will ask for. `name`: a new agent's, so its chat comes filled in for it. */
-  inspect(source: string, ref: string, name: string | undefined): Promise<AppInspection>;
+  inspect(source: string, ref: string, forNew?: { ownerId: string; name: string }): Promise<AppInspection>;
   /**
    * The install dialog's question before it asks "Install anyway?" (HB-0268):
    * the other live agents whose copy of `app` runs on the account of this
@@ -181,7 +181,7 @@ export type AgentAppsStore = {
   appPending: Pick<AppPendingStore,
     'getAppPending' | 'setAppPending' | 'listAppPendingRows' | 'replaceAppPendingValues' | 'setAppPendingError' | 'deleteAppPending'>;
 } & Pick<Store,
-  | 'agentHold' | 'setAgentHold' | 'withAppSecretRead' | 'retireAppSecrets' | 'getAgent' | 'getAgentApp' | 'setAgentApp' | 'deleteAgentApp' | 'getChannelForAgent' | 'accountTelegram' | 'emailForOwner'
+  | 'agentHold' | 'setAgentHold' | 'withAppSecretRead' | 'retireAppSecrets' | 'getAgent' | 'listAgents' | 'getAgentApp' | 'setAgentApp' | 'deleteAgentApp' | 'getChannelForAgent' | 'accountTelegram' | 'emailForOwner'
   | 'listConnections' | 'listConnectionAttachments' | 'listOperations' | 'activeOperationFor' | 'transact' | 'storeMigrationDone' | 'recordStoreMigration'>;
 
 /** What the apps need from the process they run in. Functions only, so a test hands them fakes. */
@@ -729,7 +729,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       return { email: conn.email, clashes: [...new Set(clashes.map((c) => c.name))] };
     },
 
-    inspect: async (source, ref, name) => {
+    inspect: async (source, ref, forNew) => {
       const src = parseSource(source);
       const repo = await repoFor(appGit, src, appCacheDir);
       // The manifest, and the code's size from its listing: the code is
@@ -738,7 +738,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       const rel = await manifestAt(appGit, repo, ref);
       await checkCodeSize(appGit, repo, rel.sha);
       return { sha: rel.sha, manifest: rel.manifest, ask: fieldsToAsk(rel.manifest), connections: rel.manifest.connections ?? [],
-        ...(name ? { chat: appChat(rel.manifest, slugify(name)) ?? null } : {}) };
+        ...(forNew ? { chat: appChat(rel.manifest, slugForNew(store, forNew.ownerId, forNew.name)) ?? null } : {}) };
     },
 
     installNow: async (a, source, ref, values, allowShared, requestedBy, fromCreation, commit) => {

@@ -28,6 +28,8 @@
   const formOpened = () => new Promise((r) => { if (paramFormDlg.open) return r(); const o = new MutationObserver(() => { if (paramFormDlg.open) { o.disconnect(); r(); } }); o.observe(paramFormDlg, { attributes: true, attributeFilter: ['open'] }); });
   // A pending body read can stop virtual time, including until's timer. Await the stream's first pull directly.
   const until = async (f, ms = 8000) => { const end = Date.now() + ms; while (Date.now() < end) { const v = f(); if (v) return v; await sleep(50); } throw new Error('timed out waiting for ' + String(f).replace(/\s+/g, ' ').slice(0, 160)); };
+  // Another agent's settings, with what is typed in the ones open let go: what their header's menu does after "Discard changes".
+  const switchTo = (id, tab) => { if (v2UnsavedTabs().length) leaveSheet(); openV2Agent(id, tab); };
   const calls = (method, re) => window.__calls.filter((c) => c.method === method && (typeof re === 'string' ? c.path === re : re.test(c.path)));
   // An answer for a request a scenario holds, which says when the page is done with it: `await res.handled()` once
   // the page has read its body to the end (or a clone's: the page's sfFetch reads res.clone()) and run what follows

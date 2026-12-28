@@ -102,6 +102,64 @@
         await refresh(false);
       }
     },
+    adoptSaysWhichFoldersWereNotShared: async () => {
+      // HB-2152: the folders its notes name, offered once it is in. One refused was named in a message that the next one
+      // replaced at once, and that one counted it as shared. "Bring in selected" leaves its dialog open, over any toast.
+      window.__answer = window.__answer || {};
+      const WS = '/home/tester/.openclaw/workspace-garden-helper', folders = ['/home/tester/garden/plans', '/home/tester/recipes'];
+      scenarioReply('POST /v1/workspaces/scan-paths', { candidates: folders });
+      window.__override['/v1/openclaw/agents'] = { agents: [{ id: 'garden', name: 'Garden Helper', workspace: WS, bot: null }] };
+      const hadHosts = hosts;
+      if (!hosts?.length) hosts = [{ id: 'h1', name: 'This machine', kind: 'local' }];
+      const keys = ['POST /v1/workspaces/inspect', 'POST /v1/agents', 'GET /v1/agents/ad7', 'POST /v1/agents/ad7/adopt-workspace', 'POST /v1/agents/ad7/data-sources', 'POST /v1/agents/ad7/rebuild'];
+      const refusal = { status: 409, body: { error: 'This agent already has a "recipes" folder.' } };
+      const bringIn = async (answers, selected) => {
+        const refused = answers.includes(refusal);
+        openAdoptDlg(); await sleep(250);
+        if (selected) { document.querySelector('#adoptDiscover input[data-oc]').checked = true; updateSelCount(); }
+        else {
+          window.__answer['POST /v1/workspaces/inspect'] = [{ status: 200, body: { path: WS, files: ['SOUL.md'], bytes: 1024, markdownFiles: ['SOUL.md'], existingBot: null, links: [] } }];
+          $('adoptPath').value = WS;
+          await adoptInspect(); await sleep(50);
+          $('adoptName').value = 'Garden Helper';
+        }
+        window.__answer['POST /v1/agents'] = [{ status: 202, body: { id: 'ad7', name: 'Garden Helper', state: 'PROVISIONING' } }];
+        window.__answer['GET /v1/agents/ad7'] = [{ body: { id: 'ad7', name: 'Garden Helper', state: 'RUNNING' } }];
+        window.__answer['POST /v1/agents/ad7/adopt-workspace'] = [{ status: 200, body: { files: 1, bytes: 1024, crons: { carried: 0 } } }];
+        window.__answer['POST /v1/agents/ad7/data-sources'] = answers;
+        window.__answer['POST /v1/agents/ad7/rebuild'] = [{ status: 202, body: { rebuilding: true } }];
+        window.__calls.length = 0; window.__confirms = [];
+        window.__confirmAnswer = () => window.__confirmByHand = true; // yes, and what is said after it is left open
+        await (selected ? bringInSelected() : runAdopt()); await sleep(100);
+        ok('both folders are offered: ' + window.__confirms.at(-1), folders.every((f) => window.__confirms.at(-1)?.includes(f)));
+        eq('and both asked for', calls('POST', /\/ad7\/data-sources$/).map((c) => c.body.path), folders);
+        const el = $($('confirmDlg').open ? 'confirmText' : 'toastBox'), r = el.getBoundingClientRect(), said = el.textContent;
+        if (refused) ok('what was not shared can be seen', el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)));
+        if ($('confirmDlg').open) $('confirmYes').click();
+        window.__confirmByHand = false;
+        if (adoptDlg.open) adoptDlg.close();
+        return [said, calls('POST', /\/ad7\/rebuild$/).length];
+      };
+      const shared = (n) => `Shared ${n} folder(s); 1 agent(s) mount them on a rebuild, now if running, otherwise when next started.`;
+      try {
+        const taken = { body: { dataSources: [], state: 'RUNNING' } }, not = 'Not shared with Garden Helper: This agent already has a "recipes" folder.\n  • ';
+        eq('both taken', await bringIn([taken, taken]), [shared(2), 1]);
+        for (const selected of [false, true]) {
+          eq('one refused: one counted, the other named, with why', await bringIn([taken, refusal], selected), [shared(1) + '\n\n' + not + folders[1], 1]);
+          eq('none taken: nothing said to be shared, or rebuilt; the reason once, with both', await bringIn([refusal, refusal], selected), [not + folders.join('\n  • '), 0]);
+        }
+        ok('all of them offered: nothing said of more', !/Not offered/.test(window.__confirms.join()));
+        scenarioReply('POST /v1/workspaces/scan-paths', { candidates: folders, more: 8 });
+        await bringIn([taken, taken]);
+        ok('more than it can hold: how many were left out', window.__confirms.at(-1).includes('Not offered, being more than one agent can hold: 8 more for Garden Helper.'));
+      } finally {
+        hosts = hadHosts; window.__confirmByHand = false; window.__confirmAnswer = true;
+        delete window.__override['/v1/openclaw/agents'];
+        for (const k of keys) delete window.__answer[k];
+        if (adoptDlg.open) adoptDlg.close();
+        await refresh(false);
+      }
+    },
     adoptKeepsAgentWhenHandOverIsNotKnown: async () => {
       scenarioReply('POST /v1/workspaces/scan-paths', { candidates: [] });
       // HB-1277: no answer to any of the four bot hand-over posts. The agent is read: its step answered, it was

@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it, vi } from 'vitest';
-import { execFileSync } from 'node:child_process';
-import { DROP_CHAT_ACCOUNTS_SCRIPT, setDmPolicy } from '../src/orchestrator/members/members.js';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { DROP_CHAT_ACCOUNTS_SCRIPT, RESTORED_ACCESS_SCRIPT, setDmPolicy } from '../src/orchestrator/members/members.js';
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, readFileSync, statSync, lstatSync, readdirSync, symlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,6 +20,8 @@ import { Store } from '../src/store/store.js';
 import { removeQueuedNow, syncConnections } from '../src/orchestrator/google/googleConnections.js';
 import { MemSecrets } from './support/world.js';
 import { quietOperations } from './helpers/quietOperations.js';
+import { answerCommand } from './helpers/answerCommand.js';
+import { asReadOnlyMount } from './helpers/readOnlyMount.js';
 
 const base = mkdtempSync(join(tmpdir(), 'acl-bk-'));
 
@@ -230,6 +232,29 @@ describe('restoreAgentFromBackup', () => {
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('that-night'); // memory and files are the backup's
   });
 
+  it('says who that night\'s copy let in from OpenClaw 2026.9\'s pairing database too, on a volume mounted read-only (HB-2105)', async () => {
+    const { store, provider, runtimeRef } = await runningAgent();
+    store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'NewBot', secretRef: 'chan/a1', deepLink: 'x', createdAt: 'now' } as never);
+    store.insertMembership({ id: 'm2', agentId: 'a1', userId: 'u-sam', role: 'member', displayName: 'Sam', channelUserId: '4242', status: 'active' } as never);
+    store.revokeMembership('a1', 'u-sam');
+    mkdirSync(join(rbase, '2026-08-22'), { recursive: true });
+    writeFileSync(join(rbase, '2026-08-22', agentArchiveName(runtimeRef)), 'that-night');
+    // The restored volume: the agent stopped cleanly that night, so its database is WAL with no -wal beside it.
+    const home = mkdtempSync(join(tmpdir(), 'hb-restored-'));
+    try {
+      mkdirSync(join(home, '.openclaw/state'), { recursive: true });
+      const db = new Database(join(home, '.openclaw/state/openclaw.sqlite'));
+      db.pragma('journal_mode = WAL');
+      db.exec("CREATE TABLE channel_pairing_allow_entries (channel_key TEXT, account_id TEXT, entry TEXT); INSERT INTO channel_pairing_allow_entries VALUES ('telegram', 'newbot', '4242')");
+      db.close();
+      const seen = asReadOnlyMount(home, () => spawnSync('bash', ['-c', RESTORED_ACCESS_SCRIPT.replaceAll('/home/node/', `${home}/`)], { encoding: 'utf8' }));
+      expect(seen, seen.stderr).toMatchObject({ status: 0 });
+      answerCommand(provider, 'sh-volume ' + RESTORED_ACCESS_SCRIPT, seen.stdout);
+      const r = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider, reapply: async () => {} }, 'a1', '2026-08-22');
+      expect(r.undone).toEqual(["That night's copy still let Sam in; they stay removed."]);
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+
   it('removes people again in the agent\'s turn at its chat apps\' config: a door write asked for meanwhile lands after it (HB-1554)', async () => {
     const { store, provider, runtimeRef } = await runningAgent();
     store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'NewBot', secretRef: 'chan/a1', deepLink: 'x', createdAt: 'now' } as never);
@@ -297,7 +322,11 @@ describe('restoreAgentFromBackup', () => {
       // (it said the account was deleted and listed none, and the agent's store kept it).
       const onVolume = { fails: false, misreports: false, images: [] as Array<string | undefined>, ran: [] as string[] };
       const volumeExec = provider.execShellOnVolume.bind(provider);
+      /** What its volume held each time "no send" was put on it, stopped: gog keeps that switch there too, beside its accounts (HB-2116). */
+      const switchedOff: string[][] = [];
       provider.execShellOnVolume = async (ref, script, o?: { readOnly?: boolean; image?: string }) => {
+        const off = [...script.matchAll(/~\/\.local\/bin\/gog config no-send set "([^"]+)"/g)].map((m) => m[1]!);
+        if (off.length) { switchedOff.push(keyring()); provider.stateStore.set(ref, Buffer.from(JSON.stringify({ gog: keyring(), noSend: off }))); }
         const removes = [...script.matchAll(/~\/\.local\/bin\/gog auth remove --force -- "([^"]+)"/g)].map((m) => m[1]!);
         if (!removes.length) return volumeExec(ref, script, o);
         onVolume.ran.push(script);
@@ -343,7 +372,7 @@ describe('restoreAgentFromBackup', () => {
         await restoreAgentFromBackup({ store, operations: quietOperations(store), provider, afterStart: (id) => { synced = syncConnections(deps, id, runtimeRef); } }, 'a1', date);
         await synced;
       };
-      return { ...w, keyring, deleteIt, restore, onVolume, atStart, queuedAtStart };
+      return { ...w, keyring, deleteIt, restore, onVolume, atStart, queuedAtStart, switchedOff };
     }
 
     it('it is off its volume before the agent starts again, not at the sync once it is up (HB-1207)', async () => {
@@ -359,6 +388,51 @@ describe('restoreAgentFromBackup', () => {
       expect(w.onVolume.ran[0]!.split('\n')[1]).toMatch(/^if \[ ! -f "\$GOG_HOME\/keyring_password" \]; then echo '[^']+' >&2; exit 3; fi$/);
       expect(w.keyring()).toEqual([]);
       expect(w.store.connectionRemovals('a1')).toEqual([]);
+    });
+
+    it('one attached with "no send" has it on its volume before the agent starts again, whatever that night\'s copy held (HB-2116)', async () => {
+      const w = await withKeyring();
+      w.store.setAgentImage('a1', 'ghcr.io/hatchabot/runtime:2026.11.1-1');
+      w.store.attachConnection('a1', 'c1', true);
+      w.store.markNoSend('a1', 'c1', new Date().toISOString());
+      const known = () => w.store.listAgentConnections('a1')[0]!.noSendInPlace;
+      const noSend: Array<{ script: string; image?: string; knownThen: boolean; starts: number }> = [];
+      const onVolume = w.provider.execShellOnVolume.bind(w.provider);
+      const mode = { fails: false };
+      w.provider.execShellOnVolume = async (ref, script, o?: { readOnly?: boolean; image?: string }) => {
+        if (!script.includes('gog config no-send set')) return onVolume(ref, script, o);
+        noSend.push({ script, image: o?.image, knownThen: known(), starts: w.atStart.length });
+        return mode.fails ? { code: 1, stdout: '', stderr: 'Unable to find image' } : onVolume(ref, script, o);
+      };
+      await w.restore('2026-08-26', [SAM]);
+      expect(noSend).toMatchObject([{ image: 'ghcr.io/hatchabot/runtime:2026.11.1-1', knownThen: false, starts: 0 }]);
+      expect(noSend[0]!.script.split('\n').slice(0, 3)).toEqual([
+        "export GOG_HOME='/home/node/.openclaw/connections/gog'",
+        `[ -f "$GOG_HOME/keyring_password" ] || { echo 'NO ACCOUNTS'; exit 0; }`,
+        `{ ~/.local/bin/gog config no-send set "${SAM}" || gog config no-send set "${SAM}"; } >/dev/null && echo "NO SEND 0" || echo "NOT TAKEN 0"`,
+      ]);
+      expect(known()).toBe(true);
+      // Not taken there: no longer said to be in place, and the start's sync is what brings it.
+      mode.fails = true;
+      const running = w.provider.execShell.bind(w.provider), atSync: string[] = [];
+      w.provider.execShell = async (ref, script, o) => { if (script.includes('no-send set')) atSync.push(script); return script.includes('no-send set') ? { code: 1, stdout: '', stderr: 'no' } : running(ref, script, o); };
+      await w.restore('2026-08-27', [SAM]);
+      expect(known()).toBe(false);
+      expect(atSync.length).toBeGreaterThan(0);
+    });
+
+    it('one attached with "no send" before it was ever put in place: a restore that is undone leaves it on the volume put back, not only on that night\'s (HB-2116)', async () => {
+      const w = await withKeyring();
+      const { store, provider, runtimeRef } = w;
+      store.attachConnection('a1', 'c1', true);
+      failRestoreSetting(provider, 'keepTelegramAccount', 'no space left on device');
+      mkdirSync(join(rbase, '2026-08-26'), { recursive: true });
+      writeFileSync(join(rbase, '2026-08-26', agentArchiveName(runtimeRef)), JSON.stringify({ gog: [SAM, 'that-night@example.com'] }));
+      const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider, afterStart: () => {}, reapply: async () => { throw new Error('its AI source is gone'); } }, 'a1', '2026-08-26').catch((e) => e);
+      expect(err.userMessage).toMatch(/left as it was/);
+      expect(w.switchedOff).toEqual([[SAM, 'that-night@example.com'], [SAM]]);
+      expect(JSON.parse(provider.stateStore.get(runtimeRef)!.toString())).toEqual({ gog: [SAM], noSend: [SAM] });
+      expect(store.listAgentConnections('a1')[0]!.noSendInPlace).toBe(true);
     });
 
     it("a volume step that says it is off, but answered for a store not the agent's: still queued at the start, and the sync takes it off (HB-1207 review)", async () => {

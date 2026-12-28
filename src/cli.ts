@@ -22,7 +22,9 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import { execFileSync } from 'node:child_process';
+import { copyName } from './domain/copyName.js';
 import { spareDetachOutcome, telegramDetachOutcome } from './domain/detachOutcome.js';
+import { localTime } from './util/localTime.js';
 
 // Flags > environment > ~/.config/hatchabot/env (KEY=VALUE lines, chmod 600 —
 // keeps the password out of shell history and .bashrc).
@@ -177,7 +179,7 @@ Commands:
   archive <agent> [--yes]      Park an agent and hand its Telegram bot back for
                                another agent to use. Keeps memory, members and
                                settings; members are told in the chat.
-  unarchive <agent>            Bring an archived agent back (the web app calls
+  unarchive <agent> [--wait]   Bring an archived agent back (the web app calls
                                this Restore). It gets a NEW bot — send members
                                the new link.
   download <agent> [-o <file>] [--run-elsewhere]
@@ -237,11 +239,11 @@ Commands:
                                When this machine rebuilds agents on its own:
                                required ones once idle (default), those plus
                                the rest in the quiet hours, or never
-  retry <agent>                Retry a FAILED agent's provisioning
+  retry <agent> [--wait]       Retry a FAILED agent's provisioning
   skip-telegram <agent>        An agent parked on "paste a bot token" (the pool
                                is empty): finish it as a web-only agent instead
   rename <agent> <new name>    Change the display name
-  ai [<agent>] [<profileId>] [--now]
+  ai [<agent>] [<source id or name>] [--now]
                                Show AI sources, or point an agent at one (applies
                                at its next rebuild; --now rebuilds it at once)
   adopt <workspace-dir> <name> [--reuse-bot | --no-telegram] [--profile <id>]
@@ -1259,19 +1261,21 @@ export function opsTable(ops: Array<Record<string, any>>, nameOf: (id: string | 
 
 /**
  * `<agent>` → one agent. A whole id wins (it is the one name nobody can
- * reuse; an agent named after another's id must not shadow it); then an exact
- * name or slug; then a case-insensitive name; an id prefix only from 4
- * characters. The old rule matched ANY id prefix, so `hatchabot delete a`
- * picked whichever agent's id began with "a".
+ * reuse; an agent named after another's id must not shadow it); then a name
+ * as it is shown, or a slug; then a name in any case, or a slug: a renamed
+ * agent keeps its slug, so `kitchen` may be one agent's slug and what another
+ * is called now, and is neither's alone (HB-2185). An id prefix only from 4
+ * characters: the old rule matched ANY, so `hatchabot delete a` picked
+ * whichever agent's id began with "a".
  */
 export function matchAgent<T extends { id: string; name: string; slug: string }>(list: T[], ref: string): { hit?: T; problem?: string } {
   const r = ref.trim();
   if (!r) return { problem: 'give an agent (name, slug or id)' };
   const one = (xs: T[], what: string) =>
     xs.length === 1 ? { hit: xs[0] } : xs.length > 1 ? { problem: `"${r}" ${what} ${xs.length} agents: ${xs.map((a) => a.name).join(', ')}` } : undefined;
+  const shown = list.some((a) => a.name === r);
   return one(list.filter((a) => a.id === r), 'is the id of')
-    ?? one(list.filter((a) => a.name === r || a.slug === r), 'names')
-    ?? one(list.filter((a) => a.name.toLowerCase() === r.toLowerCase()), 'names')
+    ?? one(list.filter((a) => a.slug === r || (shown ? a.name === r : a.name.toLowerCase() === r.toLowerCase())), 'names')
     ?? (r.length >= 4 ? one(list.filter((a) => a.id.startsWith(r)), 'starts the id of') : undefined)
     ?? { problem: `no agent matches "${r}"${r.length < 4 ? ' (an id needs at least 4 characters)' : ''} — try \`hatchabot list\`` };
 }
@@ -1327,7 +1331,7 @@ export function pickProfile<T extends { id: string; name: string; defaultSource?
   // Not simply the first: that could be a local model nobody meant, or another
   // account's shared source. The app picks the ⭐ default; so does the CLI.
   const hit = profiles.find((p) => p.defaultSource) ?? profiles.find((p) => p.mine !== false) ?? profiles[0];
-  return hit ? { hit } : { problem: 'no AI source — set one up first (web ⚙ Settings → AI sources)' };
+  return hit ? { hit } : { problem: 'no AI source — set one up first (web ⚙ Settings → AI)' };
 }
 
 /** Durations as people type them: 90s, 15m, 2h, 1d (bare number = minutes) → minutes. */
@@ -1385,6 +1389,9 @@ async function doLogin(url: string, server: IdentityConfig, flags: Map<string, s
     return;
   }
 
+  if (server.authMode === 'accounts') {
+    fail('this server signs the command line in with a token, not an email and password — run: hatchabot login\n  (open the app → ⚙ Settings → Security → New token, then paste it)');
+  }
   if (server.authMode !== 'identity') {
     fail('this server uses a shared password — set HATCHABOT_PASSWORD instead (no login needed)');
   }
@@ -1870,7 +1877,7 @@ export async function main(argv = process.argv.slice(2)) {
         console.log(`  ${link}`);
         if (claimUrlNote) console.log(claimUrlNote);
         if (adoption) console.log(adoptionNotice(adoption));
-        if (token) console.log(`CLI token (expires ${token.expiresAt.slice(0, 10)}):\n  ${token.token}`);
+        if (token) console.log(`CLI token (expires ${localTime(token.expiresAt).slice(0, 10)}):\n  ${token.token}`);
       }
       if (mode !== 'accounts') console.error(`note: this install signs in with "${mode}", so accounts are not used yet — set HATCHABOT_AUTH=accounts in .env and restart.`);
       return;
@@ -2034,6 +2041,40 @@ export async function main(argv = process.argv.slice(2)) {
       else if (!handedOver || handedOver.stepAnswered || handoverSays) return a;
       else if (Date.now() - (stepSince ??= Date.now()) >= STEP_GRACE_MS) throw new StepNotSaid(id);
       if (Date.now() > deadline) throw new StillWaiting(String(a.state), limit);
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  };
+  /**
+   * `--wait`: scripts need "stopped" / "running", not "requested" (CLI audit).
+   * `answer`: a rebuild's, which names its operation. Ends at the state asked
+   * for; a failed agent, one waiting on its owner, or the time run out exits 1.
+   */
+  const waitFor = async (a: { id: string; name: string }, want: 'RUNNING' | 'STOPPED', answer?: Response): Promise<void> => {
+    const limit = minutesFlag(15);
+    // One budget for the operation and the state check after it.
+    const deadline = Date.now() + limit * 60_000;
+    // A rebuild names its operation (#127): followed to its end, a rebuild
+    // done before the first look counts too — watching for the agent to
+    // leave RUNNING waited out the timeout on one (HB-0356).
+    const started = answer && startedOperation(await answer.json().catch(() => null));
+    if (started) await followOperation(ctx, started, new Map([...flags, ['timeout', String(limit)]]), a.name);
+    else await new Promise((r) => setTimeout(r, 2000));
+    // Without one (an older server), a rebuild of a running agent stays
+    // RUNNING while it waits its turn and takes its checkpoint: "RUNNING" is
+    // the answer only once it has been seen leaving (use-case audit, 2026-09-27).
+    let left = !answer || !!started;
+    let now: any;
+    for (;;) {
+      // A look that did not answer before the wait was over (HB-1068): the last state it saw, if any.
+      const look = await pollJson(ctx, `/v1/agents/${a.id}`, deadline);
+      if (look === undefined) fail(now ? `"${a.name}" is still ${now.state} after ${limit} min` : `"${a.name}" is not ${want} yet after ${limit} min (the server did not answer in time) — it goes on; check: hatchabot list`);
+      now = look;
+      if (!left && (now.state !== 'RUNNING' || now.busy)) left = true;
+      if (left && now.state === want && !now.busy) { console.log(`"${a.name}" is ${want}.`); return; }
+      // Busy, a retry may not have come to its turn yet: the failure is the last one's.
+      if (now.state === 'FAILED' && !now.busy) fail(`"${a.name}" failed: ${now.stateReason ?? 'unknown'}`);
+      if (now.state === 'PROVISIONING' && now.pendingAction && !now.busy) fail(`"${a.name}" is ${now.state} and waiting on you — see: hatchabot setup-log "${a.name}"`);
+      if (Date.now() > deadline) fail(`"${a.name}" is still ${now.state} after ${limit} min`);
       await new Promise((r) => setTimeout(r, 3000));
     }
   };
@@ -2355,10 +2396,10 @@ export async function main(argv = process.argv.slice(2)) {
       const bot = typeof a.botUsername === 'string' && a.botUsername ? a.botUsername : undefined;
       if (bot) {
         // Moved to another Hatchabot: the server leaves its bot to the peer that has it now.
-        if (typeof a.migratedTo === 'string' && a.migratedTo) console.log(`note: bot @${bot} is left to "${a.name}" on ${a.migratedTo}, where it was moved: it is not parked for another agent here.`);
+        if (typeof a.migratedTo === 'string' && a.migratedTo && !a.botStayed) console.log(`note: bot @${bot} is left to "${a.name}" on ${a.migratedTo}, where it was moved: it is not parked for another agent here.`);
         // Held while Hatchabot's Docker had none of this machine's agents (HB-1733 review 2): the server leaves its bot out of the pool.
         else if (a.dockerHold && !a.dockerHold.emptyHere) console.log(`note: bot @${bot} is not parked for another agent: "${a.name}"'s container may still answer on it from the other Docker; stop that container there first (docker --context <it> stop <its container>).`);
-        else if (a.exportedAt && a.state !== 'RUNNING') console.log(`note: bot @${bot} is left to the copy of "${a.name}" that was downloaded, which may answer on it: it is not parked for another agent here.`);
+        else if (a.exportedAt && !a.botStayed && a.state !== 'RUNNING') console.log(`note: bot @${bot} is left to the copy of "${a.name}" that was downloaded, which may answer on it: it is not parked for another agent here.`);
         // "Rebuild here, empty" chosen, no rebuild since (HB-1741): its bot is parked as for one not held, but
         // its container on the other Docker may still answer on it (S14 review 1 #3).
         else {
@@ -2382,7 +2423,8 @@ export async function main(argv = process.argv.slice(2)) {
     case 'retry': {
       const a = await resolveAgent(ctx, rest[0] ?? fail('usage: hatchabot retry <agent>'));
       await jsonPost(`/v1/agents/${a.id}/provision`, {});
-      console.log(`retry requested for "${a.name}" — watch with: hatchabot list`);
+      if (flags.has('wait')) { await waitFor(a, 'RUNNING'); return; }
+      console.log(`retry requested for "${a.name}" — add --wait to wait until it is running`);
       return;
     }
     case 'rename': {
@@ -2398,7 +2440,7 @@ export async function main(argv = process.argv.slice(2)) {
         for (const p of profiles) {
           console.log(`${p.id}  ${p.model.padEnd(24)} ${p.vendor === 'local' ? 'local' : p.kind}  ${p.name}`);
         }
-        console.log('\nhatchabot ai <agent> <profileId>   to point an agent at one');
+        console.log('\nhatchabot ai <agent> <source id or name>   to point an agent at one');
         return;
       }
       const a = await resolveAgent(ctx, rest[0]);
@@ -2409,7 +2451,10 @@ export async function main(argv = process.argv.slice(2)) {
         console.log(`${a.name}: ${cur?.name ?? '(unknown)'} — ${a.model ?? cur?.model}`);
         return;
       }
-      await jsonPost(`/v1/agents/${a.id}`, { aiProfileId: rest[1] }, 'PATCH');
+      // By id or name, as create and switch-source take it (HB-2149).
+      const picked = pickProfile(profiles, rest[1]);
+      const source = picked.hit ?? fail(picked.problem!);
+      await jsonPost(`/v1/agents/${a.id}`, { aiProfileId: source.id }, 'PATCH');
       // One rule on every surface: the switch is recorded and applies at the next
       // rebuild; each surface offers "now" (the app asks, the chat says so, here --now).
       if (flags.has('now')) {
@@ -2421,7 +2466,7 @@ export async function main(argv = process.argv.slice(2)) {
           console.log(`The switch is recorded, but the rebuild could not start (${err instanceof Error ? err.message : String(err)}). Later: hatchabot rebuild "${a.name}"`);
         }
       } else {
-        console.log(`"${a.name}" uses that AI source from its next rebuild — now with: hatchabot ai "${a.name}" ${rest[1]} --now`);
+        console.log(`"${a.name}" uses that AI source from its next rebuild — now with: hatchabot ai "${a.name}" ${source.id} --now`);
       }
       return;
     }
@@ -2644,7 +2689,6 @@ export async function main(argv = process.argv.slice(2)) {
         : `and do not point both at the same Telegram bot.`);
       return;
     }
-    case 'data':
     case 'app': {
       const sub = rest[0];
       const kv = (args: string[]) => Object.fromEntries(args.filter((x) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(x)).map((x) => [x.slice(0, x.indexOf('=')), x.slice(x.indexOf('=') + 1)]));
@@ -2708,11 +2752,15 @@ export async function main(argv = process.argv.slice(2)) {
         })).json();
         console.log(`creating "${name}"…`);
         const a = await pollAgent(created.id);
-        if (a.state !== 'RUNNING') fail(`"${name}" is ${a.state}${a.pendingAction ? ' (it is waiting on you: see the app)' : ''}; install with: hatchabot app install "${name}" ${src}`);
+        if (a.state !== 'RUNNING') {
+          // As it was asked for: the ref too, or the install takes the newest code beside the instructions of the release asked for (HB-1939).
+          const ref = flags.get('ref'), settings = Object.keys(kv(rest.slice(1)));
+          fail(`"${name}" is ${a.state}${a.pendingAction ? ' (it is waiting on you: see the app)' : ''}; install with: hatchabot app install "${name}" ${src}${ref ? ` --ref ${ref}` : ''}${settings.map((k) => ` ${k}=…`).join('')}${settings.length ? ' (each … the value you gave)' : ''}`);
+        }
         if (look.manifest.model) {
           try { await jsonPost(`/v1/agents/${a.id}/model`, { model: look.manifest.model }); } catch (e: any) { console.log(`note: model not set (${e.message})`); }
         }
-        if (look.connections.length) console.log(look.connections.map((c: any) => `note: attach a ${c.kind} connection for ${c.purpose} (its settings → Connections)`).join('\n'));
+        if (look.connections.length) console.log(look.connections.map((c: any) => `note: attach a ${c.kind} connection for ${c.purpose} (in the app: its Data tab → Connections)`).join('\n'));
         // The commit the persona was read from, though the ref may have moved on while the agent was set up (HB-1939).
         await install(a.id, source, kv(rest.slice(1)), true, typeof look.sha === 'string' ? look.sha : undefined);
         if (a.deepLink) console.log(`Say hi to claim it: ${a.deepLink}`);
@@ -2735,6 +2783,7 @@ export async function main(argv = process.argv.slice(2)) {
       fail('usage: hatchabot app <inspect|install|create|update|rollback|status|remove> …');
       return;
     }
+    case 'data':
     case 'folders': {
       await runFolders(
         {
@@ -2755,6 +2804,7 @@ export async function main(argv = process.argv.slice(2)) {
       const a = await resolveAgent(ctx, rest[0] ?? fail('usage: hatchabot health <agent>'));
       const h: any = await (await api(ctx, `/v1/agents/${a.id}/health`)).json();
       console.log(fmtHealth(a.name, h));
+      if (h.status === 'unreachable') process.exitCode = 1; // a script asks whether it answers
       return;
     }
     case 'usage': {
@@ -3155,7 +3205,7 @@ export async function main(argv = process.argv.slice(2)) {
       }
       console.log(`done — now running on ${res.movedTo} as ${res.remoteAgentId}`);
       console.log(`"${a.name}" here is ${res.sourceState} and was NOT deleted.`);
-      console.log(`Keep it that way: two copies polling one bot token fight over messages.`);
+      console.log(`Keep it that way: each of the two would learn on its own, and they would fight over a Telegram bot that went along.`);
       return;
     }
     case 'ops': {
@@ -3324,7 +3374,7 @@ export async function main(argv = process.argv.slice(2)) {
       if (!sub) {
         const vars = await envOf();
         if (!vars.length) return console.log('no env vars set');
-        for (const e of vars) console.log(`${e.name.padEnd(32)} set ${e.createdAt?.slice(0, 10) ?? ''}`);
+        for (const e of vars) console.log(`${e.name.padEnd(32)} set ${e.createdAt ? localTime(e.createdAt).slice(0, 10) : ''}${e.note ? `\n  ${e.note}` : ''}`);
         return;
       }
       if (sub === 'set') {
@@ -3337,8 +3387,8 @@ export async function main(argv = process.argv.slice(2)) {
           value = readFileSync(0, 'utf8').replace(/\n$/, '');
         }
         if (!value) fail('empty value');
-        await jsonPost(`/v1/agents/${a.id}/env`, { name, value });
-        console.log(`${name} set — applies on the next rebuild`);
+        const saved: any = await (await jsonPost(`/v1/agents/${a.id}/env`, { name, value })).json();
+        console.log([`${name} set — applies on the next rebuild`, saved.envVars?.find((v: any) => v.name === name)?.note].filter(Boolean).join('\n'));
         return;
       }
       if (sub === 'rm') {
@@ -3440,7 +3490,7 @@ export async function main(argv = process.argv.slice(2)) {
         console.log(`${who}`);
         console.log(`  ${seen}`);
         for (const m of u.memberships.sort((a2, b2) => a2.agentName.localeCompare(b2.agentName))) {
-          const joined = m.joinedAt ? `, joined ${m.joinedAt.slice(0, 10)}` : '';
+          const joined = m.joinedAt ? `, joined ${localTime(m.joinedAt).slice(0, 10)}` : '';
           const state = m.agentState === 'RUNNING' ? '' : ` [${m.agentState.toLowerCase()}]`;
           console.log(`  - ${m.agentName}${state} (${m.role}${joined})`);
         }
@@ -3457,15 +3507,16 @@ export async function main(argv = process.argv.slice(2)) {
       const list = (await res.json()) as any[];
       if (flags.has('json')) return console.log(JSON.stringify(list.map((a) => ({
         id: a.id, name: a.name, slug: a.slug, state: a.state, asleep: !!a.hibernatedAt, archiving: !!a.archiving, model: a.model ?? null,
-        webOnly: !!a.webOnly, lastActiveAt: a.lastActiveAt ?? null, ...(all ? { ownerId: a.ownerId } : {}),
+        webOnly: !!a.webOnly, lastActiveAt: a.lastActiveAt ?? null, notAnsweringSince: a.notAnsweringSince ?? null, outOfReach: !!a.hostUnreachable, ...(all ? { ownerId: a.ownerId } : {}),
       })), null, 2));
       if (!list.length) return console.log('no agents');
       const w = Math.max(...list.map((a) => a.name.length));
       for (const a of list) {
         const owner = all ? `  ${String(a.ownerId ?? '-').padEnd(34)}` : '';
         console.log(
-          // ARCHIVING: saving its conversation, then stopping — the state flips only at the end.
-          `${a.name.padEnd(w)}  ${String(a.archiving ? 'ARCHIVING' : a.hibernatedAt ? 'ASLEEP' : a.state).padEnd(12)} ${(a.model ?? '-').padEnd(20)}${owner} active ${ago(a.lastActiveAt)}`,
+          // ARCHIVING: saving its conversation, then stopping — the state flips only at the end. NO ANSWER: running, and it hangs (HB-2147).
+          // OUT OF REACH: its machine, or Docker on it, does not answer (HB-2148).
+          `${a.name.padEnd(w)}  ${String(a.archiving ? 'ARCHIVING' : a.hibernatedAt ? 'ASLEEP' : a.hostUnreachable ? 'OUT OF REACH' : a.notAnsweringSince ? 'NO ANSWER' : a.state).padEnd(12)} ${(a.model ?? '-').padEnd(20)}${owner} active ${ago(a.lastActiveAt)}`,
         );
       }
       return;
@@ -3617,7 +3668,7 @@ export async function main(argv = process.argv.slice(2)) {
     }
     case 'clone': {
       const a = await resolveAgent(ctx, rest[0] ?? fail('usage: hatchabot clone <agent> [new name]'));
-      const name = rest.slice(1).join(' ').trim() || `${a.name} (copy)`;
+      const name = rest.slice(1).join(' ').trim() || copyName(a.name);
       const res: any = await (await jsonPost(`/v1/agents/${a.id}/clone`, { name, ...(flags.has('no-telegram') ? { telegram: false } : {}) })).json();
       console.log(`cloned "${a.name}" → "${res.name}" (${res.state})${flags.has('no-telegram') ? ' — no Telegram: talk to it in the web app.' : ' — connect its Telegram bot to finish.'}`);
       if (res.memoryCopyFailed) console.log("note: its daily notes (memory/) and USER.md couldn't be read.");
@@ -3649,10 +3700,11 @@ export async function main(argv = process.argv.slice(2)) {
       await confirmOr(`Bring "${a.name}" back? It starts running again, on a NEW bot if it had one.`);
       await jsonPost(`/v1/agents/${a.id}/restore`, {});
       console.log(
-        `restoring "${a.name}" — watch with: hatchabot list\n` +
+        `restoring "${a.name}"${flags.has('wait') ? '' : ' — add --wait to wait until it is running'}\n` +
           `It comes back on a NEW bot; send members the new link (hatchabot invite).\n` +
-          `If no pool bot is free it comes back without Telegram (web app only): attach a bot later in the app (its settings → Messaging).`,
+          `If no pool bot is free it comes back without Telegram (web app only): attach a bot later in the app (its Telegram tab).`,
       );
+      if (flags.has('wait')) await waitFor(a, 'RUNNING');
       return;
     }
     case 'start':
@@ -3695,33 +3747,8 @@ export async function main(argv = process.argv.slice(2)) {
         console.log(`${cmd} requested for "${a.name}"${cmd === 'stop' ? '' : ' — add --wait to wait until it is running'}`);
         return;
       }
-      // --wait: scripts need "stopped" / "running", not "requested" (CLI audit).
-      const want = cmd === 'stop' || cmd === 'hibernate' ? 'STOPPED' : 'RUNNING';
-      const limit = minutesFlag(15);
-      // One budget for the operation and the state check after it.
-      const deadline = Date.now() + limit * 60_000;
-      // A rebuild names its operation (#127): followed to its end, a rebuild
-      // done before the first look counts too — watching for the agent to
-      // leave RUNNING waited out the timeout on one (HB-0356).
-      const started = cmd === 'rebuild' ? startedOperation(await res.json().catch(() => null)) : undefined;
-      if (started) await followOperation(ctx, started, new Map([...flags, ['timeout', String(limit)]]), a.name);
-      else await new Promise((r) => setTimeout(r, 2000));
-      // Without one (an older server), a rebuild of a running agent stays
-      // RUNNING while it waits its turn and takes its checkpoint: "RUNNING" is
-      // the answer only once it has been seen leaving (use-case audit, 2026-09-27).
-      let left = cmd !== 'rebuild' || !!started;
-      let now: any;
-      for (;;) {
-        // A look that did not answer before the wait was over (HB-1068): the last state it saw, if any.
-        const look = await pollJson(ctx, `/v1/agents/${a.id}`, deadline);
-        if (look === undefined) fail(now ? `"${a.name}" is still ${now.state} after ${limit} min` : `"${a.name}" is not ${want} yet after ${limit} min (the server did not answer in time) — it goes on; check: hatchabot list`);
-        now = look;
-        if (!left && (now.state !== 'RUNNING' || now.busy)) left = true;
-        if (left && now.state === want && !now.busy) { console.log(`"${a.name}" is ${want}.`); return; }
-        if (now.state === 'FAILED') fail(`"${a.name}" failed: ${now.stateReason ?? 'unknown'}`);
-        if (Date.now() > deadline) fail(`"${a.name}" is still ${now.state} after ${limit} min`);
-        await new Promise((r) => setTimeout(r, 3000));
-      }
+      await waitFor(a, cmd === 'stop' || cmd === 'hibernate' ? 'STOPPED' : 'RUNNING', cmd === 'rebuild' ? res : undefined);
+      return;
     }
     case 'top': {
       const r: any = await (await api(ctx, '/v1/resources')).json();
@@ -3812,7 +3839,7 @@ export async function main(argv = process.argv.slice(2)) {
         const r: any = await (await api(ctx, '/v1/embedder/guests')).json();
         if (flags.has('json')) return console.log(JSON.stringify(r.guests));
         if (!r.guests.length) return console.log('No guests. hatchabot embedder guest-add <name> mints a key for another Hatchabot on this host.');
-        for (const g of r.guests) console.log(`  ${g.name.padEnd(24)} since ${g.addedAt.slice(0, 10)}`);
+        for (const g of r.guests) console.log(`  ${g.name.padEnd(24)} since ${localTime(g.addedAt).slice(0, 10)}`);
         return;
       }
       if (sub === 'guest-add') {
@@ -3884,7 +3911,7 @@ export async function main(argv = process.argv.slice(2)) {
         return;
       }
       const r: any = await (await api(ctx, '/v1/rebuild-policy')).json();
-      console.log(`rebuild policy: ${r.policy}  (choices: ${r.policies.join(', ')}; quiet hours ${r.quietHours})`);
+      console.log(`rebuild policy: ${r.policy}  (choices: ${r.policies.join(', ')}; quiet hours ${r.quietHours}${r.quietZone ? `, ${r.quietZone} time` : ''})`);
       if (typeof r.maxAgeDays === 'number') console.log(r.maxAgeDays > 0 ? `rebuilt on its own every: ${r.maxAgeDays} days, in the quiet hours (--max-age <days> to change; 0 for never)` : 'rebuilt for its age: never (--max-age <days> to change)');
       const c: any = await (await api(ctx, '/v1/rebuild-concurrency')).json().catch(() => null);
       if (c) console.log(`rebuilds at once: ${c.atOnce} (1–${c.max}; --at-once N to change)${c.queued ? ` · ${c.queued} waiting` : ''}${c.running ? ` · ${c.running} running` : ''}`);
@@ -3945,7 +3972,7 @@ export async function main(argv = process.argv.slice(2)) {
       const r: any = await (await api(ctx, `/v1/agents/${a.id}/events?limit=${n}`)).json();
       if (flags.has('json')) { console.log(JSON.stringify(r)); return; }
       console.log(`${r.agent} (${r.state}) — setup log, newest first`);
-      for (const e of r.events) console.log(`  ${e.at.slice(0, 19).replace('T', ' ')}  ${e.label}${e.note ? ` — ${String(e.note).slice(0, 160)}` : ''}`);
+      for (const e of r.events) console.log(`  ${localTime(e.at, { seconds: true })}  ${e.label}${e.note ? ` — ${String(e.note).slice(0, 160)}` : ''}`);
       if (!r.events.length) console.log('  (nothing recorded yet)');
       return;
     }
@@ -4069,7 +4096,7 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(`${a.name}: ~/${r.path || ''}  (${entries.length} entr${entries.length === 1 ? 'y' : 'ies'})`);
       const size = (n: number) => { const u = ['B', 'KB', 'MB', 'GB']; let i = 0; let v = n; while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; } return `${i ? v.toFixed(1) : v} ${u[i]}`; };
       for (const e of entries) {
-        const when = e.mtime ? e.mtime.slice(0, 16).replace('T', ' ') : '';
+        const when = e.mtime ? localTime(e.mtime) : '';
         console.log(`  ${e.type === 'dir' ? 'd' : e.type === 'link' ? 'l' : '-'}  ${(e.type === 'dir' ? '' : size(e.size)).padStart(9)}  ${when}  ${e.name}${e.type === 'dir' ? '/' : ''}`);
       }
       return;
@@ -4152,10 +4179,10 @@ export async function main(argv = process.argv.slice(2)) {
       const schedule = (t: any) =>
         t.scheduleKind === 'every' && t.everyMs ? `every ${t.everyMs % 3_600_000 === 0 ? `${t.everyMs / 3_600_000}h` : t.everyMs % 60_000 === 0 ? `${t.everyMs / 60_000}m` : `${Math.round(t.everyMs / 1000)}s`}`
         : t.scheduleKind === 'cron' ? `${t.scheduleExpr}${t.scheduleTz ? ` ${t.scheduleTz}` : ''}`
-        : t.scheduleKind === 'at' && t.atMs ? `once ${new Date(t.atMs).toISOString().slice(0, 16).replace('T', ' ')}`
+        : t.scheduleKind === 'at' && t.atMs ? `once ${localTime(t.atMs, { zone: true })}`
         : String(t.scheduleKind ?? '?');
       const printRun = (r: any) => {
-        console.log(`${new Date(r.runAtMs).toISOString().slice(0, 19).replace('T', ' ')}  ${r.status}${r.durationMs ? ` in ${Math.round(r.durationMs / 1000)}s` : ''}${r.delivered === false ? ' (not delivered)' : ''}`);
+        console.log(`${localTime(r.runAtMs, { seconds: true, zone: true })}  ${r.status}${r.durationMs ? ` in ${Math.round(r.durationMs / 1000)}s` : ''}${r.delivered === false ? ' (not delivered)' : ''}`);
         if (r.error) console.log(`  error: ${r.error}`);
         if (r.summary) console.log(r.summary.split('\n').map((l: string) => `  ${l}`).join('\n'));
       };
@@ -4189,7 +4216,7 @@ export async function main(argv = process.argv.slice(2)) {
           name, message, cron, everyMinutes, tz: flags.get('tz'), announce: !flags.has('quiet'),
         })).json();
         if (flags.has('json')) return console.log(JSON.stringify(r));
-        console.log(`task "${name}" added${r.id ? ` (${String(r.id).slice(0, 8)})` : ''} — ${flags.has('quiet') ? 'runs without posting to its chat' : 'each result is posted to its chat'}.`);
+        console.log(`task "${name}" added${r.id ? ` (${String(r.id).slice(0, 8)})` : ''}${r.tz ? `, its times in ${r.tz}` : ''} — ${flags.has('quiet') ? 'runs without posting to its chat' : 'each result is posted to its chat'}.`);
         return;
       }
       if (sub === 'run') {

@@ -166,6 +166,8 @@ function initSettingsAdvanced() {
 /** What the server already has, so Save is offered only when there is something
  *  to save — a live button that does nothing reads as a failure. */
 let operatorSaved = null, operatorPending = null;
+/** The revision of the text the box was written from (null: none was there): saved on another page since, a save is refused (HB-2208). */
+let operatorBase = null;
 let operatorWrites = Promise.resolve();
 function syncOperatorBtn() {
   const btn = $('operatorSaveBtn'); if (!btn) return;
@@ -176,6 +178,7 @@ function syncOperatorBtn() {
 }
 async function loadOperator() {
   $('operatorErr').textContent = '';
+  $('operatorChangedRow').hidden = true;
   const box = $('operatorText'), shown = box.value, saves = latest.now('operatorSave');
   const readTurn = latest('operatorRead'), saving = operatorPending !== null;
   // A save under way when it was asked, or pressed since: the read may be of
@@ -184,19 +187,24 @@ async function loadOperator() {
   // answer says what is kept.
   const current = () => readTurn.ok() && !saving && saves.ok();
   try {
-    const read = (await api('/v1/operator-profile')).content || '';
+    const got = await api('/v1/operator-profile'), read = got.content || '';
     if (current()) {
       operatorSaved = read;
-      // Typed in while it was read: what is typed stays, an edit not saved yet (HB-0898).
-      if (box.value === shown) box.value = read;
+      // Typed in while it was read: what is typed stays, an edit not saved yet (HB-0898), of the text it was typed over.
+      if (box.value === shown) { box.value = read; operatorBase = got.revision; }
     }
   } catch (e) {
     if (current()) { $('operatorErr').textContent = e.message; operatorSaved = null; }
   }
   syncOperatorBtn();
 }
-async function saveOperator() {
+/**
+ * Save the box over the text it was written from. Saved on another page since, nothing is, what was typed stays, and
+ * #operatorChangedRow offers the newer text or this one over it, as the file editor does (HB-2208). `over`: that second answer.
+ */
+async function saveOperator(over = false) {
   $('operatorSaveBtn').disabled = true; $('operatorErr').textContent = '';
+  $('operatorChangedRow').hidden = true;
   // The text sent: the box stays open while it saves, and what is typed after
   // the press is an edit of its own, not saved yet. Putting the saved text
   // back over it lost it without a word (HB-0898).
@@ -206,8 +214,8 @@ async function saveOperator() {
   // Keep the session and draft from the press. Send the next write only once
   // the preceding PUT has settled, even when its response was an error.
   const writing = operatorWrites.then(() => api('/v1/operator-profile', {
-    method: 'PUT', body: { content: sent }, requestSession: session,
-  }));
+    method: 'PUT', body: { content: sent, ...(!over && { expectedRevision: operatorBase }) }, requestSession: session,
+  })).then((r) => { if (session.ok()) operatorBase = r.revision; return r; }); // the next write is over this one
   operatorWrites = writing.catch(() => {});
   try {
     const r = await writing;
@@ -216,8 +224,16 @@ async function saveOperator() {
     if (!turn.ok()) return;
     if (box.value === sent) box.value = r.content;
     toast(`Saved — applying to ${r.pushing} running agent${r.pushing === 1 ? '' : 's'} in the background${r.pushing === 0 ? ' (stopped agents get it on next start)' : ''}.`, 7000);
-  } catch (e) { if (session.ok() && turn.ok()) $('operatorErr').textContent = e.message; }
-  finally { if (turn.ok()) { operatorPending = null; syncOperatorBtn(); } }
+  } catch (e) {
+    if (!session.ok() || !turn.ok()) return;
+    if (e.code !== 'changed') { $('operatorErr').textContent = e.message; return; }
+    $('operatorChangedText').textContent = `${e.message} What you typed is still here.`;
+    $('operatorChangedRow').hidden = false;
+  } finally { if (turn.ok()) { operatorPending = null; syncOperatorBtn(); } }
+}
+/** The text as it is now, in place of what was typed: asked first. */
+async function openNewerOperator() {
+  if (await askConfirm('Your changes to “About you” are not saved. Open the newer one and lose them?', { yes: 'Discard changes', danger: true })) return loadOperator();
 }
 
 // Status for Settings → Messaging → Telegram. Prefer the bot's own heartbeat (it says alive
@@ -274,5 +290,5 @@ async function openAiDlg(tab) {
 }
 
 registerActions({
-  openAiDlg, saveOperator, settingsAdvToggled, showTab, syncOperatorBtn,
+  openAiDlg, openNewerOperator, saveOperator, settingsAdvToggled, showTab, syncOperatorBtn,
 });

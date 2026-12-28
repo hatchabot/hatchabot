@@ -8,13 +8,13 @@
  * is given, so a test can hand it sets, drills and agents and read the answer.
  */
 import { agentArchiveName, type BackupSet } from './backupFiles.js';
-import type { DrillRecord } from './drills.js';
+import { drillDay, type DrillRecord } from './drills.js';
 
 /** A newest usable copy older than this many days is stale. */
 export const STALE_DAYS = 2;
 /** How many recent finished sets "left out of" counts. */
 export const RECENT_SETS = 7;
-/** How many sets the guided restore offers. */
+/** How many sets the guided restore offers once another install's are among them; this install's own are all offered. */
 const RESTORABLE_MAX = 14;
 
 export type ReadinessStatus = 'ready' | 'never drilled' | 'drill failed' | 'stale' | 'not covered' | 'new';
@@ -43,6 +43,8 @@ export interface LeftOut {
   asleep: number;
   /** Left out while its files were being replaced (a restore, an import, a move): the next backup takes it (HB-1205). */
   replacing: number;
+  /** Its archive is there with a damaged database in it (HB-2134). */
+  damaged?: number;
   failed: number;
   missing: number;
   other: number;
@@ -68,7 +70,7 @@ export interface AgentReadiness {
   /** The sets a restore can use for it, newest first: the guided restore's choices (this install's own kept first, up to 14). */
   restorable: Array<{ date: string; hasDb: boolean; sizeBytes: number; complete: boolean | null; drill?: 'passed' | 'failed'; otherKey?: true }>;
   leftOut: LeftOut;
-  drill?: { at: string; set: string; passed: boolean; restored: boolean | null; checks: string[] };
+  drill?: { at: string; day: string; set: string; passed: boolean; restored: boolean | null; checks: string[] };
   status: ReadinessStatus;
   /** The status in plain words, for the Recovery row and the table. */
   line: string;
@@ -121,6 +123,7 @@ const DRILL_NOTE: Record<string, string> = {
   unreadable: 'its archive could not be read',
   layout: 'its archive holds no OpenClaw files',
   extract: 'it did not restore into a fresh volume',
+  database: 'a database in it is damaged',
   timeout: 'restoring it took too long',
   nodocker: 'docker was not answering',
 };
@@ -169,12 +172,14 @@ export function computeReadiness(input: {
       const d = drills.find((r) => r.set === date && r.volumes.some((v) => v.volume === vol));
       return d ? (d.volumes.find((v) => v.volume === vol)!.passed ? 'passed' : 'failed') : undefined;
     };
-    // Another install's sets are cut first: this install's own fill the list,
-    // up to RESTORABLE_MAX, then the newest of the others. Newest first
-    // overall, 15 newer foreign sets cut the own one from it, and Restore…
-    // had no own set to pick (tenth review).
+    // This install's own sets, all of them: cut to the newest 14, an owner who
+    // keeps 90 nights was offered two weeks, with no word of the rest (HB-2214).
+    // Then the newest of another install's, up to RESTORABLE_MAX in all. Newest
+    // first overall, 15 newer foreign sets cut the own one from it, and
+    // Restore… had no own set to pick (tenth review).
     const usable = finished.filter((s) => usableFor(s, vol));
-    const kept = new Set([...usable.filter((s) => !s.foreign), ...usable.filter((s) => s.foreign)].slice(0, RESTORABLE_MAX));
+    const ownUsable = usable.filter((s) => !s.foreign);
+    const kept = new Set([...ownUsable, ...usable.filter((s) => s.foreign).slice(0, Math.max(0, RESTORABLE_MAX - ownUsable.length))]);
     const restorable = usable.filter((s) => kept.has(s)).map((s) => {
       const d = drillOf(s.date);
       return {
@@ -201,6 +206,7 @@ export function computeReadiness(input: {
       else if ((s.missing ?? []).includes(vol)) leftOut.missing++;
       // Ahead of failed: such a volume is in failedVolumes too, for older readers.
       else if ((s.replacing ?? []).includes(vol)) leftOut.replacing++;
+      else if ((s.damaged ?? []).includes(vol)) leftOut.damaged = (leftOut.damaged ?? 0) + 1;
       else if ((s.failedVolumes ?? []).includes(vol) || s.volumes.some((v) => v.file === `${vol}.tgz`)) leftOut.failed++;
       else leftOut.other++;
     }
@@ -209,7 +215,7 @@ export function computeReadiness(input: {
     // are): another install's newest record naming the volume is not its proof.
     const rec = drills.find((r) => r.volumes.some((v) => v.volume === vol));
     const rv = rec?.volumes.find((v) => v.volume === vol);
-    const drill = rec && rv ? { at: rec.finishedAt || rec.startedAt, set: rec.set, passed: rv.passed, restored: rv.restored, checks: drillChecks(rv) } : undefined;
+    const drill = rec && rv ? { at: rec.finishedAt || rec.startedAt, day: drillDay(rec), set: rec.set, passed: rv.passed, restored: rv.restored, checks: drillChecks(rv) } : undefined;
 
     const newAgent = !best && (!newest || (Number.isFinite(made) && made >= setStart(newest)));
     const status: ReadinessStatus = !best ? (newAgent && newest ? 'new' : 'not covered')
@@ -222,12 +228,13 @@ export function computeReadiness(input: {
     const why: string[] = [];
     if (leftOut.asleep) why.push(`${runner ? `its machine (${runner.name})` : 'its machine'} was asleep or offline${leftOut.asleep < leftOut.count ? ` (${leftOut.asleep})` : ''}`);
     if (leftOut.replacing) why.push(`its files were being replaced (a restore, an import or a move): the next backup takes it${leftOut.replacing < leftOut.count ? ` (${leftOut.replacing})` : ''}`);
+    if (leftOut.damaged) why.push(`a database in its copy was damaged${leftOut.damaged < leftOut.count ? ` (${leftOut.damaged})` : ''}`);
     if (leftOut.failed) why.push(`its archive failed${leftOut.failed < leftOut.count ? ` (${leftOut.failed})` : ''}`);
     if (leftOut.missing) why.push(`its volume was not there${leftOut.missing < leftOut.count ? ` (${leftOut.missing})` : ''}`);
     if (leftOut.other) why.push(`it was not taken${leftOut.other < leftOut.count ? ` (${leftOut.other})` : ''}`);
     const leftWords = leftOut.count ? ` — left out of ${leftOut.count === leftOut.of ? (leftOut.count === 1 ? 'the last backup' : `the last ${leftOut.count} backups`) : `${leftOut.count} of the last ${plural(leftOut.of, 'backup')}`}: ${why.join('; ')}` : '';
     const runnerWords = runner?.reachable === false ? ` ${runner.name} is not answering now.` : '';
-    const drillWords = drill ? (drill.passed ? `last drill ${drill.at.slice(0, 10)} passed` : `the last drill (${drill.at.slice(0, 10)}) failed: ${drill.checks.filter((c) => !/read whole|files found/.test(c)).join(', ') || 'see Settings → Backups'}`) : 'never drilled';
+    const drillWords = drill ? (drill.passed ? `last drill ${drill.day ? `${drill.day} ` : ''}passed` : `the last drill${drill.day ? ` (${drill.day})` : ''} failed: ${drill.checks.filter((c) => !/read whole|files found/.test(c)).join(', ') || 'see Settings → Backups'}`) : 'never drilled';
     const otherWords = otherCopy ? ` A ${best ? 'newer ' : ''}copy made by another install, or under an earlier key, is from ${otherCopy}.` : '';
     const line = status === 'new' ? `Not backed up yet — it was made after the last backup.${otherWords}`
       : status === 'not covered' ? `${otherCopy ? 'None of this install\'s backups holds it' : 'No backup holds it'}${leftWords}.${runnerWords}${otherWords}`

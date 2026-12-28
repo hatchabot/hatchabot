@@ -34,3 +34,16 @@ set_owner() {
   if [ -z "$so" ] && { [ $# -lt 2 ] || [ -n "$2" ]; } && [ -f "$1/secret-key.env" ]; then so="$(key_owner "$1/secret-key.env")"; fi
   printf '%s' "$so"
 }
+
+# holds_set DIR: whether DIR, a folder named like a day, holds a backup set: a
+# registry, a run's record or an agent's archive, as the app tells one
+# (backupDirectories in src/orchestrator/backups/backupFiles.ts). Any other is
+# somebody's own, whatever its name: photos filed by day in the folder the
+# backups are in went as sets past their time (review of HB-2175).
+holds_set() {
+  local f
+  for f in "$1/backup-status.json" "$1/hatchabot.sqlite" "$1/agentclaw.sqlite" "$1"/*-vol.tgz "$1"/*-vol-?*.tgz; do
+    if [ -f "$f" ] && [ ! -L "$f" ]; then return 0; fi
+  done
+  return 1
+}

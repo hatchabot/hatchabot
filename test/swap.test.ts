@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -616,11 +616,13 @@ exit 0
   });
 
   it('the doctor says what the last check found', () => {
-    const base = { at: '2026-10-02T23:40:00.000Z', checked: 44, cgroupDrifted: 0, reasserted: 0, failed: 0, notCovered: 0 };
-    expect(limitsCheckLine(base)).toEqual({ level: 'ok', text: 'Limits check 2026-10-02 23:40: 44 agents checked, none drifted' });
+    vi.stubEnv('TZ', 'America/Toronto');
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const base = { at: '2026-10-03T03:40:00Z', checked: 44, cgroupDrifted: 0, reasserted: 0, failed: 0, notCovered: 0 };
+    expect(limitsCheckLine(base)).toEqual({ level: 'ok', text: 'Limits check 2026-10-02 23:40 EDT: 44 agents checked, none drifted' });
     const l = limitsCheckLine({ ...base, cgroupDrifted: 16, reasserted: 16 });
     expect(l.level).toBe('warn');
-    expect(l.text).toBe('Limits check 2026-10-02 23:40: 16 agents\' swap limits had drifted (systemd reload) and were restored');
+    expect(l.text).toBe('Limits check 2026-10-02 23:40 EDT: 16 agents\' swap limits had drifted (systemd reload) and were restored');
     expect(limitsCheckLine({ ...base, reasserted: 2, failed: 1, notCovered: 3 })).toMatchObject({ level: 'warn', text: expect.stringMatching(/1 agent's memory or swap limits had drifted and could NOT be restored; 3 running agents on a runner/) });
   });
 });

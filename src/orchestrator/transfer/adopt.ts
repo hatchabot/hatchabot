@@ -7,7 +7,7 @@ import { sharePathProblem } from '../../domain/sharePaths.js';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 import { whileBusy } from '../coordination/busy.js';
 import { VolumeGoneError } from '../../providers/provider.js';
-import { openclawConfigPath } from './openclawImport.js';
+import { openclawConfigPath, telegramIdsIn } from './openclawImport.js';
 import { openclawConfigAgents, openclawUserPath } from '../../openclaw/configWriter.js';
 import { RUNTIME_STATE_FILES } from '../files/agentFiles.js';
 import { stopAndConfirm } from '../coordination/quiesce.js';
@@ -581,7 +581,7 @@ interface OpenClawConfig {
   channels?: {
     telegram?: {
       enabled?: boolean;
-      accounts?: Record<string, { botToken?: string; allowFrom?: string[]; enabled?: boolean }>;
+      accounts?: Record<string, { botToken?: string; allowFrom?: Array<string | number>; enabled?: boolean }>;
     };
   };
 }
@@ -618,7 +618,7 @@ export function findExistingBot(
 
   const account = cfg.channels?.telegram?.accounts?.[accountId];
   if (!account?.botToken) return undefined;
-  const allowFrom = (account.allowFrom ?? []).filter((id) => /^\d{1,32}$/.test(id));
+  const allowFrom = telegramIdsIn(account.allowFrom);
   return {
     sourceAgentId: agent.id,
     accountId,

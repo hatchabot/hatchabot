@@ -509,7 +509,9 @@ cannot be judged (the database does not answer) is closed.
 Before: `accounts` or Google sign-in; Tailscale installed and signed in on the
 machine; MagicDNS, HTTPS certificates and the `funnel` node attribute on for
 your tailnet (Hatchabot reports exactly which is missing, with the link);
-`scripts/follow-channel.sh --install stable`.
+`scripts/follow-channel.sh --install stable`. On Linux Tailscale takes a change
+only from root or the user it has as its operator: run
+`sudo tailscale set --operator=$USER` once, as the user Hatchabot runs as.
 
 1. **Add your second factor**: ⚙ Settings → You → Second factor. For a
    passkey, do this with Hatchabot open at `https://<machine>.<tailnet>.ts.net`.
@@ -521,7 +523,9 @@ your tailnet (Hatchabot reports exactly which is missing, with the link);
    configuration back to confirm that port and no other is public and that it
    lands on the public listener, writes `HATCHABOT_PUBLIC_ACCESS=funnel` and
    the address to `.env`, and shows the address with a QR code. If any step
-   fails, the earlier ones are undone.
+   fails, the earlier ones are undone; when it is Tailscale that refuses, the
+   answer and the service's log say why, in its words but for what names this
+   machine or its user.
 
 Beside "Only invited people" there is one more switch, **Let chat-only guests
 in without a second factor**, off unless you turn it on ("Who needs a second
@@ -739,6 +743,32 @@ Funnel allows 443, 8443 and 10000; 443 is left to `tailscale serve`, your
 private tailnet address. `HATCHABOT_PUBLIC_FUNNEL_PORT=443` gives a shorter
 address at the cost of the private HTTPS address on that port.
 
+**What else is on that port.** Funnel opens a whole address and port, not one
+path of it. A program you serve there for your tailnet only
+(`tailscale serve --https=8443 --set-path=/photos …`) would be on the internet
+with Hatchabot, so **On** is refused while there is one (HB-2109): the refusal,
+Reach settings and `hatchabot reach status` name it, with another port for the
+public address (`HATCHABOT_PUBLIC_FUNNEL_PORT=10000`) and the commands that
+move the program to a port Funnel cannot open. A program that has the address
+itself there (`/`), on the tailnet or public, stops On too: Funnel's command
+would take it (HB-2057). A listing Tailscale does not
+give is a refusal too. Hatchabot's own leftover forward does not stop On, nor
+does a path that is public already. The port is judged again after Funnel's
+command: a program that came there in between is taken off the internet at
+once, and On is taken back.
+
+An On from a release before that may have made a program public. Hatchabot
+cannot tell it from one you published there yourself, so it turns nothing off:
+Reach settings, `hatchabot reach status` and `hatchabot doctor` name each one
+with the commands that move it, and the next start puts one notice on the
+machine owner's home screen (`public.beside` in the service log). After Off,
+Funnel stays on for that port while the other program's path is there: the
+answer names what is still public, and the `tailscale serve` command that
+keeps it on your tailnet only. Giving the public address another port does not
+take the program off the internet: turn public access off and run that command
+first, then change the port. Until then the old port is still looked at, since
+Hatchabot's forward is there.
+
 Settings: the "Public access" group of `.env` (`src/config/envCatalog.ts`).
 
 ## What Funnel sees, and what it does to your address
@@ -874,6 +904,9 @@ chosen here:
    Check that the root handler is gone, `/other` still answers externally,
    `AllowFunnel` still lists that address, and the Serve entry on 443 is intact.
    If the client refuses the scoped command, leave the configuration in place.
+   Then serve a third with `tailscale serve --bg --https=8443 --set-path=/third …`:
+   Funnel is off for the port, and its paths stay on the tailnet. Hatchabot
+   takes a port off the internet that way when a program came there during On.
 2. The shape of `tailscale funnel status --json` (the `AllowFunnel`, `Web`,
    `TCP` fields this reads to confirm what is public and where it lands).
 3. The fields of `tailscale status --json` used to report what is missing

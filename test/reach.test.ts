@@ -30,6 +30,7 @@ import * as switchNote from '../src/ops/publicIntent.js';
 import * as publicSettings from '../src/ops/publicSettings.js';
 import { activeValues } from '../src/config/envFile.js';
 import { enableServe, funnelOff, funnelOn, funnelPreflight, parseFunnelStatus, targetsPort } from '../src/ops/tailnet.js';
+import { fullDisk } from './helpers/fullDisk.js';
 import { pathEntry } from './helpers/scriptEnv.js';
 import { nobodyAt, probeOnly, tableProbe } from './helpers/listenerProbe.js';
 import type { ListenerProbe } from '../src/ops/tailnet.js';
@@ -253,11 +254,14 @@ describe('Off on a shared Funnel port (HB-1853)', () => {
     const other = { '/other/': { Proxy: 'http://localhost:3000' }, '/note': { Text: 'fixture' } };
     const rest = { AllowFunnel: { [hp]: true }, TCP: { 8443: { HTTPS: true } } };
     shim.setConfig({ ...rest, Web: { [hp]: { Handlers: { '/': mine, ...other, '/chat/': mine } } } });
+    // They are named: they are on the internet still (HB-2109).
+    const notice = expect.stringContaining(`Still on the internet at port 8443, where Hatchabot's public address was: ${hp}/other/ → http://localhost:3000, ${hp}/note → text:fixture.`);
     if (mode === 'Off') {
       const off = await call('POST', '/v1/public-access/off');
       expect(off.statusCode, off.body).toBe(200);
+      expect(off.json().notice).toEqual(notice);
     } else {
-      expect(await h.routes!.recoverPublicAccess('startup')).toEqual({ leftoverRemoved: true });
+      expect(await h.routes!.recoverPublicAccess('startup')).toEqual({ leftoverRemoved: true, notice });
     }
     expect(shim.config()).toEqual({ ...rest, Web: { [hp]: { Handlers: other } } });
     expect(changing()).toEqual([
@@ -784,10 +788,14 @@ describe('reach on', () => {
     expect(off.statusCode, off.body).toBe(200);
   });
 
+  /** The program below comes to Funnel's address once On has looked there: On refuses one that it finds (HB-2057). */
+  const afterTheLook = () => vi.spyOn(tailnet, 'funnelPreflight').mockResolvedValueOnce({ ok: true, dns: SHIM_DNS, missing: [] });
+
   it('preserves an unrelated Funnel entry when the listener bind fails', async () => {
     const { h, call } = await start({}, {}, 0);
     const entry = { AllowFunnel: { [SHIM_DNS + ':8443']: true }, Web: { [SHIM_DNS + ':8443']: { Handlers: { '/': { Proxy: 'http://127.0.0.1:39004' } } } } };
     shim.setConfig(entry);
+    afterTheLook();
     vi.spyOn(h.sessions.publicAccess, 'syncListener').mockResolvedValue({ listening: false, error: 'Open public listener (EADDRINUSE)' });
     const r = await call('POST', '/v1/public-access/on', { confirm: true });
     expect(r.json().error).toContain('EADDRINUSE');
@@ -803,6 +811,7 @@ describe('reach on', () => {
       const { call } = await start({ HATCHABOT_PUBLIC_PORT: String((busy.address() as AddressInfo).port) });
       const entry = { AllowFunnel: { [SHIM_DNS + ':8443']: true }, Web: { [SHIM_DNS + ':8443']: { Handlers: { '/': { Proxy: 'http://127.0.0.1:39004' } } } } };
       shim.setConfig(entry);
+      afterTheLook();
       vi.spyOn(publicSettings, 'verifyPublicSettingsOff').mockRejectedValueOnce(Object.assign(new Error('fixture readback'), { code: 'EBUSY' }));
       const on = await call('POST', '/v1/public-access/on', { confirm: true });
       expect(on.statusCode).toBe(409);
@@ -879,6 +888,7 @@ describe('reach on', () => {
       const { h, call } = await start({ HATCHABOT_PUBLIC_PORT: String((busy.address() as AddressInfo).port) });
       const entry = { AllowFunnel: { [SHIM_DNS + ':8443']: true }, Web: { [SHIM_DNS + ':8443']: { Handlers: { '/': { Proxy: 'http://127.0.0.1:39004' } } } } };
       shim.setConfig(entry);
+      afterTheLook();
       const readback = vi.spyOn(publicSettings, 'verifyPublicSettingsOff');
       for (let i = 0; i < 2; i++) readback.mockRejectedValueOnce(Object.assign(new Error('fixture readback'), { code: 'EBUSY' }));
       const on = await call('POST', '/v1/public-access/on', { confirm: true });
@@ -904,6 +914,7 @@ describe('reach on', () => {
       const { h, call } = await start({ HATCHABOT_PUBLIC_PORT: String((busy.address() as AddressInfo).port) });
       const entry = { AllowFunnel: { [SHIM_DNS + ':8443']: true }, Web: { [SHIM_DNS + ':8443']: { Handlers: { '/': { Proxy: 'http://127.0.0.1:39004' } } } } };
       shim.setConfig(entry);
+      afterTheLook();
       const readback = vi.spyOn(publicSettings, 'verifyPublicSettingsOff');
       for (let i = 0; i < 2; i++) readback.mockRejectedValueOnce(Object.assign(new Error('fixture readback'), { code: 'EBUSY' }));
       expect((await call('POST', '/v1/public-access/on', { confirm: true })).json()).toMatchObject({ error: 'Open public listener (EADDRINUSE)' });
@@ -1094,13 +1105,38 @@ describe('reach on', () => {
 
   it('when Funnel itself refuses, the listener is closed and its private command output stays local', async () => {
     const { h, call } = await start();
+    const log = vi.spyOn(h.app.log, 'warn');
     shim.failFunnel('Funnel is not enabled on your tailnet.\nTo enable, visit:\n\n         https://login.tailscale.com/f/funnel?node=abc123\n');
     const r = await switchOn({ h, call });
     expect(r.statusCode).toBe(409);
     expect(r.json().error).toBe('Turn on Funnel (EIO)');
-    expect(r.body).not.toContain('abc123');
+    expect(r.json().missing).toEqual([{ what: 'This machine is not allowed to use Funnel yet.', fix: expect.stringContaining('funnel` node attribute'), link: 'https://login.tailscale.com/admin/acls/file' }]);
+    expect(r.body + JSON.stringify(log.mock.calls)).not.toContain('abc123');
     expect(h.sessions.publicAccess.status()).toMatchObject({ on: false, serving: false, listening: false });
     expect(envNow().has('HATCHABOT_PUBLIC_ACCESS')).toBe(false);
+    expect(shim.config().AllowFunnel ?? {}).toEqual({});
+  });
+
+  // HB-2108: "Turn on Funnel (EIO)" was all there was, on the page, in the CLI and in the log.
+  it.each([
+    ['a service user it takes no change from: the command that allows it',
+      "sending serve config: Access denied: serve config denied\n\nUse 'sudo tailscale funnel --bg --https=8443 http://127.0.0.1:8092'.\nTo not require root, use 'sudo tailscale set --operator=$USER' once.\n",
+      'Tailscale takes no change from the user Hatchabot runs as (access denied).', 'Run `sudo tailscale set --operator=$USER` as that user, once, then turn public access on again.'],
+    ['anything else: its own first words', '\nUnable to turn on Funnel while shields-up is enabled\nmore about it\n',
+      'Tailscale refused: Unable to turn on Funnel while shields-up is enabled.', 'Check that `tailscale status` answers, put that right, then turn public access on again.'],
+    ['its own words, without what names this machine or its user',
+      'box.example-tailnet.ts.net at 100.64.0.7 (/home/grandma/tailscale): log in at https://login.tailscale.com/a/1f2e3d, see https://tailscale.com/s/https\n',
+      'Tailscale refused: … at … (~/tailscale): log in at … see https://tailscale.com/s/https.', expect.any(String)],
+    ['no answer in time', '', 'Tailscale did not turn Funnel on, and gave no reason in time.', expect.stringContaining('tailscale status')],
+  ])('says why Tailscale refused, in the answer and in the log: %s', async (_what, said, what, fix) => {
+    const { h, call } = await start();
+    const log = vi.spyOn(h.app.log, 'warn');
+    shim.failFunnel(said);
+    const r = await switchOn({ h, call });
+    expect(r.statusCode).toBe(409);
+    expect(r.json()).toMatchObject({ error: 'Turn on Funnel (EIO)', missing: [{ what, fix }] });
+    const lines = log.mock.calls.filter((c) => String(c[1]).startsWith('public.funnel_refused'));
+    expect(lines).toEqual([[{ reason: [`${r.json().missing[0].what} ${r.json().missing[0].fix}`] }, 'public.funnel_refused']]);
     expect(shim.config().AllowFunnel ?? {}).toEqual({});
   });
 
@@ -1175,6 +1211,17 @@ describe('reach off', () => {
     const st = (await call('GET', '/v1/public-access')).json();
     expect(st).toMatchObject({ on: false, serving: false, listening: false, url: null });
     expect((await call('GET', '/v1/config')).json().linkUrl).not.toBe(`https://${SHIM_DNS}:8443`); // links are private again
+  });
+
+  it('turns off, and says so, on a full disk that cannot take the record of it (HB-2167)', async () => {
+    const { h, call } = await start();
+    await turnOn(call);
+    const freeDisk = fullDisk(h.store.rawDb());
+    const off = await call('POST', '/v1/public-access/off', {});
+    freeDisk();
+    expect([off.statusCode, off.json()]).toEqual([200, { on: false, serving: false }]);
+    expect(shim.config().AllowFunnel ?? {}).toEqual({});
+    expect(h.sessions.publicAccess.config().on).toBe(false);
   });
 
   it('suspends admission before the first settings write and keeps the note until listener closure', async () => {

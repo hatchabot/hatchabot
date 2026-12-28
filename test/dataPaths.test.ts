@@ -1,7 +1,8 @@
-import { afterAll, describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { folderShare } from '../src/orchestrator/apps/folderShare.js';
 import { SCAN_MAX_FILES, SCAN_MAX_PATHS, SYSTEM_PREFIXES, scanWorkspacePaths as scanWith } from '../src/orchestrator/transfer/dataPaths.js';
 
 // Its own root in the temp folder, not under the checkout: the scan leaves
@@ -48,6 +49,26 @@ describe('scanWorkspacePaths', () => {
     mkdirSync(bare, { recursive: true });
     writeFileSync(join(bare, 'SOUL.md'), 'You are helpful. No paths here.');
     expect(await scanWorkspacePaths(bare)).toEqual([]);
+  });
+
+  it('offers only folders that Add takes, and one it refuses hides none that it takes: a list kept straight in the home folder (HB-2152)', async () => {
+    const home = join(root, 'ada');
+    for (const d of ['recipes', 'garden/plans', 'notes: old', 'photos']) mkdirSync(join(home, d), { recursive: true });
+    writeFileSync(join(home, 'shopping-list.txt'), 'flour');
+    writeFileSync(join(home, 'garden', 'plans', 'beds.txt'), 'beans');
+    symlinkSync(join(home, 'photos'), join(home, 'pictures'));
+    const w = join(home, 'workspace-garden');
+    mkdirSync(w);
+    writeFileSync(join(w, 'TOOLS.md'), [
+      `The shopping list is ${home}/shopping-list.txt.`,            // its folder is the home folder: Add refuses it
+      `Recipes are in ${home}/recipes. The beds are drawn in ${home}/garden/plans/beds.txt.`,
+      `Old notes: "${home}/notes: old". Pictures: ${home}/pictures.`, // a colon in the name, a link: refused too
+    ].join('\n'));
+    vi.stubEnv('HOME', home);
+    try {
+      expect(folderShare(home, true).problem).toMatch(/whole home folder/);
+      expect(await scanWorkspacePaths(w)).toEqual([join(home, 'garden', 'plans'), join(home, 'recipes')]);
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it('reads at most SCAN_MAX_FILES files, even all in one folder (review 2026-10-22, A43)', async () => {

@@ -50,8 +50,10 @@ export interface ConnectionVault {
    * Attach one of the caller's connections to their agent: live now when it
    * runs. Null: no such connection (or it went meanwhile). `agentGone`: the
    * agent was deleted, or is no longer the caller's, while this waited its turn.
+   * `gmailNoSend` left out (an App's install names only the account): the choice
+   * the account is attached with stays, and a first attach may send (HB-2205).
    */
-  attach(agent: Agent, ownerId: string, connectionId: string | undefined, gmailNoSend: boolean): Promise<{ attached: boolean; live: boolean; error?: string } | { agentGone: true } | null>;
+  attach(agent: Agent, ownerId: string, connectionId: string | undefined, gmailNoSend: boolean | undefined): Promise<{ attached: boolean; live: boolean; error?: string } | { agentGone: true } | null>;
   /** Detach one of the caller's connections from their agent. Null: no such connection. */
   detach(agent: Agent, ownerId: string, connectionId: string | undefined): Promise<{ detached: true; removed: boolean } | null>;
   /**
@@ -359,11 +361,13 @@ export function createConnectionVault(deps: ConnectionVaultDeps, helpers: {
             state: a!.state,
             // The app it runs (apps in agents): two copies of one app on one account both answer every email.
             app: reads.getAgentApp(a!.id)?.app ?? null,
+            // Whether it was attached with "no send" there: what the App dialog says beside the account (HB-2205).
+            gmailNoSend: at.gmailNoSend,
             attachedAt: at.attachedAt,
             materializedAt: at.materializedAt,
             // Stale = the agent's materialized token predates the connection's
-            // last consent — the account was reconnected but this agent didn't
-            // re-attach. A NULL materializedAt means "not tracked yet" (the
+            // last consent — the account was reconnected and this agent has not
+            // been given the new sign-in yet (deliverSignIn). A NULL materializedAt means "not tracked yet" (the
             // attachment predates this bookkeeping), NOT stale — asserting
             // staleness needs a known pull time, or every pre-migration
             // attachment would false-flag on first load.
@@ -492,7 +496,9 @@ export function createConnectionVault(deps: ConnectionVaultDeps, helpers: {
       // put back here outlived it, with nothing left to take it off (HB-0899).
       const now = reads.getAgent(agent.id);
       if (!now || now.ownerId !== ownerId || now.state === 'DELETING' || now.state === 'DELETED') return { agentGone: true as const };
-      store.attachConnection(agent.id, conn.id, gmailNoSend);
+      // Read in the turn: an attach before this one may have made the choice.
+      const kept = reads.listAgentConnections(agent.id).find((at) => at.connectionId === conn.id)?.gmailNoSend;
+      store.attachConnection(agent.id, conn.id, gmailNoSend ?? kept ?? false);
       // Attached again on purpose: a removal still pending from an earlier
       // detach must not take the account off at the next start (issue #11).
       store.clearConnectionRemoval(agent.id, conn.email);

@@ -19,15 +19,24 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Compare the ledger row with the run log. Look for `SKIP phase A` or `SKIP phase B` before a long stretch of output.
 - **Cause:** The runner omitted skipped phases from its summary. A later phase could push the original skip message out of the output retained by the ledger.
 - **Fix:** Run the updated harness with the required runner images and commit the new result. Its summary repeats each skipped phase and the ledger names it. A failed check or a missing final confirmation of both phases records a failure.
-- **Fixed in:** — pending release (HB-1895).
+- **Fixed in:** `v2.210.0` (HB-1895).
 - **Code:** `scripts/runner-scenarios.mjs` — `skipPhase`. `scripts/live.mjs` — `resultOf`.
+
+### The `runner-scenarios` live test is recorded as a skip though phases A and B passed
+
+- **Symptom:** the run's summary has only `PASS` lines and ends with `Runner phases A and B passed`, but its row in `docs/live-test-runs.md` says `skip`, with `Install image not run: …` in the note, and the release stays due for it.
+- **Check:** the run's output has a line `SKIP I: …`: the runner's image is another build of this OpenClaw, or this machine's default image is named by its digest.
+- **Cause:** a live test that says `SKIP` is recorded as one that had nothing to test, and the runner test said it of the one part it had left out, Install image.
+- **Fix:** upgrade the checkout and run the test again: that line is now `Skipped I: …`, and the run is a pass whose row says why Install image did not run. Before the upgrade, `--no-image` leaves the same part out and the run is a pass.
+- **Fixed in:** `v2.212.0` (HB-2124).
+- **Code:** `scripts/runner-scenarios.mjs` — `installNotes`, `skipPhase`; `scripts/live.mjs` — `saysSkip`
 
 ### A forward promotion reports that scripts/live.mjs is missing or differs from HEAD
 
 - **Check:** Run `git diff HEAD -- scripts/live.mjs` in the promotion checkout and check whether the file exists.
 - **Cause:** The checkout is incomplete. The file may be missing, truncated or locally modified. Older promotion scripts could accept a missing or empty checker.
 - **Fix:** Restore the checker from the checkout's commit and retry the promotion.
-- **Fixed in:** — pending release (HB-1894).
+- **Fixed in:** `v2.210.0` (HB-1894).
 - **Code:** `scripts/promote.sh` — `live_gate`.
 
 ### The live gate reports “Cannot check live-test history”
@@ -35,7 +44,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Run the Git comparison named in the error from the promotion checkout. Check that both release tags and the objects they reference can be read.
 - **Cause:** A missing tree or blob, or another failed Git read, leaves the test's changes unknown. Older checkers could reuse a previous pass after a failed diff.
 - **Fix:** Fetch the release tags and restore any missing objects from a complete checkout, then rerun the gate.
-- **Fixed in:** — pending release (HB-1894).
+- **Fixed in:** `v2.210.0` (HB-1894).
 - **Code:** `scripts/live.mjs` — `dueFor`, `touches`.
 
 ### The page/server UI gate refuses the container engine or its loopback
@@ -72,8 +81,17 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** `journalctl --user -u hatchabot-privacy-sync.service` shows `✗ privacy fingerprints: not sent to actions — gh secret set failed (… 403 …)`. The message ends with the token it used. `with gh's own login: there is no …/secrets.token` means the secrets-only token is missing, or was saved somewhere else.
 - **Cause:** gh's everyday token cannot write the public repos' secrets. `--sync-ci` uses `~/.config/hatchabot/secrets.token` (or `HATCHABOT_SECRETS_TOKEN_FILE`) and, when that file is not there, falls back to gh's login. A token saved under any other name or folder is not used.
 - **Fix:** save the fine-grained token (owner `hatchabot`, only `hatchabot/hatchabot` and `hatchabot/hatchabot.com`, Secrets and Dependabot secrets read and write) as `~/.config/hatchabot/secrets.token`, mode 600. Then run `systemctl --user start hatchabot-privacy-sync.service` and look for two `✓ PRIVACY_FINGERPRINTS set` lines. Until it is fixed, GitHub's privacy checks use the last fingerprints sent, so a value added since then is not covered there.
-- **Fixed in:** the release after `v2.164.1` (the failure names the token it used).
+- **Fixed in:** `v2.164.2` (the failure names the token it used).
 - **Code:** `scripts/privacy-check.mjs` (`secretsTokenEnv`, `syncCi`)
+
+### `git log -- channels.json` does not say that a promote went on past a release or a fast-lane tag still waiting
+
+- **Symptom:** a promote made with `HATCHABOT_PROMOTE_IGNORE_PENDING=1` or `HATCHABOT_PROMOTE_IGNORE_WAITING=1` is in that log as `Promote vX.Y.Z to stable` and no more, though docs/releasing.md calls it the record of every check skipped.
+- **Check:** `git log --format=%B -- channels.json`: a promote that skipped CI or the live tests has a `Not checked: …` line, one that used only those two has none.
+- **Cause:** the two overrides were printed on the screen and written down nowhere.
+- **Fix:** upgrade the checkout: the promote commit's message names them too, and why when `HATCHABOT_PROMOTE_REASON` says it. What an earlier promote went past cannot be read back from the log.
+- **Fixed in:** `v2.212.0` (HB-2126).
+- **Code:** `scripts/promote.sh` — `pending_gate`, `waiting_refusal`, `SKIPPED`
 
 ### The `stable` channel (and the image `:stable`) went back to an older release after a promote
 - **Check:** `gh api 'repos/hatchabot/hatchabot/commits?path=channels.json' --jq '.[0:3][] | .commit.message'` shows a `Release vX.Y.Z` commit after the `Update channels` one, and `channels.json` on the public main names the older release; the Promote images run for that push says "(a rollback)". A promote run again says `⚠ The public repo had this channels.json once and has lost it since` and makes a fast-lane tag: `git ls-remote --tags origin 'refs/tags/channels-*'` lists a `channels-<UTC time>` tag from the time it ran. One that made the tag with no warning is HB-0502, or HB-2018 when the public main last had that file more than 500 changes of its `channels.json` ago (`git fetch public main && git log --oneline FETCH_HEAD -- channels.json | wc -l`). One that said `✓ stable → vX.Y.Z is waiting for the publisher (the fast-lane tag channels-… asks for this channels.json)` and made no tag, though the public main has that tag's `Update channels` commit (`git log --grep='^Update channels$' --format='%h %ad' FETCH_HEAD`) with more than 2000 commits after it, is HB-2018. One that stopped with `origin/main's channels.json does not say stable → vX.Y.Z` although `git show origin/main:channels.json` names it (and made no tag) is HB-0502.
@@ -101,7 +119,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Run `git ls-remote --tags origin refs/tags/vX.Y.Z` with the intended tag and check its exit status.
 - **Cause:** Git could fetch main but could not confirm whether the tag already exists. An empty response from a failed lookup used to pass the standalone check.
 - **Fix:** Restore access to origin and retry the release check.
-- **Fixed in:** — pending release (HB-1924).
+- **Fixed in:** `v2.210.0` (HB-1924).
 - **Code:** `scripts/release-check.sh`. `test/scriptsRelease.test.ts`.
 
 ### The release check cannot verify GitHub's CI answer
@@ -116,7 +134,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Compare the **prepare** job's checked asset list with the files on the draft for this tag. Replacing an asset also changes its GitHub asset ID.
 - **Cause:** The draft changed after preparation, while waiting for publication or between attempts.
 - **Fix:** Inspect the change. Once its cause is resolved, rerun all jobs for the tag so preparation can rebuild and verify the draft before it enters the publication queue again.
-- **Fixed in:** — pending release (HB-1924).
+- **Fixed in:** `v2.210.0` (HB-1924).
 - **Code:** `.github/workflows/release.yml` (`prepare` and `publish`).
 
 ### A release published successfully but latest still points to an older version
@@ -124,7 +142,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Compare the public Releases list with the tags. Look for a higher tag whose **Release** workflow stopped at public CI and whose release never published.
 - **Cause:** The old workflow ranked all git tags when deciding whether to mark the passing release latest and move the image alias.
 - **Fix:** For a run using the corrected workflow, check the **publish** job's decision and the **latest** job. Preparation consumes the tag's artifacts before queueing. Under the shared queue the workflow compares all pages of published full releases, checks public CI once more and publishes.
-- **Fixed in:** — pending release (HB-1924).
+- **Fixed in:** `v2.210.0` (HB-1924).
 - **Code:** `.github/workflows/release.yml`. `scripts/release-check.sh`.
 
 ### A tag reaches the public repo but its release is never published, and the Release run stops at public CI
@@ -157,7 +175,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Read the C1 diagnostic for the provider and its reply. A challenge, quota error or rate limit from the expected provider means the search went unanswered. A bare `provider_error`, an unattributed error and rejected credentials fail the check. For a C2 failure on an older release, check whether the agent's resolver can resolve `example.com`.
 - **Cause:** A search provider can decline a working gateway's request. Some home resolvers also return NXDOMAIN for the reserved example names used by the old C2 check.
 - **Fix:** The live-run row records why C1 skipped. C2–C5 still gate the release. Both `due` and `gate` warn when the newest core-features pass skipped search and name its last verified release, if recorded. Run `core-features` again when the provider answers to verify search results. C2 now reads RFC 2606 from the RFC Editor and checks the title. If C2 fails, check the reported URL from the agent's network.
-- **Fixed in:** — (HB-1864, unreleased).
+- **Fixed in:** `v2.207.0` (HB-1864).
 - **Code:** `scripts/core-scenarios.mjs`; `scripts/core-live-helpers.mjs` — `coreSearchChecks`, `corePageChecks`; `scripts/live-lib.mjs` — `scenario`, `summary`; `scripts/live.mjs` — `coreSearchWarning`
 
 ### CI times out in importKeepsOpenSetup, then importAnswersInBody
@@ -247,7 +265,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** `ls "${HATCHABOT_PROD_DIR:-$HOME/hatchabot-prod}/scripts/candidate-gate.sh"` and `node -p "require('${HATCHABOT_PROD_DIR:-$HOME/hatchabot-prod}/package.json').version"`; the live install's own version is what `/v1/diagnostics` answers (`live.mjs` reads `HATCHABOT_URL` from `~/.config/hatchabot/env`).
 - **Cause:** the gate and the drill check the install itself (its runtime image, its backups, its database and the Docker it recorded), so since HB-1759 they run from the install's folder: `HATCHABOT_PROD_DIR` from this shell or `~/.config/hatchabot/env`, else `~/hatchabot-prod`, as `scripts/deploy-release.sh` uses. A folder without the script, or holding another version than the install answers (a deploy not finished, the wrong folder), would test something else, so it is refused. The other live tests still run from the checkout.
 - **Fix:** set `HATCHABOT_PROD_DIR=<the folder the live install runs from>` in `~/.config/hatchabot/env`, or finish the deploy (`hbt deploy vX.Y.Z`) so the folder holds the version the install answers, then run the test again.
-- **Fixed in:** — (HB-1759, pending release)
+- **Fixed in:** `v2.205.0` (HB-1759)
 - **Code:** `scripts/live.mjs` — `installFolder`, `installFolderProblem`, `fromInstall`; `test/liveTests.test.ts`
 
 ### The candidate gate or autonomous regression cannot run the CLI or clean up its test agent
@@ -255,7 +273,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Look at the path in `HATCHABOT_CLI`. If it contains a space, run `"$HATCHABOT_CLI" --help` in the same shell. On an affected checkout the gate tries to run only the part before the space, or exits without printing its cleanup confirmation.
 - **Cause:** The gate split the configured executable path into words when invoking the CLI, including during cleanup.
 - **Fix:** Set `HATCHABOT_CLI` to one executable. For a command that needs arguments, point it at a wrapper that passes `"$@"` to the CLI. The corrected scripts also accept a path containing spaces.
-- **Fixed in:** — (unreleased)
+- **Fixed in:** `v2.205.0`
 - **Code:** `scripts/candidate-gate.sh`, `scripts/regress-autonomous.sh` — `cleanup`
 
 ### A candidate gate reports a missing image and deletes another gate’s agent
@@ -263,7 +281,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Look for a cleanup confirmation after the image inspection failed, before the log reached “create a web-only agent”.
 - **Cause:** Two runs in the same second chose the same name. An early exit attempted deletion by that name before creation. Looking up the name after creation could also select a replacement if the first agent had been renamed.
 - **Fix:** Use the corrected gate. It reads the ID directly from the CLI’s create response before waiting for readiness. It uses that ID through cleanup. If the final delete fails, the gate exits 1 and prints the ID of the agent left behind. Use that ID to retry the delete.
-- **Fixed in:** — (HB-1803, unreleased)
+- **Fixed in:** `v2.205.0` (HB-1803)
 - **Code:** `scripts/candidate-gate.sh` — `cleanup`
 
 ### A Docker client change leaves the browser live test off the due list
@@ -272,7 +290,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** compare the release with the browser scenario’s last passing tag. A change confined to `src/providers/dockerClient.ts` should make the scenario due.
 - **Cause:** the provider split moved process execution out of the file the browser scenario watched.
 - **Fix:** use the updated register and run the browser scenario before promotion.
-- **Fixed in:** — (HB-1666 pilot, unreleased).
+- **Fixed in:** `v2.205.0` (HB-1666 pilot).
 - **Code:** `scripts/live.mjs` — `dueFor`, `LIVE_TESTS`; `test/liveTests.test.ts`
 
 ### A checkout-based live test passed on a promotion tag and is still due
@@ -280,7 +298,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Compare the release in the ledger row with the release under test. Older runners could record a `channels-…` tag, which the gate cannot count.
 - **Cause:** The runner accepted any tag at the checkout and could also infer a release from the package version between tags.
 - **Fix:** From dev main, fetch the release tags, run the due checks and commit the ledger there. Source checks use a clean temporary worktree for the deployed release, or the release named with `--tag`. A clean install records the release it installed. If that differs from the target, the target stays due until it passes. An upgrade check with no older tags prints `SKIP`.
-- **Fixed in:** — (HB-1896, unreleased)
+- **Fixed in:** `v2.208.0` (HB-1896)
 - **Code:** `scripts/live.mjs` — `inReleaseWorktree`, `readRuns`
 
 ### Core-features passed or skipped search with a different provider from the fleet
@@ -288,7 +306,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Compare the active provider and key status in the machine’s web search settings with the provider in the C1 output. A fleet that has switched to DuckDuckGo after exhausting Brave quota still shows a Brave key.
 - **Cause:** C1 used the agent’s generated setting to decide which gateway reply to accept.
 - **Fix:** Run core-features with a machine-owner token. C1 requires automatic Brave (unset provider and a container key) or explicit DuckDuckGo. It retries if the fleet changes selection during provisioning or C1. The candidate gate also checks the gateway reply against the fleet.
-- **Fixed in:** — (HB-1910, unreleased)
+- **Fixed in:** `v2.208.0` (HB-1910)
 - **Code:** `scripts/core-scenarios.mjs` — `coreWebScenarios`, `scripts/core-live-helpers.mjs` — `expectedSearchProvider`
 
 ### The candidate gate reports a failed doctor command or no valid findings report
@@ -296,7 +314,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Read the doctor step in the candidate gate output. It names the lint or post-upgrade command that failed or returned unreadable output.
 - **Cause:** Older gates treated a command failure, invalid JSON (including NUL-padded output) or a missing findings list as a clean check.
 - **Fix:** Run the named doctor command with its JSON option inside the candidate agent. Resolve any reported findings or restore a working doctor command that returns a findings array, then rerun the gate.
-- **Fixed in:** — (HB-1878, unreleased)
+- **Fixed in:** `v2.208.0` (HB-1878)
 - **Code:** `scripts/candidate-gate.sh` — `doctor_findings`
 
 ### A release changes service startup or an installed unit but clean-install is still marked current
@@ -304,7 +322,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Compare the target release with the last passing clean install. A change confined to the service entry point, account store, runtime pin reader, account bootstrap, an installed systemd unit or the CLI launcher should make all three Linux install tests due.
 - **Cause:** The register followed installer shell scripts but omitted files the installer deploys and the service runs.
 - **Fix:** Use the corrected register to check what is due, then run and record the listed install tests for the target release.
-- **Fixed in:** — (HB-1682, unreleased)
+- **Fixed in:** `v2.208.0` (HB-1682)
 - **Code:** `scripts/live.mjs` — `dueFor`, `LIVE_TESTS`; `test/liveTests.test.ts`
 
 ### A household agent disappears after a live scenario fails before creating its test agent
@@ -312,7 +330,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Compare the missing agent's name with the name prefix in the scenario's cleanup log. A failed preflight followed by a deletion identifies the older cleanup behavior.
 - **Cause:** Older scenario scripts treated a shared name prefix as proof that an agent belonged to the test.
 - **Fix:** Use the updated live harness. It records agent IDs before waiting for provisioning, follows transfer operation receipts, and deletes only IDs created by the run. To recover a deleted agent, restore its saved backup.
-- **Fixed in:** — updated live harness (HB-1919, pending integration).
+- **Fixed in:** `v2.209.0`, the updated live harness (HB-1919).
 - **Code:** `scripts/live-lib.mjs` — `createAgent`, `cleanupAgents`; `scripts/transfer-scenarios.mjs` — `largeRoundTrip`
 
 ### Transfer refuses the large payload before writing it
@@ -320,7 +338,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** The transfer preflight reports insufficient space or identifies a disk it could not measure. The default 200 MiB payload requires room for four simultaneous copies and a 1 GiB reserve.
 - **Cause:** The server stage, downloaded file, import helper's scratch archive and restored volume can share one disk. The agent count limit measures slots only.
 - **Fix:** Run at the local systemd listener with a running local agent on a standard Docker volume. Free space on the Docker, server staging and download filesystems or reduce the requested size to its reported limit. A framed transfer requires more than 192 MiB.
-- **Fixed in:** — updated live harness (HB-0066, pending integration).
+- **Fixed in:** `v2.209.0`, the updated live harness (HB-0066).
 - **Code:** `scripts/transfer-space.mjs` — `checkTransferSpace`; `scripts/transfer-scenarios.mjs` — `largeRoundTrip`
 
 ### The playbook says a fix is unreleased, though the release that shipped it is out
@@ -330,6 +348,15 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** from the release after the one with HB-1925, its version commit runs `node scripts/fixed-in.mjs X.Y.Z`, which names that release in each marker added since the release before it; `scripts/release.sh` refuses a version commit that still has one. Markers from before then are not filled by it: until they are, a marker on a line older than your version may name a fix you already have (`git tag --contains` on the commit that wrote it says which release). On an install, the release named is the one to upgrade to.
 - **Fixed in:** `v2.211.0` (HB-1925).
 - **Code:** `scripts/fixed-in.mjs` — `fillLine`, `plan`, `markersAt`; `scripts/release-check.sh`
+
+### The privacy check lets a push through though a new file's name holds an agent's name with an accent in it
+
+- **Symptom:** the pre-push hook passes a commit that adds a file named after an agent, a person or a bot when the name has an accent or any letter outside plain English in it, `Crème Larder.md` say. The same name without the accent is refused.
+- **Check:** `git show --name-only --format= HEAD` prints that file's name in quotes, with numbers in it: `"Cr\303\250me Larder.md"`.
+- **Cause:** git escapes such a name unless `core.quotePath` is off, and the check looked for the agent's name in the escaped one. The `privacy` job on GitHub turns it off and was not affected.
+- **Fix:** upgrade the checkout. `node scripts/privacy-check.mjs --public` from the upgraded one finds a name that is public already.
+- **Fixed in:** `v2.212.0` (HB-2125).
+- **Code:** `scripts/privacy-check.mjs` — `git`, `prePush`, `publicScan`
 
 ### The privacy check says "machine names seen before (~/.config/hatchabot/privacy-machines.json not saved: …)" on every run, or "could not be read (EACCES)"
 
@@ -362,3 +389,21 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade the checkout: create runs as a background job writing to a file of its own, and the clean-up reads the ID from that file however the gate ends (and ends create, when the gate is stopped during its wait). Delete an agent left by an older run with `hatchabot delete <id> --yes`.
 - **Fixed in:** `v2.211.0` (HB-2029).
 - **Code:** `scripts/candidate-gate.sh` — `created_id`, `cleanup`
+
+### The candidate gate was stopped, and a `gate-…` agent stayed
+
+- **Symptom:** the candidate gate (or the `candidate-gate` live test) was stopped with Ctrl-C, or its terminal was closed, most often at `▸ create a web-only agent from the CLI …`. It ended without a `cleaned up:` line, and later a `gate-…` agent is in the app that nobody made by hand.
+- **Check:** `hatchabot list` shows an agent whose name is the one on the gate's first line (`Candidate gate — image …, agent gate-…`).
+- **Cause:** the server makes an agent it was asked for whether or not `create` is still there to be told its ID, and without the ID the gate had nothing to delete and said nothing. Stopped in the instant after it started `create`, it also left `create` itself running. And its clean-up could be ended too: by a second Ctrl-C, by the closing terminal, or because `live.mjs`, which reads what it writes, had died of the same Ctrl-C.
+- **Fix:** `hatchabot delete <the gate-… agent> --yes`. After upgrading, the gate ends `create` whenever it is stopped, looks for its agent by its name, which no other agent has, and deletes it, and none of those ends that part-way. When it cannot find or delete it, it says the name and the command to delete it with.
+- **Fixed in:** `v2.212.0` (HB-2123).
+- **Code:** `scripts/candidate-gate.sh` — `cleanup`, `created_meanwhile`
+
+### A live test that passed on this release is still due: "its pass on vX ran on OpenClaw A, and vX ships B"
+
+- **Symptom:** `node scripts/live.mjs due`, or a promote, lists live tests that have a pass on the release in `docs/live-test-runs.md`, with `its pass on vX ran on OpenClaw A, and vX ships B` or `its pass on vX names no OpenClaw, and vX ships B`.
+- **Check:** `git show vX:docker/Dockerfile.runtime | grep 'ARG OPENCLAW_VERSION'` is the one the release ships; the row's `OpenClaw …` is the one the install's agents ran on.
+- **Cause:** the release moves other installs' agents to a newer OpenClaw than the main machine's were on when the test ran, as its deploy moves no image. Before, such a pass counted, and a release could be promoted with no live test on the OpenClaw it ships.
+- **Fix:** make the release's OpenClaw the install's default image (docs/releasing.md, "Trying a newer OpenClaw"), then run the tests that are due again and commit the record.
+- **Fixed in:** `v2.212.0` (HB-2121).
+- **Code:** `scripts/live.mjs` — `dueAndNewer`, `shippedOpenclaw`, `openclawWarning`

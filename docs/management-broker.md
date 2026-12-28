@@ -224,6 +224,11 @@ Differences from the verb-shaped mutates:
   real `TemplateParamSchema` (orchestrator/transfer/template.ts), name clashes are
   rejected at propose time, and `update_definition` computes a line-diff stat
   against the LIVE file so the card says how big the change is.
+- **It holds the file to what it was written from.** `update_definition`
+  replaces a whole file, so the card keeps a mark of it as it was
+  (src/mgmt/definitionCard.ts). One that has changed by the time the card is
+  confirmed (another card, an edit in the app, the agent's own) stays as it
+  is, and the card says so.
 - **Placement is broker-chosen, never model-chosen.** `create_agent` always
   lands on the local host with the AI profile most of the fleet already uses;
   the card shows the owner what was picked.

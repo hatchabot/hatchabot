@@ -203,7 +203,17 @@ control plane now owns the OAuth dance:
   RUNNING and at every provision step 7.6 via `gog auth import
   --refresh-token-stdin`, with the keyring-password + ~/.local/bin/gog
   wrapper bootstrap (the condo agent's proven pattern). `gmail_no_send` per
-  attachment. Detach/vault-removal dematerializes (`gog auth remove
+  attachment: the owner's choice, put in place in the agent by `gog config
+  no-send set <account>`, which gog keeps, before the account is imported and
+  only with it (`gog config no-send remove` when sending is allowed). The
+  flag `--gmail-no-send` holds only for the one command it is given to.
+  `no_send_at` says when it was last put in place; the app says "sending is
+  switched off in its mail tool" only then. Every account attached with it is
+  asked for at each start and by a pass half a minute after the service starts
+  and every ten minutes while the agent runs (`noSendPass.ts`), whatever is
+  recorded: one attached by a release before `no_send_at`, one whose import
+  failed, and one the agent switched on again itself, which a look at the
+  agent (`gog config no-send list`) finds too. Detach/vault-removal dematerializes (`gog auth remove
   --force`) and vault-removal also revokes at Google (skipped while another
   account holds the same Google account: they share one grant). A removal is
   recorded in `connection_removals` (agent + email) before the attachment or

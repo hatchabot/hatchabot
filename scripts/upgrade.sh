@@ -62,7 +62,7 @@ DIR="$PWD"
 # (HB-1634): mark_rolled_back, rolled_back_note (the rollback's note),
 # systemd_major, env_named (.env as the service reads it), service_port
 # (the listener's port).
-HELPERS_BLOB=916f0bad8f13aa09b3dc522f30b285c5020ef5f4
+HELPERS_BLOB=2d0ce85445b1116da8242ac3b420ded582e6cf9d
 SERVICE_ENV_BLOB=b29487697d4feed52ad370824b3445f5e08a9f36
 if [ -z "${HATCHABOT_UPGRADE_COPY:-}" ]; then
   # This file by its own folder: "$0" names it from where it was started, and
@@ -125,8 +125,9 @@ RUN_NOUN=upgrade   # how the helpers name this run (clear_own_index_lock)
 finish() {
   local rc=$?
   set +e
+  hold_signals
   if [ "$rc" != 0 ] && [ "$CHANGING" = 1 ]; then
-    CHANGING=0; rc=3; echo "The upgrade stopped part-way — putting ${CUR:-the previous release} back."; undo
+    CHANGING=0; rc=3; echo "The upgrade stopped part-way — putting ${CUR:-the previous release} back. Let it finish: it cannot be stopped now."; undo
   fi
   # Stopped once the new release was up (removing what it replaced, fetching
   # the runtime image): it is upgraded, not a failure to try again (HB-0266).
@@ -161,7 +162,7 @@ trap finish EXIT
 # ended without running finish: an upgrade cut off in `npm ci` left the tree
 # on the new release with half its dependencies, and the next run said
 # "Already on" it (HB-0043). Ended through exit, finish puts the old one back.
-trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+trap 'hold_signals; exit 130' INT; trap 'hold_signals; exit 143' TERM; trap 'hold_signals; exit 129' HUP
 
 # The channel chosen last is this install's own, in data/channel (HB-0235):
 # the one file in ~/.config/hatchabot was every install's of the user's, so
@@ -811,7 +812,11 @@ case "$CHANNEL" in
   fi ;;
 esac
 if [ "$BUNDLED" = 0 ] && [ -n "$(git --no-optional-locks status --porcelain)" ]; then
-  echo "$DIR has local changes — an upgrade would overwrite them. Refusing:"; git --no-optional-locks status --porcelain | sed 's/^/    /'; exit 2
+  echo "$DIR has local changes — an upgrade would overwrite them. Refusing:"; git --no-optional-locks status --porcelain | sed 's/^/    /'
+  # A stash leaves a ?? file where it is (HB-2191).
+  echo "  ?? is a file that is not the release's. Move it out:  mv -i $(printf %q "$DIR")/<file> ~/"
+  echo "  Any other is a file of the release that was edited. Put the edits aside:  git -C $(printf %q "$DIR") stash"
+  echo "  Then run it again."; exit 2
 fi
 # ensure-deps writes the stamp restart.sh checks: a bare `npm ci` left none,
 # so restart.sh installed everything a second time, and a registry blip on
@@ -927,6 +932,7 @@ if [ "$BUNDLED" = 1 ]; then
   # run killed) is undone from that and $PREV, not from a file list that may
   # itself be half moved.
   rollback_bundle() {
+    hold_signals
     echo "Rolling back to ${CUR}…"
     # The unpacked bundle first: on the disk that filled, the rollback needs
     # room for its record (twelfth review). Whatever of it did not move in is
@@ -1042,11 +1048,14 @@ back_to_cur() {
   checkout_recorded --quiet --force "$CUR"
 }
 rollback() {
+  hold_signals
   echo "Rolling back to ${CUR}…"
   # The dependencies go back whether or not the checkout could: left aside, the
   # running service had none until someone came. The record stays for the repair.
+  # The checkout twice: git hears the signals held off here all the same (it
+  # sets its own handlers), and one that reaches it ends it (HB-2176).
   local back=0
-  back_to_cur || back=1
+  back_to_cur || back_to_cur || back=1
   restore_deps || back=1
   [ "$back" = 0 ] || return 1
   # Written down only if the new release really ran (left_ran); a note this
@@ -1125,7 +1134,7 @@ fi
 # image the install had first built — a MacBook on v2.80.0 still ran agents
 # on OpenClaw 2026.7.1-2 two releases after 2026.9.6 became "the version
 # every install gets". Best effort: a failed pull is a line here, never a
-# failed upgrade, and the app's Settings → Images does the same on demand.
+# failed upgrade, and ./scripts/build-runtime-image.sh does the same by hand.
 # On the daemon the service uses: the one .env names (a tenant's rootless daemon
 # on a shared host); neither this shell nor the timer has .env, so the image
 # was looked for and fetched on the default daemon, and the service's kept the
@@ -1218,7 +1227,7 @@ if [ "${HATCHABOT_UPGRADE_IMAGE:-1}" = 1 ] && command -v docker >/dev/null 2>&1;
   # Not read through (on Linux with no node, a line only systemd reads so):
   # said, where the shell's settings were taken in silence (HB-1381).
   if [ "$DAEMON_UNKNOWN" = 1 ]; then
-    echo "⚠ Could not read $DIR/.env as the service reads it (on Linux, with no node on this PATH, only plain NAME=value lines can be), so the Docker the service runs its agents on is not known: the runtime image was neither checked nor fetched (this release's default is OpenClaw ${WANT:-unknown}). With the service's settings, run ./scripts/build-runtime-image.sh, or use Settings → Images."
+    echo "⚠ Could not read $DIR/.env as the service reads it (on Linux, with no node on this PATH, only plain NAME=value lines can be), so the Docker the service runs its agents on is not known: the runtime image was neither checked nor fetched (this release's default is OpenClaw ${WANT:-unknown}). With the service's settings, run ./scripts/build-runtime-image.sh."
     WANT=""
   fi
   IMAGE="${HATCHABOT_IMAGE:-hatchabot-runtime:latest}"
@@ -1265,7 +1274,7 @@ if [ "${HATCHABOT_UPGRADE_IMAGE:-1}" = 1 ] && command -v docker >/dev/null 2>&1;
       if [ -n "${DOCKER_HOST:-}" ]; then WHERE="DOCKER_HOST=$DOCKER_HOST"
       elif [ -n "${DOCKER_CONTEXT:-}" ]; then WHERE="the docker context $DOCKER_CONTEXT"
       else WHERE="the docker client's current context"; fi
-      echo "⚠ The Docker daemon the service runs its agents on ($WHERE) did not answer${DERR:+: $DERR}. The runtime image was neither checked nor fetched (this release's default is OpenClaw $WANT). Start that Docker, or correct DOCKER_HOST or DOCKER_CONTEXT in $DIR/.env; then run ./scripts/build-runtime-image.sh, or use Settings → Images."
+      echo "⚠ The Docker daemon the service runs its agents on ($WHERE) did not answer${DERR:+: $DERR}. The runtime image was neither checked nor fetched (this release's default is OpenClaw $WANT). Start that Docker, or correct DOCKER_HOST or DOCKER_CONTEXT in $DIR/.env; then run ./scripts/build-runtime-image.sh."
       WANT=""
     fi
   fi
@@ -1279,6 +1288,6 @@ if [ "${HATCHABOT_UPGRADE_IMAGE:-1}" = 1 ] && command -v docker >/dev/null 2>&1;
     echo "Could not compare OpenClaw releases without Node. Keeping the existing runtime image."
   elif [ -n "$WANT" ] && { [ -z "$HAVE" ] || [ "$(node scripts/runtime-pins.mjs version-behind "$HAVE" "$WANT")" = older ]; }; then
     echo "The runtime image here carries OpenClaw ${HAVE:-nothing}; this release's default is $WANT — fetching it (a few GB; agents move to it on their next rebuild)…"
-    ./scripts/build-runtime-image.sh || echo "⚠ Could not fetch the $WANT image now — run ./scripts/build-runtime-image.sh later, or Settings → Images."
+    ./scripts/build-runtime-image.sh || echo "⚠ Could not fetch the $WANT image now — run ./scripts/build-runtime-image.sh later."
   fi
 fi

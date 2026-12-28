@@ -162,6 +162,43 @@
         if (aiDlg.open) aiDlg.close();
       }
     },
+    // HB-2109: another program at the public address's port. The page says it before On is pressed, while both are public, and when Off leaves it.
+    publicAccessSharedPortIsSaid: async () => {
+      const off = { on: false, serving: false, listening: false, safeguards: [], failing: [], invitedOnly: false };
+      const on = { ...off, on: true, serving: true, listening: true, url: 'https://box.example.com:8443' };
+      const missing = [{ what: 'Tailscale serves box.example.com:8443/photos → http://127.0.0.1:2342 for your tailnet only.', fix: 'Give the public address another port: set HATCHABOT_PUBLIC_FUNNEL_PORT=10000 in .env, then restart Hatchabot.' }];
+      const beside = 'Tailscale Funnel publishes box.example.com:8443/photos → http://127.0.0.1:2342 at the same port as Hatchabot\'s public address, so that is on the internet too.';
+      const still = 'Still on the internet at port 8443, where Hatchabot\'s public address was: box.example.com:8443/photos → http://127.0.0.1:2342.';
+      try {
+        window.__override['/v1/public-access'] = { ...off, tailscale: { ok: false, missing } };
+        await openAiDlg('access');
+        await until(() => $('reachChecks').textContent.includes('/photos'));
+        ok('said before On is pressed: ' + $('reachChecks').textContent, $('reachChecks').textContent.includes(missing[0].what) && $('reachChecks').textContent.includes(missing[0].fix));
+        window.__override['/v1/public-access'] = { ...on, recovered: { notice: beside } };
+        await loadReach();
+        eq('while both are public', $('reachErr').textContent, beside);
+        window.__answer = { 'POST /v1/public-access/off': [{ body: { ...off, notice: still } }] };
+        window.__override['/v1/public-access'] = off;
+        $('reachOffBtn').click();
+        await until(() => $('reachStatus').textContent.startsWith('Off.') && $('reachErr').textContent);
+        eq('and what Off left', $('reachErr').textContent, still);
+        // With a cleanup left to finish, both are said, each once.
+        const warning = 'Public cleanup is incomplete. Run hatchabot reach off.';
+        window.__override['/v1/public-access'] = { ...on, recovered: { notice: beside } };
+        await loadReach();
+        window.__answer = { 'POST /v1/public-access/off': [{ status: 409, body: { ...off, error: warning, warning, notice: still } }] };
+        window.__override['/v1/public-access'] = { ...off, recovered: { warning, notice: still } };
+        $('reachOffBtn').click();
+        await until(() => $('reachErr').textContent.includes('Still on'));
+        eq('with the warning first', $('reachErr').textContent, warning + ' ' + still);
+      } finally {
+        window.__answer = {};
+        delete window.__override['/v1/public-access'];
+        reachOffWarning = '';
+        $('reachErr').textContent = '';
+        if (aiDlg.open) aiDlg.close();
+      }
+    },
     publicAccessLeftoverIsSaid: async () => {
       // HB-0449: Tailscale kept its entry after a failed turn-on: the warning and the command are shown.
       const off = { on: false, serving: false, safeguards: [], failing: [], invitedOnly: false };

@@ -99,7 +99,7 @@ async function apply(w: World, a: Agent, body: { values?: unknown; reset?: unkno
 describe('setup values', () => {
   it('refuses, in its words and its order, an agent with no fields, only env fields, not running, and a body that asks nothing', () => {
     const w = world();
-    expect(w.d.values.prepare(w.agent('none'), { values: {} })).toEqual({ ok: false, status: 400, error: 'This agent declares no setup fields — add them under 📖 Definition → Setup fields first.' });
+    expect(w.d.values.prepare(w.agent('none'), { values: {} })).toEqual({ ok: false, status: 400, error: 'This agent declares no setup fields — add them first: its Personality tab → Setup fields.' });
     expect(w.d.values.prepare(w.agent('env', { params: [KEY] }), { values: {} })).toMatchObject({ ok: false, status: 400, error: expect.stringMatching(/^All of this agent's setup fields are env credentials/) });
     expect(w.d.values.prepare(w.agent('off', { params: [TOWN], state: 'STOPPED' }), {})).toEqual({ ok: false, status: 409, error: 'Start the agent to change its setup values.' });
     const a = w.agent('a', { params: [TOWN] });
@@ -218,6 +218,24 @@ describe('a master\'s definition pushed to its children', () => {
     // A push takes it for the same reason, and its name is true of both.
     expect(w.store.listSnapshots('c').map((s) => s.label)).toEqual(['before its setup values or definition changed']);
     expect(w.asked).toEqual(['turn c', 'sync c']);
+  });
+
+  it('leaves a child alone that has a field the master\'s text lost, given back while it waited (a snapshot restored), and says why; one that is stopped holds nothing up (HB-2110)', async () => {
+    const own = { soul: '# The soul of {{town}}\n' };
+    const w: World = world(async (id) => { if (id === 'back') w.store.setAgentParamState('back', { town: 'Ogdenville' }, own); });
+    w.agent('m', { params: [TOWN] });
+    w.store.setAgentParamState('m', { town: 'Springfield' }, { soul: '# The kind soul of Springfield\n' }); // saved in the app, its value shown
+    for (const id of ['back', 'c']) w.agent(id, { parent: 'm', soul: '# The soul of Ogdenville\n' });
+    w.agent('s', { parent: 'm', state: 'STOPPED' });
+    w.store.setAgentParamState('s', { town: 'Ogdenville' }, own);
+    const r = await w.d.push.push(w.store.getAgent('m')!, OWNER, (id) => w.store.getAgent(id));
+    expect(r).toMatchObject({ ok: true, body: { pushed: 1, results: expect.arrayContaining([
+      { id: 'c', name: 'Agent c', ok: true },
+      { id: 'back', name: 'Agent back', ok: false, error: expect.stringMatching(/^Agent m's SOUL\.md no longer uses \{\{town\}\} .*, which it still has: .*In Agent m, put \{\{town\}\} back/) },
+      { id: 's', name: 'Agent s', ok: false, error: 'not running (STOPPED)' },
+    ]) } });
+    expect(w.files.get(workspacePath('back', 'SOUL.md'))).toBe('# The soul of Ogdenville\n');
+    expect(w.store.listSnapshots('back')).toEqual([]);
   });
 
   it('words a held child’s result for its owner when the master read finishes', async () => {

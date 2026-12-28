@@ -26,6 +26,17 @@ export function modelOverrideProblem(profile: AIProfile, model: string | null | 
   return undefined;
 }
 
+/**
+ * A local model server's address, as the agents need it: Ollama and the servers
+ * like it answer a chat under /v1, and print their address without it. Kept as
+ * typed, it passed the check when the source was added, and no agent on it could
+ * ever answer (HB-2172). An address with a path of its own is left alone.
+ */
+export function localModelUrl(raw: string): string {
+  const u = URL.canParse(raw) ? new URL(raw) : undefined;
+  return u && u.pathname === '/' && !u.search && !u.hash ? `${u.href}v1` : raw;
+}
+
 /** A machine-login Max source is this machine's ~/.claude: an agent on a runner cannot reach it. */
 export const machineLoginOnly = (p: AIProfile): boolean => p.vendor !== 'local' && p.kind === 'subscription' && !p.secretRef;
 

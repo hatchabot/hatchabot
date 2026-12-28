@@ -16,7 +16,7 @@ rechecking, and opening the console do not start recording.
    runtime's existing credential selection. It does not create credentials.
    If settings change during setup, recheck before trying again.
 3. If credentials are missing, open **Voice key settings**. A machine owner
-   can save a shared Gemini key under Connections → Voice & media. Rebuild
+   can save a shared Gemini key under Settings → AI → Voice & media. Rebuild
    each agent that needs the key, then recheck. A Google or OpenAI AI source
    can instead supply its own supported credentials; an Anthropic text
    subscription alone does not provide browser Talk credentials. A saved key
@@ -105,7 +105,7 @@ their access to settings or other conversations.
 
 ## Telegram voice notes are a separate path
 
-**Settings → Connections → Voice & media** holds the shared Gemini key for
+**Settings → AI → Voice & media** holds the shared Gemini key for
 Telegram voice-note transcription. A saved key is not a verified recording
 or a successful transcription. Its changes reach an agent at its next
 **Rebuild**; an agent using a Google AI profile gets that profile's own key

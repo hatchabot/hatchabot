@@ -468,8 +468,8 @@ describe('an import onto a runner whose image cannot be built there (HB-1515 re-
     // Was: "could not be built here: no image on this machine is built the way … Build … on this machine (…), then try again, or run it on this machine's default image".
     expect(said).toContain(`the image ${tag} could not be built on Laptop: no image on Laptop is built the way ${tag}'s base is: hatchabot-runtime:latest runs OpenClaw 2026.9.6, not 2026.9.8.`);
     // Cut at a word in the room an import's rolled-back reason keeps (HB-1333), the copy said first.
-    expect(said).toContain("make it this machine's default and copy it to Laptop (Settings → Hosts → Check, then Install image or Update image");
-    expect(said).not.toContain('this machine (Settings → Advanced → Runtime images), then try again');
+    expect(said).toContain("make it this machine's default (Settings → Advanced → Runtime images) and copy it to Laptop (Settings → Hosts → Check, then Install image or Update image");
+    expect(said).not.toContain('this machine (ask the Hatchabot agent), then try again');
     expect(runner.built).toEqual([]);
   });
 });
@@ -586,7 +586,7 @@ describe('Move — the pinned image travels as its recipe (item 5, 2026-09-23)',
     expect(back.statusCode).toBe(409);
     const said = back.json().error as string;
     // Was: "…make it this machine's default and install it on This machine (fixture-box) (Settings → Hosts → Install image), then try again, or run it on that machine's default image".
-    expect(said).toContain("on this machine (Settings → Advanced → Runtime images), then try again, or run it on this machine's default image");
+    expect(said).toContain("on this machine (ask the Hatchabot agent), then try again, or run it on this machine's default image");
     expect(said).not.toContain('Install image');
     expect(said).not.toContain("that machine's");
     expect(here.built).toEqual([]);

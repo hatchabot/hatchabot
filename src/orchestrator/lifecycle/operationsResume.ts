@@ -4,7 +4,7 @@ import { PendingClassDetachError } from '../coordination/classDetach.js';
 import type { AppShutdown } from '../../util/appShutdown.js';
 import type { ChannelProvisioner } from '../../channels/channel.js';
 import type { Agent } from '../../domain/types.js';
-import type { RuntimeProvider, RuntimeStatus } from '../../providers/provider.js';
+import { containerIn, type RuntimeProvider, type RuntimeStatus } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { AgentHoldKind, BudgetPauseRow, Store } from '../../store/store.js';
 import type { InstallDeps } from '../apps/apps.js';
@@ -16,18 +16,18 @@ import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { recoverMigrate, resumeMigrate, type MigrateDeps } from '../transfer/migrate.js';
 import { recoverMoveHost, resumeMoveHost } from '../transfer/moveHost.js';
 import { atPointForTests, BACKGROUND_KINDS, currentBootId, FILES_REPLACED_BY, handleFor, isFinished, markInterrupted, noteFilesReplacing, rethrowIfCrash, settleOwedStart, startOwedIn, stepReached, type OpKind, type Operation, type OperationRecorder, type StartAfter } from '../coordination/operations.js';
-import { recoverOwedHookAttempts } from '../provisioning/readiness.js';
+import { recoverOwedHookAttempts, waitForHealthy } from '../provisioning/readiness.js';
 import { owesGatewayRenewal, settleGatewayReplacement } from '../provisioning/adoptedGateway.js';
 import { deferBudgetRebuild, finishInterruptedRebuild, unidentifiedRebuild } from '../provisioning/rebuild.js';
 import { reapplyCurrentSettings } from '../provisioning/runtimeSpec.js';
 import { runProvisionSteps } from '../provisioning/setup.js';
-import type { JudgedImage, ProvisionDeps } from '../provisioning/provisionDeps.js';
+import { defaultSleep, type JudgedImage, type ProvisionDeps } from '../provisioning/provisionDeps.js';
 import { NO_OPS_DOOR } from '../../ops/opsServer.js';
 import { applyReconcileRule } from './reconcile.js';
 import { recoverSnapshotRestore, resumeSnapshotRestore } from '../files/snapshots.js';
 import { resumeImport, resumeShareImport, startCutOffDownloads } from '../transfer/transfer.js';
 import { recoverAdoptWorkspace, resumeAdoptWorkspace } from '../transfer/adopt.js';
-import { stopAndConfirm } from '../coordination/quiesce.js';
+import { stopAndConfirm, UnconfirmedStop } from '../coordination/quiesce.js';
 import { underWay } from '../../util/queues.js';
 import { machineTz, monthKey, pausedOverRebuild, resumeStillAuthorized } from '../usage/budgets.js';
 
@@ -377,7 +377,9 @@ export const RECOVERY_AT_START = {
     'owed-hook-attempt': { resume: recoverOwedHookAttempts },
     'capability-alerts': { leave: 'Keep confirmed missing features until the next successful capability check.' },
     'pending-image': { leave: 'A guard counted only while the import or move that wrote it is its agent\'s and has not ended (followersOf, tagPublish.ts): one left after that ends does nothing, under a later one too.' },
+    'not-answering': { leave: 'The next sweep counts on from it, or clears it once the gateway answers (HB-2147).' },
     'instruction-alert': { leave: 'The next usage pass compares its reading of the instruction files with what the trail last said, and says a change once (HB-0518).' },
+    'copy-without-bot': { leave: 'A fact Archive and Delete read: the copies made since the agent last ran left its Telegram bot here (HB-2132).' },
   } as const satisfies Record<AgentHoldKind, HoldRule>,
 } as const;
 
@@ -405,8 +407,10 @@ async function runKind(ctx: ResumeContext, op: Operation, action: string | undef
  * A rebuild or a setup after a restart (the design's provision / rebuild
  * row): reconcile's rules, applied on purpose, the outcome on the record. A
  * rebuild still waiting its turn — or cut off before it touched the container
- * (its snapshot, its checkpoint turn) — is queued again. A machine that does
- * not answer leaves it interrupted, asked again by the 10-minute pass.
+ * (its snapshot, its checkpoint turn) — is queued again. A gateway that does
+ * not answer is waited for as after its start, and stopped if it stays away.
+ * A machine that does not answer leaves it interrupted, asked again by the
+ * 10-minute pass.
  */
 async function resumeBackground(ctx: ResumeContext, op: Operation, held?: Reservation): Promise<void> {
   const h = handleFor(ctx.operations, op.id);
@@ -465,6 +469,36 @@ async function resumeBackground(ctx: ResumeContext, op: Operation, held?: Reserv
     return;
   }
   if (!stillRecovering()) return;
+  /** The container this rebuild made, or the one it was to replace. A setup has only its own. */
+  const known = (s: RuntimeStatus | undefined): boolean => {
+    if (op.kind !== 'rebuild' || !s || s.phase === 'unknown' || s.phase === 'absent') return true;
+    const replacement = !!s.instanceRef && !!op.params.buildRevision && s.buildRevision === op.params.buildRevision
+      && s.instanceRef === op.params.replacementRef;
+    const predecessor = !!s.instanceRef && s.instanceRef === op.rebuildPredecessor;
+    return replacement || predecessor;
+  };
+  // Up, and its gateway not answering: still starting (its machine came up with
+  // Hatchabot), too busy, or it quit and Docker is starting it again. One look
+  // cannot tell which: it was called FAILED, and its container went on under
+  // that card, polling its bot (HB-2096, HB-2098). Waited for as after its
+  // start, then; one that stays away is stopped, and the rule says so. The
+  // agent is held from here to the end: another pass could be in this wait too.
+  const away = (s: RuntimeStatus | undefined): boolean =>
+    (s?.phase === 'starting' || (s?.phase === 'running' && !s.healthy)) && known(s) && (op.kind === 'rebuild' || !agent.pendingAction);
+  if (away(status)) {
+    const again = (mine?: Reservation) => resumeBackground(ctx, op, mine);
+    if (!held?.held) return op.kind === 'rebuild' ? whileBusy(agent.id, 'rebuild', again) : whileBusy(agent.id, 'provision', again);
+    const ref = agent.runtimeRef!;
+    status = await waitForHealthy(provider, ref, ctx.sleep ?? defaultSleep, 120).catch((err: unknown) => {
+      rethrowIfCrash(err);
+      return provider.status(ref, true);
+    });
+    if (!stillRecovering()) return;
+    if (away(status)) {
+      await stopAndConfirm(provider, containerIn(status) ?? ref);
+      status = await provider.status(ref, true);
+    }
+  }
   const base = ctx.logFor?.(agent.id) ?? (() => {});
   // "Not answering" is said by reconcile's own sweep; asked again every 10 minutes, it would repeat.
   const log = (e: string, d: Record<string, unknown>) => { if (e !== 'reconcile.host_unreachable') base(e, d); };
@@ -501,14 +535,9 @@ async function resumeBackground(ctx: ResumeContext, op: Operation, held?: Reserv
   };
   // A rebuild likewise: up after its new container was made, its steps after
   // health (sources, hook, parked schedules) had not run (HB-0301).
-  if (op.kind === 'rebuild' && status && (status.phase === 'running' || status.phase === 'stopped')) {
-    const replacement = !!status.instanceRef && !!op.params.buildRevision && status.buildRevision === op.params.buildRevision
-      && status.instanceRef === op.params.replacementRef;
-    const predecessor = !!status.instanceRef && status.instanceRef === op.rebuildPredecessor;
-    if (!replacement && !predecessor) {
-      unidentifiedRebuild(ctx.store, agent.id, h);
-      return;
-    }
+  if (!known(status)) {
+    unidentifiedRebuild(ctx.store, agent.id, h);
+    return;
   }
   if (op.kind === 'rebuild' && status?.phase === 'running' && status.healthy) {
     if (!op.params.buildRevision || status.buildRevision !== op.params.buildRevision || status.instanceRef !== op.params.replacementRef) {
@@ -724,6 +753,7 @@ export async function recoverOperation(ctx: ResumeContext, opId: string, action:
     then = op.agentId ? await whileBusy(op.agentId, 'recover-operation', run) : await run();
   } catch (err) {
     if (err instanceof PendingClassDetachError) throw new RecoverError(err.userMessage);
+    if (err instanceof UnconfirmedStop) throw new RecoverError(err.message);
     if (err instanceof AgentBusyError) throw new RecoverError('It is busy with this already — wait a moment.');
     const msg = (err as { userMessage?: string }).userMessage;
     if (msg) throw new RecoverError(msg);
@@ -746,13 +776,12 @@ export async function recoverOperation(ctx: ResumeContext, opId: string, action:
 export async function retryHeldOperations(ctx: ResumeContext): Promise<void> {
   RECOVERY_AT_START.holds['owed-hook-attempt'].resume(ctx.store, ctx.operations.journal);
   for (const op of queuedBeforeBoot(ctx)) await resumeOne(ctx, op);
-  for (const op of ctx.store.operationsWithStatus(['running'])) {
-    if (op.kind === 'base-build' && op.step === 'checking-tags') await resumeOne(ctx, op);
-    if (op.kind === 'rebuild' && op.agentId && op.step && !ctx.isInFlight?.(op.agentId)
-        && (op.step === 'rebuilt' || ctx.store.getAgent(op.agentId)?.state === 'REBUILDING')) await resumeOne(ctx, op);
-  }
+  const unsettled = ctx.store.operationsWithStatus(['running']).filter((op) => (op.kind === 'base-build' && op.step === 'checking-tags')
+    || (op.kind === 'rebuild' && !!op.agentId && !!op.step && !ctx.isInFlight?.(op.agentId)
+      && (op.step === 'rebuilt' || ctx.store.getAgent(op.agentId)?.state === 'REBUILDING')));
   // One the boot pass could not take (the agent was busy then) is settled now.
-  for (const op of ctx.store.operationsWithStatus(['interrupted'])) await resumeOne(ctx, op);
+  // Side by side, as there: a rebuild may wait minutes for its gateway.
+  await Promise.all([...unsettled, ...ctx.store.operationsWithStatus(['interrupted'])].map((op) => resumeOne(ctx, op)));
   for (const op of ctx.store.rebuildsOwingContext()) await resumeOne(ctx, op);
   // A share import out of its recipient's sight, whose last try failed (HB-1714).
   for (const op of heldShareImportsOutOfSight(ctx)) await resumeOne(ctx, op);

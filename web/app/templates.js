@@ -532,7 +532,7 @@ async function downloadAgent(id, name) {
         : 'For a backup, archive or delete can return Telegram to the pool and make Discord and Slack available to another agent here.';
       purpose = await askChoice(`Download "${name}"?`,
         `The agent will be stopped here. The file contains members, memory and private settings. Keep it private.${channelsLostOnExport(id)}${budgetSwitchLostOnExport(id)}\n\n` +
-        `For a copy to keep, Restore starts web-only. You can then choose a pool bot or paste a new token. ${keep}\n\nA copy to run elsewhere can carry its Telegram bot. Only the machine owner can include a shared house bot. Archive or Delete leaves Telegram out of the pool here. Archive keeps Discord and Slack for this agent’s restore alone. Delete forgets the Discord and Slack tokens here.`,
+        `For a copy to keep, Restore starts web-only. You can then choose a pool bot or paste a new token. ${keep}\n\nA copy to run elsewhere can carry its Telegram bot. Only the machine owner can include a shared house bot. Archive or Delete leaves a bot that the copy carries out of the pool here. Archive keeps Discord and Slack for this agent’s restore alone. Delete forgets the Discord and Slack tokens here.`,
         [['run-elsewhere', 'A copy to run elsewhere'], ['keep', 'A copy to keep', true]], signal);
       return !!purpose;
     },
@@ -573,7 +573,9 @@ function renderGallery() {
 }
 
 async function cloneAgent(id, name) {
-  const cn = await askText(`Name for the clone of "${name}":`, { value: `${name} (copy)` });
+  // A name holds 64 characters: a long one is cut to leave room, as the server cuts it (src/domain/copyName.ts).
+  const given = `${String(name).slice(0, 57).replace(/[\uD800-\uDBFF]$/, '').trimEnd()} (copy)`;
+  const cn = await askText(`Name for the clone of "${name}":`, { value: given });
   if (cn === null) return;
   try {
     const res = await api(`/v1/agents/${id}/clone`, { method: 'POST', body: { name: cn, telegram: false } });
@@ -599,7 +601,7 @@ async function cloneAgent(id, name) {
  */
 let archivePending = null;
 /** Where its bot goes, as the server decides it (archive.ts copyElsewhere): the same split as del(), and nothing about a bot when it has none (HB-0418). */
-const archiveBotLeftToCopy = (a, state) => !!a?.botUsername && !!a.exportedAt && state !== 'RUNNING';
+const archiveBotLeftToCopy = (a, state) => !!a?.botUsername && !!a.exportedAt && !a.botStayed && state !== 'RUNNING';
 function archiveBotWords(a, state) {
   if (!a?.botUsername) return '';
   const restore = 'When you restore it, it gets a DIFFERENT bot with a new link to send to members; the current link stops working.';
@@ -850,6 +852,11 @@ async function loadMasterProposals() {
     texts.fill($('proposalsList'));
   } catch (e) { if (!stale()) $('proposalsList').innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
+/** What became of a push, each child it did not reach by name: Push's words and Merge + Push's (HB-2204). */
+const pushedTo = (r) => {
+  const bad = r.results.filter(x => !x.ok);
+  return `to ${r.pushed}/${r.results.length} children${bad.length ? ` — skipped: ${bad.map(b => `${b.name} (${b.error})`).join(', ')}` : ''}`;
+};
 async function resolveProposal(pid, action, push) {
   const forId = proposalsMasterId;
   if (push) {
@@ -859,7 +866,8 @@ async function resolveProposal(pid, action, push) {
   }
   try {
     const r = await api(`/v1/agents/${forId}/proposals/${encodeURIComponent(pid)}/resolve`, { method: 'POST', body: { action, push } });
-    toast(action === 'dismiss' ? 'Dismissed.' : `Merged into the master's AGENTS.md${push ? ` — pushed to ${r.pushed} child(ren)` : ''}.`, 8000);
+    const told = !push ? '.' : r.results ? ` — pushed ${pushedTo(r)}.` : `, but not pushed to the children: ${r.pushError}`;
+    toast(action === 'dismiss' ? 'Dismissed.' : `Merged into the master's AGENTS.md${told}`, push ? 10000 : 8000);
     await loadMasterProposals();
   } catch (e) {
     toast(e.message, 10000);
@@ -878,8 +886,7 @@ async function pushDefinition(id, masterName) {
   , { yes: 'Push', danger: true })) return;
   try {
     const r = await api(`/v1/agents/${id}/push-definition`, { method: 'POST', body: {} });
-    const bad = r.results.filter(x => !x.ok);
-    toast(`Pushed to ${r.pushed}/${r.results.length} children${bad.length ? ` — skipped: ${bad.map(b => `${b.name} (${b.error})`).join(', ')}` : ''}.`, 10000);
+    toast(`Pushed ${pushedTo(r)}.`, 10000);
   } catch (e) { toast(e.message, 10000); }
 }
 

@@ -1,6 +1,7 @@
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeStatus } from '../../providers/provider.js';
 import type { BudgetStore } from '../../store/budgetStore.js';
+import type { UsageStore } from '../../store/usageStore.js';
 import type { BudgetPauseRow, BudgetRow, SpendAlertRow, Store } from '../../store/store.js';
 import { hourMix } from './usage.js';
 import { REMAKES_RUNTIME, rethrowIfCrash, settleStartsOwedOn, type OpKind } from '../coordination/operations.js';
@@ -51,6 +52,8 @@ export const PAUSE_WAIT_MS = 20 * 60_000;
 export const DOWNGRADE_RETRY_MS = 3_600_000;
 /** The budget mark kept when its 100% message said a switch did not take; told once a later one takes. */
 const LATE_SWITCH = 101;
+/** A month's figure this far under what was told of it was corrected (HB-2170). Nearer, it may only waver around it, and would be told each time. */
+const CORRECTED_UNDER = 0.9;
 /**
  * How a switch to a cheaper model ends when a class moves its agent to
  * another AI source and that drops the cheaper model (classChanges.ts
@@ -108,7 +111,8 @@ const refusalsOf = (store: BudgetDeps['store']) => { let m = refusals.get(store)
 /** Cost days are kept this long (last month and this one, with room). */
 const KEEP_DAYS = 100;
 
-const DAY = 86_400_000;
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
 const r2 = (x: number) => Math.round(x * 100) / 100;
 
 export const machineTz = (): string => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; } };
@@ -160,15 +164,21 @@ export function hourDays(tz: string): (hour: string) => string | undefined {
  * a model with no known price (OpenAI's and Google's, today). Their cost is not
  * $0, it is unknown: they are kept apart so the page and a budget can say so
  * (HB-0402). `local`: the agent's source is local, so nothing of it is billed.
+ * `importedAt`: only what it used here counts, and the day it came is there
+ * while the window reaches it, to replace what an older release filed (HB-2169).
  */
-export function dailyCosts(p: StoredProfile | undefined, tz: string, opts: { local?: boolean; dayOf?: (hour: string) => string | undefined } = {}): { days: Map<string, number>; unpriced: Map<string, number>; partialDay?: string } {
+export function dailyCosts(p: StoredProfile | undefined, tz: string, opts: { local?: boolean; dayOf?: (hour: string) => string | undefined; importedAt?: string } = {}): { days: Map<string, number>; unpriced: Map<string, number>; partialDay?: string } {
   const days = new Map<string, number>();
   const unpriced = new Map<string, number>();
   if (!p?.models) return { days, unpriced };
   const perDay = new Map<string, Map<string, TokenMix>>();
   const dayOf = opts.dayOf ?? hourDays(tz);
+  const own = opts.importedAt ? firstOwnHour(opts.importedAt) : '';
+  const cameAt = Date.parse(opts.importedAt ?? '');
+  if (p.since && cameAt >= p.since) perDay.set(dayKey(cameAt, tz), new Map());
   for (const [model, s] of Object.entries(p.models)) {
     for (const [h, v] of Object.entries(s.h ?? {})) {
+      if (h < own) continue;
       const d = dayOf(h);
       if (d === undefined) continue;
       const byModel = perDay.get(d) ?? new Map<string, TokenMix>();
@@ -189,20 +199,31 @@ export function dailyCosts(p: StoredProfile | undefined, tz: string, opts: { loc
   return { days, unpriced, ...(p.since ? { partialDay: dayKey(p.since, tz) } : {}) };
 }
 
+/**
+ * The first whole UTC hour ("2026-10-09T14") an agent that came from a copy was
+ * here for. Its transcripts are counted by the hour, so the one it came in, part
+ * its old self's, is left out (HB-2169).
+ */
+export const firstOwnHour = (importedAt: string) => new Date(Math.ceil(Date.parse(importedAt) / HOUR) * HOUR).toISOString().slice(0, 13);
+
 /** Write every agent's cost days from what the sampler stored. */
 export function recordCostDays(
-  store: Pick<Store, 'listAllActiveAgents' | 'modelProfiles' | 'getAIProfile' | 'setCostDays' | 'pruneCostDays'>,
+  store: Pick<Store, 'listAllActiveAgents' | 'modelProfiles' | 'getAIProfile' | 'setCostDays' | 'pruneCostDays'> & { usage: Pick<UsageStore, 'importedAt' | 'dropUseBefore'> },
   tz: string, now = Date.now(),
 ): void {
   const agents = store.listAllActiveAgents().filter((a) => a.state !== 'DELETED');
   const profiles = store.modelProfiles(agents.map((a) => a.id)) as Map<string, { profile: StoredProfile; at: string }>;
   // One zone for the whole pass: each hour's day worked out once, for every agent (HB-0893).
   const dayOf = hourDays(tz);
+  const imported = store.usage.importedAt([...profiles.keys()]);
   for (const [id, { profile }] of profiles) {
     if (profile.hourly !== true && !Object.values(profile.models ?? {}).some((s) => s.h && Object.keys(s.h).length)) continue;
     const agent = agents.find((a) => a.id === id);
-    const local = !!agent && store.getAIProfile(agent.aiProfileId)?.vendor === 'local';
-    const { days, unpriced, partialDay } = dailyCosts(profile, tz, { local, dayOf });
+    // The source its container runs, as every other cost reads it: during a switch the one chosen is not it yet (HB-1579).
+    const local = !!agent && store.getAIProfile(agent.appliedProfileId ?? agent.aiProfileId)?.vendor === 'local';
+    const importedAt = imported.get(id);
+    if (importedAt) store.usage.dropUseBefore(id, dayKey(Date.parse(importedAt), tz), firstOwnHour(importedAt));
+    const { days, unpriced, partialDay } = dailyCosts(profile, tz, { local, dayOf, importedAt });
     if (days.size) store.setCostDays(id, days, partialDay, unpriced);
   }
   store.pruneCostDays(dayKey(now - KEEP_DAYS * DAY, tz));
@@ -503,7 +524,7 @@ export function budgetLine(v: BudgetView, whose: string): string {
 
 export interface BudgetDeps {
   store: BudgetStorage<
-    'addBudgetMark' | 'budgetMark' | 'markBudgetTold' | 'pruneBudgetMarks' | 'addBudgetPause' | 'closeBudgetPause'
+    'addBudgetMark' | 'budgetMark' | 'markBudgetTold' | 'dropBudgetMarks' | 'pruneBudgetMarks' | 'addBudgetPause' | 'closeBudgetPause'
     | 'spendAlertState' | 'setSpendAlertState' | 'pruneSpendAlertState',
     'listBudgets' | 'getBudget' | 'getBudgetPause' | 'listBudgetPauses' | 'openBudgetPauses' | 'resumeBudgetPause'
     | 'retagBudgetPause' | 'getSpendAlert' | 'listSpendAlerts' | 'usageCursor' | 'agentHold' | 'agentHolds' | 'setAgentHold'
@@ -988,11 +1009,15 @@ export async function runBudgets(deps: BudgetDeps, now = Date.now(), opts: { rec
   for (const b of scoped) {
     const spent = b.scope === MACHINE ? machineSpent : spend.get(b.scope) ?? 0;
     const level = levelOf(spent, b.usd);
+    // Told of a limit the corrected figure is below again (HB-2170), it would be stopped later without a word.
+    store.budgets.dropBudgetMarks(b.scope, month, spent / CORRECTED_UNDER, b.usd);
     if (!level) continue;
     const agent = b.scope === MACHINE ? agents.find((a) => a.ownerId === b.ownerId && a.ops) : byId.get(b.scope);
     const pool = b.scope === MACHINE ? agents : agent ? [agent] : [];
     // Act first, so the message says what happened.
     const acted: Array<{ a: Agent; to?: string; stopped?: boolean }> = [];
+    // Taken over by hand after a pause or a switch this month: left alone until the 1st, and said so.
+    const left: Agent[] = [];
     let deferred = 0;
     // The 100% mark is set when it is first reached, told or not: a pause waits from then.
     const fresh100 = level === 100 && store.budgets.addBudgetMark(b.scope, month, 100, b.usd, nowIso);
@@ -1021,7 +1046,7 @@ export async function runBudgets(deps: BudgetDeps, now = Date.now(), opts: { rec
         const a = store.getAgent(listed.id);
         if (!a || !pausable(a)) continue;
         const prior = store.getBudgetPause(a.id, month);
-        if (prior?.resumedBy === 'owner' && prior.kind === 'pause') continue; // started by hand after a pause: runs on until the 1st
+        if (prior?.resumedBy === 'owner' && prior.kind === 'pause') { left.push(a); continue; } // started by hand after a pause: runs on until the 1st
         // Already paused (running again: a rebuild started it). A cheaper model another
         // budget chose does not hold a pause back: pausing is the stronger (#101).
         if (prior && !prior.resumedAt && prior.kind === 'pause' && a.state !== 'RUNNING') continue;
@@ -1142,6 +1167,7 @@ export async function runBudgets(deps: BudgetDeps, now = Date.now(), opts: { rec
         const a = store.getAgent(listed.id);
         if (!a?.runtimeRef || !switchable(a)) continue;
         const prior = store.getBudgetPause(a.id, month);
+        if (prior?.resumedBy === 'owner') left.push(a);
         if (prior?.resumedBy === 'owner' || (prior && !prior.resumedAt)) continue;
         // Its class moved it to another source, which ended this month's
         // switch: judged again on that source once the rebuild its switch
@@ -1208,7 +1234,7 @@ export async function runBudgets(deps: BudgetDeps, now = Date.now(), opts: { rec
       const did = acted.length || lv !== 100 ? acted : store.listBudgetPauses({ open: true, month })
         .filter((p) => p.scope === b.scope && p.kind === b.atLimit)
         .map((p) => ({ a: byId.get(p.agentId) ?? agent, ...(p.toModel ? { to: p.toModel } : {}), ...(p.alreadyStopped ? { stopped: true } : {}) }));
-      const text = budgetMessage(b, spent, lv as 80 | 100, month, agent, did, now, tz, refused, b.scope === MACHINE ? mostly(b.ownerId) : undefined);
+      const text = budgetMessage(b, spent, lv as 80 | 100, month, agent, did, now, tz, refused, b.scope === MACHINE ? mostly(b.ownerId) : undefined, left);
       const ok = await deps.tell(b.ownerId, agent, text).catch(() => false);
       if (ok || fresh) deps.log?.('budget.told', { agentId: agent.id, scope: b.scope === MACHINE ? MACHINE : 'agent', level: lv, told: ok });
       if (!ok) continue;
@@ -1249,6 +1275,11 @@ export async function runBudgets(deps: BudgetDeps, now = Date.now(), opts: { rec
       // A step changed without being primed: count from today's spend.
       if (progress && progress.stepUsd !== al.stepUsd) {
         store.budgets.setSpendAlertState(al.scope, month, al.stepUsd, k, null);
+        return;
+      }
+      // Told of steps the corrected figure is below again: they are told when they are passed (HB-2170).
+      if (progress && spent < progress.kTold * al.stepUsd * CORRECTED_UNDER) {
+        store.budgets.setSpendAlertState(al.scope, month, al.stepUsd, k, progress.toldAt ?? null);
         return;
       }
       return progress ?? { stepUsd: al.stepUsd, kTold: 0 };
@@ -1322,11 +1353,11 @@ export const newAgentStep = envSettings.newAgentAlertEvery.read;
 /**
  * The chat message for a budget mark; `acted`: what the budget paused or moved this pass
  * (`stopped`: recorded on an agent that was already stopped by hand, which the budget
- * neither stopped nor will start).
+ * neither stopped nor will start); `left`: those it leaves alone, taken over by hand since.
  */
-export function budgetMessage(b: BudgetRow, spent: number, level: 80 | 100, month: string, agent: Agent, acted: Array<{ a: Agent; to?: string; stopped?: boolean }>, now: number, tz: string, refused: Agent[] = [], mostly?: MachineMostly): string {
+export function budgetMessage(b: BudgetRow, spent: number, level: 80 | 100, month: string, agent: Agent, acted: Array<{ a: Agent; to?: string; stopped?: boolean }>, now: number, tz: string, refused: Agent[] = [], mostly?: MachineMostly, left: Agent[] = []): string {
   // The machine's at 100%: the agent with most of its month, named with the way out (HB-2025).
-  if (level === 100 && b.scope === MACHINE && mostly) return `${budgetMessage(b, spent, level, month, agent, acted, now, tz, refused)}\n${mostlyWords(mostly, b.atLimit, month, spent)}`;
+  if (level === 100 && b.scope === MACHINE && mostly) return `${budgetMessage(b, spent, level, month, agent, acted, now, tz, refused, undefined, left)}\n${mostlyWords(mostly, b.atLimit, month, spent)}`;
   const whole_ = b.scope === MACHINE;
   const whose = whole_ ? 'This Hatchabot' : `"${agent.name}"`;
   const of = `${whole(b.usd)} budget for ${monthName(month)}`;
@@ -1341,6 +1372,11 @@ export function budgetMessage(b: BudgetRow, spent: number, level: 80 | 100, mont
     return `💵 Hatchabot: ${whose} has used ${Math.round((spent / b.usd) * 100)}% of its ${of} (${money(spent)})${pace ? `, on pace for ${money(pace)}` : ''}.${then}\nAsk me to raise the budget or to make ${whole_ ? 'the agents' : 'it'} cheaper.`;
   }
   const n = acted.length;
+  // Said to be paused, or on the cheapest model already, it ran on with nobody told (HB-2170).
+  if (b.atLimit !== 'warn' && !n && !refused.length && left.length) {
+    const many = whole_ && left.length > 1, it = many ? 'them' : 'it';
+    return `💵 Hatchabot: ${whose} has used its ${of} (${money(spent)}): ${!whole_ ? 'it is' : many ? `${left.length} agents are` : `"${left[0]!.name}" is`} left as ${many ? 'they are' : 'it is'} until ${next}, taken over by hand after a budget acted this month.\nStop ${it} in the app, or ask me to make ${it} cheaper, to spend less.`;
+  }
   if (b.atLimit === 'pause') {
     // Stopped by hand when the limit came: the budget stopped nothing and starts nothing,
     // so neither "paused until the 1st" nor "raise the budget to start it" would be true.

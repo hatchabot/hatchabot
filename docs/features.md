@@ -101,7 +101,7 @@ The header holds:
   actions**, **Settings** and **New** are buttons in the header beside your
   account. The numbers the old dashboard showed live under Usage and
   Resources, the machine line at the foot of the home screen, and Settings →
-  Telegram (Chris, 2026-09-26; Status retired 2026-10-05).
+  Messaging → Telegram (Chris, 2026-09-26; Status retired 2026-10-05).
 - **The foot of the home screen**: **Activity** — the newest dozen events
   (rebuilds, members let in, snapshots, failures in red), read with the list
   at most every 30 seconds, foldable; **See all** opens the full log (filter by
@@ -113,8 +113,9 @@ The header holds:
   Under it, for the machine's owner, **the machine
   line**: each machine and its agents (a runner says whether it answers),
   the latest backup (late, incomplete or keyless in amber), the OpenClaw
-  version. A runner that is not answering and backups that are late are also
-  **Alerts** on the Hatchabot agent's tile. What needs you shows at the top
+  version. A runner that is not answering, a machine whose Docker is not
+  running and backups that are late are also **Alerts** on the Hatchabot
+  agent's tile. What needs you shows at the top
   (**Alerts**) and under View by → **Alerts**. Until you have a
   manager, a box at the top of the home screen offers to set one up.
 - **The setup guide doesn't disappear.** Until the first agent exists it shows
@@ -125,9 +126,9 @@ The header holds:
   tailnet it names that address and shows a QR for the phone, rather than
   handing out a command — and **check a backup has run**. Every
   step is ticked from live state, never from "you have seen this", so it is
-  still honest a month later. **Setup** sits in the top bar next to Settings,
-  with a badge counting what is left; there is also an entry in the account
-  menu.
+  still honest a month later. While something is left it is one folded line
+  above the agents, **⚑ Setup — N of M done · K left**; after that, **Setup
+  guide** in the account menu still opens it.
 - **Alerts** collects what needs you: changes your manager prepared
   (Confirm / Cancel; its cost and model changes are items under Usage →
   Recommended since v2.158.0), the ones that were confirmed and then *failed*, with the
@@ -162,8 +163,8 @@ The header holds:
   confirmation that makes you type the agent's name, because a drag is a fast,
   imprecise gesture and deleting is the one thing that cannot be undone. On a phone, press and hold,
   then drag; an ordinary swipe still scrolls. Every drop has a keyboard way
-  too, and the strips say where: the agent's Overview → **Group** (including
-  ＋ New group…), Advanced → **Archive**, and Advanced → **Delete…**.
+  too: the agent's Overview has **Group** (including ＋ New group…) and, at its
+  foot, **📥 Archive** and **Delete…**.
 - **An icon's menu.** Right-click one of your agents' icons (or press the
   keyboard's menu key, or Shift+F10, on it) for **Open**, **Settings**,
   **Stop** or **Start** (**Wake**, **Retry**, **Restore…** where those
@@ -190,13 +191,13 @@ The header holds:
   Overview, a few seconds each. A line above the agents shows how far it has
   got (with **Stop**), then what it found: how many were checked, which ones
   are worth a look (each name opens that agent), and how many were not
-  running and so not checked. An agent with a problem shows **Worth a look**
+  running, or out of reach, and so not checked. An agent with a problem shows **Worth a look**
   on its icon, the finding in its tooltip ("Health check: it didn't answer",
   "1 setting to fix: …"), and sits under View by → **Alerts** — **Show under
   Alerts** goes there. The results last until you check again, press ✕ on
   that line, or reload the page; clearing an agent from Alerts does not hide
   a fresh finding.
-- **A red dot at the top left** means the agent has said something in its
+- **A blue dot at the top left** means the agent has said something in its
   console since you last had that console open — a reply that finished after
   you closed it, or a scheduled task's result on an agent with no chat app.
   Opening the console clears it. Messages that went to Telegram, Slack or
@@ -224,8 +225,8 @@ The header holds:
   (over HTTPS, see `docs/tailscale.md`). The **⚙ Settings** button in its bar
   opens the agent's settings. An agent that needs you opens straight to
   settings instead.
-- **Settings are one sheet with tabs**: Overview, Personality, AI, Data,
-  Files, Telegram, Discord, Slack, Sharing, Schedule, Advanced. **Overview** sets
+- **Settings are one sheet with tabs**: Overview, Personality, AI, Data, Files,
+  Telegram, Discord, Slack, Sharing, Schedule, Usage, Advanced. **Overview** sets
   its group and class; **Telegram**, **Discord** and **Slack** each hold that
   app's bot (connect, remove, rooms, re-check); **Sharing** holds members,
   invites and peers; **Data** is delineated into Folders, Git repos,
@@ -240,12 +241,15 @@ The header holds:
   Space changes it).
 - **Every panel slides in from the right** with **‹ Back** at the top. Panels
   stack: Back returns to whatever opened it.
-- **Machine settings have eleven tabs**: You (your account, other accounts,
-  "about you"), AI (sources, plus the voice-notes and web-search keys),
-  Classes (agent classes), Telegram (the bot pool), Discord and Slack (parked
-  bots and apps), Connections (Google accounts), Hosts (runners, other Hatchabot servers), Images (base images first —
-  try a candidate on one agent, promote, delete; building one is the Hatchabot
-  agent's job, not a form here — then derived images), Backups, Security.
+- **Machine settings have nine tabs**: You (your account, other accounts,
+  "about you", reaching this Hatchabot from anywhere), AI (sources, model
+  prices, budgets, plus the voice-notes and web-search keys), Classes (agent
+  classes), Messaging (the Telegram bot pool, parked Discord bots and Slack
+  apps), Connections (Google accounts), Hosts (this machine's defaults, runners,
+  automatic rebuilds), Backups, Security (access tokens, who and what each agent
+  can reach) and Advanced (other Hatchabot servers; the runtime images — try a
+  candidate on one agent, promote, delete; building one is the Hatchabot
+  agent's job, not a form here — and derived images).
   Every section on every tab is drawn inside its own outlined card.
 - **Check an agent's health on its Overview**: the result appears right
   there, not in another panel. After setup, Rebuild or wake, and during the
@@ -294,7 +298,7 @@ remain in their own section.
 
 The bar above the agents: *Groups* is the arrangement
 you made — drag between groups, and under My order within one. The other views bin the same
-agents by **Machine**, **AI source**, **Model**, **Cost** (a week at API
+agents by **Machine**, **Source** (its AI source), **Model**, **Cost** (a week at API
 prices; see [Cost badges](#cost-badges)), **Image** (the fleet default, a
 pinned base image, or each derived image by name), **Pinned** (which image
 an agent is pinned to, or that it follows the fleet default), **Class**, **Status**,
@@ -305,7 +309,7 @@ its container was last built),
 read-only, remembered per device. **Alerts** bins by what wants you, most
 urgent first: Waiting for your choice (a move, import or restore a restart
 cut off, held until you choose — it cannot be cleared), Failed or changed by
-hand, Knocking, To read, To rebuild, Alerts, Fine. An agent you have taken
+hand (or not answering), Knocking, To read, To rebuild, Alerts, Fine. An agent you have taken
 out of the way with 🔕 (on the section's header for everyone in it, or on the
 agent's own sheet under its notices) moves to Fine. Clearing
 remembers what was flagged, so the agent comes back the moment something
@@ -487,7 +491,7 @@ web/app/home.js.
 
 ### Model prices
 
-In Settings → AI sources → 💲 Model prices (also the "model prices" link on
+In Settings → AI → 💲 Model prices (also the "model prices" link on
 Usage): the price list every cost in the app is
 figured from, per model and per million tokens — input, output, cache read,
 cache write (5-minute cache) — older models dimmed, with the date the prices
@@ -598,7 +602,7 @@ Recommended item now names the steps it caused). At most one message an
 hour per agent: steps passed meanwhile come as one, with the latest total. It
 counts from when you set it — steps already passed this month are not told —
 and starts again on the 1st. Set it in the agent's Usage tab (Spending → Tell
-me every $…), in Settings → AI sources → 💵 Budgets (a column for every
+me every $…), in Settings → AI → 💵 Budgets (a column for every
 agent, and a row for the whole machine), by asking the Hatchabot agent
 (`set_spend_alert`, a card), or for every new agent (Settings → Hosts →
 Defaults for this machine, `HATCHABOT_NEW_AGENT_ALERT_EVERY`). The tile's
@@ -610,7 +614,7 @@ both.
 **The monthly limit:** Since v2.121.0, an agent can have a **monthly budget** in US dollars at API
 prices — the cost badges' figures (on a Claude plan an equivalent, not a
 bill). Set it in the agent's **Usage** tab (Monthly budget), in Settings → AI
-sources → 💵 **Budgets** (every agent of yours in one table: this month, last
+→ 💵 **Budgets** (every agent of yours in one table: this month, last
 month, a month at its pace now, and a suggested budget about 1.25× that,
 rounded), or ask the Hatchabot agent (`set_budget`, a card you confirm).
 
@@ -695,7 +699,8 @@ the Alerts line and the tile's tooltip are what you have.
   the day it ran (`practice_usage`), as soon as it answers: its transcript
   went with its temporary folder, so the sampler never counts it.
 - **API**: `GET /v1/budgets`, `PUT /v1/agents/:id/budget` (`{ usd | null,
-  atLimit: "warn" | "pause" }`), `PUT /v1/budgets/machine` (the machine owner).
+  atLimit: "warn" | "pause" | "cheaper" }`; the one left out stays as it is),
+  `PUT /v1/budgets/machine` (the machine owner).
   Budget changes are recorded with compactions and caps (`tokenActions`).
 
 ## Your Hatchabot agent (the manager)
@@ -704,7 +709,7 @@ Until you have one, a box at the top of the home screen offers **Set it
 up**: a management agent of your own, one per account. It is an ordinary OpenClaw agent, so it runs on
 **whichever AI source you have** (Claude, OpenAI, Gemini or a local model),
 has the full console, remembers how you like things run, and can have a
-Telegram bot added later. **💬 Open** talks to it.
+Telegram bot added later. A click on its icon opens its chat.
 
 It can look at everything about your agents (health, logs, usage, their files
 and memory) and it can *prepare* changes: archive, rebuild, switch AI source,
@@ -727,7 +732,7 @@ two, and offers the split with the evidence quoted.
 **It tells you what happened.** When a change it filed is confirmed or
 cancelled, and when a background build ends, Hatchabot posts a short note into
 the agent's own conversation, so the console says how it went instead of going
-quiet. Give the agent its own Telegram bot (its ⚙ Settings → Telegram) and a
+quiet. Give the agent its own Telegram bot (its **Telegram** tab) and a
 waiting change is also pushed to your phone through that bot — one way:
 nothing is ever approved from Telegram, the card is still pressed in the app.
 It can also read the outcome of anything it filed with `list_proposals`.
@@ -747,7 +752,7 @@ More about it:
   care it deserves ("Restarts or interrupts something", "Read carefully"), and
   shows the agent's own reason, marked as its words.
 - **Approve from your phone.** Give the Hatchabot agent its own Telegram bot
-  (its ⚙ Settings → Telegram) and you can ask it for a change from anywhere;
+  (its **Telegram** tab) and you can ask it for a change from anywhere;
   Hatchabot also pushes what needs you — someone asking to join, a card
   waiting — down that channel. The confirmation itself happens in the app,
   where the card says who prepared it and what it will run. (The separate
@@ -765,9 +770,10 @@ More about it:
 what went wrong, quoting any error, and it starts with the known problems:
 `check_known_problem` matches the symptom against the playbook
 (docs/troubleshooting.md, shipped with every release) and answers with the
-entries it most likely is, in full: how to check, the cause, the fix, the
-release that fixed it, said plainly when that release is newer than yours,
-and the playbook file each is in.
+entries it most likely is (three at most), in full: how to check, the cause,
+the fix, the release that fixed it, and the playbook file each is in. The
+playbook it reads is the one of the release this machine runs, so a problem
+found or fixed since is not in it: upgrade, or read the newest on GitHub.
 It returns nothing rather than something wrong. Then it can read further:
 `get_diagnostics`, and `search_source` and `read_source` over the code and
 docs of the release installed here (never `.env`, data, backups or
@@ -1116,7 +1122,7 @@ bottom from the right), so the star stays clear with all of them present.
 app uses no bot unless you tick **Use Telegram** in the New agent form (a clone, a template and an
 app from a repo start the same way). You
 talk to it by clicking its icon, which opens its OpenClaw console, and the
-results of its scheduled tasks arrive there (the red dot on its icon), not on
+results of its scheduled tasks arrive there (the blue dot on its icon), not on
 your phone. The command line keeps its old default: `hatchabot create <name>`
 takes a bot, and `--no-telegram` goes without. Add a bot later from
 its Telegram tab (**Connect**: instant from your pool, or paste a
@@ -1148,18 +1154,18 @@ opt out with `?recycleBot=0`, and the CLI with `hatchabot delete --no-recycle`,
 which forget a bot you gave it; one leased from the pool, on any messaging
 app, goes back there anyway), ready for a future agent.
 
-Bots outlive agents by default: **deleting an agent parks its bot in the
-Bot pool** (⚙ Settings → Messaging → Telegram) — pool-leased and hand-pasted alike — and
-when the pool leases it to the next agent, the bot's display name updates to
+Bots outlive agents by default: **deleting an agent parks its bot in the Bot
+pool** (⚙ Settings → Messaging → Telegram) — pool-leased and hand-pasted alike —
+and when the pool leases it to the next agent, the bot's display name updates to
 that agent's name automatically. **Bots are personal**: a token belongs to
-whoever minted it at BotFather (they can rename or revoke it any time), so
-each user leases only their *own* parked bots plus **shared** house bots
-explicitly donated for the whole server. With Telegram's
-~20-bots-per-account ceiling, every recycled slot counts; remove a bot from
-the pool tab if you truly want its token gone. You can also pre-stock the pool there (paste
-BotFather tokens; verified before storing), after which creation grabs a bot
-instantly — the header shows "N instant bots ready" and the create dialog
-lets you opt out per agent for a bespoke @handle. (Server-side stocking:
+whoever minted it at BotFather (they can rename or revoke it any time), so each
+user leases only their *own* parked bots plus **shared** house bots explicitly
+donated for the whole server. With Telegram's ~20-bots-per-account ceiling,
+every recycled slot counts; remove a bot from the pool if you truly want its
+token gone. You can also pre-stock the pool there (paste BotFather tokens;
+verified before storing), after which creation grabs a bot instantly — the pool
+says "N instant bots ready", the New agent form how many are ready, and there
+you can opt out per agent for a bespoke @handle. (Server-side stocking:
 `HATCHABOT_SECRET_KEY=… npx tsx scripts/pool-add.ts <token>…`.)
 
 **Use only my own bots** (⚙ Settings → Messaging → Telegram, v2.165.0): a tick per person.
@@ -1189,15 +1195,17 @@ other accounts.
 
 **Group chats**: two @BotFather settings gate a bot in a group —
 `/setjoingroups` Enable and `/setprivacy` Disable (privacy left on = the bot
-only sees /commands and @mentions). Neither is settable by API, but ⚙
-Settings → Telegram → **👥 Group chats** shows the quick-help steps and a
+only sees /commands and @mentions). Neither is settable by API, but the
+agent's Telegram tab → **Group chats** shows the quick-help steps and a
 live check of both toggles for that bot (re-add the bot to existing groups
 after flipping privacy — Telegram isn't retroactive). The same panel sets
 **who may talk to it in groups**: *Members only* (default — the group is a
 shared surface for people you've admitted; accidental addees are ignored),
-*Nobody*, or *one chosen room* where being in the room is the invite —
-mention-gated, bound to a single chat id, never channel-wide. DM pairing
-stays the core access model. Applies on the next Rebuild.
+*Nobody*, or *one chosen room*: the people you've admitted, in that one
+group (a single chat id) and no other. Both answer only an @mention. DM
+pairing stays the core access model. A change here applies on the next
+Rebuild; whom you let in or remove, at once, and with nobody let in it
+answers in no group.
 
 **Several agents in one room** is supported: point each one at the same room
 and the panel names the others already there. Each agent is its own bot and
@@ -1259,13 +1267,13 @@ knows).
 
 To edit an agent's mind, click its icon and open its settings sheet. The sheet's tabs are
 **Overview · Personality · AI · Data · Files · Telegram · Discord · Slack ·
-Sharing · Schedule · Advanced**.
+Sharing · Schedule · Usage · Advanced**.
 
-- **Definition** — rename the agent, edit SOUL.md / AGENTS.md / MEMORY.md.
+- **Personality** — rename the agent, edit SOUL.md / AGENTS.md / MEMORY.md.
   Memory is shared: MEMORY.md is one log for everyone who talks to the agent
   (entries tagged with who said them), and anything in it may surface to
   anyone. There is no private-memory switch (removed in v2.107.0).
-- **Snapshots** — point-in-time copies of the three definition files, taken
+- **Snapshots** (on Personality) — point-in-time copies of those three files, taken
   automatically before file edits and rebuilds, or on demand (**Snapshot
   now**). Restore one to roll back its SOUL, AGENTS and MEMORY.md files — so a
   bad edit is always undoable. Its daily notes (`memory/`) and other files are
@@ -1274,7 +1282,7 @@ Sharing · Schedule · Advanced**.
   task's result arrives as a message from the agent in your own chat with it:
   Telegram first, else Discord or Slack. An agent in no chat app writes it
   into the conversation its console opens on, so a daily reminder is there
-  (with the red dot on its icon) the next time you open it, and the agent can
+  (with the blue dot on its icon) the next time you open it, and the agent can
   talk about it. The task runs on its own, reading the last few messages of
   that conversation; only its result is added to it. A task you asked the
   agent for in its console lands in the same place. Tasks made quiet
@@ -1282,7 +1290,7 @@ Sharing · Schedule · Advanced**.
   2026.9 or newer; on an older one a task on such an agent is quiet. Remove a
   chat app and, within minutes, tasks aimed at it follow these same rules.
 
-**📝 Chat → Memory** (card) asks the agent to write the current
+**📝 Chat → Memory** (its Personality tab) asks the agent to write the current
 conversation's key facts into MEMORY.md now (~20s) — a checkpoint, so the
 context survives a reset. The same checkpoint is offered as a checkbox when
 switching an agent's AI source (and on the bulk switch-and-rebuild), because
@@ -1316,7 +1324,7 @@ files and members survive — but OpenClaw can still end the *conversation*
 morning's thread is the thing people fear about rebuilding. Hatchabot now
 checks after every rebuild: OpenClaw marks an ended conversation by renaming
 its file to `*.jsonl.reset.<time>`, so the answer is in the session files
-rather than in anyone's memory. If one was reset, the agent's card says so —
+rather than in anyone's memory. If one was reset, the agent's Overview says so —
 *"Its chat started fresh 2h ago — 148 earlier messages are no longer in its
 context"* — with **📥 Recover context**, which stages the old conversation into
 its workspace and has it save what matters, and **Dismiss**. A later reset is
@@ -1340,27 +1348,28 @@ file's other managed sections. A shared template never carries it. Like
 anything in an agent's instructions, whoever can talk to the agent can ask
 about it, so write what you would tell its members anyway.
 
-API: `GET /v1/operator-profile` returns `{ content }`; `PUT
+API: `GET /v1/operator-profile` returns `{ content, revision }`; `PUT
 /v1/operator-profile` `{ content }` saves it and answers 202 with the number
-of running agents it is being pushed to (`pushing`).
+of running agents it is being pushed to (`pushing`) and the new `revision`.
+With `expectedRevision`, the `revision` the text was written from, it is saved
+only while that is still the one there: else 409, `code: 'changed'`.
 
 ## Copying & moving
 
 Five distinct verbs, for five intents:
 
-- **⧉ Clone** (card) — duplicate the agent on this machine: a faithful copy,
-  memory included (MEMORY.md, its daily notes under `memory/` and USER.md),
-  with its own bot and name. CLI: `hatchabot clone`.
-- **📤 Share** (card) — export a **template** for someone else: a copy of its
-  instructions (SOUL.md + AGENTS.md) and scheduled tasks — plus MEMORY.md if
-  you say so (its summary notes; the daily notes never travel; the CLI leaves
-  it out unless `--include-memory`) — the AI vendor preference, and a checklist
-  of data sources and env-var *names* — without its bot, members or
-  conversations. Read it before you send it: an agent may have written names
-  or addresses into its instructions, so Share counts the email addresses and
-  phone numbers the copy mentions and shows where. The recipient uses
-  **Import** (header) to stand up a fresh agent with their own bot, AI source,
-  and people.
+- **⧉ Clone** (its Sharing tab) — duplicate the agent on this machine: a
+  faithful copy, memory included (MEMORY.md, its daily notes under `memory/` and
+  USER.md), with its own bot and name. CLI: `hatchabot clone`.
+- **📤 Share a copy** (its Sharing tab) — export a **template** for someone else:
+  a copy of its instructions (SOUL.md + AGENTS.md) and scheduled tasks — plus
+  MEMORY.md if you say so (its summary notes; the daily notes never travel; the
+  CLI leaves it out unless `--include-memory`) — the AI vendor preference, and a
+  checklist of data sources and env-var *names* — without its bot, members or
+  conversations. Read it before you send it: an agent may have written names or
+  addresses into its instructions, so Share counts the email addresses and phone
+  numbers the copy mentions and shows where. The recipient uses **Import**
+  (next) to stand up a fresh agent with their own bot, AI source, and people.
 - **Import** (New agent → *open a .hatchabot file*) — opens any `.hatchabot` file and auto-detects it: a
   full backup is restored as the *same* agent; a template becomes a *fresh*
   one. A full copy's folders of this machine are confirmed after the import,
@@ -1380,8 +1389,9 @@ Five distinct verbs, for five intents:
     agent here. A backup preserves any earlier record of a copy running elsewhere.
   - **A copy to run elsewhere** carries an eligible Telegram bot. Only the
     machine owner can export a shared house bot. The download tells you which
-    channels stayed behind. Archive or Delete leaves Telegram out of the source
-    pool. Archive keeps Discord and Slack for this agent's restore alone.
+    channels stayed behind. Archive or Delete leaves a bot the copy carries out
+    of the source pool; a house bot that stayed goes back to the house. Archive
+    keeps Discord and Slack for this agent's restore alone.
     Delete forgets their tokens here. Keep the source stopped while the copy runs.
   - Use `hatchabot download <agent>` for a backup. Add `--run-elsewhere` when
     moving by file, then use `hatchabot restore <file>` on the other machine.
@@ -1407,18 +1417,18 @@ Five distinct verbs, for five intents:
   has a source of the agent's own vendor, the move stops first and offers
   **Move onto** that source instead (CLI: `--profile <id>`).
 
-**📨 Send** (card) skips the file when the recipient is on this server: pick
-them by email and the same secret-free template lands in their **📥 Inbox**
-(header button, with a pending-count badge), where they **Import** or
-**Dismiss** it. A send to an email that hasn't signed in yet waits and binds
-to that account on its first sign-in. Identity mode only — on a single-login
-box, Share to a file instead.
+**📨 Send to someone here** (its Sharing tab) skips the file when the recipient
+is on this server: pick them by email and the same secret-free template lands in
+their **📥 Inbox** (header button, with a pending-count badge), where they
+**Import** or **Dismiss** it. A send to an email that hasn't signed in yet waits
+and binds to that account on its first sign-in. Identity mode only — on a
+single-login box, Share to a file instead.
 
 **Setup fields** make a shared template *operating*: write `{{investment_style}}`
 into SOUL.md (or AGENTS.md, or the persona) and anyone importing the template is
 asked to fill it — export auto-derives every hand-written placeholder as a
 required field, no declaration needed. For nicer forms, declare fields in
-📖 Definition → **Setup fields**: label, help text,
+its Personality tab → **Setup fields**: label, help text,
 text/longtext/choice/multichoice/boolean, default, required. A field can
 target a file placeholder or an **env var** (target `env`): the importer's
 answer is masked on entry and becomes a write-only agent env credential —
@@ -1427,22 +1437,23 @@ Environment step. The importer's
 answers substitute into the seeded files before the agent boots (web renders a
 form on file-import and inbox-accept; the CLI prompts). The template carries
 field *definitions and defaults* only — never the author's own filled values.
-Values stay editable afterwards: 📖 Definition → **Setup values** edits or
+Values stay editable afterwards: Personality → **Setup values** edits or
 resets any answer in place (snapshot first), on imported copies AND on the
 master itself (its layer seeds from the live files on first Apply). The
 sections Hatchabot keeps in AGENTS.md (its data sources, Google accounts,
 peers and the like) stay as the file has them when the values are applied.
 
-**Master → child agents** (the productization pattern): on a master (an
-agent with setup fields), **👪 New child** derives a copy — same training,
-the child's own setup answers and credentials, its own bot, fresh memory —
-and children render **indented under the master's card**. **⬇ Push to
-children** re-renders every child's SOUL/AGENTS from the master's *current*
-files, keeping each child's own values (snapshot per child; MEMORY.md never
-touched). Lineage is also recorded when you Clone, or when a 📨 Send is
-accepted on the same server. Child→master distillation is built: a child's
-Sharing → **💡 Propose to master** (or `POST /v1/agents/:id/distill`) turns a
-lesson into a proposal the master's owner confirms or cancels.
+**Master → child agents** (the productization pattern): on a master (an agent
+with setup fields), **👪 New child** derives a copy — same training, the child's
+own setup answers and credentials, its own bot, fresh memory — and each child's
+icon comes after its master's, its name marked **↳**. **⬇ Push to children**
+(both are on the master's Sharing tab) re-renders every child's SOUL/AGENTS from
+the master's *current* files, keeping each child's own values (snapshot per
+child; MEMORY.md never touched). Lineage is also recorded when you Clone, or
+when a 📨 Send is accepted on the same server. Child→master distillation is
+built: a child's Sharing → **💡 Propose to master** (or `POST
+/v1/agents/:id/distill`) turns a lesson into a proposal the master's owner
+confirms or cancels.
 
 **Web search is on for every agent** (keyless DuckDuckGo baseline; the
 config is written explicitly on every rebuild). Upgrade the whole fleet to
@@ -1482,7 +1493,7 @@ cache costs nothing), plus the Hatchabot agent's own searches and Hatchabot's
 checks. The price is Brave's Search plan (November 2026: $5 per 1,000 searches,
 with $5 of credit each month) until you change it there. Searches made with the
 same key outside Hatchabot show only in Brave's dashboard, which has the bill.
-An agent with a `BRAVE_API_KEY` of its own (its Environment tab) searches on its
+An agent with a `BRAVE_API_KEY` of its own (Advanced → Environment) searches on its
 own bill: its searches are listed as its other searches, and use none of the
 fleet key's credit or cost.
 
@@ -1506,7 +1517,7 @@ in Hatchabot. Tick any and **Bring in selected**. For each one, adopt:
 - **Copies the whole workspace** and **rewrites absolute paths** in files and
   crons to their in-container locations, so prompts and schedules resolve.
 - **Carries scheduled tasks (crons)** from OpenClaw's gateway DB — brought in
-  **disabled**, so you review them in ⏰ Tasks before they fire.
+  **disabled**, so you review them on its Schedule tab before they fire.
 - **Offers to share external data folders** the workspace references —
   read-only, mounted at their **original host paths** inside the container,
   so existing references keep working.
@@ -1519,7 +1530,7 @@ new bot slot.
 
 ## Data & secrets
 
-**⚙ Settings → Data** — what the agent can read beyond its own workspace:
+**The agent's Data tab** — what it can read beyond its own workspace:
 
 - **Folders** — a host directory bind-mounted at `/data/<folder>`, read-only
   by default (kernel-enforced; credential and system paths are refused).
@@ -1559,7 +1570,7 @@ encrypted, never shown again — and injected on the next Rebuild.
 Provider/proxy/loader names are reserved so a variable can't shadow the
 managed AI credential. Details: [agent-environment.md](agent-environment.md).
 
-**⚙ Settings → Telegram** shows the agent's bot token (tap Show). The bot
+**The agent's Telegram tab** shows its bot token (tap 🔑 Show). The bot
 *is* the agent's identity — reveal the token only to recycle the bot into a
 future agent or move this one by hand.
 
@@ -1659,8 +1670,8 @@ To let someone in, tap **Invite…** in the agent's Sharing tab:
   and no knocks from anyone but you.
 
 **Someone who already uses another of your agents never pairs twice.** Their
-Telegram id is on file, so they can be added outright: **⚙ Settings → Telegram
-→ Members** lists them under *"already uses another of your agents"* with an
+Telegram id is on file, so they can be added outright: the agent's **Sharing
+→ Members** lists them under *"Already uses another of your agents"* with an
 **Add** button — no invite link, no pairing, and they can message the agent
 immediately. Redeeming an invite does the same automatically when the person
 signing in is someone you already know. (This is how your own agents have
@@ -1763,7 +1774,7 @@ knock it is expecting:
 Anyone else is turned away silently: never a card, never a push, and the
 pending request is removed from the agent rather than left to pile up. The
 agent never answered them either way; this only decides whether *you* are
-bothered. Per agent, **⚙ Settings → Telegram → Who can reach it** switches it
+bothered. Per agent, its **Telegram tab → Who can reach it** switches it
 back to **Anyone can knock** if you want an agent the world may ask for.
 
 **Who can reach what, in one place.** ⚙ Settings → **Security** lists every
@@ -1773,10 +1784,10 @@ cannot reach it until they message the bot. An agent that a group or three or
 more people can message, and that may consult other agents, says so (*"can
 consult 2 other agents, whose answers its audience may see"*): a consult runs in
 the other agent's main conversation, so what it answers can draw on that. Per
-agent, the same people are under ⚙ Settings → Sharing → **Members**, with Remove.
+agent, the same people are under its Sharing tab → **Members**, with Remove.
 
 Members show in the agent's notices (when there's more than one) and always under
-⚙ Settings → Sharing → **Members** — role, Telegram-link status, Remove,
+its Sharing tab → **Members** — role, Telegram-link status, Remove,
 and Invite… in one place. CLI: `hatchabot invite`, `pairing` (the pending
 requests), `approve`, `deny`, `members`, `kick`. **`hatchabot users`** is
 the view across agents: every Telegram user on any of your agents, which
@@ -1798,7 +1809,7 @@ all". An agent's own bot can also be revealed from its Telegram tab.
 for life** — there is no BotFather command to change it; only the *display
 name* can change, and that follows the agent's name, so renaming the agent
 renames the bot. For a different handle the agent has to move to a different
-bot: **⚙ Settings → Telegram → 🔁 Change bot** takes a spare from the pool,
+bot: its **Telegram tab → 🔁 Change bot…** takes a spare from the pool,
 tells every member on the old bot where it went (a bot cannot message someone
 who has never opened a chat with it, so that farewell is the only chance),
 parks the old bot back in the pool, and rebuilds. **Remove…** on the same tab
@@ -1876,7 +1887,9 @@ be parked ahead of time too (paste its token there; the machine owner can
 share one with everyone), re-checked with Discord, or deleted. An agent's
 Set up… offers a parked bot before asking for a token, so moving a bot
 between agents is Remove on one and pick it on the other. An archived
-agent's bot is kept for its Unarchive; if a copy downloaded to run elsewhere, or its
+agent's bot is kept for its Restore, and so is who is linked there: the
+people Members lists are let in again without a new link, and one removed (or
+unlinked) while it was archived is not. If a copy downloaded to run elsewhere, or its
 container on another Docker, may still answer on that bot, nobody is told
 it stopped answering, and no other agent can take it: it is listed as kept
 for that agent's restore alone, until the agent is restored or deleted. A bot taken from
@@ -1929,9 +1942,10 @@ group-chat changes.
 - **Needs a base image that includes them.** Images built from v1.31.0 carry
   both plugins (label `org.hatchabot.channels`); an agent on an older image
   shows "its base image can't do Slack yet".
-- The Hatchabot agent can take an agent off Slack or Discord
-  (`remove_channel`), but connecting one is app-only, because it takes tokens.
-  Slack and Discord are not offered for the Hatchabot agent itself yet.
+- The Hatchabot agent can give an agent a bot or app parked under **Settings →
+  Messaging**, or take it off Slack or Discord; connecting a new one is
+  app-only, because it takes tokens. The Hatchabot agent itself can be on
+  Discord, not on Slack yet.
 
 Design and the verification notes: `docs/channels-slack-discord-design.md`.
 
@@ -1954,7 +1968,16 @@ line in the agent's **Setup log** with the exit code ("quit cleanly (exit 0)
 without saying why", "killed for memory (exit 137)") and when, and lists the
 agent under Alerts with "its process quit and was started again".
 Restarts that happened while Hatchabot itself was not running are not
-noticed; the count on the card still is.
+noticed; the count in the icon's tooltip still is.
+
+## When an agent stops answering
+
+An agent's container can run while OpenClaw in it hangs: it answers nobody,
+and nothing about the container shows it. Hatchabot asks each running agent's
+gateway every two minutes. After three in a row without an answer its tile
+says "Not answering since …", it is under Alerts with what to do (Stop it,
+then Start it; its Logs may say why), and the Hatchabot agent sees it in its
+morning check. Both go by themselves once it answers.
 
 **Resources** shows, beside each container's memory, its **peak**
 since it started and how many times it **hit its cap** (the kernel had to
@@ -1965,11 +1988,20 @@ every container's peak at once would want more than 80% of the machine.
 
 Every agent lives in this machine's time zone (or `HATCHABOT_TIMEZONE`, an
 IANA name like `America/Toronto`): OpenClaw's `agents.defaults.userTimezone`,
-which sets its message timestamps, its schedules, dated files and what it is
-told the time is, and the container's `TZ`, its shell's clock. Before 2.143.0
-neither was set and agents ran on UTC. New agents and rebuilds get both;
-running agents get OpenClaw's setting within a day (a few minutes after
-Hatchabot restarts), and the shell clock at their next rebuild.
+which sets its message timestamps, dated files and what it is told the time
+is, and the container's `TZ`, its shell's clock and the hour of any scheduled
+task that has no zone of its own. Before 2.143.0 neither was set and agents
+ran on UTC. New agents and rebuilds get both; running agents get OpenClaw's
+setting within a day (a few minutes after Hatchabot restarts), and the
+container's clock at their next rebuild. Until then an agent whose clock is
+still on the old zone says it needs a rebuild, and why.
+
+A task made in the app, with `hatchabot tasks … add` or by the Hatchabot
+agent carries its zone and keeps it: when the household's zone changes, edit
+the task. Given none, the app takes your browser's zone; the other two take
+the agents', and say which. One that came with a template, or that the agent
+made for itself, may have none, and follows the agent's clock. An agent given
+a `TZ` of its own (Advanced → Environment) keeps it, for its tasks too.
 
 ## Memory cap: per agent, per class, or the fleet default
 
@@ -2136,11 +2168,12 @@ A warning says if a detached bot could not be saved.
 
 ## Groups on the home screen: drag to make one, rename in place
 
-Drag an agent's icon and a dashed **＋ New group — drop here** strip appears at
-the bottom of the list: drop the icon there and a group is made around it,
-with its name ready to type. Any group's name can be renamed where it stands:
-double-click it (or press its ✏️), type, Enter saves, Escape puts it back. A
-rename carries every agent in the group and the group's place in the order.
+Drag an agent's icon onto the dashed strip under the list, **＋ Drag an icon here
+to start a new group** (while you drag it sits at the foot of the screen): a
+group is made around it, with its name ready to type. Any group's name can be
+renamed where it stands: double-click it (or press its ✏️), type, Enter saves,
+Escape puts it back. A rename carries every agent in the group and the group's
+place in the order.
 
 ## The Setup log: what is it doing?
 
@@ -2160,7 +2193,7 @@ fails while writing the agent's settings names the step it failed in
 (`seed failed at "openclaw plugins enable discord": …`), followed by what
 that step printed. Moving onto a new
 OpenClaw line is the slow case: its migrations run and the memory index is
-rebuilt, minutes on an agent with a long history. The **Activity** view is the
+rebuilt, minutes on an agent with a long history. **Logs**, beside it, is the
 other half — the agent's own output. CLI: `hatchabot events <agent> [-n 40]`.
 The management agent reads the same trail (`list_events`), so "what is the
 advisor agent doing?" works in its chat too.
@@ -2224,29 +2257,30 @@ answered by the provider it was built for), then deletes the agent. See
 docs/releasing.md. `hatchabot console <agent> --check`
 runs the console check alone on any agent.
 
-**Without its own memory search engine.** The build drawer's tick box (or
-`hatchabot upgrade-image --no-engine`, or `EMBED_ENGINE=none` for the script)
-builds the image without the baked memory search engine — about 390 MB
-lighter, tagged `-lite` (`-lite-plus-…` with extra packages) — and every agent on it uses the machine's **shared
-memory search service** (below) whatever its own switch says; the switch
-follows. It needs that service running, so the build is refused while it is
-off, and an agent built onto such an image while the service is unavailable
-fails with the reason rather than running without memory search. Images for
-OpenClaw **2026.8 and later** are always built this way: their plugin no
-longer carries an engine to bake. The Images list says "shared memory search
-only" for such an image, and the OpenClaw line under Settings → Advanced → Runtime images says
-when the newest version needs the service.
+**Without its own memory search engine.** `hatchabot upgrade-image --no-engine`
+(or `EMBED_ENGINE=none` for the script) builds the image without the baked
+memory search engine — about 390 MB lighter, tagged `-lite` (`-lite-plus-…` with
+extra packages) — and every agent on it uses the machine's **shared memory
+search service** (below) whatever its own switch says; the switch follows. It
+needs that service running, so the build is refused while it is off, and an
+agent built onto such an image while the service is unavailable fails with the
+reason rather than running without memory search. Images for OpenClaw **2026.8
+and later** are always built this way: their plugin no longer carries an engine
+to bake. The Runtime images list says "shared memory search only" for such an
+image, and `hatchabot runtime` says when the newest version needs the service.
 
-**Settings → Advanced → Runtime images** lists every image on the machine as one table — tag,
-what it is (fleet default, candidate, older build, derived), what it carries
-("with Slack and Discord · plus traceroute"), what uses it, and its actions.
-**🧪 Try** opens a picker: filter by name or group, tick as many agents as you
-like, and **Pin & rebuild _n_** pins each and queues the rebuilds of the running
-ones (memory kept, six at a time). A stopped or sleeping one stays so and moves
-onto the image when it next starts; so does one whose trial you discard with ✕
-while it is stopped. An agent's own pin lives in its sheet's Advanced tab, under Runtime (Image), as a
-dropdown of every image with a line saying what each one is, and **Fleet
-default** at the top to put it back. **Pin & rebuild** does both at once — the agent moves onto the image right away, memory kept (a stopped one moves when it starts).
+**Settings → Advanced → Runtime images** lists every image on the machine as one
+table — tag, what it is (fleet default, candidate, older build, derived), what
+it carries ("with Slack and Discord · plus traceroute"), what uses it, and its
+actions. **🧪** (*Try it on one agent…*) opens a picker: filter by name or group,
+tick as many agents as you like, and **Pin & rebuild _n_** pins each and queues
+the rebuilds of the running ones (memory kept, six at a time). A stopped or
+sleeping one stays so and moves onto the image when it next starts; so does one
+whose trial you discard with ✕ while it is stopped. An agent's own pin lives in
+its sheet's Advanced tab, under Runtime (Image), as a dropdown of every image
+with a line saying what each one is, and **Fleet default** at the top to put it
+back. **Pin & rebuild** does both at once — the agent moves onto the image right
+away, memory kept (a stopped one moves when it starts).
 
 ## Chat on the web
 
@@ -2257,7 +2291,7 @@ People you trust can talk to one of your agents from Hatchabot's own page, with 
 **Someone new: a link.** Open the agent → **Sharing** → **Invite…** → **Make a web chat link** and send it to them. It works once and expires in 48 hours. When they open it they give their name and join:
 
 - as whoever that browser is signed in as here already (**Join as …**);
-- or by signing in: with Google on a Google sign-in install (if you limit who may sign in, `HATCHABOT_ALLOWED_EMAILS`, add their address first), and with the username and password you made for them (⚙ Settings → Access) wherever this Hatchabot has password accounts, a Google install with `HATCHABOT_LOCAL_ACCOUNTS=1` included.
+- or by signing in: with Google on a Google sign-in install (if you limit who may sign in, `HATCHABOT_ALLOWED_EMAILS`, add their address first), and with the username and password you made for them (⚙ Settings → You) wherever this Hatchabot has password accounts, a Google install with `HATCHABOT_LOCAL_ACCOUNTS=1` included.
 
 They are in straight away: no pairing, no waiting window. Someone who already talks to the agent in a chat app and signs in here can also be given web chat from the Members list (**Allow web chat…**). A member who joined without signing in has no way to reach this page as themselves, so send them a web chat invite instead. An install with one shared password has no accounts, so it doesn't offer web chat. The invite page has the app's look and follows its light or dark setting.
 
@@ -2376,83 +2410,68 @@ and the background passes move on. It is never read as "the container is
 gone": a call skipped this way answers like a timeout, so no agent is marked
 failed. When it comes back, the next probe lets calls through.
 
-**At API prices** (v2.128.0) heads Usage and an agent's Usage tab: an
-**agent picker** (Usage only — *All agents*, or any you tick; remembered per
-browser), the range (24 hours, 7 days, 30 days), the total with a month at
-that pace, a **pie** of what it went on (cache writes, cache reads, output,
-new input) with each part's amount and share beside it, a second pie **by
-model** (v2.131.0; the top seven, the rest as "others"; each model keeps its
-colour from one view to the next — the validated categorical palette, a slot
-per model), and the chart below. (A *By agent* table under it went in v2.130.0, less to
-read: the picker narrows to any agents, and each agent's Usage tab has its
-own.) Requests that did not go through in the last 24 hours are **one line**
-at the top, only when there were any: "⛔ Last 24 hours: 12 refused (rate
-limits) · 1 failed — Stock Watcher 9 · …". Since v2.140.3 each slice of the
-spend chart in which calls were refused is shaded too, with the count in its
-tip and the total in the key (for the agents charted; another account's
-refusals never show here). **Saved by cheaper
-models** (v2.129.0; it was the "Right-size" line) lists each switch to a
-cheaper model still saving this month — agent, old → new model, since when,
-this month on the new model, what the same use would have cost on the old
-one, and the saving — with the total in its heading. The ranges are 1, 6, 12
-and 24 hours, 7 and 30 days, each exact to the minute (the bars are hourly at
-the finest: the sampler keeps hours). The agent picker closes on Done, a
-click elsewhere, or Escape.
+**When Docker is not running** on a machine that is up (Docker Desktop not
+started after a restart, say), its agents' tiles say "Docker on this machine
+isn't answering" (or name the runner), and one line under **Alerts** says to
+start Docker. Nothing is wrong with the agents: those that ran come back by
+themselves once Docker does.
 
-**Spend over time** (v2.127.0): one chart, the same for all your agents (in
-Usage) and for one agent (its Usage tab): what each slice cost at API prices
-as a stacked bar — cache writes, cache reads, output, new input — on the left
-axis, and the tokens behind it as a line on the right axis (Chris asked for
-the second axis). Its own range: 24 hours (hourly), 7 days (every 3 hours) or
-30 days (daily), remembered per browser; a slice's tooltip gives its parts.
-From the sampler's hour buckets (`GET /v1/usage/spend?range=day|week|month
-[&agent=id]`, agentCosts.ts `spendSeries`). It replaced the tokens-per-slice
-bars and the 30-day per-day trend. Plan use carries a `*` and one footnote —
-"Claude plan use priced at API rates — not money you pay" — instead of a
-sentence on every line; the Right-size line on Usage is just "✂️ Right-size:
-≈ $66.71 this month*" (the Hatchabot agent's report keeps the full wording).
-The panel is called **Usage** (it was "Fleet usage").
+**Usage** (its own header button) is one page for all your agents. It answers
+at once and wakes nothing: what it shows comes from the samples Hatchabot takes
+every ten minutes (each agent's tokens summed call by call from its own
+transcripts: input, output, cache reads and cache writes), not from reading
+each container, so a stopped agent counts for what it used while it ran. From
+the top:
 
-**Usage — at API prices** (v2.126.0): under the totals, what the window
-cost at API list prices for every agent of yours — plan ones too, as an
-equivalent — with a month at that pace, a bar of what it went on (cache
-writes, output, cache reads, new input: on a long conversation cache writes
-are usually two thirds), the cost by model, and how much is billed on API
-keys and how much is plan room. Each agent's row carries its own figure
-(hover for its split). From the sampler's hour buckets (agentCosts.ts
-`windowPricing`), the same prices as the badges; nothing is read from a
-container. **Spike warnings** at the top can be cleared: ✕ on one, **Clear
-all** for every one (`POST /v1/usage/alerts/dismiss`; kept in the store, off
-the page; a new spike shows again). The panel's introductory paragraph is gone.
+- **Recommended**: what to change, in one list. See
+  [Recommended](#recommended-one-list-of-cost-advice).
+- **What went wrong**, each line only when there is something to say: the
+  week's earlier spike warnings (below; ✕ clears one, **Clear all** every one,
+  and a new spike shows again); the requests that did not go through ("⛔ Last
+  24 hours: 12 refused (rate limits) · 1 failed — Stock Watcher 9 · …"); and
+  the practice runs counted in the figures.
+- **Context now**: how big each agent's conversation is, and its cap. See
+  *Context now*, above.
+- **At API prices**: what your agents cost at API list prices, with a link to
+  the price list. An **agent picker** (*All agents*, or any you tick; it closes
+  on Done, a click elsewhere, or Escape) and the range (1, 3, 6, 9 or 12 hours,
+  1 day, 1 week or 1 month, exact to the minute), both remembered per browser.
+  Then two **pies** with the total in the middle: what it went on (cache
+  writes, cache reads, output, new input; on a long conversation cache writes
+  are usually two thirds) and **by model** (the top seven, the rest as
+  "others"; each model keeps its colour from one view to the next). Under them
+  the chart: what each slice cost as a stacked bar, on the left axis, and the
+  tokens behind it as a line, on the right one, with a month at that pace
+  below. The bars are hourly up to a day, every 3 hours over a week and daily
+  over a month; a slice's tooltip gives its parts. A slice in which calls were
+  refused is shaded, with the count in its tip and the total in the key (for
+  the agents charted; another account's refusals never show here).
+- **Saved by cheaper models**: each switch to a cheaper model still saving this
+  month (agent, old → new model, since when, this month on the new model, what
+  the same use would have cost on the old one, and the saving), with the total
+  in its heading.
 
-**Usage** (its own header button) is the fleet rollup **by period** — Hour, 3h, 6h, 9h, 12h, Day or Week:
-what your agents used in that window, as tokens and requests per agent
-(ranked by tokens for the window, with refusals in red), two charts of the
-same over the window (5-minute, 15-minute up to 6 hours, 30-minute up to 12 hours, hourly or 2-hour buckets), the billing split,
-and an **estimated API cost** for the window. It answers at once: everything
-comes from the usage samples Hatchabot takes every ten minutes (each agent's
-tokens summed call by call from its own transcripts — input, output, cache
-reads and cache writes — plus calls in slots and hours), not from reading each container, so
-stopped agents count for what they used while they ran. Nothing here is a
-lifetime figure or an average, so a burst days ago does not read as use right
-now; **Spend over time** is the longer view. Cost is honest about its limits — only API-keyed
-agents have a per-token price (subscription and local agents show
-"included" / "local", both $0). Each agent is priced at its own measured mix
-(cache reads, usually most of the tokens, cost a tenth of input); before an
-agent's first reading the figure is a *range* (low = every token as fresh
-input, an estimate rather than a floor, as cached input costs less; high =
-every token as output). A
-trailing `+` means a model had no known price and was left out. On the CLI,
-`hatchabot usage` (no agent name) prints the lifetime ranked table with cost;
-`hatchabot usage <agent>` shows one agent's breakdown by model. Lifetime
-totals (that table, and the "in all" of an agent's own usage) are billed by
-the source each agent runs now: the history to split them by source is not
-kept, so one whose container ran on an earlier source is marked as including
-that time (a `*` in the table). An agent moved here from another Hatchabot,
-or restored from a download, is marked too when its transcripts include time
-on a source other than the one it lands on: the download names the source it
-ran on there, and an earlier one (since v2.193.0; an older download carries no
-such mark, so its copy is not marked).
+An agent's own **Usage** tab has the same pies and chart for that agent alone.
+They come from the sampler's hour buckets (`GET /v1/usage/spend?range=1h|3h|6h|9h|12h|day|week|month[&agent=id]`,
+agentCosts.ts `spendSeries`), at the same prices as the badges, each agent at its
+own measured mix (cache reads, usually most of the tokens, cost a tenth of
+input). Plan use carries a `*` and one footnote, "Claude plan use priced at API
+rates — not money you pay". A trailing `+`, or **No price**, means tokens on a
+model with no known price are left out of the dollars; a line names the model.
+
+On the CLI, `hatchabot usage` (no agent name) prints the running agents ranked
+by their lifetime tokens, with a cost: only agents on an API key have one there
+(the others say "incl." or "local"), and where only a token total is known it is
+a *range* (low = every token as fresh input, an estimate rather than a floor, as
+cached input costs less; high = every token as output). `hatchabot usage
+<agent>` shows one agent's breakdown by model. Lifetime totals (that table, and
+the "in all" of an agent's own usage) are billed by the source each agent runs
+now: the history to split them by source is not kept, so one whose container ran
+on an earlier source is marked as including that time (a `*` in the table). An
+agent moved here from another Hatchabot, or restored from a download, is marked
+too when its transcripts include time on a source other than the one it lands
+on: the download names the source it ran on there, and an earlier one (since
+v2.193.0; an older download carries no such mark, so its copy is not marked).
 
 **Spike warnings.** (Since v2.158.0 a spike of the last day is a line under
 Alerts and a Recommended item; the box on Usage keeps the earlier ones, and a
@@ -2466,15 +2485,14 @@ Recent warnings show at the top of Usage and on the agent's Usage.
 Settings: `HATCHABOT_USAGE_ALERT_RATIO` (3), `HATCHABOT_USAGE_ALERT_MIN_TOKENS`
 (20000000), `HATCHABOT_USAGE_ALERT_NEW_TOKENS` (100000000).
 
-**View by → Source / Model** on the home screen answers "who runs on what": each AI source with its
-credential kind, the agents on it and each agent's current model (pins and
-pending switches flagged), plus a models-in-use tally. Each icon's tooltip
-names its model, and its sheet's AI tab its source.
+**View by → Source / Model** on the home screen answers "who runs on what": the
+agents under the AI source each is set to, or under the model each runs. Each
+icon's tooltip names its model, and its sheet's AI tab its source.
 
 Per-agent, the sheet's **Usage** tab (and Overview → Checks → 💲 Usage) shows lifetime tokens and calls,
 the last 24 hours, the conversation's size now — each call re-sends it — the
-split between new input, cache reads, cache writes and output, calls per model,
-billing context. Advanced → Checks has **❤️ Health** (checks its gateway
+split between new input, cache reads, cache writes and output, calls per model.
+Overview → **Checks** has **❤️ Check health** (checks its gateway
 and chat connection, and when its AI source last answered) and **Logs**.
 
 **⚙ Settings → Hosts** manages the machines this cluster runs agents on
@@ -2482,7 +2500,7 @@ and chat connection, and when its AI source last answered) and **Logs**.
 machine: one control plane, optional runners. A separate Hatchabot server, and
 building your own runtime images, are under **⚙ Settings → Advanced** (three
 folded parts: Other Hatchabot servers, Runtime images, Derived images); a
-household needs none of it. Adding one is a guided three-step
+household needs none of it. Adding a runner is a guided three-step
 flow: enable SSH + Docker on the runner, paste one command there (it
 authorizes this server's dedicated key and fixes PATH quirks), then enter
 `ssh://user@host` — the SSH key, its config, and host-key acceptance are
@@ -2574,7 +2592,7 @@ own, or this Hatchabot's) is reached, before the pause is made. Unsupported runt
 limitation. A practice result does not prove Google, Jira, browser or image-provider
 access. For photos and paintings, **Check availability** asks the running
 gateway for configured image providers, without generating an image. A shared
-Gemini key can be configured by the machine owner under **Settings → Connections
+Gemini key can be configured by the machine owner under **Settings → AI
 → Voice & media**, then applied with Rebuild; the chat model can remain Claude.
 Code-created diagrams and SVG need no image-provider key. See [Skills setup and examples](skills.md).
 
@@ -2607,10 +2625,23 @@ naming each attached account, what it reaches, and how to run `gog`. It is
 rewritten when you attach or detach an account and at every start and rebuild, and
 it stays out of templates you share.
 
-**Testing an agent's Gmail:** on the agent's Connections, **Test Gmail** beside
-an account checks its sign-in with Google and asks Gmail for the inbox's counts,
-from inside the agent. It reads no mail and sends nothing, so it says nothing
-about sending. A failure says why and what mends it. The agent has to be running.
+**No send:** ticked by default when you attach an account to an agent. It
+switches sending off in the agent's mail tool for that account; it is not a
+Google permission, and an agent set on it could switch it back. The agent's
+**Access** says "sending is switched off in its mail tool" once it is in place in
+the agent, and until then that it is not in place yet. Hatchabot switches it off
+again at every start and every ten minutes while the agent runs, and **Verify now**
+says when the agent has switched it on. It stops mail, forwards, automatic
+replies and sending a draft; the agent can still write one. An invitation to a
+calendar event or the notice of a shared file, which Google mails itself, still
+goes out, to people outside the household too. To allow sending, disconnect the
+account from the agent and attach it again with the box cleared.
+
+**Testing an agent's Gmail:** on the agent's Data tab, under Connections, **Test
+Gmail** beside an account checks its sign-in with Google and asks Gmail for the
+inbox's counts, from inside the agent. It reads no mail and sends nothing, so it
+says nothing about sending. A failure says why and what mends it. The agent has
+to be running.
 
 **Connecting from the app** (⚙ Settings → Connections): the consent must come
 back to the same browser that pressed Connect, so a link forwarded to someone
@@ -2665,7 +2696,7 @@ remove them. Ask the agent, or look in its Files, if you need to be sure.
 Three layers, smallest to largest:
 
 - **Snapshots** — the three definition files, per agent, before every edit
-  (the agent's ⚙ Settings → Personality tab).
+  (the agent's Personality tab).
 - **Backups** — nightly, server-side, machine-wide: every agent volume plus
   the control-plane database and secret key, written to dated sets on disk
   (`backup-volumes.sh`, installed as a timer by setup). **⚙ Settings →
@@ -2674,7 +2705,8 @@ Three layers, smallest to largest:
   backed-up volume shows a **Restore** button that replaces that agent's
   **entire volume** from the chosen set — you type the agent's name to
   confirm, a safety copy guards against a broken archive. The API serves
-  only metadata, never the backup files themselves.
+  only metadata, never the backup files themselves. An agent is not stopped
+  for it: its databases are copied by SQLite itself, whole while it writes.
   Agents on a **runner** are in the set too (since v2.133.0): their volumes
   are copied over the runner's connection, read-only. A runner that is asleep
   or offline is skipped that night — the set still counts as complete, and
@@ -2687,7 +2719,7 @@ Operations section.
 
 ## AI sources
 
-**⚙ Settings → AI sources** holds the credentials agents run on. Kinds:
+**⚙ Settings → AI** holds the credentials agents run on. Kinds:
 
 - **API key** — Anthropic, OpenAI or Google Gemini; stored encrypted, injected at
   boot, runs on any host including cloud.
@@ -2711,10 +2743,11 @@ Default** lifts it to the top, where it belongs. A new source lands at the
 bottom, and a source shared to you by someone else can be moved past but not
 moved.
 
-Each agent picks its source in **⚙ Settings → AI**, and cloud agents can
+Each agent picks its source on its **AI** tab, and cloud agents can
 additionally pin any **model** from that source's list (or follow its
 default) — one Claude source can drive a cheap model for simple agents and a
-top model for demanding ones. Applies on the next Rebuild.
+top model for demanding ones. A change of source applies on the next Rebuild; a
+change of model needs none, and counts from the agent's next message.
 
 **Changing a source's default model** on a source that has agents opens a
 "which agents adopt it" dialog rather than silently switching everyone: tick
@@ -2754,8 +2787,8 @@ agents with their model (pinned, or what it becomes at the next rebuild).
 your agents, all of them or the ones named, onto one source in a single call;
 each then waits for a rebuild unless `--rebuild` rebuilds them now, and an
 agent it cannot move (busy, or a source that cannot run it) is listed with
-the reason. `hatchabot ai <agent> <source id> [--now]` does the same for one
-agent (`hatchabot ai` alone lists the sources with their ids, and `hatchabot
+the reason. `hatchabot ai <agent> <source> [--now]` does the same for one
+agent, by the source's name or id (`hatchabot ai` alone lists them, and `hatchabot
 ai <agent>` says which one it is on). The machine owner's `hatchabot
 migrate-source <from> --to <shared source>`, the twin of the app's **Migrate
 all off…**, moves **every** agent on a source, other accounts' included, and
@@ -2791,10 +2824,11 @@ learned — SOUL/AGENTS/MEMORY and the rest of its workspace — intact. It is
 a re-provision rather than a start, because the identity has to be leased again;
 the new bot has a different `t.me` link, which you send from **Invite…**. Nobody
 has to pair again — Telegram user ids are global rather than per-bot, so the
-allowlist rebuilds itself. With no bot free in the pool it does not wait for
+allowlist rebuilds itself, from the people Members lists and nobody else. Its
+Discord and Slack bots, kept for it, know their people the same way. With no bot free in the pool it does not wait for
 one: it comes back web-only (you talk to it in the app), and Alerts says "No
-Telegram bot was free"; attach a bot later from its settings (Messaging →
-Telegram). A clone, a child or an imported template does the same.
+Telegram bot was free"; attach a bot later from its **Telegram** tab.
+A clone, a child or an imported template does the same.
 
 Archiving with "save the conversation to memory first" runs one agent turn
 (about 20 seconds) before the agent stops; its tile spins with "Archiving —
@@ -2859,7 +2893,8 @@ What the machine does on its own is its owner's choice (⚙ Settings → Hosts �
   never the Hatchabot agent, never a stopped agent (a rebuild would start it).
   A stopped agent that needs one comes up rebuilt the next time it is started.
 - *Required, plus the rest overnight*: recommended ones too, in the quiet hours
-  (`HATCHABOT_REBUILD_QUIET_HOURS`, default `3-5`, local time).
+  (`HATCHABOT_REBUILD_QUIET_HOURS`, default `3-5`, in the agents' time zone:
+  `HATCHABOT_TIMEZONE`, else the machine's).
 - *Only when I press Rebuild*: nothing happens on its own.
 
 **Rebuild every** (the same panel, or `hatchabot rebuild-policy --max-age <days>`;
@@ -2874,29 +2909,31 @@ screen says the night it comes due (*"Next rebuild due Mar 14, in the quiet
 hours"*); a stopped or sleeping one is rebuilt in the first quiet hours after it
 runs again.
 
-A change of yours that needs a new container (another AI source, its browser,
-an image pin, a chat app added or removed, where a bot answers) rebuilds a
-running agent at once. A stopped or sleeping one is not started for it: it
-stays down, its card says **A change is waiting**, and its next Start or wake is
-a rebuild with the change in it, under any of these policies. Bulk **Move to
-source**, **Switch & rebuild** and **Migrate all** work the same way, for other
-accounts' agents too. Only pressing **Rebuild** on it starts a stopped agent, and
-the app says so first. A sleeping agent given a Discord or Slack bot does come
-up, since nothing wakes it for those.
+A change of yours that needs a new container (another AI source, its browser, an
+image pin, a chat app added or removed, where a bot answers) rebuilds a running
+agent at once. A stopped or sleeping one is not started for it: it stays down,
+its card says **A change is waiting**, and its next Start or wake is a rebuild
+with the change in it, under any of these policies. **Switch AI source** in Bulk
+actions, and a source's **Move agents here…** and **↪ Migrate all off…** (⚙
+Settings → AI), work the same way, for other accounts' agents too. Only pressing
+**Rebuild** on it starts a stopped agent, and the app says so first. A sleeping
+agent given a Discord or Slack bot does come up, since nothing wakes it for
+those.
 
 `hatchabot rebuild --outdated [--required] [--dry-run]` rebuilds every running
 agent that needs it and prints why; it exits non-zero when the server refused
 any of them (busy, or held by another change), naming each, so a script can
 retry; `hatchabot doctor` warns about containers still on the shared network.
 
-**Per-agent image pin** (an agent's ⚙ Advanced → Runtime, host owner only): pin one agent
-to a specific image — a candidate build under test, or a derived image with
-extra system packages — instead of promoting fleet-wide. Applies on the next
-rebuild; its Runtime row shows the pinned tag; a pinned agent stops getting
-"update available" from fleet promotes, since it deliberately doesn't track
-`:latest`. Clearing the field returns it to the default.
+**Per-agent image pin** (an agent's Advanced tab → Runtime, host owner only):
+pin one agent to a specific image — a candidate build under test, or a derived
+image with extra system packages — instead of promoting fleet-wide. Applies on
+the next rebuild; its Runtime row shows the pinned tag; a pinned agent stops
+getting "update available" from fleet promotes, since it deliberately doesn't
+track `:latest`. Choosing **Fleet default** in the same list returns it to the
+default.
 
-**Derived images** (⚙ → Images, below the base images, or `hatchabot image`,
+**Derived images** (⚙ Settings → Advanced → Derived images, or `hatchabot image`,
 host owner only):
 the first-class form of "this agent's owner needs ffmpeg + LaTeX". An image
 `FROM hatchabot-runtime:<base>` plus Dockerfile lines — for system packages
@@ -2904,7 +2941,7 @@ the first-class form of "this agent's owner needs ffmpeg + LaTeX". An image
 app you **ask the management agent** for one ("build an image with ffmpeg"): it
 writes the lines and files the change, and nothing builds until you press
 Confirm — the web form that used to take raw Dockerfile lines is gone, since
-getting them right by hand is expert work. The tab lists every derived image in
+getting them right by hand is expert work. That part lists every derived image in
 one table (state, contents, what pins it) with Rebuild, Log and Delete. Your
 lines run as **root** (the base ends as `USER node`), then the image restores
 `USER node`, the runtime contract the volume (uid 1000) and Claude Code depend
@@ -2933,7 +2970,7 @@ the end of the saved log. Building runs a Dockerfile on the box,
 a privilege the local-host owner already has — so it, and the pin, are
 host-owner gated and never exposed to a co-tenant.
 
-**Memory search engine** (an agent's ⚙ Settings → Advanced): where its
+**Memory search engine** (an agent's Advanced tab, under Runtime): where its
 semantic memory search runs — the engine built into its image (today's
 default), or *this machine's shared service* below, which the machine's owner
 turns on first (an agent owner cannot start it by switching). Applies on the agent's
@@ -3013,9 +3050,9 @@ machine, for its own CPU, in minutes.
   with the same packages, or by one with none, and they are laid on. Nothing
   there built that way: the published image of that OpenClaw is pulled and
   judged the same way; still none, it says what differs and how to build one
-  there: that OpenClaw, with its packages and engine, from Settings → Advanced
-  → Runtime images; its settings by hand, by hand
-  (`scripts/build-runtime-image.sh`); and when a build from Settings there
+  there: that OpenClaw, with its packages and engine, by the Hatchabot agent
+  on this machine; its settings by hand, by hand
+  (`scripts/build-runtime-image.sh`); and when a build by the Hatchabot agent
   would have another Node or other messaging plugins built in, none is
   offered. It builds nothing. An image built before the label (or a file from before it) is
   matched by its layers, else by its base's name, as before.
@@ -3061,7 +3098,8 @@ machine, for its own CPU, in minutes.
 
 Telegram caps an account at about 20 bots and offers no API to list them —
 `@BotFather → /mybots` is the only complete list. Paste it into **Settings →
-Telegram bots → Compare with BotFather's list** and the app names the strays
+Messaging → Telegram → Every bot this server has a token for → Compare with
+BotFather's list** and the app names the strays
 (at BotFather, unknown here), the ones known here but missing from the paste,
 and the matched-but-dead. `scripts/mybots.py` prints that list for you, but it
 signs in as your Telegram *account* over MTProto — run it on your own machine,
@@ -3132,9 +3170,10 @@ an error, never a guess; `--yes` skips a destructive command's question.
 - **Agents:** `list [--all]` (`--all`, the machine owner: every account's
   agents with their owner, to find another login's leftovers), `create`,
   `rename`, `start | stop | rebuild [--wait]`, `rebuild --outdated`,
-  `hibernate | wake`, `retry` (a FAILED setup), `skip-telegram` (finish one
-  parked on "paste a bot token" as web-only), `archive | unarchive`,
-  `delete` (asks for the name unless `--yes`), `health`, `logs`, `events`,
+  `hibernate | wake`, `retry [--wait]` (a FAILED setup), `skip-telegram`
+  (finish one parked on "paste a bot token" as web-only), `archive |
+  unarchive [--wait]`, `delete` (asks for the name unless `--yes`), `health`
+  (exits 1 when it does not answer), `logs`, `events`,
   `console [--check]`, `usage`, `memory`, `swap`, `browser`.
 - **Talking to one:** `ask <agent> <message>` (the console from a terminal;
   stdin when there is no message; `--json`), `tasks` (its schedule: list,

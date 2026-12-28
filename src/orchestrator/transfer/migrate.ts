@@ -10,7 +10,10 @@ import { isOfferedMoveId, MOVE_RETENTION_MS, type MoveReceiptStore, type MoveSta
 import { requireSettledMemberAccess, exportAgent, exportImage, type ExportManifest, importProfile, retryBusyWrite, TransferError } from './transfer.js';
 import { existsSync } from 'node:fs';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
+import { botStayed } from '../coordination/dockerHold.js';
 import { stopAndConfirm, UnconfirmedStop } from '../coordination/quiesce.js';
+import { retireChatSecrets } from '../../store/chatSecrets.js';
+import { briefCause } from '../../domain/redact.js';
 import { AgentBusyError, whileBusy } from '../coordination/busy.js';
 import { beginOperation, currentBootId, handleFor, recordUnexpectedOperationError, rethrowIfCrash, stepReached, type OpHandle } from '../coordination/operations.js';
 import { randomUUID } from 'node:crypto';
@@ -608,6 +611,13 @@ interface MigrateParams {
   refusal?: string;
   undoAuthority?: MoveClosure | 'isolated';
   /**
+   * Its Telegram bot, a shared house one, is not in what is sent (transfer.ts
+   * `mayCopyBot`), nor in a copy made since it last ran: it stays this
+   * machine's (HB-2132). Absent on an older
+   * release's move, whose bot counts as gone with the agent.
+   */
+  botStays?: boolean;
+  /**
    * Its folders when it left, and those the destination said it does not
    * have (its preflight's missingFolders): what a move that arrived says of
    * them on this machine (HB-1999). Absent on an older release's move.
@@ -729,8 +739,42 @@ async function undoSource(
   return true;
 }
 
-/** The bot moved with the agent: tombstone this copy, and take a pool bot out of the pool here. */
-async function settleArrived(deps: MigrateDeps, agentId: string, peerName: string, accountId: string): Promise<void> {
+/**
+ * A shared house bot did not go with a member's agent, so it goes back to the
+ * pool with its token, as at a Detach, for the next agent here (HB-2132): it
+ * was taken out, token and all, as one that had. This copy's container still
+ * has the token, so only once that is confirmed stopped, and its next start
+ * (Runs here again) is a rebuild without Telegram, owed before the bot goes.
+ * Not done, the bot stays this copy's, and Delete gives it back
+ * (dockerHold.ts `botStayed`). Safe to run twice. Returns what the move says.
+ */
+async function giveBotBack(deps: MigrateDeps, agentId: string, accountId: string): Promise<string> {
+  const { store, secrets } = deps;
+  const stays = ` Its Telegram bot @${accountId} is shared on this machine and stayed here`;
+  const row = store.getChannelForAgent(agentId);
+  if (row?.accountId !== accountId) return `${stays}, back in the pool.`;
+  try {
+    const pool = (deps.channel as { pool?: { owns(u: string): boolean } }).pool;
+    if (!pool?.owns(accountId)) throw new Error('it is not in the pool');
+    await stopAndConfirm(deps.provider, store.getAgent(agentId)!.runtimeRef!);
+    store.setRebuildOnStart(agentId, new Date().toISOString());
+    await deps.channel.release(accountId, { reason: 'detached', agentId, rowSecretRef: row.secretRef });
+    retireChatSecrets(store.rawDb(), secrets, () => {
+      store.deleteChannelForAgent(agentId);
+      store.setAgentWebOnly(agentId, true);
+      store.expireInvitesFor(agentId, 'agent-detached'); // each opens that bot
+      return [row.secretRef];
+    });
+    return `${stays}, back in the pool.`;
+  } catch (err) {
+    rethrowIfCrash(err);
+    deps.log?.('migrate.bot_not_given_back', { agentId, accountId, error: briefCause(err) });
+    return `${stays}, with this copy: delete this copy to put the bot back in the pool.`;
+  }
+}
+
+/** The bot moved with the agent: tombstone this copy, and take a pool bot out of the pool here. One that stayed goes back to it (`giveBotBack`). Returns what the move says of a bot that stayed. */
+async function settleArrived(deps: MigrateDeps, agentId: string, peerName: string, { accountId, botStays }: Pick<MigrateParams, 'accountId' | 'botStays'>): Promise<string> {
   const { store } = deps;
   const log = deps.log ?? (() => {});
   // Tombstone the source. Without this nothing stops a later Start, Rebuild
@@ -739,6 +783,7 @@ async function settleArrived(deps: MigrateDeps, agentId: string, peerName: strin
   store.setAgentMigratedTo(agentId, `${peerName} (${new Date().toISOString().slice(0, 10)})`);
   // Moved while stopped after an earlier try failed: what that one said is over.
   { const now = store.getAgent(agentId); if (now?.state === 'STOPPED' && now.stateReason) store.setAgentState(agentId, 'STOPPED'); }
+  if (botStays) return giveBotBack(deps, agentId, accountId);
   // If the moved bot was a pool bot, retire it locally: its token now lives on
   // the peer, so the local pool row must not linger leased-forever (a slot
   // leak) NOR be freed for re-lease (which would hand the same token to a new
@@ -755,6 +800,7 @@ async function settleArrived(deps: MigrateDeps, agentId: string, peerName: strin
       log('migrate.pool_retire_failed', { agentId, accountId, error: String(err) });
     }
   }
+  return '';
 }
 
 const checkDestination = (name: string) =>
@@ -906,11 +952,13 @@ async function migrateSteps(
   op.step('preflight-ok', { moveId: p.moveId, legacySend: p.legacySend, noReceipts: p.noReceipts, destinationOwnerId: p.destinationOwnerId, ...(p.folders ? { folders: p.folders } : {}) });
 
   // 2. Export — this STOPS the source, so from here nothing is polling the bot.
-  const { data } = await exportAgent(deps, agentId, { source: { version: sourceVersion, image }, machineOwner, purpose: 'run-elsewhere' });
+  const { data, dropped } = await exportAgent(deps, agentId, { source: { version: sourceVersion, image }, machineOwner, purpose: 'run-elsewhere' });
   log('migrate.exported', { agentId, bytes: data.length });
   // From here a restart asks the other server before anything is started
   // again here (resumeMigrate): the two-pollers case.
-  op.step('exported');
+  // Not where an earlier copy took it: that one may be answering on it still (noteCopy, just now).
+  p.botStays = dropped.includes('telegram') && botStayed(store, store.getAgent(agentId)!);
+  op.step('exported', { botStays: p.botStays });
 
   // A refusal describes one delivery. The proxy may also have delivered a
   // copy that is still importing or already running. Consult the move before
@@ -927,10 +975,10 @@ async function migrateSteps(
     }
     if (landed === 'yes') {
       log('migrate.landed_despite_error', { agentId, peer: peer.name, error: redactConsoleIdentities(why) });
-      await settleArrived(deps, agentId, peer.name, accountId);
+      const bot = await settleArrived(deps, agentId, peer.name, p);
       const e = new MigrateError(
         `${status ? `${peer.name} answered ${status}` : `The connection to ${peer.name} dropped`}, but the ` +
-          `agent DID arrive and is running there. This copy stays stopped and marked as moved.`,
+          `agent DID arrive and is running there. This copy stays stopped and marked as moved.${bot}`,
       );
       op.done(e.userMessage);
       throw e;
@@ -1029,10 +1077,10 @@ async function migrateSteps(
     throw e;
   }
 
-  await settleArrived(deps, agentId, peer.name, accountId);
+  const bot = await settleArrived(deps, agentId, peer.name, p);
   log('migrate.done', { agentId, peer: peer.name, remoteAgentId: remote.id });
   const waiting = Array.isArray((body as { foldersAsked?: unknown }).foldersAsked) ? (body as { foldersAsked: unknown[] }).foldersAsked.length : 0;
-  op.done(`Moved to ${peer.name}. This copy stays stopped, marked as moved.${foldersWords(peer.name, p, waiting)}`);
+  op.done(`Moved to ${peer.name}. This copy stays stopped, marked as moved.${bot}${foldersWords(peer.name, p, waiting)}`);
   return {
     movedTo: peer.name,
     remoteAgentId: remote.id,
@@ -1070,7 +1118,7 @@ export async function resumeMigrate(deps: MigrateDeps, opId: string, attempts = 
   const p = row.params as unknown as MigrateParams;
   const agent = row.agentId ? store.getAgent(row.agentId) : undefined;
   if (!agent || agent.state === 'DELETED') { op.fail('The agent is gone.'); return; }
-  if (agent.migratedTo) { op.done(`Moved to ${agent.migratedTo}.`); return; }
+  if (agent.migratedTo) { op.done(`Moved to ${agent.migratedTo}.${p.botStays ? await giveBotBack(deps, agent.id, p.accountId) : ''}`); return; }
   if (!stepReached(row.kind, row.step, 'exported')) {
     const back = await undoSource(deps, agent.id, p, 'interrupted before anything was sent', op);
     if (back === 'pending') return;
@@ -1101,9 +1149,9 @@ export async function resumeMigrate(deps: MigrateDeps, opId: string, attempts = 
   const settledHere = handedOff || authority === 'isolated' || (row.status !== 'held' && matching && currentClosure(authority));
   const landed = settledHere ? authority : peer ? await destinationHasAgent(deps, peer, p.slug, attempts, p.moveId, p) : 'unknown';
   if (landed === 'yes') {
-    await settleArrived(deps, agent.id, name, p.accountId);
+    const bot = await settleArrived(deps, agent.id, name, p);
     deps.log?.('migrate.done', { agentId: agent.id, peer: name, afterRestart });
-    op.done(`Moved to ${name} (${name} says it is running there). This copy stays stopped, marked as moved.${foldersWords(name, p)}`);
+    op.done(`Moved to ${name} (${name} says it is running there). This copy stays stopped, marked as moved.${bot}${foldersWords(name, p)}`);
     return;
   }
   if (landed === 'isolated' || typeof landed === 'object') {
@@ -1135,8 +1183,8 @@ export async function recoverMigrate(deps: MigrateDeps, opId: string, action: st
   if (action === 'retry') return resumeMigrate(deps, opId, 1);
   await stopProvisionalStart(deps, op, agentId, p);
   if (action === 'arrived') {
-    await settleArrived(deps, agentId, p.peerName, p.accountId);
-    op.done(`Marked as moved to ${p.peerName} (you said it is running there). This copy stays stopped.${foldersWords(p.peerName, p)}`);
+    const bot = await settleArrived(deps, agentId, p.peerName, p);
+    op.done(`Marked as moved to ${p.peerName} (you said it is running there). This copy stays stopped.${bot}${foldersWords(p.peerName, p)}`);
     return;
   }
   if (action === 'start-here' || action === 'delivery-blocked') {
@@ -1146,8 +1194,8 @@ export async function recoverMigrate(deps: MigrateDeps, opId: string, action: st
       const state = peer && p.moveId && p.destinationOwnerId
         ? await askAboutMove(deps, peer, p.moveId, p.destinationOwnerId, true) : undefined;
       if (state === 'landed') {
-        await settleArrived(deps, agentId, p.peerName, p.accountId);
-        op.done(`Moved to ${p.peerName}. This copy stays stopped.${foldersWords(p.peerName, p)}`);
+        const bot = await settleArrived(deps, agentId, p.peerName, p);
+        op.done(`Moved to ${p.peerName}. This copy stays stopped.${bot}${foldersWords(p.peerName, p)}`);
         return;
       }
       if (typeof state !== 'object') {

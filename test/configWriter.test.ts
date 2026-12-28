@@ -1,7 +1,9 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import Database from 'better-sqlite3';
 import { pathEntry, fixtureBin, fixtureToolPath, readerHome, readerOptions, scriptEnv, shellWord, systemTool } from './helpers/scriptEnv.js';
 import { runInNewContext } from 'node:vm';
 import {
@@ -370,6 +372,48 @@ describe('buildConfigCommands multi-model', () => {
     expect(Object.keys(JSON.parse(argFor(cmds, 'agents.defaults.models')!))).toEqual([
       'anthropic/claude-opus-4-8',
     ]);
+  });
+});
+
+// The rule end to end, with who is answered after an Unarchive or Change bot: test/archivedAgentAccess.test.ts.
+describe("a build forgets whom OpenClaw's own pairing let in (HB-2138)", () => {
+  const step = buildConfigCommands({ agentId: 'a1', model: 'm', authMode: 'api-key', provider: 'ollama', gatewayToken: 'x' })
+    .filter((c) => c.rawShell?.includes('channel_pairing_allow_entries'));
+  /** The step on a volume of its own; its exit code and what is left. */
+  const onVolume = (prepare: (home: string) => void) => {
+    const home = mkdtempSync(join(tmpdir(), 'hb-approvals-'));
+    onTestFinished(() => rmSync(home, { recursive: true, force: true }));
+    const at = join(home, '.openclaw');
+    mkdirSync(join(at, 'credentials'), { recursive: true }); mkdirSync(join(at, 'state'));
+    prepare(at);
+    const { status } = spawnSync('bash', ['-c', step[0]!.rawShell!.replaceAll('/home/node', home)], { stdio: 'ignore' });
+    return { status, files: () => readdirSync(join(at, 'credentials')).sort(), db: () => new Database(join(at, 'state', 'openclaw.sqlite'), { readonly: true }) };
+  };
+
+  it('on every app Hatchabot writes, from the files (2026.7) and the state database (2026.9), and nothing else', () => {
+    expect(step).toHaveLength(1); // with no chat app connected too: the next bot under that name must find nobody
+    const v = onVolume((at) => {
+      for (const f of ['telegram-garden_bot-allowFrom.json', 'discord-hatchabot-allowFrom.json', 'slack-allowFrom.json', 'signal-default-allowFrom.json', 'telegram-pairing.json']) {
+        writeFileSync(join(at, 'credentials', f), '{}');
+      }
+      const db = new Database(join(at, 'state', 'openclaw.sqlite'));
+      db.exec(`CREATE TABLE channel_pairing_allow_entries (channel_key TEXT, account_id TEXT, entry TEXT); CREATE TABLE channel_pairing_requests (channel_key TEXT, code TEXT);
+        INSERT INTO channel_pairing_allow_entries VALUES ('telegram','garden_bot','1'),('discord','hatchabot','2'),('slack','hatchabot','3'),('signal','default','4');
+        INSERT INTO channel_pairing_requests VALUES ('telegram','WAITING1');`);
+      db.close();
+    });
+    expect(v.status).toBe(0);
+    expect(v.files()).toEqual(['signal-default-allowFrom.json', 'telegram-pairing.json']);
+    const db = v.db();
+    expect(db.prepare('SELECT channel_key FROM channel_pairing_allow_entries').pluck().all()).toEqual(['signal']);
+    expect(db.prepare('SELECT code FROM channel_pairing_requests').pluck().all()).toEqual(['WAITING1']);
+    db.close();
+  });
+
+  it('a volume with neither store, or a 2026.7 table of the same name, is no failure; a database it cannot read is one', () => {
+    expect(onVolume((at) => rmSync(join(at, 'credentials'), { recursive: true })).status).toBe(0);
+    expect(onVolume((at) => { const db = new Database(join(at, 'state', 'openclaw.sqlite')); db.exec('CREATE TABLE channel_pairing_allow_entries (channel TEXT)'); db.close(); }).status).toBe(0);
+    expect(onVolume((at) => writeFileSync(join(at, 'state', 'openclaw.sqlite'), 'not a database, and long enough to be read as one'.repeat(40))).status).not.toBe(0);
   });
 });
 

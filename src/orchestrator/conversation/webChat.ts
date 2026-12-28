@@ -1,7 +1,9 @@
 import { LOCAL_OWNER } from '../../domain/localOwner.js';
 import { createHash } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
+import { OPEN_DB_JS } from '../../openclaw/volumeDb.js';
 import type { ExecResult, RuntimeProvider } from '../../providers/provider.js';
+import { MESSAGE_KEY_SCRIPT } from '../../openclaw/messageKey.js';
 
 /**
  * Chat on the web (2026-09-29): a person the owner trusts talks to an agent
@@ -256,6 +258,7 @@ export interface WebChatMessage {
 export const HISTORY_SCRIPT = String.raw`
 // hatchabot-webchat-history
 const fs = require("fs"), path = require("path"), zlib = require("zlib");
+${OPEN_DB_JS}
 const env = process.env;
 const root = (env.AGENTS_DIR || "/home/node/.openclaw/agents") + "/" + env.SLUG; // AGENTS_DIR: tests only
 const key = env.SKEY, cap = Number(env.CAP) || 100;
@@ -275,6 +278,7 @@ const imagesOf = (c) => {
   for (const p of parts) h.update(JSON.stringify(p) + NL);
   return h.digest("hex");
 };
+${MESSAGE_KEY_SCRIPT}
 // Read newest first, and only as far back as the newest CAP need: a long
 // chat read its whole history, and kept every id in it, to show 100
 // (HB-0897, HB-1172). Each message keeps the place reading oldest first
@@ -359,7 +363,12 @@ const take = (e, r, p) => {
   // is the one kept, so all of it is read again. One read past where
   // nothing older can show too: a later copy with a later time showed
   // where only its first copy should have (HB-1367).
-  if (e.id) { if (seen.has(e.id)) { if (fwd) return true; stop = true; return false; } if (!past) seen.add(e.id); }
+  // A copy has the same id, or is the same message (messageKey): OpenClaw
+  // wrote the conversation again, under new ids and at a later time (HB-2171).
+  const same = messageKey(e), had = seen.has(e.id) || seen.has(same);
+  if (had && !fwd) { stop = true; return false; }
+  if (!past) { if (e.id) seen.add(e.id); if (same) seen.add(same); }
+  if (had) return true;
   if (shows && run.length && !joins) settle();
   // Only what the person or the agent said says where a source ends, and
   // only BEHIND of it one after another: a tool's output, any other event,
@@ -448,8 +457,7 @@ let fromDb = false;
 if (sqlite && fs.existsSync(dbf)) {
   let db = null;
   try {
-    db = new sqlite.DatabaseSync(dbf, { readOnly: true });
-    try { db.exec("PRAGMA busy_timeout = 3000"); } catch {}
+    db = openDb(dbf);
     let ids = null;
     try { ids = db.prepare("SELECT session_id FROM session_windows WHERE session_key = ?").all(key).map((r) => r.session_id); }
     catch (e) { if (!/no such table/i.test(String(e && e.message))) throw e; }
@@ -570,7 +578,7 @@ export function historyScript(slug: string, storeKey: string, cap = 100, pending
   if (pending.length > 100 || pending.some((id) => !WEB_CHAT_MESSAGE_ID.test(id))) throw new Error('invalid web chat delivery ids');
   const b64 = Buffer.from(HISTORY_SCRIPT, 'utf8').toString('base64');
   // Every value is from a fixed character set (checked above), so plain quoting is safe.
-  return `set -e; T=/tmp/hatchabot-webchat-$$.cjs; echo ${b64} | base64 -d > $T; SLUG='${slug}' SKEY='${storeKey}' CAP='${Math.max(1, Math.min(500, Math.floor(cap)))}' PENDING='${pending.join(',')}' node $T; rm -f $T`;
+  return `set -e; T=/tmp/hatchabot-webchat-$$.cjs; echo ${b64} | base64 -d > $T; SLUG='${slug}' SKEY='${storeKey}' CAP='${Math.max(1, Math.min(500, Math.floor(cap)))}' PENDING='${pending.join(',')}' node --no-warnings $T; rm -f $T`;
 }
 
 /** This person's conversation with its web marker removed, plus requested

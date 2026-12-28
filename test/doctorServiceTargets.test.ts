@@ -131,7 +131,7 @@ describe('serviceUrl and scripts/restart.sh work out the same listener', () => {
   const script = readFileSync('scripts/restart.sh', 'utf8');
   // Its functions are scripts/service-env.sh's, which it reads (HB-1634).
   const library = `. ${JSON.stringify(join(process.cwd(), 'scripts', 'service-env.sh'))}\n`;
-  const from = script.indexOf('\nenv_named PORT HATCHABOT_TLS_CERT HATCHABOT_BIND\n') + 1;
+  const from = script.indexOf('\nenv_named PORT HATCHABOT_TLS_CERT HATCHABOT_BIND HATCHABOT_PUBLIC_URL\n') + 1;
   const to = script.indexOf('\n', script.indexOf('LISTENER="'));
   const cases: string[] = [
     '',
@@ -305,6 +305,7 @@ case "$1" in
   pull) : > ${shellWord(join(dir, 'pulled'))} ;;
   image) printf 'fixture|1000\\n' ;;
   ps) printf 'made-up-service-kitchen-a1b2c3d4|bridge|running\\nmade-up-shell-garden-e5f6a7b8|bridge|running\\n' ;;
+  network) printf '\\n' ;;
 esac
 exit 0
 `, { mode: 0o755 });
@@ -349,7 +350,8 @@ exit 0
       'unix:///made-up/service.sock|none|image inspect -- made-up-service-image:1',
     ]);
     // The .env's prefix and network: its one container, on the old shared network.
-    expect(facts.containers).toEqual({ running: 1, total: 1, sharedNetwork: 1 });
+    // And that network, made without the option that keeps agents apart (HB-2131).
+    expect(facts.containers).toEqual({ running: 1, total: 1, sharedNetwork: 1, openNetwork: 'made-up-service-net' });
     expect(facts.db.path).toBe(join(work, 'service.sqlite'));
     expect(facts.backups.dir).toBe(join(work, 'service-backups'));
     expect(facts.publicAccess.on).toBe(false);

@@ -10,7 +10,7 @@ import { findShellOperation } from '../src/providers/mockShellOperations.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fixtureShell } from './helpers/scriptEnv.js';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, symlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
@@ -47,6 +47,14 @@ describe('what a shared copy mentions', () => {
     expect(key.where).toBe('Scheduled task “Digest”');
     expect(key.sample).toBe('sk-a…'); // never the key itself
     expect(personalSummary(s)).toBe('3 email addresses, 2 phone numbers and 1 thing that looks like a password or key');
+  });
+
+  it("a Telegram bot's token counts inside its own web address too (HB-2166)", () => {
+    // Put together here, so that nothing in this file has its shape.
+    const made = (digits: number) => ['4'.repeat(digits), `AA${'made-up'.repeat(5)}`].join(':'), token = made(9);
+    const s = scanPersonalData([{ where: 'TOOLS.md', text: `curl https://api.telegram.org/bot${token}/getMe` }]);
+    expect(s).toMatchObject({ tokens: 1, emails: 0, phones: 0 });
+    expect(s.hits).toEqual([{ where: 'TOOLS.md', line: 1, kind: 'token', sample: '4444…' }]);
   });
 
   it('leaves out what only looks like one: SSH remotes, dates, bare ids, versions', () => {
@@ -131,7 +139,7 @@ function localShell(home: string, slug: string, ws = home, preload?: string): Ru
   return {
     execShell: async (_ref: string, script: string) => {
       const local = script.replaceAll(workspacePath(slug, ''), ws + '/');
-      try { return { code: 0, stdout: execFileSync('bash', ['-c', local], { ...shell, encoding: 'utf8' }), stderr: '' }; }
+      try { return { code: 0, stdout: execFileSync('bash', ['-c', local], { ...shell, encoding: 'utf8', timeout: 10_000 }), stderr: '' }; }
       catch (err: any) { return { code: err.status ?? 1, stdout: String(err.stdout ?? ''), stderr: String(err.stderr ?? '') }; }
     },
   } as unknown as RuntimeProvider;
@@ -238,6 +246,18 @@ describe('a clone carries the daily notes and USER.md', () => {
     expect(out.skipped.sort()).toEqual(['memory/huge.md (clone memory size limit)', 'memory/photo.bin (changed size or is not UTF-8 text)']);
   });
 
+  it('leaves out a file that is a second name of another on the volume, and names it (HB-2069)', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'hb-clone-mem-'));
+    mkdirSync(join(dir, 'memory'));
+    writeFileSync(join(dir, 'draft'), 'not a note\n');
+    linkSync(join(dir, 'draft'), join(dir, 'memory', 'notes.md'));
+    linkSync(join(dir, 'draft'), join(dir, 'USER.md'));
+    writeFileSync(join(dir, 'memory', '2026-09-29.md'), 'did things\n');
+    const out = await readCloneMemory(localShell(dir, 'kitchen'), 'ref', 'kitchen');
+    expect(out.files).toEqual({ 'memory/2026-09-29.md': 'did things\n' });
+    expect(out.skipped.sort()).toEqual(['USER.md (a hard link: its file has another name)', 'memory/notes.md (a hard link: its file has another name)']);
+  });
+
   it('copies a shared root alias and reports each link outside the selected files (HB-1938)', async () => {
     dir = mkdtempSync(join(tmpdir(), 'hb-shared-files-'));
     const w = await makeWorld();
@@ -291,8 +311,7 @@ describe('a clone carries the daily notes and USER.md', () => {
     writeFileSync(join(ws, 'memory', 'today'), 'original note');
     writeFileSync(join(ws, 'next-note'), 'replacement note');
     writeFileSync(join(ws, 'replacement', 'today'), 'replacement directory');
-    writeFileSync(join(ws, 'about'), 'owner notes');
-    linkSync(join(ws, 'about'), join(ws, 'USER.md'));
+    writeFileSync(join(ws, 'USER.md'), 'owner notes');
     // Replace ordinary fixture files at known points in the read. Each Node
     // process sees its own hooks. The two readers share the fixture directory.
     const preload = join(dir, 'replace.cjs');
@@ -518,6 +537,23 @@ describe('"Saved to memory" means its memory files changed', () => {
     expect(b).not.toBe(a);
     writeFileSync(join(dir, 'MEMORY.md'), '# Memory\n- Ann likes tea\n');
     expect(await memoryFingerprint(p, 'ref', 'kitchen')).not.toBe(b);
+  });
+
+  it('leaves a MEMORY.md that is a pipe unread, and still sees a daily note change (HB-2069)', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'hb-mem-fp-'));
+    mkdirSync(join(dir, 'memory'));
+    const pipe = join(dir, 'MEMORY.md');
+    execFileSync('mkfifo', [pipe]);
+    try {
+      const p = localShell(dir, 'kitchen');
+      const a = await memoryFingerprint(p, 'ref', 'kitchen');
+      expect(a).toMatch(/^[0-9a-f]{64}$/);
+      writeFileSync(join(dir, 'memory', '2026-09-30.md'), 'the plan\n');
+      expect(await memoryFingerprint(p, 'ref', 'kitchen')).not.toBe(a);
+    } finally {
+      // Nobody reads it now. A reader that hangs on it (the fault) is let go: it reads an end of file.
+      try { closeSync(openSync(pipe, constants.O_WRONLY | constants.O_NONBLOCK)); } catch { /* no reader: as it should be */ }
+    }
   });
 
   it('is unknown, not "unchanged", when the shell says nothing', async () => {

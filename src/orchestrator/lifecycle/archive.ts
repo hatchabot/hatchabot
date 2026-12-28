@@ -9,7 +9,7 @@ import { whileBusy } from '../coordination/busy.js';
 import { canTransition } from '../../domain/stateMachine.js';
 import { beginOperation, handleFor, rethrowIfCrash, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import { dropAppPending } from '../apps/appPending.js';
-import { botMayAnswerElsewhere, copyElsewhere, type OthersElsewhere } from '../coordination/dockerHold.js';
+import { botMayAnswerElsewhere, botStayed, copyElsewhere, type OthersElsewhere } from '../coordination/dockerHold.js';
 
 /**
  * Archive: a STOPPED agent that has handed its Telegram bot back.
@@ -70,7 +70,8 @@ export class ArchiveError extends Error {
  * copy may be using, no idle name over the copy's), and a pasted one is not
  * parked — only this machine's copy of its token goes. Delete and archive
  * both freed a pool bot, and archive parked a pasted one, so the next agent
- * here polled the same bot as the copy (audit #099).
+ * here polled the same bot as the copy (audit #099). Not for a bot the copy
+ * says it does not have (`botStayed`, HB-2132).
  */
 export async function leaveBotToCopy(channel: ArchiveDeps['channel'], accountId: string, agentId: string, log: (event: string, detail: Record<string, unknown>) => void, rowSecretRef?: string): Promise<void> {
   if (!channel.pool.owns(accountId)) { await channel.release(accountId, { reason: 'moved', agentId, rowSecretRef }); return; }
@@ -136,8 +137,9 @@ export async function archiveAgent(deps: ArchiveDeps, agentId: string): Promise<
       // its container on the Docker that has its volume may still poll the
       // bot, so it is left as to a copy (review 1 #5).
       const held = botMayAnswerElsewhere(store, agentId);
-      const heldElsewhere = !!row && !agent.migratedTo && held;
-      const toCopy = !!row && !agent.migratedTo && (copyElsewhere(agent) || heldElsewhere);
+      const stayed = botStayed(store, agent), botHere = !agent.migratedTo || stayed;
+      const heldElsewhere = !!row && botHere && held;
+      const toCopy = !!row && botHere && (copyElsewhere(agent) && !stayed || heldElsewhere);
       // Its Discord and Slack bots' way too, with or without a Telegram bot.
       const othersElsewhere: OthersElsewhere = copyElsewhere(agent) ? 'a copy was downloaded' : held ? 'held' : false;
       op.step('stopped', { ...(toCopy ? { leaveToCopy: true } : {}), othersElsewhere });
@@ -146,7 +148,7 @@ export async function archiveAgent(deps: ArchiveDeps, agentId: string): Promise<
         log('bot.not_parked', heldElsewhere ? { agentId, why: 'held' } : { agentId, why: 'a copy was downloaded', exportedAt: agent.exportedAt });
         await leaveBotToCopy(channel, row.accountId, agentId, log, row.secretRef);
         bot = { username: row.accountId, outcome: heldElsewhere ? 'left-to-other-docker' : 'left-to-copy' };
-      } else if (row && !agent.migratedTo) {
+      } else if (row && botHere) {
         bot = { username: row.accountId, outcome: 'pool' };
         // A PASTED bot is parked in the pool first, exactly as delete does it —
         // the token stays usable, which is the entire point of archiving. Under
@@ -191,7 +193,7 @@ async function finishArchive(deps: ArchiveDeps, op: OpHandle, agentId: string): 
   const agent = store.getAgent(agentId);
   if (!agent) return;
   const row = store.getChannelForAgent(agentId);
-  if (row && !agent.migratedTo) {
+  if (row && (!agent.migratedTo || botStayed(store, agent))) {
     retireChatSecrets(store.rawDb(), secrets, () => {
       store.deleteChannelForAgent(agentId);
       if (op.get().params.leaveToCopy && channel.pool.owns(row.accountId)) channel.pool.markLeftToCopy(row.accountId, agentId);

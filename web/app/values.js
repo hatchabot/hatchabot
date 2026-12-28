@@ -2,7 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: onParamTypeChange, renderParamList, renderSetupValues */
+/* offers: fillSetupFields, onParamTypeChange, renderParamList, renderSetupValues */
 
 // ---- setup fields (template parameters) — author side ----------------------
 // The fields a shared copy's importer is asked to fill in. Edited as a local
@@ -11,7 +11,7 @@
 function renderParamList() {
   $('paramList').innerHTML = sheetSession.editParams.length ? html`${sheetSession.editParams.map((p, i) => html`<div class="pair"><span class="grow">${p.label || p.key} <code>{{${p.key}}}</code>
         <span class="sub">${p.type}${(p.type === 'choice' || p.type === 'multichoice') && p.options?.length ? ' (' + p.options.join(', ') + ')' : ''}
-          · ${p.target === 'env' ? `env: ${p.key.toUpperCase()}` : p.target === 'datasource' ? 'data repo' : p.target === 'agents' ? 'AGENTS.md' : 'SOUL.md'}${p.required ? html` · <b>required</b>` : ''}${p.default != null && p.default !== '' ? ' · default: ' + String(p.default) : ''}</span></span>
+          · ${p.target === 'env' ? `env: ${p.key.toUpperCase()}` : p.target === 'datasource' ? 'data repo' : p.target === 'agents' ? 'AGENTS.md' : 'SOUL.md'}${p.required ? html` · <b>required</b>` : ''}${p.default != null && p.default !== '' ? ' · default: ' + String(p.default) : ''}</span>${p.note ? html`<div class="sub" style="color:var(--warn)">⚠ ${p.note}</div>` : ''}</span>
         <button class="danger" ${onAction('click', 'removeSetupField', [(i)])}>×</button></div>`)}` : '<div class="sub">None declared — sharing still asks for any <code>{{placeholder}}</code> it finds in the files.</div>';
 }
 
@@ -58,17 +58,27 @@ function addSetupField() {
 // editParamsSaved says so, so the sheet's state redraw holds off (HB-0444).
 function removeSetupField(i) { sheetSession.editParams.splice(i, 1); renderParamList(); }
 
+/** The list as the agent's record has it: what an edit starts from, and what it is judged against. */
+function fillSetupFields(session, a) {
+  session.editParams = (a?.parameters ?? []).map(p => ({ ...p }));
+  session.editParamsSaved = JSON.stringify(session.editParams);
+}
 async function saveSetupFields() {
   const session = sheetSession;
   $('editErr').textContent = '';
   const f = sheetSave().hold('paramSaveBtn'), sent = JSON.stringify(session.editParams), n = session.editParams.length, fills = session.editParamsFills;
   try {
-    await f.request(`/v1/agents/${f.id}`, { method: 'PATCH', body: { parameters: n ? session.editParams : null } });
+    // With the list it was edited from: a field another page added or changed since stays (HB-2210).
+    const updated = await f.request(`/v1/agents/${f.id}`, { method: 'PATCH', body: { parameters: session.editParams, parametersWas: JSON.parse(session.editParamsSaved) } });
     // Filled again meanwhile (the sheet closed and opened, or another agent and back): the list
     // shown is that fill's, and it is the baseline; the one sent noted under it held the sheet for good.
     f.draw(() => { if (session.editParamsFills === fills) session.editParamsSaved = sent; });
-    f.say(n ? `Saved ${n} setup field${n > 1 ? 's' : ''} — shared copies now ask for them` : 'Setup fields cleared');
+    // A field for a variable the copies' commands would not get (HB-2202).
+    const notes = (updated.parameters ?? []).map(p => p.note).filter(Boolean).join(' ');
+    f.say(n ? `Saved ${n} setup field${n > 1 ? 's' : ''} — shared copies now ask for them${notes ? `. ${notes}` : ''}` : 'Setup fields cleared', notes ? 20000 : undefined);
     await refresh(false);
+    // As they are now, unless edited again meanwhile.
+    f.draw(() => { if (session.editParamsFills === fills && JSON.stringify(session.editParams) === sent) { fillSetupFields(session, v2Find(f.id)); renderParamList(); } });
   } catch (e) { f.fail(e); }
   finally { f.done(); }
 }
@@ -123,6 +133,8 @@ function renderSetupValues(a) {
         <span style="min-width:180px">${p.label}${p.required ? ' *' : ''}</span>${input}
       </div>${help}`;
     })}`;
+    // As shown, before anything typed is put back: sent with the values, so one left as it was keeps what another page set since (HB-2207).
+    sheetSession.setupValuesWere = collectSetupValues(a);
   });
 }
 
@@ -149,7 +161,7 @@ async function saveSetupValues() {
   const a = agents.find(x => x.id === f.id);
   if (!a) return;
   try {
-    const r = await f.request(`/v1/agents/${f.id}/params`, { method: 'PUT', body: { values: collectSetupValues(a) } });
+    const r = await f.request(`/v1/agents/${f.id}/params`, { method: 'PUT', body: { values: collectSetupValues(a), was: sheetSession.setupValuesWere } });
     // Said, not hidden: a description changed meanwhile that these values could not fill in (HB-0567).
     f.say(r?.warning ? `Values applied, but ⚠ ${r.warning}` : 'Values applied — SOUL/AGENTS re-rendered (snapshot taken first).', r?.warning ? 12000 : undefined);
     await refresh(false);

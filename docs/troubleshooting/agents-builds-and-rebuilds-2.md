@@ -33,7 +33,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/api/agents/lifecycleRoutes.ts` — `/v1/agents/:id`; `src/store/store.ts` — `sweepOrphanAgentSecrets`
 
 ### An agent's Health shows a new "core/doctor/security" finding after an upgrade
-- **Check:** the agent's Health → Config lint lists a `core/doctor/security` finding that mentions `gateway.auth.token` or `botToken`; `openclaw doctor --lint --json` in the agent's console shows it with its severity.
+- **Check:** **❤️ Check health** (the agent's Overview, under Checks) lists a `core/doctor/security` finding at Config lint that mentions `gateway.auth.token` or `botToken`; `openclaw doctor --lint --json` in the agent's console shows it with its severity.
 - **Cause:** before v2.160.0, Config lint hid every security finding that merely mentioned a token or "plaintext", whatever it said and however severe — only OpenClaw's by-design warning about tokens kept in openclaw.json was meant to be hidden (it is still counted as "known").
 - **Fix:** read the finding and act on it: it is a real one (a token readable by others, sent over plain HTTP, and so on). Errors are never hidden.
 - **Fixed in:** `v2.160.0`
@@ -46,6 +46,15 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.167.0`
 - **Code:** `src/orchestrator/health/health.ts` — `isMuted`, `doctorLint`; `src/openclaw/configWriter.ts` — `buildConfigCommands`
 
+### Check all, or one agent's health check, stops Hatchabot for everyone
+
+- **Symptom:** **Check all**, or Check health on one agent, does not come to an end, and nobody else gets an answer from Hatchabot meanwhile, for seconds or for many minutes; its own process uses a full CPU core.
+- **Check:** the version is `v2.160.0` to `v2.211.1`, and `openclaw doctor --lint --json` in that agent's container prints a `core/doctor/security` finding of thousands of characters that starts `Migrate them to SecretRefs with`.
+- **Cause:** Hatchabot leaves out a warning every agent has. It compared each finding with that warning by a pattern whose time grew with the fourth power of the finding's length: 12,000 characters held the server for four seconds. OpenClaw's own text is about 140 characters; something in the agent's container answered in its place.
+- **Fix:** upgrade: the comparison looks no further than the warning's own length and a little more, and any other finding is listed. Until then stop that agent before you use **Check all**, and look at what it installed or was told to run.
+- **Fixed in:** `v2.212.0` (HB-2161).
+- **Code:** `src/orchestrator/health/health.ts` — `doctorLint`, `isMuted`.
+
 ### An agent lost its conversations or its login after a file was uploaded into its folder
 - **Check:** in Files, `.openclaw/agents/<agent>/agent` shows `openclaw-agent.sqlite` (or its `-wal`, `-shm`, `-journal`), `auth-profiles.json` or `auth-state.json` changed at the time someone uploaded a file of that name, just before the trouble began.
 - **Cause:** uploads into the agent's own folder were allowed, and that folder also holds OpenClaw's live session database and its logins, so an upload under one of those names replaced them.
@@ -54,11 +63,18 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/files/agentFiles.ts` — `RUNTIME_STATE_FILES`, `uploadAllowed`, `putArgv`
 
 ### After a restart, an agent shows "Setup was interrupted — tap Retry" although its container is running
-- **Check:** `docker ps` lists its container, but the agent does not answer and `hatchabot doctor` (or its page's Checks) says its gateway is not responding; the event log has `reconcile.interrupted` with `unhealthy: true`.
+- **Check:** `docker ps` lists its container, but the agent does not answer (its page → Overview → **Check health** says so); the event log has `reconcile.interrupted` with `unhealthy: true`.
 - **Cause:** Hatchabot restarted during the agent's setup or rebuild, after its container started but before its gateway answered. Before v2.160.0 such an agent was marked running, with the rest of its setup never done.
 - **Fix:** tap **Retry** (or Rebuild): it reuses the agent's volume and runs the setup again.
 - **Fixed in:** `v2.160.0`
 - **Code:** `src/orchestrator/lifecycle/reconcile.ts` — `applyReconcileRule`
+
+### After a restart, an agent shows "Setup was interrupted — tap Retry" (or "The rebuild was interrupted") although its container is running
+- **Check:** `docker ps` lists its container, up or "Restarting"; the event log has `reconcile.interrupted` with `unhealthy: true`. The agent may even answer on its bot again by now.
+- **Cause:** Hatchabot restarted during the agent's setup or rebuild, after its container started but while its gateway did not answer. It was judged on one look after the restart, and its container was left as it was. Before v2.160.0 such an agent was marked running, with the rest of its setup never done.
+- **Fix:** upgrade: its gateway is waited for after the restart, a few minutes at most, and the setup or rebuild goes on once it answers. One that stays away is stopped, with the same words on its card. Then, or on an older version, tap **Retry** (or Rebuild): it reuses the agent's volume and runs the setup again.
+- **Fixed in:** `v2.160.0`; the wait and the stop — `v2.212.0` (HB-2098).
+- **Code:** `src/orchestrator/lifecycle/operationsResume.ts` — `resumeBackground`; `src/orchestrator/lifecycle/reconcile.ts` — `applyReconcileRule`
 
 ### An agent was rebuilt on its own in the middle of a reply
 - **Check:** the event log has `rebuild.auto` for the agent while it was answering; its runner was slow or restarting around then (a session read failed).
@@ -66,6 +82,21 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade. Since v2.160.0 an unattended rebuild needs its conversations read and quiet for 10 minutes; one that cannot be read waits for a later sweep. `HATCHABOT_REBUILD_POLICY=manual` turns automatic rebuilds off.
 - **Fixed in:** `v2.160.0`
 - **Code:** `src/domain/rebuildPolicy.ts` — `pickAutoRebuilds`; `src/orchestrator/conversation/conversations.ts` — `activityEvidence`
+
+### An agent answers nobody, and its tile says Ready
+- **Symptom:** nobody gets an answer from an agent, in any chat app or its console, for hours; its tile says Ready and nothing is under Alerts.
+- **Check:** `docker ps` shows its container up; its page → Overview → **Check health** says it didn't answer, and its Setup log has "its gateway is not answering".
+- **Cause:** OpenClaw in the container hangs. Hatchabot looks every two minutes and found it, and wrote it in the Setup log only.
+- **Fix:** Stop the agent, then Start it (its page → Overview → Checks); if that does not help, Rebuild it. Its Logs may say why. After upgrading, three looks in a row without an answer (about five minutes) are said: "Not answering since …" on its tile, a line under Alerts with what to do, and in what the Hatchabot agent reads for its morning check. It goes by itself once the agent answers.
+- **Fixed in:** `v2.212.0` (HB-2147).
+- **Code:** `src/orchestrator/lifecycle/reconcile.ts` — `noteGateway`, `notAnsweringSince`; `web/app/home.js` — `v2Status`; `web/app/operations.js` — `agentAttention`
+
+### Idle agents are rebuilt in the evening, though the quiet hours are 3-5
+- **Check:** `rebuild.auto` in an agent's event log at an hour when people use it; `HATCHABOT_TIMEZONE` is set, and is not the machine's own zone (`timedatectl`).
+- **Cause:** the quiet hours were read by the machine's clock. On a server left on UTC, "3-5" is 22:00 to midnight in Toronto.
+- **Fix:** upgrade: they are by the clocks of the agents' time zone, and Settings → Hosts → Automatic rebuilds names it. If you had set `HATCHABOT_REBUILD_QUIET_HOURS` to the machine's hours to get round this, write the household's again.
+- **Fixed in:** `v2.212.0` (HB-2223).
+- **Code:** `src/domain/rebuildPolicy.ts` — `inQuietHours`, `firstQuietAt`; `src/orchestrator/lifecycle/autoRebuilds.ts` — `rebuildSweep`
 
 ### An agent shows "healthy" but does not answer
 - **Check:** in its console, `openclaw health --json` prints `{}` (or a bare `{"ts":…}`) with no `ok`, `eventLoop` or `channels`.
@@ -202,6 +233,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade; a read-only look asks for the volume first and says "This agent's stored files are not on its machine: its volume is gone." If you need its files, restore it from the archive, which makes a new, empty volume, then restore it from a backup set. Remove an empty volume made this way with `docker volume rm`.
 - **Fixed in:** `v2.171.0`
 - **Code:** `src/providers/localDockerProvider.ts` — `execShellOnVolume`; `src/orchestrator/diagnostics/inspect.ts` — `InspectReadError`
+
 ### Looking inside an archived agent: Chat history says "No conversation found on the volume", or shows a background task instead of the chat
 - **Check:** the agent ran OpenClaw 2026.9 or newer (its chat is in `agents/<slug>/agent/openclaw-agent.sqlite` on the volume, and Data → History finds it); or its `sessions/sessions.json` names a main conversation other than the biggest `.jsonl` file there.
 - **Cause:** the viewer read only the 2026.7 `.jsonl` files, took the biggest one (often a scheduled task's) rather than the main conversation, and showed a folder it could not read as no history.
@@ -282,7 +314,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### ✨ Ideas in the icon dialog never offers the icon you have in mind
 - **Check:** the ideas are only 🤖, or nothing like what you want, or there are none on any agent, every time, even though the AI works elsewhere. The note under them says which: none of your sources can make ideas; the management AI didn't answer (the call failed: it was busy, out of its limit, or could not be reached); or the management AI answered but no ideas could be read from its answer. Before the fix, that last one also read "didn't answer". On the machine, `journalctl --user -u hatchabot --since "-1 day" | grep "icon ideas"` gives the AI's error, or for a reply with no ideas `"error":"its answer held no emoji"` and the reply's shape, never its text: `length`, `bracket` (it held a `[`), `entries` (how many could be read), `toolShaped`, `cutOff`, and `stopReason` where the source gives one. `grep "agent icons"` gives the same for the home screen's automatic picks, which fall back to the keyword table per agent.
 - **Cause:** the ideas came from the AI's reading of the name alone, with no way to say what you wanted; when the AI didn't answer, the keyword table stood in, and it knew no seasonal or everyday words ("Holiday list" matched nothing). A reply that held usable ideas could also be lost: the parser read from the first `[` to the last `]` as one piece of JSON, so a stray bracket, a trailing comma or a cut-off reply gave nothing, and on a Claude plan's source (a setup token or the machine's login) the prompt also told the model about calling tools and replying in plain prose, which goes against "JSON only", and a reply shaped like a tool call came back empty.
-- **Fix:** upgrade, then type what it should show ("a birthday cake") in **What should it show?** and press ✨ (or Enter); that box came in `v2.170.0`. Any emoji can also be pasted straight into the Emoji box. Since the fix the parser reads a reply's entries one by one, from any array in it, and a source with no tools gets no tool protocol. If the note still says no ideas could be read, the log line's shape says what came back: `cutOff` means the reply was too long for its limit (the source's own stop reason says so; with no stop reason, an array ran out at the end of the text); a short `length` with no `bracket` means something other than the ideas came back, so try another model for the source under ⚙ Settings → AI sources.
+- **Fix:** upgrade, then type what it should show ("a birthday cake") in **What should it show?** and press ✨ (or Enter); that box came in `v2.170.0`. Any emoji can also be pasted straight into the Emoji box. Since the fix the parser reads a reply's entries one by one, from any array in it, and a source with no tools gets no tool protocol. If the note still says no ideas could be read, the log line's shape says what came back: `cutOff` means the reply was too long for its limit (the source's own stop reason says so; with no stop reason, an array ran out at the end of the text); a short `length` with no `bracket` means something other than the ideas came back, so try another model for the source under ⚙ Settings → AI.
 - **Fixed in:** `v2.172.0`
 - **Code:** `src/orchestrator/homeScreen/agentIcons.ts` — `suggestIcons`, `pickIcons`, `parseIdeas`, `replyArrays`, `replyShape`, `keywordIcon`; `src/api/ops/cliChatModel.ts` — `completeViaCli`; `src/api/ops/mgmtLlm.ts` — `iconCompleterFor`; `web/app/start.js` — `v2IconAskIdeas`
 
@@ -308,11 +340,12 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/lifecycle/operationsResume.ts` — `recoverOperation`, `resumeBackground`; `src/orchestrator/provisioning/setup.ts` — `runProvisionSteps`; `src/orchestrator/provisioning/rebuild.ts` — `finishInterruptedRebuild`
 
 ### A folder in the Data tab says "is a file, not a folder" when tested
-- **Check:** Settings → Data → Test on the folder answers "… is a file, not a folder"; the path it names is a single file.
+- **Check:** **Test** on the folder (the agent's Data tab) answers "… is a file, not a folder"; the path it names is a single file.
 - **Cause:** adding a folder checked only that the path existed, so a file's path was saved as a folder.
 - **Fix:** remove it and add the folder the file is in. Since the fix a file's path is refused when it is added.
 - **Fixed in:** `v2.171.0`
 - **Code:** `src/api/data/appRoutes.ts` — `'/v1/agents/:id/data-sources'`
+
 ### A git data source removed while it was syncing still has its deploy key on the agent, though removing it said the key was taken off
 - **Check:** the repo source was removed while its sync was running (just after it was added, a Rebuild or a start); removing it answered that the key was taken off, and `data_source_removals` in the store is empty, yet in the agent `ls ~/.openclaw/.ssh/<mount>_deploy` finds the key and the clone can still pull.
 - **Cause:** the sync had read the deploy key before the removal and wrote it to the volume after the removal had scrubbed it, and nothing was left to retry the scrub.
@@ -327,12 +360,37 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.173.0`
 - **Code:** `src/store/store.ts` — `dropAttentionAckKeys`; `src/orchestrator/provisioning/runtimeSpec.ts` — `recordApplied`; `web/app/operations.js` — `attentionCleared`, `attentionFingerprint`
 
+### An agent needs a rebuild again, or its repo stopped syncing again, and it is not under Alerts
+- **Check:** the agent was **Clear**ed from Alerts earlier for the same thing, which was over in between: it was rebuilt, or the repo synced. Its page says "Cleared from Alerts" with **Show again**, and names the rebuild or the repo that is new.
+- **Cause:** as in the entry above, the Clear was stored by kind ("the fleet default image was rebuilt…", the repo's name), and neither a rebuild nor a sync that worked ended it.
+- **Fix:** upgrade: a new container now ends the Clear of a rebuild, and a repo that syncs again, or begins to fail, ends the Clear of its trouble. A rebuild that did not cure what it was for shows it once more; Clear it again if you know about it. On a release before this, or for a Clear left from one, press **Show again** (for a rebuild, the agent's next rebuild ends it too).
+- **Fixed in:** `v2.212.0` (HB-0473).
+- **Code:** `src/orchestrator/provisioning/runtimeSpec.ts` — `recordApplied`; `src/store/store.ts` — `setDataSourceSync`, `dropAttentionAckKeys`; `web/app/operations.js` — `agentAttention`, `attentionCleared`
+
 ### Archive said "its bot is back in the pool", and the pool does not have it
 - **Check:** the agent had a copy downloaded and stood stopped since (Settings → Messaging → Telegram → Bot pool does not list its bot). Or it never had a bot: it was web-only.
 - **Cause:** the dialog and the message after were fixed words. A bot is left to a downloaded copy, which may be talking on it, instead of being parked.
 - **Fix:** nothing to repair: the bot was not lost, it is the copy's. To use it here anyway, **Add to pool** with its token (Settings → Messaging → Telegram). Upgrade for words that say which happened.
 - **Fixed in:** `v2.173.0`
 - **Code:** `web/app/templates.js` — `archiveBotWords`, `confirmArchive`; `src/orchestrator/lifecycle/archive.ts` — `copyElsewhere`, `leaveBotToCopy`
+
+### Report a problem about one agent stops Hatchabot for everyone
+
+- **Symptom:** after **Report a problem** is sent on for one agent (or the Hatchabot agent is asked to look into it), the draft does not come, and nobody gets an answer from Hatchabot for seconds or longer; its own process uses a full CPU core.
+- **Check:** the version is `v2.211.1` or older, and the last 60 lines of that agent's log hold very long ones: `docker logs --tail 60 <container> 2>&1 | awk '{ print length }' | sort -n | tail -3`.
+- **Cause:** a report masks the agent's log before it shortens it, and three of the masks took time by the square of a line's length (a value of thousands of backticks, addresses whose bracket never closes, a line of escaped slashes): 60,000 characters took one to five seconds. Even an ordinary log of megabytes was masked whole.
+- **Fix:** upgrade: each mask reads a line once, and only the newest 32,000 characters of the log, in whole lines, are masked at all. A line longer than that is left out, and the report says so: "(a line of 120000 characters left out)". Until then make the report without choosing the agent, and add the lines that matter by hand.
+- **Fixed in:** `v2.212.0` (HB-2163, HB-2007).
+- **Code:** `src/orchestrator/diagnostics/problemReports.ts` — `reportFacts`; `src/orchestrator/diagnostics/problemReport.ts` — `newestLines`, `maskPaths`; `src/domain/redact.ts` — `valueWrapping`.
+
+### Report a problem: the newest lines of an agent's log, or why docker refused, are not in the draft
+
+- **Symptom:** a report about an agent shows log lines from before the fault and ends in the middle of one; a line under "Recent failures" stops before the reason docker gave ("port is already allocated"); or the end of a long edit is gone, with nothing said.
+- **Check:** the version is `v2.211.1` or older, and the "Agent log (last lines)" part ends with "…". The whole log: `docker logs --tail 60 <container>`.
+- **Cause:** a report holds 6,000 characters of the log and kept the first ones, where the fault is mostly in the last; one long line pushed the rest out. Of a failure it kept the first 200 characters, a quarter of them the agent's own id. An edit is held to 60,000 characters, and its end went without a word.
+- **Fix:** upgrade: the log's newest lines are kept, with "(12 older lines left out)" above them and a line past 1,000 characters shortened; a failure keeps its start and its end; failures past the newest fifteen are counted ("(3 more left out)"); an edit that is cut says so at its end. Until then paste the missing lines into the draft.
+- **Fixed in:** `v2.212.0` (HB-2164).
+- **Code:** `src/orchestrator/diagnostics/problemReport.ts` — `buildReport`, `newestLines`; `src/orchestrator/diagnostics/problemReports.ts` — `reportFacts`, `edit`.
 
 ### Report a problem: a draft is gone from Drafts after pressing Open on GitHub
 - **Check:** you pressed **Open on GitHub** and did not press Submit there (a closed tab, or not signed in to GitHub). The report is still on the server: the agent's link to it (`/#report=<id>`) opens it.
@@ -391,7 +449,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/files/coreFileTurns.ts` — `withCoreFilesTurn`, `freshRunning`; `src/api/data/fileRoutes.ts` — `'/v1/agents/:id/files/:name'` (PUT); `src/api/agents/definitionRoutes.ts` — `'/v1/agents/:id/params'`, `'/v1/agents/:id/push-definition'`; `src/api/chat/memoryRoutes.ts` — `'/v1/agents/:id/proposals/:pid/resolve'`; `src/orchestrator/memory/proposals.ts` — `merge`; `src/api/data/backupRoutes.ts` — `'/v1/agents/:id/snapshots'` (POST), `'/v1/agents/:id/snapshots/:snapId/restore'`; `src/orchestrator/backups/agentSnapshots.ts` — `take`, `restore`; `src/orchestrator/coordination/operations.ts` — `FILES_REPLACED_BY`, `noteFilesReplacing`, `filesReplacingCount`; `src/orchestrator/lifecycle/operationsResume.ts` — `runKind`; `src/orchestrator/files/snapshots.ts` — `captureSnapshot`; `src/orchestrator/transfer/adopts.ts` — `repointAdopted`, `snapshotBefore`
 
 ### A stopped agent connected to others still cannot consult them after Start
-- **Check:** you connected agents to each other (the bulk Connect, or an agent's Peers tab without its Rebuild), or deleted one it could consult, while it was stopped or asleep, and after you started it its icon still says it needs a rebuild for its peers.
+- **Check:** you connected agents to each other (the bulk Connect, or an agent's Sharing tab → Other agents it can ask, without its Rebuild), or deleted one it could consult, while it was stopped or asleep, and after you started it its icon still says it needs a rebuild for its peers.
 - **Cause:** the page promised that a stopped agent picks the change up when it next starts, but nothing marked its next start as the rebuild that installs it.
 - **Fix:** rebuild that agent. Since the fix, when you press Start it rebuilds any agent whose peers are not the ones it has installed, however they changed (connected or removed while it was stopped, a peer deleted, a change made during an operation); peers put back as they were mean a plain start. A sleeping agent is different, by design: it wakes for a message as it was, so the message is answered at once, and an agent a budget pause lets go of starts as it was too. It takes new peers at its next Start or Rebuild; until then its card says its peers changed, and the bulk Connect's answer names it as asleep. An agent deleted, or being deleted, while the bulk Connect works is not named at all.
 - **Fixed in:** `v2.178.0`
@@ -404,6 +462,13 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.178.0`
 - **Code:** `src/api/chat/memoryRoutes.ts` — `'/v1/agents/:id/proposals/:pid/resolve'`; `src/orchestrator/memory/proposals.ts` — `merge`
 
+### After "Merge + Push to children", a child still has the old playbook, or the message said "pushed to 0 child(ren)"
+- **Check:** the child was stopped or asleep, or its files could not be written: **⬇ Push to children** on the master names it and says why.
+- **Cause:** a push reaches running children only. The message after a merge gave the number of children it reached, and left out which ones it did not and why, or why none was tried (HB-2204).
+- **Fix:** start the child, then press **⬇ Push to children** on the master: the merge itself is done. Since the fix the message after a merge names each child left out, with the reason, as that button does.
+- **Fixed in:** `v2.212.0` (HB-2204).
+- **Code:** `src/api/chat/memoryRoutes.ts` — `'/v1/agents/:id/proposals/:pid/resolve'`; `web/app/templates.js` — `resolveProposal`, `pushedTo`
+
 ### `hatchabot adopt` timed out or failed, and the agent it made is still there
 - **Check:** `hatchabot list` shows the agent named in the failed adopt. The adopt ended with "still PROVISIONING after N min", or said the agent "was cleaned up".
 - **Cause:** running out of `--timeout` ended the command before its clean-up, and a removal the server refused (the agent was still being set up, or the server was gone) was not checked: adopt said the agent was cleaned up anyway. Running adopt again then collided with it.
@@ -412,7 +477,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/cli.ts` — `'adopt'`, `pollAgent`, `StillWaiting`
 
 ### `hatchabot archive` said "its bot is back in the pool", but the bot is not in the pool
-- **Check:** the agent's bot was one you pasted, or a copy of the agent was downloaded while it was stopped; the pool (`hatchabot bots`, or Settings → Telegram) does not list the bot.
+- **Check:** the agent's bot was one you pasted, or a copy of the agent was downloaded while it was stopped; the pool (`hatchabot bots`, or Settings → Messaging → Telegram) does not list the bot.
 - **Cause:** the CLI printed the same line after every archive, whatever happened to the bot: parking a pasted bot can fail, a bot can be left to a downloaded copy, and a web-only agent has none.
 - **Fix:** upgrade the server and the CLI: the CLI prints what the server says happened ("its bot @… could not be put back in the pool; to use it again, paste its token into an agent"). Against an older server it still prints the old line.
 - **Fixed in:** `v2.178.0`
@@ -443,7 +508,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** you started a change on agent A (its image list loading, a folder, repo or variable added or removed, a class set, its app updated, a rename, a web search test) and opened agent B before it finished. Then B's image menu showed A's pin, or B's folder or variable list showed A's, or B's model menu was redrawn for A, or B's page asked for a value for A's app, or B's settings header showed A's new name, or B's Test web search or a folder's Test showed A's result, or B's Telegram tab offered people to add who were A's. Or, back on A while B's image list loaded, A's image menu showed B's pin, and Pin & rebuild pinned it to A. Or a change on A failed while B's Overview, or no page, was open, and nothing said so.
 - **Cause:** the answer for A was drawn into whichever agent's page was open when it came back. With A's folders in B's list, removing an old-style folder from B sent A's folder list to B. Opening B's Overview could leave A's model controls parked after a visit to A's Advanced tab. A late class reply used the parked controls to decide whether to redraw. An error was written under A's forms, which were out of sight.
 - **Fix:** close the page and open the agent again. Check its folders (Knowledge), its variables (Advanced) and its image pin, and remove anything that is not its own; make again a change that may have failed. Version 2.178.0 showed late answers in a toast naming the agent. In the pane-per-opening sheet, leaving the pane cancels the pending request. Reopen the original pane to check whether the server had already saved the change.
-- **Fixed in:** `v2.178.0` for the original cases. The class reply with parked controls is fixed on the development branch (unreleased).
+- **Fixed in:** `v2.178.0` for the original cases; the class reply with parked controls is fixed in `v2.205.0`.
 - **Code:** `web/app/connections.js` — `addDataSource`, `removeDataSource`, `removeEnvVar`, `checkDataSource`; `web/app/sheetstate.js` — `forAgent`, `agentPrefix`; `web/app/classes.js` — `assignClass`; `web/app/images.js` — `populateImagePicker`; `web/app/operations.js` — `saveImagePin`; `web/app/sheet.js` — `v2AppUpdate`; `web/app/panels.js` — `renameAgent`, `renderKnownPeople`, `addKnownPerson`; `web/app/keys.js` — `testAgentSearch`
 
 ### After saving setup fields or adding a variable, folder or repo, the agent's page kept saying something was unsaved
@@ -477,7 +542,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### A value typed for one agent's environment variable, folder, repo or task was added to another
 - **Check:** you typed a variable's name and value (or a folder path, a repo address, or a scheduled task) on one agent's page without pressing Add. Then you opened another agent and pressed Add there, and the value went to the second agent. Or a folder or repo was added to the second agent with write access, or as a public repo, chosen on the first agent's page. Or a setup field half-declared on the first agent (its key, label, type, default or options) was added to the second.
 - **Cause:** those boxes, and the access and "public repo" choices beside them, kept what was set when the page switched agents.
-- **Fix:** remove the variable, folder, repo, task or setup field from the second agent (Advanced → Environment, Knowledge → Folders, Schedule, or Personality → Setup fields), or set its access back to read-only there. Since the fix, those boxes are emptied, and the choices go back to read-only and not public, when another agent is opened.
+- **Fix:** remove the variable, folder, repo, task or setup field from the second agent (Advanced → Environment, Data → Folders or Git repos, Schedule, or Personality → Setup fields), or set its access back to read-only there. Since the fix, those boxes are emptied, and the choices go back to read-only and not public, when another agent is opened.
 - **Fixed in:** `v2.178.0`
 - **Code:** `web/app/connections.js` — `prepareEdit`; `web/app/panels.js` — `prepareCrons`
 
@@ -562,7 +627,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Find `volume.writers_unlisted` in the service journal. Compare its runtime ref and time with the first provision of the agent, or check whether two agents have that container name on different Docker hosts. For an embedded route mount, check whether the Files upload reused a runner provider built for another mount.
 - **Cause:** The service looked for an active agent by container name alone. First provision checked for writers before saving the ref. A name used on two hosts could match the other agent first. A runner reused from another mount could send the warning to that mount’s journal and database.
 - **Fix:** Upgrade to a release containing the fix. New provisioning warnings use the agent ID already known to setup. Later warnings use both the host and the runtime ref. If you supply a runner cache to a standalone mount, pass a factory as its remoteProviders option. Construct each cached Docker provider with the callback the factory receives for that host.
-- **Fixed in:** — (unreleased, HB-1654)
+- **Fixed in:** `v2.204.0` (HB-1654)
 - **Code:** `src/providers/localDockerProvider.ts` — `provision`, `#clearVolumeWriters`; `src/orchestrator/machines/hostProviders.ts` — `createRuntimeEventLog`
 
 ### A Files edit, a setting or an adopt fails with "a restore is running on this agent's files; try again when it ends"
@@ -677,7 +742,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** every create or rebuild fails with "The agent runtime could not be created." and the detail "network hatchabot-agents not found".
 - **Check:** `docker network ls` has no `hatchabot-agents`, after a `docker network prune` or `docker system prune`.
 - **Cause:** the network was noted as made once per process and never looked for again.
-- **Fix:** before upgrading, restart the service (`./scripts/restart.sh` in its install folder), or `docker network create hatchabot-agents`. After upgrading nothing is needed.
+- **Fix:** before upgrading, restart the service (`./scripts/restart.sh` in its install folder): the next create makes the network again. After upgrading nothing is needed. Do not make it by hand: on a network from a plain `docker network create hatchabot-agents` agents can reach each other, and Hatchabot uses one that is there as it is (["Agents can reach each other on their network"](agents-builds-and-rebuilds-1.md)).
 - **Fixed in:** `v2.191.0` (HB-1029).
 - **Code:** `src/providers/localDockerProvider.ts` — `provision`, `agentProxySource`
 
@@ -709,7 +774,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** waking or starting an agent fails with "The agent could not start. Try again?", and the detail says "network <long id> not found", often after `docker network prune` or `docker system prune`; or a management agent will not start with "The management agent is on no network (its network was removed, a docker network prune?), and it could not be put back on its own. Rebuild it."
 - **Check:** `docker inspect --format '{{len .NetworkSettings.Networks}} {{.HostConfig.NetworkMode}}' <container>` shows 0 networks, or a NetworkID that `docker network ls --no-trunc` does not list.
 - **Cause:** a prune removes networks only stopped containers use, and the container keeps the old one.
-- **Fix:** before upgrading, Rebuild the agent, or `docker network disconnect -f hatchabot-agents <container> && docker network connect hatchabot-agents <container>` (after `docker network create` if it is gone); after upgrading, nothing is needed, or Rebuild when it says so.
+- **Fix:** before upgrading, restart the service (`./scripts/restart.sh` in its install folder), then Rebuild the agent: that makes the network again when it is gone, with agents kept apart on it, as one made by hand is not. With the network there, `docker network disconnect -f hatchabot-agents <container> && docker network connect hatchabot-agents <container>` does it without a rebuild. After upgrading, nothing is needed, or Rebuild when it says so.
 - **Fixed in:** `v2.191.0` (HB-1400).
 - **Code:** `src/providers/localDockerProvider.ts` — `start`, `#rejoinAgentNetwork`, `#agentNetworkGone`, `#onSomeNetwork`
 
@@ -821,15 +886,24 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Advanced → Extra credentials refuses a value with "The value of "DOCKER_…" can't have a line break: under that name the docker client that builds the agent would take it as its own setting"; an import's answer lists the variable under `envNotImported`, the page's line after the import says "Its variables … were left out" (since HB-1729), and the agent's activity says "imported without its variable …"; or the agent's activity after a build says "built without its variable …". The names are those that start with `DOCKER_`, `GO` or `SSH_`, and `LOCALDOMAIN`, `RES_OPTIONS`, `HOSTALIASES`, `GLIBC_TUNABLES` and `DISPLAY` (in capitals, as the client reads them).
 - **Cause:** a value with a line break (a PEM, a pretty-printed JSON key) could not go in the env file Docker hands the container, so it reached the agent through the docker client's own environment, which the client also reads (HB-1727); since HB-1729 it rides in the env file encoded and reaches no client, and the refusal is kept as it was. Under one of those names it would be a setting of the client that builds the agent (`DOCKER_HOST` choosing the Docker it is made on), not only the agent's. A one-line value goes in the env file, which only the container reads: under any name it is the agent's alone, `DOCKER_PASSWORD` included. A value an older release stored under such a name, or under one Hatchabot manages (`HOME`, `LD_PRELOAD`) or the service has already, is left out when the agent is built; an import (a Download, a Rehost) takes the agent in without it.
 - **Fix:** put the value on one line (a JSON key compacted, a PEM base64-encoded), or give it a name that does not start with `DOCKER_`, `GO` or `SSH_` (and is not one of the names above), under Advanced → Extra credentials; then rebuild the agent. For an imported agent, add the variable again that way.
-- **Fixed in:** — (HB-1727, pending release)
+- **Fixed in:** `v2.204.0` (HB-1727); since `v2.205.0` (HB-1729) the value goes in the env file, encoded, and the page says what an import left out.
 - **Code:** `src/domain/envPolicy.ts` — `CLIENT_READ_ENV`, `clientEnvProblem`, `keptFromClient`; `src/orchestrator/provisioning/runtimeSpec.ts` — `buildRuntimeSpec`; `src/orchestrator/transfer/transfer.ts` — `importAgent`; `src/providers/localDockerProvider.ts` — `#withEnvFile`; `web/app/templates.js` — `importAgentFile`
+
+### An agent says a variable is not set, though Advanced → Extra credentials lists it and the agent was rebuilt
+
+- **Symptom:** a key or address saved for the agent, such as `DATABASE_URL`, `REDIS_URL` or `GITLAB_TOKEN`, is empty in the scripts the agent runs. A scheduled shell-command task may have it.
+- **Check:** the row under Advanced → Extra credentials says "OpenClaw keeps … from the commands the agent runs" (since the fix; `hatchabot env <agent>` prints it too). Or ask the agent to run `printenv DATABASE_URL`, then to do the same for a variable by a name of your own. The row says it for the names people save, not for every name OpenClaw keeps back: no note does not prove that a name gets through, the `printenv` check does.
+- **Cause:** OpenClaw takes a fixed list of names out of the environment of every command an agent runs, and says nothing of it (seen in 2026.6.11 and 2026.9.8). `GITHUB_TOKEN` and `GH_TOKEN` get through some of the time. Hatchabot saved such a name as if it would arrive (HB-2202).
+- **Fix:** add it again under another name, such as `MY_DATABASE_URL`, remove the old one, rebuild the agent, and tell it to have its scripts read the new name. Since the fix the app and the command line say so as you add one, and for a template's setup field that becomes one.
+- **Fixed in:** `v2.212.0` (HB-2202).
+- **Code:** `src/openclaw/compatibility.ts` — `hiddenEnvNote`; `src/orchestrator/lifecycle/agentView.ts` — `createAgentView`; `web/app/connections.js` — `renderEnvList`; `web/app/values.js` — `saveSetupFields`
 
 ### Telegram cannot wake an agent after its runner lost the reply to Sleep
 
 - **Check:** Sleep reported a runner error. Once the runner is reachable, check whether the container stopped and the app shows the agent as stopped without a bedtime. Activity may show `reconcile.marked_stopped`.
 - **Cause:** The runner stopped the container, but Hatchabot cleared the sleep record when the stop reply failed. The Telegram wake poll then skipped the agent.
 - **Fix:** Choose **Start** to bring the agent back. After upgrading, Hatchabot waits for the runner before attempting a Telegram wake. If the container stopped, a message sent since the original bedtime wakes it. If the container is missing or reports an error, the app shows the failure reason and clears the bedtime.
-- **Fixed in:** — (unreleased).
+- **Fixed in:** `v2.210.0`.
 - **Code:** `src/orchestrator/lifecycle/hibernate.ts` (`hibernateAgent`, `wakeSweep`).
 
 ### A Telegram message sent at bedtime waits unanswered after a button press
@@ -837,7 +911,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** The agent was going to sleep when you sent a Telegram message and then pressed a bot button. Check whether the agent is still asleep and answers the waiting message when you wake it by hand.
 - **Cause:** The button press had no timestamp. Hatchabot counted it as already handled at bedtime and skipped the message that came just before it.
 - **Fix:** Choose **Wake** to process the waiting message. The fix ends the bedtime batch at the first update dated at or after bedtime, so that message can wake the agent. If the agent was already asleep with its mark past the missed message when you upgraded, it wakes on the next new message.
-- **Fixed in:** — (unreleased).
+- **Fixed in:** `v2.210.0`.
 - **Code:** `src/orchestrator/lifecycle/hibernate.ts` (`markBefore`, `telegramHasMail`).
 
 ### A Telegram agent wakes after sleep with only an old message waiting
@@ -845,7 +919,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Activity shows a Telegram wake after a timeout contacting Telegram. The only queued message was sent before the recorded bedtime.
 - **Cause:** A failed queue read set the bedtime mark to zero. The next poll then counted the gateway’s last handled message as new.
 - **Fix:** Upgrade. Hatchabot retries the unread queue and uses the original bedtime to recognize old messages.
-- **Fixed in:** — (unreleased).
+- **Fixed in:** `v2.210.0`.
 - **Code:** `src/orchestrator/lifecycle/hibernate.ts` — `telegramWaitingUpdates`, `hibernateAgent`, `telegramHasMail`.
 
 ### Telegram wakes an agent on the wrong message after two sleeps
@@ -853,7 +927,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Look for a wake and another sleep while Telegram was still answering the first sleep.
 - **Cause:** When the clock repeated, a delayed read could complete or wake the next sleep. Moving the second bedtime forward could also hide a Telegram message at a second boundary.
 - **Fix:** Wake the agent by hand if it missed a message. Upgrade to keep the mark with the sleep that requested it.
-- **Fixed in:** — (unreleased).
+- **Fixed in:** `v2.209.0`.
 - **Code:** `src/orchestrator/lifecycle/hibernate.ts` (`hibernateAgent`), `src/store/hibernateMark.ts` (`finishHibernateMark`).
 
 ### A browser change promises the next start but the agent starts on its own
@@ -861,7 +935,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Check whether someone queued Rebuild while the agent was stopped.
 - **Cause:** The setting ignored a rebuild waiting for a slot.
 - **Fix:** A named Rebuild applies the saved setting and starts the agent. Image trials, peer changes and bulk actions name a queued budget resume in their results. A budget resume checks the budget again at its turn. If the pause is back, the agent stays stopped with the setting owed at its next start.
-- **Fixed in:** — (unreleased).
+- **Fixed in:** `v2.209.0`.
 - **Code:** `src/orchestrator/lifecycle/rebuildQueue.ts` (`rebuildOrOwe`), `src/orchestrator/lifecycle/agentEdits.ts`.
 
 ### The security check shows room for agents but creation hits a limit
@@ -869,7 +943,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Open the security check and compare the remaining slots with your member limit and the server-wide limit. The machine owner is exempt from the per-account cap and can still hit the server limit.
 - **Cause:** Older reports showed only account usage. The live-test preflight used that figure even when a tighter limit applied.
 - **Fix:** Upgrade. The security check shows how many more agents fit under all applicable limits, counting slots held by active creations. Live tests check this number before creating agents. Live preflight uses the account-only figures on releases through 2.209.0.
-- **Fixed in:** — (unreleased, HB-1931).
+- **Fixed in:** `v2.210.0` (HB-1931).
 - **Code:** `src/orchestrator/coordination/agentRoom.ts` — `agentRoom`. `src/orchestrator/health/posture.ts` — `computePosture`. `scripts/live-lib.mjs` — `requireRoom`.
 
 ### A web-only agent says people can reach it on Telegram
@@ -877,7 +951,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Confirm the agent has no Telegram bot attached. In its AGENTS.md, look under “Operating notes” for “You are reachable over Telegram.”
 - **Cause:** The default notes included that sentence even when setup finished with web chat alone.
 - **Fix:** For an existing agent, remove that sentence from its AGENTS.md. After upgrading, newly generated notes omit the claim. Existing files keep the owner’s edits.
-- **Fixed in:** — (unreleased, HB-1882).
+- **Fixed in:** `v2.210.0` (HB-1882).
 - **Code:** `src/openclaw/workspace.ts` — `buildWorkspaceSeed`. `src/orchestrator/provisioning/runtimeSpec.ts` — `buildRuntimeSpec`.
 
 ### An agent unarchived just before Hatchabot stopped shows "Setup was interrupted — tap Retry"

@@ -17,6 +17,7 @@ import type { createLocalAccounts } from '../src/orchestrator/accounts/localAcco
 import type { createSecondFactors } from '../src/orchestrator/accounts/secondFactors.js';
 import type { createSecurity } from '../src/orchestrator/accounts/security.js';
 import type { createSignIn } from '../src/orchestrator/accounts/signInChanges.js';
+import { fullDisk } from './helpers/fullDisk.js';
 import { fresh } from './helpers/oneAgentStore.js';
 
 function withAccount(path?: string) {
@@ -61,6 +62,81 @@ it('a CLI token cleanup failure rolls back the account deletion and its session 
   expect(store.localAccount('member')?.username).toBe('member');
   expect(store.sessionEpoch('member')).toBe(epoch);
   expect(store.ownerForCliToken(token)).toBe('member');
+});
+
+it('when an account or a token was last used is written every five minutes at most, and at once while that decides something (HB-2167)', () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  const store = withAccount(); // made at midnight
+  const seen = (id: string) => (store.rawDb().prepare(`SELECT last_seen FROM accounts WHERE owner_id = ?`).pluck().get(id) as string).slice(11, 19);
+  const use = (time: string, id: string, email?: string) => {
+    vi.setSystemTime(Date.parse(`2026-10-01T${time}Z`));
+    store.recordAccount(id, email);
+    return seen(id);
+  };
+  // A new account counts as never used until a request ten seconds after it was made: that request is always written.
+  expect(use('00:00:04', 'member')).toBe('00:00:04');
+  expect([use('00:00:09', 'member'), store.localAccountNeverUsed('member')]).toEqual(['00:00:09', true]);
+  expect([use('00:00:11', 'member'), store.localAccountNeverUsed('member')]).toEqual(['00:00:11', false]);
+  expect(use('00:00:12', 'member')).toBe('00:00:11');
+
+  expect(use('08:00:00', 'user-first', 'guest@example.com')).toBe('08:00:00');
+  expect(use('08:04:59', 'user-first', 'guest@example.com')).toBe('08:00:00');
+  expect(use('08:05:00', 'user-first', 'guest@example.com')).toBe('08:05:00');
+  // The clock was set back: a time ahead of it says nothing.
+  expect(use('07:00:00', 'user-first', 'guest@example.com')).toBe('07:00:00');
+  // An address two accounts signed in with is the one's seen last, so each is written when the other was seen since.
+  use('07:00:01', 'user-second', 'Guest@example.com');
+  expect(store.ownerForEmail('guest@example.com')).toBe('user-second');
+  expect(use('07:00:02', 'user-first', 'guest@example.com')).toBe('07:00:02');
+  expect(store.ownerForEmail('guest@example.com')).toBe('user-first');
+  expect(use('07:00:03', 'user-first', 'guest@example.com')).toBe('07:00:02');
+  // A changed address at once, and a sign-in that names none keeps it.
+  expect(use('07:00:04', 'user-first', 'moved@example.com')).toBe('07:00:04');
+  use('07:10:00', 'user-first');
+  expect(store.emailForOwner('user-first')).toBe('moved@example.com');
+
+  const { token } = store.createCliToken('member', 'test CLI');
+  const used = (time: string) => {
+    vi.setSystemTime(Date.parse(`2026-10-01T${time}Z`));
+    expect(store.resolveCliToken(token)?.owner).toBe('member');
+    return store.listCliTokens('member')[0]!.lastUsedAt?.slice(11, 19);
+  };
+  expect(['09:00:00', '09:04:59', '09:05:00', '08:00:00'].map(used)).toEqual(['09:00:00', '09:00:00', '09:05:00', '08:00:00']);
+});
+
+it('on a full disk those times are let go and said once; an account, an address, and a stop that is out of time still refuse (HB-2167)', () => {
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-10-02T08:00:00Z') });
+  const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  onTestFinished(() => { vi.useRealTimers(); warned.mockRestore(); });
+  const store = withAccount();
+  const { token } = store.createCliToken('member', 'test CLI');
+  const uses = () => { store.recordAccount('user-first', 'guest@example.com'); expect(store.resolveCliToken(token)?.owner).toBe('member'); };
+  uses();
+  vi.setSystemTime(Date.parse('2026-10-02T09:00:00Z'));
+  const freeDisk = fullDisk(store.rawDb());
+  uses(); uses();
+  expect(warned.mock.calls).toEqual([[expect.stringMatching(/last used could not be written: database or disk is full$/)]]);
+  vi.setSystemTime(Date.parse('2026-10-02T09:06:00Z'));
+  uses();
+  expect(warned).toHaveBeenCalledTimes(2);
+  expect(() => store.recordAccount('user-second')).toThrow('database or disk is full');
+  expect(() => store.recordAccount('user-first', 'moved@example.com')).toThrow('database or disk is full');
+  // Nor inside a change, which a full disk may have ended whole.
+  expect(() => store.transact(uses)).toThrow('database or disk is full');
+  freeDisk();
+  uses();
+  expect(store.rawDb().prepare(`SELECT last_seen FROM accounts WHERE owner_id = 'user-first'`).pluck().get()).toBe('2026-10-02T09:06:00.000Z');
+  expect(store.listCliTokens('member')[0]!.lastUsedAt).toBe('2026-10-02T09:06:00.000Z');
+
+  const prepare = store.rawDb().prepare.bind(store.rawDb());
+  vi.spyOn(store.rawDb(), 'prepare').mockImplementation((sql: string) => {
+    if (sql.startsWith('UPDATE')) throw new Error('out of time');
+    return prepare(sql);
+  });
+  vi.setSystemTime(Date.parse('2026-10-02T10:00:00Z'));
+  expect(() => store.recordAccount('user-first', 'guest@example.com')).toThrow('out of time');
+  expect(() => store.resolveCliToken(token)).toThrow('out of time');
 });
 
 it('recovery spends the checked code synchronously and shares rollback with another feature', () => {

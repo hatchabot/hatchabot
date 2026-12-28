@@ -2,6 +2,8 @@ import { describe, it, expect, vi } from 'vitest';
 import { Broker, followOperation } from '../src/mgmt/broker.js';
 import { HttpApiClient } from '../src/mgmt/apiClient.js';
 import { PendingStore } from '../src/mgmt/pendingStore.js';
+import { REST_BY_NAME } from '../src/mgmt/restTools.js';
+import { MANIFEST } from '../src/mgmt/tools.js';
 
 /** What the Hatchabot agent's tools (src/mgmt) propose, and say once a change is confirmed or an operation answers. */
 
@@ -27,6 +29,25 @@ function manager(request: (method: string, path: string, body?: unknown) => Prom
   };
   return { broker, pending, propose, confirm };
 }
+
+describe('manager: a card says how much care it deserves (HB-2149)', () => {
+  it('one that rebuilds the agent, or settles where it runs, is marked', async () => {
+    const operation = { agentId: 'a1', kindLabel: 'Move', recovery: { actions: [{ action: 'start-here', label: 'Start it here' }] } };
+    const { propose, pending } = manager(async (_m, path) => (path === '/v1/agents' ? [KITCHEN] : path === '/v1/operations/op_1' ? operation : {}));
+    const risk = async (tool: string, input: Record<string, unknown>) => pending.peek((await propose(tool, input)).confirmId)!.risk;
+    expect(await risk('add_slack', { agent: 'a1' })).toBe('disruptive');
+    expect(await risk('add_discord', { agent: 'a1' })).toBe('disruptive');
+    expect(await risk('recover_operation', { operation: 'op_1', action: 'start-here' })).toBe('careful');
+    expect(await risk('checkpoint_memory', { agent: 'a1' })).toBe('routine');
+  });
+
+  it('none whose words say it rebuilds or restarts an agent is called routine', () => {
+    const says = (name: string, description: string) => /\b(rebuil[dt]|restart)/i.test(`${description} ${String(REST_BY_NAME.get(name)?.card ?? '')}`) || !!REST_BY_NAME.get(name)?.rebuildAfter;
+    const changes = MANIFEST.flatMap((t) => (t.tier === 'mutate' ? [t] : []));
+    expect(changes.filter((t) => says(t.name, t.description)).length).toBeGreaterThan(10);
+    expect(changes.filter((t) => t.risk === 'routine' && says(t.name, t.description)).map((t) => t.name)).toEqual([]);
+  });
+});
 
 describe('manager: a source name more than one source has (audit #076)', () => {
   const sources = [{ id: 'src-alder', name: 'Family plan' }, { id: 'src-birch', name: 'Family plan' }, { id: 'src-cedar', name: 'Work key' }];

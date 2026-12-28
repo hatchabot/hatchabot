@@ -163,7 +163,7 @@ export function evaluateSafeguards(f: SafeguardFacts): SafeguardCheck[] {
     id: 'invited-only', letter: 'c', title: 'Only invited people', ok: f.invitedOnly,
     detail: f.invitedOnly ? 'At the public address only existing accounts and pending invitations may sign in; nobody can register, and the machine cannot be claimed there.'
       : 'The "Only invited people" switch is off.',
-    ...(f.invitedOnly ? {} : { fix: 'Settings → Reach it from anywhere → Only invited people (HATCHABOT_PUBLIC_INVITED_ONLY=1).' }),
+    ...(f.invitedOnly ? {} : { fix: 'Settings → You → Reach it from anywhere → Only invited people (HATCHABOT_PUBLIC_INVITED_ONLY=1).' }),
   });
   const clash = [f.ports.main, f.ports.ops, f.ports.embed, ...(f.ports.proxy !== undefined ? [f.ports.proxy] : [])].includes(f.ports.public);
   const serveText = f.ports.proxy !== undefined ? `, tailscale serve's ${f.ports.proxy}` : '';
@@ -198,7 +198,7 @@ export function evaluateSafeguards(f: SafeguardFacts): SafeguardCheck[] {
     ...(f.autoUpgrade.ok ? {} : { fix: 'scripts/follow-channel.sh --install stable   (and, if pinned: hatchabot upgrade stable)' }),
   });
   out.push({ id: 'security-record', letter: 'j', title: 'A record of every public sign-in', ok: true, builtIn: true,
-    detail: 'Sign-ins, bursts of failures and the switch going on or off are kept (Settings → Reach it from anywhere → Record).' });
+    detail: 'Sign-ins, bursts of failures and the switch going on or off are kept (Settings → You → Reach it from anywhere → Record).' });
   return out;
 }
 

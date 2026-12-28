@@ -114,6 +114,26 @@ describe('doctorLint', () => {
     ]);
   });
 
+  it('a long finding that only starts like the by-design warning is listed, and read at once (HB-2161)', async () => {
+    const p = new MockProvider();
+    const ref = await seedRuntime(p);
+    const [start, configure, verify, audit] = ['Migrate them to SecretRefs with ', '`openclaw secrets configure`', ', then verify with ', '`openclaw secrets audit --check`'];
+    const finding = (message: string) => ({ checkId: 'core/doctor/security', severity: 'warning', message });
+    const findings = [
+      finding(start + (configure + verify + audit).repeat(150) + '!'),
+      ...Array.from({ length: 2_000 }, () => finding(start + configure.repeat(3) + verify.repeat(3) + audit.repeat(3) + '!')),
+      // The warning itself, after them: still muted.
+      finding(`${start}${configure} or \`openclaw secrets apply\`${verify}${audit}.`),
+    ];
+    p.execResponses.set('doctor', { code: 0, stdout: JSON.stringify({ ok: false, checksRun: 24, findings }), stderr: '' });
+    const before = process.cpuUsage();
+    const d = (await doctorLint(p, ref))!;
+    const spent = process.cpuUsage(before);
+    expect([d.mutedCount, d.findings.length + d.omittedCount]).toEqual([1, 2_001]);
+    // The server answers nobody meanwhile: the first alone held it for over four seconds.
+    expect((spent.user + spent.system) / 1000).toBeLessThan(500);
+  });
+
   it('mutes the console bind and device-pairing warnings every agent has, in both OpenClaw wordings, and no other bind', async () => {
     const p = new MockProvider();
     const ref = await seedRuntime(p);

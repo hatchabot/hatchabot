@@ -84,9 +84,17 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.191.0` (HB-1253).
 - **Code:** `src/orchestrator/skills/skillTrials.ts` — `skillTrialScript`, `practiceReleaseWords`
 
+### Practice now and then says the runtime does not support it, while the machine is busy
+- **Symptom:** Practice says `This runtime or model harness does not support the isolated practice check.` on an agent whose OpenClaw is 2026.9.8, and works at another time. Pressed again at once, it says `Wait two minutes between practice tasks on this agent.`
+- **Check:** in the agent, `openclaw --version` names 2026.9.8, but takes more than 5 seconds while the machine is busy (an image build, several rebuilds).
+- **Cause:** Practice first asks the runtime which release it is, and gave it 5 seconds. A later answer was taken for a release without practice. The two minutes between practice tasks were counted from that refusal too, though no task had run.
+- **Fix:** press Practice again when the machine is quieter. After upgrading it waits 20 seconds for the release. When none came it says "Practice did not start: OpenClaw in the agent did not say which release it is within 20 seconds …", and neither that nor a refusal starts the two minutes: nothing was run.
+- **Fixed in:** `v2.212.0` (HB-1250 and HB-1421).
+- **Code:** `src/orchestrator/skills/skillTrials.ts` — `skillTrialScript`; `src/orchestrator/skills/skills.ts` — `skillTrialNext`
+
 ### Practice says it could not finish, on every agent of an AI source
 - **Symptom:** a skill's Practice answers `Practice could not finish. Check the running agent and its AI source, then try again.` within seconds, on agents that answer their conversations normally. The candidate gate ends with "Practice stays on OpenClaw 2026.9.8: could not check: the practice did not finish (unavailable)".
-- **Check:** the agent's timeline: since the fix, the `skills.practiced` event carries a `reason` beside `unavailable` (`model_unknown`, `run_failed`, `run_output`, `threw`, `cleanup`, `exec_lost`, `exec_failed`, `answer_unreadable`). Before it, nothing said why.
+- **Check:** the agent's timeline: since the fix, the `skills.practiced` event carries a `reason` beside `unavailable` (`release_unread`, `model_unknown`, `run_failed`, `run_output`, `threw`, `cleanup`, `exec_lost`, `exec_failed`, `answer_unreadable`). Before it, nothing said why.
 - **Cause:** Practice runs `openclaw agent exec` with plugins off, and OpenClaw 2026.9.8 knows the models of some providers (Anthropic's) only through the provider's plugin, so the run ended at once with "Unknown model", which Practice reported as `unavailable` with no reason.
 - **Fix:** upgrade. Practice names the agent's model to the isolated run (an entry under the provider's models in the run's own settings, plugins still off), and a practice that cannot finish says which step failed, as a fixed word.
 - **Fixed in:** `v2.198.0` (HB-1596).
@@ -99,6 +107,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade. The copies hold only the marks, and the practice's own request asks the model to copy them. Before upgrading, press Practice again: most runs pass.
 - **Fixed in:** `v2.198.1` (HB-1609).
 - **Code:** `src/orchestrator/skills/skillTrials.ts` — `skillTrialScript`
+
+### A skill chosen on another page is off again after a later save
+- **Symptom:** a skill was ticked (or cleared) and saved on one page, a phone for example, while the agent's Skills were open on another one. After a save there of a different skill, the first choice is back to what it was before.
+- **Check:** the agent's Setup log has two `skills.selected`; the second one is without the first one's choice.
+- **Cause:** Save selection sent every tick of the list, and those not touched went along as they were when the list was read.
+- **Fix:** upgrade: a skill left as the list showed it keeps what it is now, and Recheck shows it beside what is ticked and not saved yet. Until then, press Recheck before you change the list, or tick the skill again.
+- **Fixed in:** `v2.212.0` (HB-2211).
+- **Code:** `src/orchestrator/skills/skills.ts` — `save`; `web/app/channels.js` — `v2SkillsRead`, `v2SkillsSave`
 
 ### The Images skill is enabled but the agent cannot generate an image
 - **Symptom:** the agent can draft an image brief but lacks an image tool or usable provider, or setting its default image model is refused.

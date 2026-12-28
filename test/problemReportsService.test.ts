@@ -238,6 +238,20 @@ describe('a draft', () => {
     expect(await w.svc.edit(me, 'no-such', { title: 'x' })).toBeUndefined();
   });
 
+  it('an edit longer than a report holds loses its end, and says so there, however often it is saved (HB-2164)', async () => {
+    const w = world();
+    const me = caller(OWNER, true, w.store);
+    const view = await w.svc.create(me, { title: 'It stopped', whatHappened: 'It stopped answering.', by: 'person' }, undefined);
+    const said = '\n\n(The rest is left out: a report holds 60,000 characters.)';
+    const once = await w.svc.edit(me, view.id, { body: `${'a line of the log\n'.repeat(4000)}and then it stopped` });
+    expect(once!.body.endsWith(said)).toBe(true);
+    expect(once!.body.length).toBeGreaterThan(59_900);
+    const twice = await w.svc.edit(me, view.id, { body: `Again. ${once!.body}` });
+    expect(twice!.body.endsWith(said)).toBe(true);
+    expect(twice!.body.split(said)).toHaveLength(2);
+    expect((await w.svc.edit(me, view.id, { body: 'a line of the log\n'.repeat(3000) }))!.body).not.toContain('left out');
+  });
+
   it('is only its writer\'s: another account cannot read, mark, edit or delete it', async () => {
     const w = world();
     const me = caller(OWNER, true, w.store);
@@ -280,6 +294,24 @@ describe('the facts and the masking', () => {
     expect(facts.agent?.logs).toBe('old connection <redacted>');
   });
 
+  it("an agent's log of megabytes is held to a size before it is masked, by whole lines (HB-2007)", async () => {
+    const w = world();
+    agent(w, 'a1', OWNER, 'Bramblewick');
+    await w.secrets.put('ai/a1', KEY);
+    const long = `${KEY} ` + 'saved the shopping list for the week '.repeat(60_000);
+    // What stands under a line left out goes with it: nothing else says that this is a password.
+    w.logs = ['starting', `${long}\npassword: |${' '.repeat(40_000)}`, '  plum tart seven', `using ${KEY}`, long, 'ready'].join('\n');
+    const before = process.cpuUsage();
+    const view = await w.svc.create(caller(OWNER, true, w.store), { title: 'It stopped', whatHappened: 'Nothing came back.', by: 'person' }, 'a1');
+    const spent = process.cpuUsage(before);
+    const left = `(a line of ${long.length} characters left out)`;
+    expect(view.body).toContain(['starting', left, '(a line of 40011 characters left out)', 'using ***', left, 'ready'].join('\n'));
+    expect(view.body).not.toContain('plum tart');
+    expect(view.body).not.toContain(KEY);
+    // The server answers nobody while it masks: these four million characters took seconds.
+    expect((spent.user + spent.system) / 1000).toBeLessThan(1000);
+  }, 60_000);
+
   it('a recent failure is in the facts though other agents logged hundreds of ordinary lines since (HB-1100)', async () => {
     const w = world();
     agent(w, 'a1', OWNER, 'Bramblewick');
@@ -290,6 +322,19 @@ describe('the facts and the masking', () => {
     }
     const facts = await w.svc.reportFacts(caller(OWNER, true, w.store));
     expect(facts.failures?.map((f) => [f.agent, f.event])).toEqual([['Bramblewick', 'runtime.failed']]);
+  });
+
+  it("a failure's detail leaves its agent's id out, and those past the newest fifteen are counted (HB-2164)", async () => {
+    const w = world();
+    agent(w, 'a1', OWNER, 'Bramblewick');
+    for (let i = 0; i < 18; i++) w.store.recordEvent('a1', 'rebuild.failed', { agentId: 'a1', reason: 'The agent could not start. Try again?', error: `try ${i}` });
+    // The oldest again: it is one of the three, not a fourth.
+    w.store.recordEvent('a1', 'rebuild.failed', { agentId: 'a1', reason: 'The agent could not start. Try again?', error: 'try 17' });
+    const facts = await w.svc.reportFacts(caller(OWNER, true, w.store), undefined);
+    expect(facts.failures).toHaveLength(15);
+    expect(facts.moreFailures).toBe(3);
+    expect(facts.failures![0]).toMatchObject({ agent: 'Bramblewick', event: 'rebuild.failed ×2', detail: '{"reason":"The agent could not start. Try again?","error":"try 17"}' });
+    expect((await w.svc.create(caller(OWNER, true, w.store), { title: 'It stopped', whatHappened: 'It stopped.', by: 'person' }, undefined)).body).toContain('(3 more left out)');
   });
 
   it('the masking knows the agents\' names, the machines and the install\'s address, and a member\'s only their own', async () => {

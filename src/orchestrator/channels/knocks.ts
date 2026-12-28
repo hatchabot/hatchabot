@@ -347,7 +347,7 @@ export function createKnocks(deps: KnocksDeps): Knocks {
     // the gateway re-reads it, so they can be closed where they stand — no
     // rebuild, which is the thing nobody wants to do to 45 agents. Idempotent:
     // setDmPolicy reports "unchanged" and writes nothing.
-    for (const agent of live) await restDoor(agent).catch(() => {});
+    for (const agent of live) if (!agent.allowKnocks) await restDoor(agent).catch(() => {});
     // And the other way (HB-1264): "Anyone can knock" on, and its running
     // config still shut. Turned on while it was stopped, nothing was written
     // (a Start runs the config it stopped with), and the door stayed shut
@@ -364,7 +364,7 @@ export function createKnocks(deps: KnocksDeps): Knocks {
       const doorDeps = { store, provider: providerFor(was.hostId), log: trace(was.id) };
       const door = { agentId: was.id, runtimeRef: was.runtimeRef!, kind: ch.kind, accountId: ch.kind === 'telegram' ? ch.accountId : CHANNEL_ACCOUNT };
       // Turned off while it waited its turn: nothing is written.
-      const out = await writeDmPolicy(doorDeps, { ...door, policy: 'pairing', onlyIf: on }).catch(() => 'failed' as const);
+      const out = await writeDmPolicy(doorDeps, { ...door, policy: 'pairing', allowFrom: store.listAllowedChannelUserIds(was.id, ch.kind), onlyIf: on }).catch(() => 'failed' as const);
       if (out !== 'set') continue;
       trace(was.id)('agent.knock_door_opened', { kind: ch.kind });
       // Turned off during that write: put back to rest, as every write of the door looks again.
@@ -389,7 +389,11 @@ export function createKnocks(deps: KnocksDeps): Knocks {
    * the removed person back (HB-1554).
    */
   const restDoor: Knocks['restDoor'] = async (agent, opts = {}) => {
-    if (agent.allowKnocks || !agent.runtimeRef || agent.state !== 'RUNNING') return undefined;
+    if (!agent.runtimeRef || agent.state !== 'RUNNING') return undefined;
+    // Open to anyone it stays open, but who was just let in goes on its list:
+    // OpenClaw's own approval answers their messages, and not its Telegram
+    // groups, which go by that list alone (HB-2140).
+    if (agent.allowKnocks) { await keepDoorOpen(agent); return undefined; }
     // Somebody is expected right now, on an app: that door stays open, and
     // only that one. Any window kept every app's door as it was (HB-0952).
     const expected = new Set(store.pairingWindows(agent.id).map((w) => w.seat.split(':')[0]));
@@ -398,9 +402,14 @@ export function createKnocks(deps: KnocksDeps): Knocks {
     for (const ch of store.listChannelsForAgent(agent.id)) {
       if (expected.has(ch.kind)) continue;
       const admit = store.listAllowedChannelUserIds(agent.id, ch.kind);
-      if (!admit.length) continue; // nobody yet: stay reachable
       const doorDeps = { store, provider: providerFor(agent.hostId), log: trace(agent.id) };
       const door = { agentId: agent.id, runtimeRef: agent.runtimeRef, kind: ch.kind, accountId: ch.kind === 'telegram' ? ch.accountId : CHANNEL_ACCOUNT };
+      if (!admit.length) { // nobody yet: stay reachable
+        // But not in a group: the one it is bound to answers everyone in it
+        // on an agent whose last person an older release removed (HB-2140).
+        if (ch.kind === 'telegram' && agent.groupAccess?.mode === 'room') await setDmPolicy(doorDeps, { ...door, waitMs: opts.waitMs }).catch(() => false);
+        continue;
+      }
       let busy = false;
       // Still to rest, asked in its turn: a rest asked for from what was so
       // then (a sweep's pass, a press's rest left waiting behind a slow

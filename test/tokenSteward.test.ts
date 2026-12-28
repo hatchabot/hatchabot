@@ -9,7 +9,7 @@ import { MemSecrets, testWorld } from './helpers/testWorld.js';
 import { READER_FLOORS, USAGE_READER_SCRIPT, type TokenHealthRaw } from '../src/orchestrator/usage/usage.js';
 import { sampleAgentUsage } from '../src/orchestrator/usage/sourceUsage.js';
 import { buildTokenHealth, incidentWords, injectedSize, loopSignals, promptFiles, THRESHOLDS } from '../src/orchestrator/usage/tokenHealth.js';
-import { LOOP_LINE, parseLoopLines } from '../src/domain/loopLines.js';
+import { isLoopLine, parseLoopLines } from '../src/domain/loopLines.js';
 import { runTokenWatch, TELL_PER_HOUR } from '../src/orchestrator/usage/tokenWatch.js';
 import { channelHandlerTimeoutMs, channelTimeoutEnv, CHANNEL_HANDLER_TIMEOUT_DEFAULT_MS } from '../src/orchestrator/channels/channelTimeout.js';
 import { compactAgent, compactArgv, nextProviderEntry, parseCompactResult, syncContextCap } from '../src/orchestrator/memory/compaction.js';
@@ -21,7 +21,6 @@ import { LEGACY_REVIEW_NAME, MODEL_REVIEW_NAME, reviewMessageHash, syncModelRevi
 import { OPS_MODEL_REVIEW_MESSAGE } from '../src/ops/opsAgent.js';
 import { MANIFEST, toolDef } from '../src/mgmt/tools.js';
 import { REST_BY_NAME } from '../src/mgmt/restTools.js';
-import { riskOf } from '../src/mgmt/broker.js';
 import { COVERAGE } from '../src/mgmt/coverage.js';
 import { publicClassFor } from '../src/api/publicRoutes.js';
 import { ENV_SETTINGS } from '../src/config/envCatalog.js';
@@ -259,7 +258,27 @@ describe('loop lines in the gateway log', () => {
     ]);
     expect(JSON.stringify(marks)).not.toContain('555');
     // The provider's streamed filter keeps exactly these beside the model calls.
-    expect(text.split('\n').filter((l) => LOOP_LINE.test(l))).toHaveLength(5);
+    expect(text.split('\n').filter(isLoopLine)).toHaveLength(5);
+  });
+
+  it.each<[string, string, unknown[]]>([
+    ['an update kept, with the stall that caused it', '[telegram] spooled update 123 failed; keeping for retry: Channel ingress claim→adoption stalled for event 123 on lane telegram:555 after 300012ms; applying retry policy (handler-timeout).', ['stall', '123', 300012]],
+    ['an update kept', '[Telegram] spooled update 0123 failed; keeping for retry: fetch failed', ['retry', '123']],
+    ['an update refused for good', '[telegram] spooled update 77 failed with non-retryable error: chat not found; dead-lettered.', ['deadletter', '77']],
+    ['an update out of tries', '[telegram] spooled update 77 on lane telegram:555:topic reached retry limit after 8 attempts; dead-lettered', ['deadletter', '77']],
+    ['a compaction that ended in failure', '[compaction-diag] end runId=r diagId=d trigger=overflow outcome=failed reason=timeout', ['compactFail', '']],
+    ['a transcript compaction', '[agents] CLI transcript compaction failed: timeout', ['compactFail', '']],
+    ['a harness compaction', '[agents] CLI native harness compaction failed: timeout', ['compactFail', '']],
+    ['a recovery', '[agents] Context overflow recovery failed: timeout', ['compactFail', '']],
+    ['a compaction asked for', '[compaction-diag] start runId=r trigger=manual', ['compactStart', '']],
+    ['a compaction that worked', '[compaction-diag] end runId=r trigger=manual outcome=compacted', []],
+    ['a compaction OpenClaw started', '[compaction-diag] start runId=r trigger=overflow', []],
+    ['a retry limit after its dead letter', '[telegram] dead-lettered: spooled update 77 on lane telegram:555 reached retry limit', []],
+    ['a policy before its event', '[telegram] after 5ms; applying retry policy (handler-timeout): stalled for event 5 on lane telegram:555', []],
+    ['a failure before its compaction', '[agents] outcome=fail [compaction-diag] end runId=r', []],
+  ])('%s', (_what, text, [kind, key, ms]) => {
+    const marks = parseLoopLines(`2026-10-04T12:24:30.598999887Z 2026-10-04T08:24:30.598+00:00 ${text}`);
+    expect(marks).toEqual(kind ? [{ kind, key, at: '2026-10-04T12:24:30.598Z', ...(ms ? { ms } : {}), ...(/telegram/i.test(text) ? { channel: 'telegram' } : {}) }] : []);
   });
 
   it('the usage pass stores them from its existing log read, and a re-read adds nothing twice', async () => {
@@ -898,11 +917,9 @@ describe('the management agent as token steward', () => {
   it('has two reads and two cards, on its menu and in the coverage ledger; the routes are classed for the public address', () => {
     expect(toolDef('get_token_health')?.tier).toBe('read');
     expect(toolDef('get_incidents')?.tier).toBe('read');
-    expect(toolDef('compact_agent')?.tier).toBe('mutate');
-    expect(toolDef('set_context_cap')?.tier).toBe('mutate');
+    expect(toolDef('compact_agent')).toMatchObject({ tier: 'mutate', risk: 'disruptive' });
+    expect(toolDef('set_context_cap')).toMatchObject({ tier: 'mutate', risk: 'disruptive' });
     expect(MANIFEST.filter((t) => t.name === 'compact_agent')).toHaveLength(1);
-    expect(riskOf('compact_agent')).toBe('disruptive');
-    expect(riskOf('set_context_cap')).toBe('disruptive');
     expect(COVERAGE['POST /v1/agents/:id/compact']).toBe('compact_agent');
     expect(COVERAGE['PUT /v1/agents/:id/context-cap']).toBe('set_context_cap');
     expect(publicClassFor('GET', '/v1/token-health')).toBe('signed-in');

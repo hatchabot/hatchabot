@@ -52,7 +52,7 @@ for (const c of conns) {
     const flags = [
       wrapper ? '✓ wrapper' : '✗ NO WRAPPER (will beg for password)',
       tokenMtime ? `materialized ${tokenMtime.slice(0, 10)}` : '✗ no token in container',
-      tokenMtime ? (stale ? '⚠ STALE (older than last consent — re-attach)' : '✓ fresh') : '',
+      tokenMtime ? (stale ? '⚠ STALE (older than last consent — a running agent gets the new one within ten minutes, any other at its next start)' : '✓ fresh') : '',
     ].filter(Boolean);
     console.log(`    → ${a.name.padEnd(24)} ${flags.join('  |  ')}`);
   }

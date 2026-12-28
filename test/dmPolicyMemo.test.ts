@@ -13,7 +13,7 @@ const AGENT = 'agent-memo-1';
 let provider: MockProvider;
 let ref: string;
 /** Everyone the rests below name is on the agent's list (a door write writes only those the store still admits, HB-1554). */
-const store = { listAllowedChannelUserIds: () => ['1001', '1002', '1003'] };
+const store = { getAgent: () => undefined, listAllowedChannelUserIds: () => ['1001', '1002', '1003'] };
 const deps = () => ({ store: store as never, provider });
 const volumeRuns = () => provider.execLog.filter((c) => c[0] === 'sh-volume').length;
 const rest = (admit: string[], policy: 'allowlist' | 'pairing' = 'allowlist') =>

@@ -70,8 +70,9 @@ who can message this agent can act as the connected account.
    Send the owner the printed URL; they approve on their phone and paste
    back the redirect URL/code.
 4. \`gog auth add THEIR_ACCOUNT --services gmail --remote --step 2 --auth-url 'PASTED'\`
-5. Verify with \`gog auth list\`, then suggest \`gog auth add ... --gmail-no-send\`
-   was considered: if the job is read-only, re-add with send blocked.
+5. Verify with \`gog auth list\`. Unless sending mail is part of the job, switch
+   it off: \`gog config no-send set THEIR_ACCOUNT\`. It lasts until the OWNER
+   asks for it back. (\`--gmail-no-send\` holds for the one command it is given to.)
 
 ## Common commands
 
@@ -88,6 +89,9 @@ who can message this agent can act as the connected account.
 - For scripting, prefer \`--json\` plus \`--no-input\`.
 - ALWAYS confirm with the person before sending mail, creating events, or
   modifying documents — reading is routine, acting is not.
+- An account listed under "Google accounts" in your AGENTS.md is changed only in
+  the Hatchabot app, by its owner: whether it may send mail, too. When gog says
+  sending is blocked for one, say that, whoever asked, and leave it switched off.
 - Never print tokens, client secrets, or the contents of \$GOG_HOME.
 `;
 

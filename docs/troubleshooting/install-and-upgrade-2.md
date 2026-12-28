@@ -128,14 +128,22 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### A git install is on the new release with half its dependencies after an upgrade was stopped, and every upgrade since says "Already on vX.Y.Z"
 - **Check:** the install has a `.git` folder and a `node_modules.prev` folder; `git describe --tags` names the new release; `node_modules` lacks `.hatchabot-lock-stamp`. The upgrade was stopped while it installed dependencies (Ctrl-C, a closed terminal, `systemctl stop`, a power cut).
 - **Cause:** stopped by a signal, `scripts/upgrade.sh` ended without putting the old release back, and it kept no record of being part-way: the next run read the new release as installed and stopped there. The service went on running the old release until its next restart, which then had to install the dependencies itself.
-- **Fix:** upgrade from a release with the fix: a stopped upgrade now puts the old release back at once, and one killed outright (a power cut) is put back by the next `hatchabot upgrade` before it upgrades again. The channel timer runs that repair too from v2.171.0; before it, the timer took the new release as installed, so run `hatchabot upgrade` by hand. On an older release, in the install folder: `git checkout <the old tag>`, `rm -rf node_modules && mv node_modules.prev node_modules`, then `hatchabot upgrade`.
+- **Fix:** upgrade from a release with the fix: a stopped upgrade now puts the old release back at once (from v2.170.0 this could still be cut short by a second stop: see the next entry), and one killed outright (a power cut) is put back by the next `hatchabot upgrade` before it upgrades again. The channel timer runs that repair too from v2.171.0; before it, the timer took the new release as installed, so run `hatchabot upgrade` by hand. On an older release, in the install folder: `git checkout <the old tag>`, `rm -rf node_modules && mv node_modules.prev node_modules`, then `hatchabot upgrade`.
 - **Fixed in:** `v2.170.0`
 - **Code:** `scripts/upgrade.sh` — `FROM_FILE`, `rollback`, `finish`; `scripts/follow-channel.sh` — `KEY`
+
+### An upgrade said "The upgrade stopped part-way — putting vX back", and the install is half on each release all the same
+- **Symptom:** the terminal an upgrade ran in was closed, or Ctrl-C was pressed twice, while the new release's files or dependencies went in. The app goes on running the old release until its next restart, on files of both.
+- **Check:** a git install: `git describe --tags` names the new release or `git status` lists changes, and a `node_modules.prev` folder is there. A bundle install: a `.swapping` file and a `.prev-release` folder are there.
+- **Cause:** a stop often comes twice: a closing terminal hangs up what runs in it twice, milliseconds apart. The first made the script put the old release back; the second ended it before that was done. The same for a deploy (`scripts/deploy-release.sh`), and for one stop while a release that failed by itself was being rolled back.
+- **Fix:** run `hatchabot upgrade` again: it puts the old release back whole first, from its record, then upgrades (the channel timer does so on its next tick). From a release with the fix, a rollback that has begun goes on to its end whatever is pressed, and says "it cannot be stopped now"; one that has the old release to restart waits for it to answer, a minute or more.
+- **Fixed in:** `v2.212.0` (HB-2176).
+- **Code:** `scripts/upgrade.sh` — `hold_signals`, `finish`, `rollback`, `rollback_bundle`; `scripts/deploy-release.sh` — `hold_signals`
 
 ### Production is on the new tag with half its dependencies after a deploy was stopped
 - **Check:** the production checkout (`~/hatchabot-prod`) has a `node_modules.prev` folder; `git -C ~/hatchabot-prod describe --tags` names the new tag; the deploy was stopped while it installed dependencies (`systemctl --user stop hatchabot-follow-latest`, a Ctrl-C, a closed terminal, a power cut).
 - **Cause:** stopped by a signal, `scripts/deploy-release.sh` ended without putting the old release back, as `scripts/upgrade.sh` did before v2.170.0. It kept no record of being part-way, and its next run moved the half-installed `node_modules` aside and deleted the working one in `node_modules.prev`.
-- **Fix:** upgrade: a stopped deploy now puts the old release back at once (every tracked file, even when the stop came during the checkout), and one killed outright is put back by the next deploy before it starts, which the follow-latest timer runs on its next tick though production is on the newest tag already. A deploy stopped only once the new release was serving says so and exits 0. On an older release, in the production checkout: `git checkout <the old tag>`, `rm -rf node_modules && mv node_modules.prev node_modules`, `systemctl --user restart hatchabot`, then deploy again.
+- **Fix:** upgrade: a stopped deploy now puts the old release back at once (every tracked file, even when the stop came during the checkout; a second stop could still cut that short, see the entry above), and one killed outright is put back by the next deploy before it starts, which the follow-latest timer runs on its next tick though production is on the newest tag already. A deploy stopped only once the new release was serving says so and exits 0. On an older release, in the production checkout: `git checkout <the old tag>`, `rm -rf node_modules && mv node_modules.prev node_modules`, `systemctl --user restart hatchabot`, then deploy again.
 - **Fixed in:** `v2.171.0`
 - **Code:** `scripts/deploy-release.sh` — `FROM_FILE`, `rollback`, `back_to_cur`, `finish`; `scripts/follow-latest.sh` — `CUT`
 
@@ -322,7 +330,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `scripts/release-manifest.sh` — `load`, `mf_valid`
 
 ### "has no release-manifest.json, though every release from v2.159.0 on has one"
-- **Check:** `scripts/release-manifest.sh get vX.Y.Z` prints that line and exits 2; `curl -sSI https://github.com/hatchabot/hatchabot/releases/download/vX.Y.Z/release-manifest.json` answers 404. The installer says "release vX.Y.Z has no manifest … not using the bundle"; an upgrade stops with exit 3; Settings → Images or **Install image** says the release has no release manifest.
+- **Check:** `scripts/release-manifest.sh get vX.Y.Z` prints that line and exits 2; `curl -sSI https://github.com/hatchabot/hatchabot/releases/download/vX.Y.Z/release-manifest.json` answers 404. The installer says "release vX.Y.Z has no manifest … not using the bundle"; an upgrade stops with exit 3; Settings → Advanced → Runtime images or **Install image** says the release has no release manifest.
 - **Cause:** a release from v2.159.0 on always carries its manifest, so a 404 means it is missing from where it was fetched: a release still being published, a mirror (`HATCHABOT_BUNDLE_BASE`) without it, or a release that was tampered with. Before v2.160.0 any 404 was taken as an old release, and the `.sha256` beside the bundle or the image's moveable tag was trusted instead.
 - **Fix:** wait a few minutes and run it again (a release being published); with a mirror, copy the release's `release-manifest.json` to it. If GitHub's release page has no manifest, report it; do not work around the check. `BUILD_LOCAL=1 ./scripts/build-runtime-image.sh` builds the runtime image here without trusting anything published.
 - **Fixed in:** `v2.160.0`
@@ -416,7 +424,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the publisher's issue names `[fingerprint] M` lines, and `node scripts/privacy-check.mjs --text <file>` on those files says they name nothing private. Its `not covered:` line says `machine names seen before (no record yet …)`, or the result is `✗ incomplete: the record of machine names seen before … could not be read` (exit 3).
 - **Cause:** the local check read machine names only from the peers `tailscale status` listed at that moment. The publisher gates with the names from its last `kit values sync`, so a machine that has left the tailnet since was still in its set, and the hit showed up only an hour after the tag.
 - **Fix:** reword each line it names, using a made-up host such as `Sams-Notebook`, and release the next patch version. The check now keeps every machine and tailnet name it has seen in `~/.config/hatchabot/privacy-machines.json` (mode 600, never in a repo) and checks those too. The record starts the first time it runs on a machine, so a machine that left before then is not in it: add its name to the file's `machine` list by hand. An unreadable record stops the check (exit 3) until it is moved aside; docs/releasing.md, "The privacy check", says how to forget a machine.
-- **Fixed in:** the release after `v2.173.1`
+- **Fixed in:** `v2.174.0`
 - **Code:** `scripts/privacy-check.mjs` — `tailnetValues`, `seenMachinesFile`
 
 ### `scripts/promote.sh`: "vX.Y.Z is not published yet (the public repo has no such tag)"
@@ -444,7 +452,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** `gh pr checks <number> --repo cksci/hatchabot-dev` says "Resource not accessible by personal access token"; `gh auth status` shows a `github_pat_` token.
 - **Cause:** `gh pr checks` reads the check-runs API, which needs a permission ("Checks") that fine-grained personal tokens cannot have; the machine's everyday token is one (publish kit D8). Before this fix, `land.sh` saw no checks and kept waiting.
 - **Fix:** upgrade the checkout: `land.sh` reads the jobs of the commit's Actions runs on its branch, and the commit's statuses (the token's Actions and Commit statuses read access). To land a pull request already waiting: `gh pr merge <url> --rebase --delete-branch` once its CI run passed, then `git pull --rebase`.
-- **Fixed in:** the release after `v2.164.1` (2026-10-17)
+- **Fixed in:** `v2.164.2`
 - **Code:** `scripts/land.sh` — `checks`
 
 ### `scripts/land.sh` said a failed pull request "is closed and its branch deleted", but it is still open (and may merge)
@@ -590,7 +598,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Read the whole launcher, including anything after the line that runs the CLI. For a migrated checkout or a native CLI symlink, check the top-level package name in the checkout's manifest.
 - **Cause:** Older linkers accepted a marker anywhere in a wrapper, a CLI filename, or a package name elsewhere in the manifest. They also treated a missing migration directory as evidence of ownership and could misread a directory containing shell escapes.
 - **Fix:** Upgrade and run `./scripts/link-cli.sh` from the intended bundle. A missing migration checkout is recognized only at its original destination, `$HOME/hatchabot-prod`. If a launcher is kept, identify its owner before moving it aside. A surviving native package directory must still identify itself even if its executable is missing. Restore any previously overwritten custom wrapper from its backup.
-- **Fixed in:** — (HB-1808, unreleased)
+- **Fixed in:** `v2.205.0` (HB-1808)
 - **Code:** `scripts/link-cli.sh` — `hatchabot_command`, `renamed_launcher`; `scripts/cli-launcher.sh` — `bundle_launcher`
 
 ### Uninstall leaves a short CLI link or removes another install's launcher
@@ -598,7 +606,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Inspect both commands in `~/.local/bin` and the result of `command -v hbt`. Follow symlinks and compare the entire launcher, including the paths of Node and the CLI, with the install being removed.
 - **Cause:** Older uninstallers found short symlinks only through PATH. They recognized a substring in the target. A comment, overlapping checkout names or shell escapes could change that decision.
 - **Fix:** Upgrade before uninstalling. Uninstall checks the local commands and the on-PATH short link while their targets still exist. It follows the launcher's recorded checkout and compares directory identity, including through a symlink. On a migrated host it checks the old agentclaw link before removing its target. It reports ambiguous files and dangling links so their owner can inspect them. Restore a foreign launcher removed by an older release from its backup.
-- **Fixed in:** — (HB-1808, unreleased)
+- **Fixed in:** `v2.205.0` (HB-1808)
 - **Code:** `scripts/uninstall.sh` — `owns_cli_command`, `same_cli_target`
 
 ### The linked CLI runs by full path but its directory contains a colon
@@ -606,7 +614,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Run `"$HOME/.local/bin/hatchabot" version` on a bundle install and look for a colon in the paths printed by `./scripts/link-cli.sh --no-doctor`. If uninstall reports that it cannot read the database, check whether the selected bundle's own Node runs by full path.
 - **Cause:** Shells split PATH entries at each colon, including colons inside a quoted assignment. An older uninstaller could lose the bundle's Node this way.
 - **Fix:** Run the linked commands by full path. If an older linker added this directory to a shell profile, remove that Hatchabot PATH line and open a new terminal. Upgrade before uninstalling so the database reader uses the selected bundle's Node directly. When `--installed` selects a native checkout, uninstall can use the invoking bundle's Node to read it.
-- **Fixed in:** — (HB-1808, unreleased)
+- **Fixed in:** `v2.205.0` (HB-1808)
 - **Code:** `scripts/link-cli.sh` — `add_cli_to_path`; `scripts/uninstall.sh` — `agent_names`
 
 ### Linking or uninstalling stops because the checkout path contains a newline
@@ -614,14 +622,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** From the checkout, run `printf '%q\n' "$PWD"` in Bash and look for a newline escape in the printed path.
 - **Cause:** Shell command substitution dropped trailing newlines. A checkout whose name ended in a newline could select a sibling's helpers or write a launcher for that sibling.
 - **Fix:** Use a checkout path without a newline. Verify the service's install directory before retrying uninstall.
-- **Fixed in:** — (HB-1808, unreleased). Both scripts refuse a newline in their invoking checkout path before changing files. Uninstall also checks the selected service directory. On macOS, it reads the arguments from each service and backup plist. An unreadable job, or jobs pointing to different checkouts, stop uninstall before it unloads anything; inspect the files in `~/Library/LaunchAgents` with `plutil -p`, and unload and remove a job no install uses any more before retrying. A job whose checkout is gone is not counted as the service's install (as with a systemd unit): uninstall says so and goes on with the clone it is in.
+- **Fixed in:** `v2.205.0` (HB-1808). Both scripts refuse a newline in their invoking checkout path before changing files. Uninstall also checks the selected service directory. On macOS, it reads the arguments from each service and backup plist. An unreadable job, or jobs pointing to different checkouts, stop uninstall before it unloads anything; inspect the files in `~/Library/LaunchAgents` with `plutil -p`, and unload and remove a job no install uses any more before retrying. A job whose checkout is gone is not counted as the service's install (as with a systemd unit): uninstall says so and goes on with the clone it is in.
 - **Code:** `scripts/link-cli.sh`, `scripts/uninstall.sh`
 
 ### An upgrade fetched OpenClaw, but agents still rebuild on the old one
 - **Symptom:** an upgrade printed `The runtime image here carries OpenClaw X; this release's default is Y — fetching it…`, but agents still rebuild on the old OpenClaw, or a custom image went back a version.
 - **Check:** `grep -E '^[[:space:]]*HATCHABOT_IMAGE(_REGISTRY)?[[:space:]]*=' .env` names an image or mirror, and its openclaw-version label shows the old version.
 - **Cause:** the upgrade ignored those settings and fetched the default image.
-- **Fix:** before upgrading, run `HATCHABOT_IMAGE=<image> HATCHABOT_IMAGE_REGISTRY=<mirror> ./scripts/build-runtime-image.sh`, or use Settings → Advanced → Runtime images. After upgrading nothing is needed.
+- **Fix:** before upgrading, run `HATCHABOT_IMAGE=<image> HATCHABOT_IMAGE_REGISTRY=<mirror> ./scripts/build-runtime-image.sh` in the install folder. After upgrading nothing is needed.
 - **Fixed in:** `v2.191.0` (HB-0984).
 - **Code:** `scripts/upgrade.sh` — `HATCHABOT_UPGRADE_IMAGE`; `scripts/upgrade-helpers.sh` — `env_named`
 
@@ -640,6 +648,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** before upgrading, Ctrl-C, then check `hatchabot ops` or `hatchabot list`. After upgrading the wait ends on time.
 - **Fixed in:** `v2.191.0` (HB-1068).
 - **Code:** `src/cli.ts` — `pollJson`, `followOperation`, `pollAgent`, `LOOK_MAX_MS`
+
+### A script goes on though the agent is not up: `retry --wait`, `unarchive --wait` or `health` ended without an error
+- **Symptom:** `hatchabot retry <agent> --wait` or `hatchabot unarchive <agent> --wait` comes back at once, and the agent turns Failed later; or `hatchabot health <agent>` prints "not answering", and the script goes on as if it had answered.
+- **Check:** `hatchabot list` shows the agent PROVISIONING or FAILED; `hatchabot health <agent>; echo $?` prints 0 under "not answering".
+- **Cause:** those two commands took `--wait` and did nothing with it, and `health` ended the same way whatever it found.
+- **Fix:** upgrade: both wait until the agent runs, and exit 1 when it failed or waits for you; `health` exits 1 for an agent that does not answer. Before that, have the script ask `hatchabot list --json` for the agent's `state` until it is RUNNING.
+- **Fixed in:** `v2.212.0` (HB-2149).
+- **Code:** `src/cli.ts` — `waitFor`, `fmtHealth`
 
 ### The AgentClaw migration stops at the old service
 - **Symptom:** the migration says `systemd could not be asked whether agentclaw.service is running (systemctl --user show failed or said nothing) — nothing was changed.`, or `A backup of AgentClaw is running (…) — nothing was changed: it reads the database this would move.`, or `agentclaw.service is still active after the stop — nothing was moved and the new service was not started.`
@@ -880,5 +896,5 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Run the migrated CLI from another directory and compare the path in its Bash `cd` error with the install directory. Look for literal dollar signs in the home directory.
 - **Cause:** The installed launcher expanded shell syntax in the directory name each time it started.
 - **Fix:** Regenerate the launcher with the corrected migration script. It writes the install directory as a literal Bash word and forwards the CLI arguments.
-- **Fixed in:** — (HB-1804, unreleased)
+- **Fixed in:** `v2.205.0` (HB-1804)
 - **Code:** `scripts/migrate-rename-host.sh`

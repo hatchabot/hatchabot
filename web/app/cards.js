@@ -89,21 +89,20 @@ function mgmtProposalCard(p, into) {
   }
   const row = document.createElement('div');
   row.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;margin-top:10px';
-  const done = (text, ok) => {
-    card.style.borderColor = ok ? 'var(--ok)' : 'var(--line)';
-    row.remove();
-    const res = document.createElement('div');
-    res.style.cssText = 'margin-top:8px;white-space:pre-wrap';
-    res.textContent = text;
-    card.appendChild(res);
-  };
+  const said = document.createElement('div');
+  said.style.cssText = 'margin-top:8px;white-space:pre-wrap';
   const act = async (verb) => {
-    for (const b of row.querySelectorAll('button')) b.disabled = true;
     try {
-      const r = await api(`/v1/proposals/${encodeURIComponent(p.confirmId)}/${verb}`, { method: 'POST', body: {} });
-      done(r.text, verb === 'confirm');
-      setTimeout(loadProposals, 2500); void refresh(false);
-    } catch (e) { done(`⚠ ${e.message}`, false); }
+      await withBusy([...row.children], async () => {
+        const r = await api(`/v1/proposals/${encodeURIComponent(p.confirmId)}/${verb}`, { method: 'POST', body: {} });
+        card.style.borderColor = verb === 'confirm' ? 'var(--ok)' : 'var(--line)';
+        said.textContent = r.text; row.replaceWith(said);
+        setTimeout(loadProposals, 2500); void refresh(false);
+      }, { on: 'failed' });
+      // Not known to be answered: why, over its buttons, which work again. While the server lists it as waiting this card is
+      // not drawn anew, so without them it could be neither confirmed nor cancelled until a reload (HB-2154). One that was
+      // answered after all (its reply lost on the way) goes with the next look, and the server takes one answer a card.
+    } catch (e) { said.textContent = `⚠ ${e.message}`; row.before(said); }
   };
   const cancel = document.createElement('button');
   cancel.textContent = '✖ Cancel';

@@ -15,8 +15,10 @@ import type { MonthlyBudgets } from '../usage/monthlyBudgets.js';
 import { diskWarnBytes } from '../health/posture.js';
 import type { AutoRebuilds } from './autoRebuilds.js';
 import { rebuildDueAt } from '../../domain/rebuildPolicy.js';
+import { notAnsweringSince } from './reconcile.js';
+import { agentTimeZone } from '../schedules/timezone.js';
 import { localModelListed } from '../sources/warmModels.js';
-import { ownersModel } from '../transfer/transfer.js';
+import { ownersModel, THIS_MACHINE } from '../transfer/transfer.js';
 
 /**
  * The agent list (HB-0808 step 11, part 2): every tile's agent, with what the
@@ -54,8 +56,6 @@ export interface AgentListDeps {
   /** The tags that are a machine's fleet default image (routes.ts, `aliasCache`). */
   defaultAliasesFor: (hostId: string) => Promise<Set<string>>;
   conversations: Pick<Conversations, 'sessionsFor' | 'newestActivity' | 'lastActivityFor' | 'unreadFrom'>;
-  /** Its bot's live Telegram name (the channels service). */
-  botDisplayNameFor: (agentId: string, secretRef: string) => Promise<string | undefined>;
   /** The local models loaded now at a base address (routes.ts). */
   warmLocalModels: (baseUrl: string) => Promise<string[]>;
   /** Its memory peak and cap hits since they were cleared (the machines service). */
@@ -67,7 +67,7 @@ export interface AgentListDeps {
 
 export function createAgentList(deps: AgentListDeps): AgentList {
   const { store, providerFor, publicAgent, rebuildNeedOf, isQueued, progressOf, noteSelfRestart, swapViewOf, defaultAliasesFor,
-    conversations, botDisplayNameFor, warmLocalModels, peakSinceClear, capHitsSince, machineBudgetView } = deps;
+    conversations, warmLocalModels, peakSinceClear, capHitsSince, machineBudgetView } = deps;
   // A machine that doesn't answer (a laptop runner asleep or offline) must
   // not hold the whole list: each of its lookups gets a few seconds, and a
   // machine that missed one is skipped for a minute so polls don't pile up
@@ -116,16 +116,14 @@ export function createAgentList(deps: AgentListDeps): AgentList {
       if (a.ownerId === viewer && needsGatewayCheck(a) && ['RUNNING', 'STOPPED', 'FAILED', 'ARCHIVED'].includes(a.state)) {
         await forHost(a.hostId, () => classifyAdoptedGateway(store, providerFor(a.hostId), a), undefined);
       }
-      const chan = store.getChannelForAgent(a.id);
       const swap = await forHost(a.hostId, () => swapViewOf(a, rebuild?.running), {});
       const aliases = a.image ? await forHost(a.hostId, () => defaultAliasesFor(a.hostId), new Set([a.image])) : undefined;
-      const botName = chan && a.state === 'RUNNING' ? await botDisplayNameFor(a.id, chan.secretRef) : undefined;
       const sessions = await conversations.sessionsFor(a);
       const lastActivityAt = await conversations.lastActivityFor(a);
       const profile = store.getAIProfile(a.aiProfileId);
       const modelWarm = profile?.vendor === 'local' && profile.baseUrl
         ? localModelListed(await warmLocalModels(profile.baseUrl), a.appliedModel ?? profile.model) : undefined;
-      return [a.id, { rebuild, openclawVersion, latestOpenclawVersion, updateAvailable, swap, aliases, chan, botName, sessions, lastActivityAt, modelWarm }] as const;
+      return [a.id, { rebuild, openclawVersion, latestOpenclawVersion, updateAvailable, swap, aliases, sessions, lastActivityAt, modelWarm }] as const;
     }));
     return new Map(observations);
   };
@@ -142,6 +140,7 @@ export function createAgentList(deps: AgentListDeps): AgentList {
     return store.transact(project, 'immediate');
   };
   const projectTiles = (viewer: string, visible: Agent[], machine: boolean, observed: Awaited<ReturnType<typeof readMachines>>) => {
+    const zone = agentTimeZone(); // whose clocks the quiet hours are by
     // Fleet-wide lookups once per request (publicAgent's per-agent versions are
     // for single-agent responses; on a 45-agent list they were 3 queries each).
     const peersPendingSet = store.agentsWithPeersPending(viewer);
@@ -238,21 +237,27 @@ export function createAgentList(deps: AgentListDeps): AgentList {
     }
     // What it can reach that it should not (access overview): two fleet-wide reads, the overview only for those with findings.
     const accessFindings = agentsWithAccessFindings(store, budgetNow);
+    const silences = new Map(store.agentHolds('not-answering').map((h) => [h.agentId, h.value]));
     return visible.flatMap(a => {
       const observation = observed.get(a.id);
       if (!observation) return [];
-      const { rebuild, openclawVersion, latestOpenclawVersion, updateAvailable, swap, aliases, botName, sessions, lastActivityAt, modelWarm } = observation;
+      const { rebuild, openclawVersion, latestOpenclawVersion, updateAvailable, swap, aliases, sessions, lastActivityAt, modelWarm } = observation;
       const chan = store.getChannelForAgent(a.id);
       const role = store.accessRole(a.id, viewer);
       const own = a.ownerId === viewer;
       // Its machine missed a question in the last minute (asleep or offline):
-      // the tile says so instead of looking ready (2026-10-04).
-      const unreachable = a.state === 'RUNNING' && (slowHostUntil.get(a.hostId) ?? 0) > Date.now();
+      // the tile says so instead of looking ready (2026-10-04). Or Docker there
+      // is not running, which it says at once: as long as that lasts (HB-2148).
+      const dockerDown = a.state === 'RUNNING' && !!rebuild?.running.dockerDown;
+      const unreachable = dockerDown || (a.state === 'RUNNING' && (!!rebuild?.running.runnerAway || (slowHostUntil.get(a.hostId) ?? 0) > Date.now()));
+      const away = unreachable ? store.getHost(a.hostId) : undefined;
       const noBotSince = own && a.webOnly && !chan && a.state !== 'ARCHIVED' ? store.telegramSkippedForNoBot(a.id) : undefined;
       return [publicAgent(a, viewer, {
         // The machine owner's --all view of someone else's agent: metadata, not where their files live.
         foreign: !own && !role,
-        ...(unreachable ? { hostUnreachable: true, hostName: store.getHost(a.hostId)?.name } : {}),
+        ...(unreachable ? { hostUnreachable: true, ...(dockerDown ? { dockerDown } : {}), hostName: away?.kind === 'local' ? THIS_MACHINE : away?.name } : {}),
+        // Its container is up and OpenClaw in it does not answer (the sweep's count, reconcile.ts): the tile, and Alerts.
+        notAnsweringSince: a.state === 'RUNNING' && !unreachable ? notAnsweringSince(silences.get(a.id), rebuild?.running.startedAt) : undefined,
         selfRestarts: rebuild?.running.restartCount || undefined,
         // Its memory: the cap it has (its own / class / default), what the
         // container actually runs with, and how it has fared against it.
@@ -321,10 +326,6 @@ export function createAgentList(deps: AgentListDeps): AgentList {
           displayName: typeof c.settings?.displayName === 'string' ? c.settings.displayName : undefined,
           deepLink: c.deepLink,
         })),
-        /** Live Telegram display name (cached 10 min) — the Sync-name
-         *  button greys out when it already matches the agent. */
-        botDisplayName: chan && chan.id === observation.chan?.id && chan.secretRef === observation.chan.secretRef
-          && chan.accountId === observation.chan.accountId ? botName : undefined,
         /** Pool-leased bots auto-recycle on delete; pasted ones are offered
          *  a trip INTO the pool — the app needs to know which is which. */
         botPooled: chan ? deps.channel.pool.owns(chan.accountId) : undefined,
@@ -355,7 +356,7 @@ export function createAgentList(deps: AgentListDeps): AgentList {
         /** When its container was last built (docker's creation time). */
         rebuiltAt: rebuild?.running.containerCreatedAt,
         /** When the sweep first rebuilds it for its container's age (HB-1611), whatever else it needs: running agents the sweep looks at only. */
-        rebuildDueAt: a.ops || a.state !== 'RUNNING' || a.migratedTo ? undefined : rebuildDueAt(rebuild?.running.containerCreatedAt),
+        rebuildDueAt: a.ops || a.state !== 'RUNNING' || a.migratedTo ? undefined : rebuildDueAt(rebuild?.running.containerCreatedAt, undefined, undefined, zone),
         /** While it runs: when its OpenClaw process last started (its uptime, in the tooltip). */
         startedAt: a.state === 'RUNNING' ? rebuild?.running.startedAt : undefined,
         /** Times its process quit on its own and Docker started it again since the last rebuild,

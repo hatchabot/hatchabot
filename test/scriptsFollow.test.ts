@@ -3,7 +3,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { pathEntry, fixtureBin, fixtureToolPath, hangingStep, scriptEnv, systemTool } from './helpers/scriptEnv.js';
+import { pathEntry, fixtureBin, fixtureToolPath, hangingStep, scriptEnv, shellWord, systemTool } from './helpers/scriptEnv.js';
 import { bounded } from './helpers/scriptRun.js';
 import { until } from './helpers/until.js';
 import { LIVE_PID, OTHER_LIVE_PID, busyCurl, clockReached, clockedSleep, gonePid, writeMarker, type MarkerChange } from './helpers/busyStart.js';
@@ -1321,6 +1321,41 @@ exit 0
       });
     }
 
+    // A closing terminal hangs up what runs in it twice, milliseconds apart: the second here while the rollback puts
+    // `what` back, held there until it was sent. `first`: whether one came in the install, or that failed by itself.
+    it.each([['SIGTERM', 'checkout', true], ['SIGTERM', 'dependencies', true], ['SIGHUP', 'dependencies', true], ['SIGTERM', 'dependencies', false]] as const)(
+      '%s as the rollback puts the %s back (one before it, in the install: %s): the old release is back whole all the same (HB-2176)', async (signal, what, first) => {
+        const w = prodWorld();
+        const [started, rolling, go] = ['started', 'rolling', 'go'].map((f) => join(w.root, f)) as [string, string, string];
+        const hold = `: > ${shellWord(rolling)}; n=0; while [ ! -e ${shellWord(go)} ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n + 1)); done`;
+        if (what === 'dependencies') writeFileSync(join(w.bin, 'mv'), `#!/usr/bin/env bash\nif [ "$*" = "node_modules.prev node_modules" ]; then ${hold}; fi\nexec ${shellWord(systemTool('mv'))} "$@"\n`, { mode: 0o755 });
+        else {
+          // git itself at work: a filter it runs for the one file that differs, held in the rollback's first checkout.
+          writeFileSync(join(w.bin, 'held-filter'), `#!/usr/bin/env bash\nif [ -e ${shellWord(started)} ] && [ ! -e ${shellWord(rolling)} ]; then ${hold}; fi\nexec cat\n`, { mode: 0o755 });
+          w.git(w.prod, 'config', 'filter.held.smudge', 'held-filter');
+          writeFileSync(join(w.prod, '.git', 'info', 'attributes'), 'package.json filter=held\n');
+        }
+        writeFileSync(join(w.bin, 'hanging-step'), hangingStep(started), { mode: 0o755 });
+        const p = spawn('bash', [join(w.prod, 'scripts', 'deploy-release.sh'), 'v1.1.0'], {
+          detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...w.env, HATCHABOT_PROD_DIR: w.prod, HATCHABOT_INSTALL_CMD: first ? join(w.bin, 'hanging-step') : 'false' },
+        });
+        let out = '';
+        p.stdout!.on('data', (c) => (out += c)); p.stderr!.on('data', (c) => (out += c));
+        const ended = new Promise<number | null>((resolve) => p.on('close', resolve));
+        try {
+          if (first) { await until('the install', () => existsSync(started)); process.kill(-p.pid!, signal); }
+          await until('the rollback', () => existsSync(rolling));
+          process.kill(-p.pid!, signal); writeFileSync(go, '');
+          expect(await ended, out).toBe(3);
+        } finally { if (p.exitCode === null && p.signalCode === null) process.kill(-p.pid!, 'SIGKILL'); }
+        if (first) expect(out).toContain('The deploy stopped part-way — putting v1.0.0 back. Let it finish: it cannot be stopped now.');
+        expect(w.at()).toBe('v1.0.0');
+        expect(w.git(w.prod, 'status', '--porcelain')).toBe('');
+        expect(deps(w)).toBe(true);
+        expect(w.deploy({ FAKE_DEPS_RC: '1' }).stdout).not.toMatch(/cut off part-way/); // nothing owed to the next run
+      });
+
     it('killed in the install (SIGKILL, a power cut): the next run puts the old release back first, not the half-installed one aside', async () => {
       const w = prodWorld();
       const r = await cutOff(w, 'SIGKILL');
@@ -2336,6 +2371,57 @@ describe('the follow timers refuse to guess where node and docker are (HB-0042)'
       });
       expect(v.stderr).not.toContain('Invalid environment assignment');
     }
+  });
+});
+
+describe('--uninstall of the timers does not take a stop that failed for a stop (HB-2174)', () => {
+  /** The script with its timer installed (its two unit files), and a systemctl with `answers` for a body; none: not on the PATH at all. */
+  function installed(script: string, name: string, answers: string | undefined) {
+    const root = mkdtempSync(join(tmpdir(), 'hb-timer-stop-')); dirs.push(root);
+    const home = join(root, 'home'), units = join(home, '.config', 'systemd', 'user'); mkdirSync(units, { recursive: true });
+    const files = ['service', 'timer'].map((kind) => join(units, `${name}.${kind}`));
+    for (const f of files) writeFileSync(f, '[Unit]\n');
+    const app = join(root, 'app'); mkdirSync(join(app, 'scripts'), { recursive: true });
+    for (const f of [script, 'systemd-quote.sh', 'follow-tries.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
+    const bin = fixtureBin(root, dirs), calls = join(root, 'calls.log');
+    const path = fixtureToolPath(bin, ['bash', 'dirname', 'rm']);
+    if (answers !== undefined) writeFileSync(join(bin, 'systemctl'), `#!/usr/bin/env bash\necho "$*" >> ${JSON.stringify(calls)}\n${answers}\n`, { mode: 0o755 });
+    const r = spawnSync('bash', [join(app, 'scripts', script), '--uninstall'], { encoding: 'utf8', env: scriptEnv(home, path, { HATCHABOT_PROD_DIR: app }) });
+    return { r, said: r.stdout + r.stderr, left: files.filter((f) => existsSync(f)), files, calls: lines(calls) };
+  }
+  const NO_BUS = '[ "$1" != --user ] || { echo "Failed to connect to bus: No medium found" >&2; exit 1; }\necho running';
+  describe.each([['follow-channel.sh', 'hatchabot-follow-channel'], ['follow-latest.sh', 'hatchabot-follow-latest'], ['privacy-sync.sh', 'hatchabot-privacy-sync']])('%s', (script, name) => {
+    it('in a shell that cannot reach the user\'s systemd (su -, sudo -iu): not stopped, its files kept, and the command that reaches it', () => {
+      const w = installed(script, name, NO_BUS);
+      expect(w.r.status, w.said).toBe(1);
+      expect(w.said).toContain(`Could not stop ${name}.timer`);
+      expect(w.said).toContain('\n  export XDG_RUNTIME_DIR=/run/user/$(id -u)\n');
+      expect(w.said).not.toContain('Stopped');
+      expect(w.left).toEqual(w.files);
+    });
+    it('a timer systemd says still runs is not stopped either', () => {
+      const w = installed(script, name, 'case "$2" in is-active) echo active ;; *) exit 1 ;; esac');
+      expect(w.r.status, w.said).toBe(1);
+      expect(w.said).toContain('systemd says active');
+      expect(w.said).not.toContain('Stopped');
+      expect(w.left).toEqual(w.files);
+    });
+    it('one that systemd does not know is as good as stopped, and one left running with its files gone is stopped', () => {
+      // `disable` fails on a unit file that is not there, before it stops anything.
+      const unknown = installed(script, name, 'case "$2" in is-active) echo inactive; exit 4 ;; disable|stop) exit 5 ;; esac');
+      expect(unknown.r.status, unknown.said).toBe(0);
+      expect(unknown.said).toContain('Stopped');
+      expect(unknown.left).toEqual([]);
+      const orphan = installed(script, name, '[ "$2" != disable ]');
+      expect(orphan.r.status, orphan.said).toBe(0);
+      expect(orphan.calls).toContain(`--user stop ${name}.timer`);
+    });
+    it.each([['another program is PID 1', '[ "$1" != is-system-running ] || echo offline\nexit 1'], ['no systemctl', undefined]])('where systemd does not run the machine (%s) no timer runs: its files go', (_where, answers) => {
+      const w = installed(script, name, answers);
+      expect(w.r.status, w.said).toBe(0);
+      expect(w.said).toContain('Stopped');
+      expect(w.left).toEqual([]);
+    });
   });
 });
 

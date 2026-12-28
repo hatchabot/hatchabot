@@ -221,6 +221,31 @@ describe('PATCH /v1/agents/:id parameters', () => {
     const bad = [{ key: 'Bad Key', label: 'B', required: false, type: 'text', target: 'soul' }];
     expect((await f.inject({ method: 'PATCH', url: '/v1/agents/a1', headers: H, payload: { parameters: bad } })).statusCode).toBe(400);
   });
+
+  // HB-2210: the page sends the list its edit started from with the fields (web/app/values.js `saveSetupFields`).
+  it('a field another page added, changed or took off since is as that page left it; the ones edited here are as sent', async () => {
+    const { store, f } = await world();
+    const field = (key: string, more: object = {}) => ({ key, label: key, required: false, type: 'text', target: 'soul', ...more });
+    const save = async (parameters: unknown, parametersWas?: unknown) => {
+      const r = await f.inject({ method: 'PATCH', url: '/v1/agents/a1', headers: H, payload: { parameters, ...(parametersWas ? { parametersWas } : {}) } });
+      return [r.statusCode, r.statusCode === 200 ? store.getAgent('a1')!.parameters?.map((p) => `${p.key}:${p.label}`) : r.json().error];
+    };
+    const shown = [field('tone'), field('city'), field('days')]; // both pages
+    expect(await save(shown, [])).toEqual([200, ['tone:tone', 'city:city', 'days:days']]);
+    // The phone: a field added, one named anew, one taken off.
+    expect((await save([field('tone', { label: 'Voice' }), field('days'), field('chores')], shown))[0]).toBe(200);
+    // The laptop, whose list still shows the three: "days" off, "bedtime" added.
+    const laptop = [field('tone'), field('city'), field('bedtime')];
+    expect(await save(laptop, shown)).toEqual([200, ['tone:Voice', 'bedtime:bedtime', 'chores:chores']]);
+    // Edited on both: the later save's. Without the list it was edited from (a script, an older page): the fields as sent.
+    expect(await save([field('tone', { label: 'Manner' })], [field('tone')])).toEqual([200, ['tone:Manner', 'bedtime:bedtime', 'chores:chores']]);
+    expect(await save([field('tone')])).toEqual([200, ['tone:tone']]);
+    // Never more than a template of it takes.
+    const many = Array.from({ length: 24 }, (_, i) => field(`f${i}`));
+    expect(await save(many, [])).toEqual([409, expect.stringMatching(/there would be more than 24\. Open this page again/)]);
+    expect(store.getAgent('a1')!.parameters?.map((p) => p.key)).toEqual(['tone']);
+    expect(await save([], [field('tone')])).toEqual([200, undefined]);
+  });
 });
 
 describe('POST /v1/agents/import with values', () => {
@@ -711,6 +736,57 @@ describe('PUT /v1/agents/:id/params (edit values later)', () => {
   });
 
 
+  // HB-2207: the form sends every value, and with them what it showed (`was`, web/app/values.js `saveSetupValues`).
+  describe('values applied from a form another page has changed since', () => {
+    const text = (key: string, more: object = {}) => ({ key, label: key, required: false, type: 'text' as const, target: 'soul' as const, ...more });
+    const FIELDS = [text('chores'), text('tone', { default: 'calm' }), text('motto')];
+    async function applying(stored: Record<string, string>, fields: typeof FIELDS = FIELDS) {
+      const { store, f, provider } = await world();
+      await runningMaster(store, provider);
+      store.setAgentParameters('a1', fields as never);
+      store.setAgentParamState('a1', stored, { soul: 'Chores on {{chores}}, {{tone}}. {{motto}}' });
+      const files = new Map([['SOUL.md', 'as it was']]);
+      fakeVolume(provider, files);
+      const put = async (payload: object) => { const r = await f.inject({ method: 'PUT', url: '/v1/agents/a1/params', headers: H, payload }); return { status: r.statusCode, ...r.json() }; };
+      return { store, put, now: () => ({ values: store.getAgent('a1')!.paramValues, soul: files.get('SOUL.md') }) };
+    }
+
+    it('one left as it was keeps what the other page set, and only the changed ones change', async () => {
+      const { put, now } = await applying({ chores: 'Saturday', tone: 'calm', motto: 'Tidy' });
+      const laptop = { chores: 'Saturday', tone: 'calm', motto: 'Tidy' }; // drawn before the phone's save
+      const phone = { ...laptop, chores: 'Sunday' };
+      expect(await put({ values: phone, was: laptop })).toMatchObject({ status: 200, values: phone });
+      expect(await put({ values: { ...laptop, tone: 'brisk', motto: '' }, was: laptop })).toMatchObject({ status: 200, values: { chores: 'Sunday', tone: 'brisk', motto: '' } });
+      expect(now()).toEqual({ values: { chores: 'Sunday', tone: 'brisk', motto: '' }, soul: 'Chores on Sunday, brisk. ' });
+      // The same field on both: the later save is the one that counts, as it says.
+      await put({ values: { ...laptop, chores: 'Friday' }, was: laptop });
+      expect(now().values).toEqual({ chores: 'Friday', tone: 'brisk', motto: '' });
+    });
+
+    it('one the other page reset stays reset, and one never set is as the form shows it', async () => {
+      const { put, now } = await applying({ chores: 'Saturday', tone: 'brisk', motto: 'Tidy' });
+      const laptop = { chores: 'Saturday', tone: 'brisk', motto: 'Tidy' };
+      expect((await put({ reset: true })).values).toEqual({ tone: 'calm' });
+      await put({ values: { ...laptop, chores: 'Monday' }, was: laptop });
+      expect(now()).toEqual({ values: { chores: 'Monday', tone: 'calm', motto: '' }, soul: 'Chores on Monday, calm. ' });
+    });
+
+    it('a stored value whose option was taken away is what the form shows instead', async () => {
+      const { put, now } = await applying({ chores: 'Saturday', tone: 'gentle', motto: '' }, [text('chores'), text('tone', { type: 'choice', options: ['calm', 'brisk'] }), text('motto')]);
+      const shown = { chores: 'Saturday', tone: 'calm', motto: '' }; // choiceStart: the first option
+      expect((await put({ values: { ...shown, chores: 'Sunday' }, was: shown })).status).toBe(200);
+      expect(now().values).toEqual({ chores: 'Sunday', tone: 'calm', motto: '' });
+    });
+
+    it('without what the form showed (an older page, a script) every value is as sent', async () => {
+      const { put, now } = await applying({ chores: 'Sunday', tone: 'calm', motto: 'Tidy' });
+      await put({ values: { chores: 'Saturday', tone: 'brisk' } });
+      expect(now().values).toEqual({ chores: 'Saturday', tone: 'brisk' });
+      expect(await put({ values: { tone: 'calm' }, was: 'calm' })).toEqual({ status: 400, error: 'Malformed setup values.' });
+      expect(now().values).toEqual({ chores: 'Saturday', tone: 'brisk' });
+    });
+  });
+
   it('a second setup file that cannot be written puts the first back, and the stored values stay (audit #013)', async () => {
     const { store, f, provider } = await world();
     await runningMaster(store, provider);
@@ -875,6 +951,7 @@ describe('master ⇄ child lineage (condo-fleet pattern)', () => {
     const push = async (expected: string) => {
       const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/push-definition', headers: H, payload: {} });
       expect(res.json(), res.body).toMatchObject({ pushed: 1 });
+      await until('its docs to be put in', () => !isBusy(id)); // it holds the child a little after the push
       const member = await f.inject({ url: '/v1/agents/' + id, headers: { 'x-hatchabot-owner': 'reader' } });
       expect(member.json().persona).toBe(expected);
     };
@@ -885,7 +962,7 @@ describe('master ⇄ child lineage (condo-fleet pattern)', () => {
     store.setAgentPersona('a1', 'Records private');
     await push('Records …');
     store.setAgentParameters('a1', [STYLE], { carried: null });
-    store.setAgentParamState('a1', { style: 'private' }, { soul: 'Garden', persona: 'Owner edit' });
+    store.setAgentParamState('a1', { style: 'private' }, { soul: 'Garden', persona: 'Owner edit, {{style}}' });
     await push('Shared agent');
   });
 
@@ -1181,6 +1258,7 @@ describe('master ⇄ child lineage (condo-fleet pattern)', () => {
     expect(files.get('SOUL.md')).toBe('Master growth');
     expect(files.get('AGENTS.md')).toMatch(/^Rules growth(\n|$)/);
     expect(store.getAgent(child.id)!.paramFiles).toEqual({ soul: 'Master {{style}}', agents: 'Rules {{style}}' });
+    await until('its docs to be put in', () => !isBusy(child.id));
     const edit = await f.inject({ method: 'PUT', url: `/v1/agents/${child.id}/params`, headers: H, payload: { values: { style: 'value' } } });
     expect(edit.statusCode).toBe(200);
     expect(files.get('SOUL.md')).toBe('Master value');
@@ -1308,6 +1386,29 @@ describe('distillation: child→master proposals', () => {
     expect(store.listProposals('a1')).toHaveLength(0);
     expect(store.listSnapshots('a1').some((s) => s.reason === 'pre-edit')).toBe(true);
     expect(store.getAgent(child.id)!.paramFiles?.agents).toContain('confirm quotes in writing');
+  });
+
+  it('a merge pushed to the children names each one it did not reach, and says why when none was tried (HB-2204)', async () => {
+    const { store, f, provider } = await world();
+    const { runtimeRef } = await provisionRunning(provider, {
+      agentId: 'a1', slug: 'mine',
+      workspace: { files: {}, configPatch: { agentId: 'mine', authMode: 'api-key' } }, env: {},
+    } as any);
+    store.setAgentRuntimeRef('a1', runtimeRef);
+    provider.execResponses.set('sh', { code: 0, stdout: 'playbook v1\n', stderr: '' });
+    const mergeAndPush = async (id: string) => {
+      store.insertProposal({ id, masterAgentId: 'a1', childAgentId: 'x', childName: 'Garden Helper', text: 'Water before noon: the leaves stay dry overnight.' });
+      const res = await f.inject({ method: 'POST', url: `/v1/agents/a1/proposals/${id}/resolve`, headers: H, payload: { action: 'merge', push: true } });
+      expect(res.statusCode, res.body).toBe(200);
+      return res.json();
+    };
+    // Its one child is asleep: Push alone answers with its name and why.
+    store.insertAgent({ ...store.getAgent('a1')!, id: 'k1', name: 'Garden Helper', slug: 'garden-helper', state: 'STOPPED', runtimeRef: undefined });
+    store.setAgentParent('k1', 'a1');
+    expect(await mergeAndPush('pr1')).toEqual({ merged: true, pushed: 0, results: [{ id: 'k1', name: 'Garden Helper', ok: false, error: 'not running (STOPPED)' }] });
+    // No child left as the merge ended: nothing was tried.
+    store.setAgentParent('k1', null);
+    expect(await mergeAndPush('pr2')).toEqual({ merged: true, pushed: 0, pushError: 'This agent has no derived children.' });
   });
 
   it('distill refuses an agent with no master; dismiss closes without touching files', async () => {

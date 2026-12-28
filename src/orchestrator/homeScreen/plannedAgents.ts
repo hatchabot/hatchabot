@@ -1,6 +1,7 @@
 import type { PlannedAgentRow, PlannedAgentStore } from '../../store/plannedAgentStore.js';
 import type { Store } from '../../store/store.js';
 import { refused, said, type Answer } from '../consult/answers.js';
+import { agentNamed, shortNameTaken } from '../coordination/agentName.js';
 
 /** A planned agent, as the store lists it. */
 export type PlannedAgent = PlannedAgentRow;
@@ -36,8 +37,10 @@ export function createPlannedAgents(deps: { store: PlansStore }): PlannedAgents 
       if (!name) return refused(400, 'Give the planned agent a name.');
       if (plans.listAgentTodos(ownerId).length >= 100) return refused(400, 'That is a lot of plans — create or remove some first.');
       // Yours already, archived ones too: said now, not a plan that can never be carried out (HB-0447).
-      const taken = store.listAgents(ownerId).find((a) => a.name.trim().toLowerCase() === name.toLowerCase());
+      const taken = agentNamed(store, ownerId, name);
       if (taken) return refused(409, `You already have an agent called "${taken.name}"${taken.state === 'ARCHIVED' ? ' (archived)' : ''}. Plan another name.`);
+      const short = shortNameTaken(store, ownerId, name);
+      if (short) return refused(409, `${short} Plan another name.`);
       return said({ todo: plans.addAgentTodo(ownerId, name, (b.note ?? '').trim().slice(0, 500) || undefined) });
     },
     remove: (ownerId, id) => plans.deleteAgentTodo(ownerId, id),

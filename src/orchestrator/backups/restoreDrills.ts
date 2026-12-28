@@ -5,7 +5,8 @@ import { writeEnvVar } from '../../ops/tailnet.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { backupDate, backupRunning, backupsDir, foreignSet, listBackups, readSetStatus } from './backupFiles.js';
-import { DRILL_HOURS, drillDue, drillEvery, drillRunState, listDrills, startDrill, type DrillEvery, type DrillRecord, type DrillRunState } from './drills.js';
+import { backupFolder } from './backupFolder.js';
+import { DRILL_HOURS, drillDay, drillDue, drillEvery, drillRunState, listDrills, startDrill, type DrillEvery, type DrillRecord, type DrillRunState } from './drills.js';
 import { beginOperation, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import { computeReadiness, type HostView } from './recoveryReadiness.js';
 
@@ -37,7 +38,7 @@ export interface RestoreDrills {
   /** Automatic drills (off, weekly or daily), written to .env and live at once. */
   setDrillEvery(every: DrillEvery): Promise<{ ok: boolean; error?: string }>;
   /** The opt-in schedule: a drill in the quiet hours after today's backup. True when one was started. */
-  drillSweep(now?: Date): boolean;
+  drillSweep(now?: Date): Promise<boolean>;
   /** End the schedule's timer: at shutdown. */
   stop(): void;
 }
@@ -72,8 +73,9 @@ export function createRestoreDrills(deps: RestoreDrillsDeps): RestoreDrills {
       const reachable = local ? undefined : await (async () => (await providerFor(id).runner?.reachable()) ?? true)().catch(() => undefined);
       hostView.set(id, { name: h.name, local, ...(reachable !== undefined ? { reachable } : {}) });
     }));
-    const drills = listDrills();
-    const r = computeReadiness({ sets: listBackups(backupsDir(), { others: true }), drills, agents: agentsForViewer(), host: (id) => hostView.get(id), now: Date.now() });
+    const io = await backupFolder();
+    const drills = listDrills(undefined, undefined, io);
+    const r = computeReadiness({ sets: listBackups(backupsDir(), { others: true, io }), drills, agents: agentsForViewer(), host: (id) => hostView.get(id), now: Date.now() });
     const last = drills[0];
     return {
       ...r,
@@ -89,7 +91,7 @@ export function createRestoreDrills(deps: RestoreDrillsDeps): RestoreDrills {
 
   /** A drill record for the page: no volume names (they name other owners' agents), only counts and the verdict. */
   const drillSummary = (d: DrillRecord) => ({
-    at: d.finishedAt || d.startedAt, set: d.set, passed: d.passed, trigger: d.trigger, durationSec: d.durationSec,
+    at: d.finishedAt || d.startedAt, day: drillDay(d), set: d.set, passed: d.passed, trigger: d.trigger, durationSec: d.durationSec,
     checked: d.volumes.length, failed: d.volumes.filter((v) => !v.passed).length,
     restored: d.volumes.filter((v) => v.restored === true).length,
     database: d.database, key: d.key, ...(d.reason ? { reason: d.reason } : {}),
@@ -136,13 +138,18 @@ export function createRestoreDrills(deps: RestoreDrillsDeps): RestoreDrills {
     return wrote;
   };
 
+  let stopped = false;
   /** The opt-in schedule: a drill in the quiet hours after today's backup (drills.ts, drillDue). */
-  const drillSweep = (now = new Date()): boolean => {
-    const every = drillEvery();
-    if (every === 'off') return false;
+  const drillSweep = async (now = new Date()): Promise<boolean> => {
+    const every = drillEvery(), hour = now.getHours();
+    // Outside its hours nothing is due (drillDue), and the folder is left alone: looked at every
+    // fifteen minutes, a NAS's disks never slept (HB-2215).
+    if (every === 'off' || hour < DRILL_HOURS.from || hour >= DRILL_HOURS.to) return false;
+    const io = await backupFolder();
+    if (stopped) return false;
     const base = backupsDir(), date = backupDate(now), dir = join(base, date);
-    const today = foreignSet(dir) ? undefined : { date, ...readSetStatus(dir, now.getTime()) };
-    const last = listDrills()[0];
+    const today = foreignSet(dir, undefined, io) ? undefined : { date, ...readSetStatus(dir, now.getTime(), io) };
+    const last = listDrills(undefined, undefined, io)[0];
     const d = drillDue({
       every, now, newestSet: today, backupRunning: backupRunning(base, now.getTime()), drillRunning: drillRunState().status === 'running',
       lastDrillAt: last?.startedAt, lastDrillPassed: last?.passed,
@@ -153,11 +160,11 @@ export function createRestoreDrills(deps: RestoreDrillsDeps): RestoreDrills {
   };
   // Every fifteen minutes, off in tests (routes.ts passes 0 there).
   const sweepTimer = deps.drillSweepEveryMs > 0
-    ? setInterval(() => { try { drillSweep(); } catch (err) { deps.warn({ err: String(err) }, 'drill sweep failed'); } }, deps.drillSweepEveryMs).unref()
+    ? setInterval(() => { void drillSweep().catch((err) => deps.warn({ err: String(err) }, 'drill sweep failed')); }, deps.drillSweepEveryMs).unref()
     : undefined;
 
   return {
     readiness, runDrill, setDrillEvery, drillSweep,
-    stop: () => { if (sweepTimer) clearInterval(sweepTimer); },
+    stop: () => { stopped = true; if (sweepTimer) clearInterval(sweepTimer); },
   };
 }

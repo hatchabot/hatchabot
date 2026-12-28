@@ -8,6 +8,7 @@ import {
   cleanPreview, keysToRead, mergeRecent, orderRecent, parseRecentRead, previewFor, previewLine,
   RECENT_SCRIPT, recentReadShell, RecentTracker, type RecentPeople, type RecentRecord,
 } from '../src/orchestrator/conversation/recent.js';
+import { cpuMs } from './helpers/cpuTime.js';
 
 const NOW = 1_790_000_000_000;
 const MIN = 60_000;
@@ -45,12 +46,21 @@ describe('cleaning a line', () => {
   it('strips markdown, the web-app marker, control and direction characters, and cuts to ~120 on a word', () => {
     expect(cleanPreview('## Booked **Thursday** at [Pasta Place](https://example.com/x)\n- 12:30\u0007')).toBe('Booked Thursday at Pasta Place 12:30');
     expect(cleanPreview('[Sam via the web app]\nthanks')).toBe('thanks');
+    // A web-chat line can carry a message id in its marker; strip that form too,
+    // so the home screen's Recent line shows the message, not the marker (HB-2101).
+    expect(cleanPreview('[Dana via the web app; message 12345678-1234-1234-1234-123456789abc]\nwhen is dinner?')).toBe('when is dinner?');
     expect(cleanPreview('a ‮gnirts‬ b')).toBe('a gnirts b');
     expect(cleanPreview('`code` and _it_ and ~~gone~~ > quoted')).toBe('code and it and gone > quoted');
     const long = cleanPreview('word '.repeat(60));
     expect(long.length).toBeLessThanOrEqual(120);
     expect(long.endsWith('…')).toBe(true);
     expect(cleanPreview('x'.repeat(300)).length).toBe(120);
+  });
+  it('the in-container reader keeps a web-chat line whose marker carries a message id (HB-2101)', () => {
+    // usable() runs inside the container and recognises a person's web-chat line
+    // by this marker; without the message-id branch an id-bearing line was taken
+    // for a background task and dropped, so it never reached the home screen.
+    expect(RECENT_SCRIPT).toContain('via the web app(?:; message ');
   });
 });
 
@@ -236,6 +246,29 @@ describe('capture: reading only what moved', () => {
     const rec = mergeRecent(prev, { 'agent:k:main': { updatedAt: NOW - 8 * DAY } }, {}, [], NOW);
     expect(rec.sessions).toEqual({});
     expect(rec.lastActiveAt).toBe(NOW - DAY);
+  });
+});
+
+describe('a container that answers with too much cannot stall the capture (HB-2093)', () => {
+  // The read runs in the agent's container, which is not trusted: it can print
+  // a line of megabytes, or a flood of conversations. parseRecentRead must hold
+  // each to what the in-container script promises before mergeRecent runs the
+  // preview clean-up — whose patterns go line by line — over it.
+  it('holds the preview text to the script\'s 600 characters, so the clean-up stays cheap', () => {
+    // Both shapes that sent the line-by-line clean-up quadratic: many tags, many line starts.
+    const huge = '<a'.repeat(30_000) + '\n'.repeat(30_000);
+    const read = parseRecentRead(JSON.stringify({ v: 1, s: { 'agent:k:main': { role: 'assistant', text: huge } }, f: [] }));
+    expect(read['agent:k:main']!.text.length).toBeLessThanOrEqual(600);
+    const sessions = { 'agent:k:main': { updatedAt: NOW } };
+    expect(cpuMs(() => mergeRecent(undefined, sessions, read, ['agent:k:main'], NOW), 100)).toBeLessThan(100);
+  });
+  it('caps the conversations it keeps and drops an over-long key', () => {
+    const s: Record<string, unknown> = {};
+    for (let i = 0; i < 200; i++) s[`agent:k:c${i}`] = { role: 'user', text: 'hi' };
+    s[`agent:k:${'x'.repeat(400)}`] = { role: 'user', text: 'hi' };
+    const read = parseRecentRead(JSON.stringify({ v: 1, s }));
+    expect(Object.keys(read).length).toBeLessThanOrEqual(40);
+    expect(Object.keys(read).some((k) => k.length >= 300)).toBe(false);
   });
 });
 

@@ -190,7 +190,7 @@ On the target machine (once):
 ```sh
 git clone https://github.com/hatchabot/hatchabot.git hatchabot
 cd hatchabot && ./scripts/setup-host.sh
-# then open http://localhost:8080 and connect an AI source (⚙ Settings → AI sources)
+# then open http://localhost:8080 and connect an AI source (⚙ Settings → AI)
 ```
 
 Then, from anywhere:
@@ -255,14 +255,16 @@ command line's `restore` does).
 A move takes minutes, and Hatchabot can restart in the middle of one: an
 automatic upgrade, a crash, the machine rebooting. Since v2.154.0 every move
 and every import writes down each step as it is done, and since v2.155.0 so do
-restores, archives, rebuilds, app installs and a runner's image copy. After a
-restart Hatchabot knows exactly where each one stopped and puts it right on
-purpose:
+restores, archives, rebuilds, app installs and a runner's image copy. Each step
+is on this machine's disk before the next one begins, so a power cut here is
+put right the same way. After a restart Hatchabot knows exactly where each one
+stopped and puts it right on purpose:
 
 | What was interrupted | What Hatchabot does after the restart |
 |---|---|
 | A move to another machine, before the agent was recorded there | Undoes it: removes the half-made copy there (if that machine answers), and starts the agent again where it was if it was running. If it will not start, the move ends as failed and says so: the agent stays there stopped, with Start and Rebuild open |
 | A move to another machine, after it was recorded there | Finishes it: starts it there, settles its skills and memory index, then removes the old copy |
+| A move to another machine that would be undone, when the machine it left no longer has the agent | Removes nothing. A copy known to be whole is used where it is; any other is left there, and the move ends as failed, naming both machines |
 | An import (a file, or a move arriving from another Hatchabot) | Undoes it completely — a half-imported agent never starts. Import the file again |
 | A move to another Hatchabot, after the agent was packed up | Keeps the source stopped after a confirmed arrival. Restarts a previously running source once the destination confirms closure for this move and account |
 | A restore from a backup, before the copy of how it was had been saved | Undoes it: nothing was changed, and the agent is started again if it was running |
@@ -271,7 +273,7 @@ purpose:
 | An archive, before its bot was given back | Undoes it: started again if it was running |
 | An archive, after its bot was given back | Finishes it: archived, its container left stopped. Going back would need a new bot |
 | A rebuild waiting its turn | Puts it back in the queue (unless the agent moved, stopped or was archived meanwhile) |
-| A rebuild or a setup under way | As before: running again → marked running; stopped → **"The rebuild was interrupted — tap Retry"** (or "Setup was interrupted"). The outcome is now on its record |
+| A rebuild or a setup under way | Its container is up → its gateway is waited for, a few minutes at most, then the steps left run and it is running. The gateway stays away, or the container is stopped → stopped, **"The rebuild was interrupted — tap Retry"** (or "Setup was interrupted"). The outcome is on its record |
 | An app install, update or roll back, before the switch | Nothing live changed: undone. Install or update again. (An install replacing another app had taken that app's scheduled tasks off; when they cannot be put back and confirmed, it waits for you: **Put its scheduled tasks back**) |
 | An app install, update or roll back, during or after the switch | Compares the release the agent runs with Hatchabot's record: the same → done; different → waits for you: **Use the new release** or **Go back to the previous one** |
 | Copying the runtime image to a runner | Marked failed: **Install image** again (Settings → Hosts says "interrupted", not idle) |
@@ -310,6 +312,10 @@ line and the Hatchabot agent can read them: `hatchabot ops`, `GET
   does **not** park its bot in this machine's pool (it would be leased to the
   next agent here while the copy talks on it); `?recycleBot=1` on the delete
   parks it anyway. Starting the source again makes it an ordinary agent.
+  A shared house bot that a copy or a move did not take is still this
+  machine's: a move puts it back in the pool as it ends, and says so, and
+  Archive or Delete do after a copy. If the source is started again after such
+  a move, it is rebuilt first and comes up without Telegram.
 - **Data sources travel.** Since v2.165.0 the file carries the agent's repos
   with their deploy keys, and its folders as declarations. The repos come
   back. A folder is never mounted by the import (HB-1999): the file is not
@@ -340,12 +346,18 @@ line and the Hatchabot agent can read them: `hatchabot ops`, `GET
   the cheaper one a monthly budget switched it to, so the copy runs on your
   model (if the AI source there offers it, else that source's default; with
   no model of your own, that source's default) until you set a budget on
-  that machine.
+  that machine. Nor does what it spent: its month there starts when it
+  arrives (at the next whole hour), and what it used before stays in the
+  month of the agent it was. The same goes for an agent you delete and
+  restore from its downloaded copy: the month of this Hatchabot counts its
+  use once, and the restored agent's own month starts at the restore.
   The download's and the move's
   confirmation (and `hatchabot download` and `rehost`) say so when a budget
   has it on a cheaper model.
 - **The owner seat transfers.** Whoever imports owns the copy. Other
   members ride along with their Telegram bindings intact.
+  Those who chat with it on the web do so again when the copy is imported on
+  the Hatchabot it was made on; on another one, share it with them there.
 - Importing where a same-slug agent already *lives* is refused; a previously
   deleted agent's tombstone doesn't block a re-import.
 

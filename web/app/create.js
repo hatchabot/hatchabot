@@ -105,7 +105,7 @@ async function createAgent() {
   if (!name) { $('createErr').textContent = 'Give it a name.'; return; }
   let hostId;
   try { hostId = pickedHostId(); } catch (e) { $('createErr').textContent = e.message; return; }
-  if (!profiles[0]) { $('createErr').textContent = 'Add an AI source first: ⚙ Settings → AI sources.'; return; }
+  if (!profiles[0]) { $('createErr').textContent = 'Add an AI source first: ⚙ Settings → AI.'; return; }
   if (!hostId) { $('createErr').textContent = 'No host is configured on this server.'; return; }
   await withBusy($('createBtn'), async () => {
     try {
@@ -482,7 +482,7 @@ async function doAdopt({ path, name, reuse, web, token, bot, onStatus }) {
   const say = onStatus || (() => {});
   const localHost = hosts.find(h => h.kind === 'local') ?? hosts[0];
   if (!localHost) throw new Error('No host is configured on this server.');
-  if (!profiles[0]) throw new Error('Add an AI source first: ⚙ Settings → AI sources.');
+  if (!profiles[0]) throw new Error('Add an AI source first: ⚙ Settings → AI.');
   let created = null;
   // The bot went to the agent (the channel-token post was answered).
   let gaveBot = false;
@@ -665,26 +665,32 @@ function adoptTasksMissed(c) {
 // workspace — invisible inside the container. Detect them and offer to share
 // them read-only, bound at their original path so existing references resolve.
 async function offerFolders(items) {
-  const finds = [];
+  const finds = [], past = [];
   for (const it of items) {
     try {
-      const { candidates } = await api('/v1/workspaces/scan-paths', { method: 'POST', body: { path: it.workspace } });
+      const { candidates, more } = await api('/v1/workspaces/scan-paths', { method: 'POST', body: { path: it.workspace } });
       for (const p of (candidates || [])) finds.push({ agentId: it.agentId, name: it.name, path: p });
+      if (more) past.push(`${more} more for ${it.name}`);
     } catch { /* scan is best-effort */ }
   }
   if (!finds.length) return;
   const lines = finds.map(f => `  • ${f.path}  →  ${f.name}`).join('\n');
-  if (!await askConfirm(`These agents read folders outside their workspace:\n\n${lines}\n\nShare them read-only (mounted at their original path) so the agents can still reach them — each is rebuilt now, which stops whatever it is doing? You can change this in ⚙ Configuration later.`)) return;
-  const toRebuild = new Set();
+  if (!await askConfirm(`These agents read folders outside their workspace:\n\n${lines}\n\nShare them read-only (mounted at their original path) so the agents can still reach them — each is rebuilt now, which stops whatever it is doing? You can change this in ⚙ Configuration later.${past.length ? `\n\nNot offered, being more than one agent can hold: ${past.join(', ')}.` : ''}`)) return;
+  const toRebuild = new Set(), refused = new Map(); // agent and reason → its folders
   for (const f of finds) {
     try {
       await api(`/v1/agents/${f.agentId}/data-sources`, { method: 'POST', body: { kind: 'folder', access: 'ro', path: f.path, atHostPath: true } });
       toRebuild.add(f.agentId);
-    } catch (e) { toast(`Couldn't share ${f.path}: ${e.message}`, 12000); }
+    } catch (e) { const why = `${f.name}: ${e.message}`; refused.set(why, [...refused.get(why) ?? [], f.path]); }
   }
   // stoppedWaits: one that is not running stays so, and mounts them when it next starts.
   for (const id of toRebuild) { try { await api(`/v1/agents/${id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } }); } catch { /* surfaced on card */ } }
-  toast(`Shared ${finds.length} folder(s); ${toRebuild.size} agent(s) mount them on a rebuild, now if running, otherwise when next started.`, 15000);
+  const shared = finds.length - [...refused.values()].flat().length;
+  const said = shared ? `Shared ${shared} folder(s); ${toRebuild.size} agent(s) mount them on a rebuild, now if running, otherwise when next started.` : '';
+  // What was not shared, and why, to be read and closed: one message, since a later toast takes the place of the one before, and
+  // one that scrolls, over the dialog that "Bring in selected" leaves open, which a toast is painted under (HB-2152).
+  if (refused.size) void askNotice([said, ...[...refused].map(([why, paths]) => `Not shared with ${why}\n${paths.map(p => `  • ${p}`).join('\n')}`)].filter(Boolean).join('\n\n'));
+  else toast(said, 15000);
   await refresh(true);
 }
 

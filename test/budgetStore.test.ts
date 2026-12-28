@@ -200,7 +200,7 @@ it('the threshold claimant that loses a concurrent insert returns false and pres
   expect(store.budgetMark('agent', month, 100, 12)).toEqual({ at: wonAt });
 });
 
-type PassLedger = 'closeBudgetPause' | 'addBudgetMark' | 'markBudgetTold' | 'budgetMark' | 'pruneBudgetMarks' | 'addBudgetPause'
+type PassLedger = 'closeBudgetPause' | 'addBudgetMark' | 'markBudgetTold' | 'budgetMark' | 'dropBudgetMarks' | 'pruneBudgetMarks' | 'addBudgetPause'
   | 'spendAlertState' | 'setSpendAlertState' | 'pruneSpendAlertState';
 interface PassSupport {
   listAllActiveAgents(): Agent[];
@@ -212,6 +212,8 @@ interface PassSupport {
   modelProfiles(agentIds: string[]): Map<string, { profile: unknown; at: string }>;
   setCostDays(agentId: string, days: Map<string, number>, partialDay?: string, unpriced?: Map<string, number>): void;
   pruneCostDays(beforeDay: string): number;
+  /** Where an agent that came from a copy starts to count, and what an older release filed from before (HB-2169). */
+  usage: { importedAt(agentIds: string[]): Map<string, string>; dropUseBefore(agentId: string, day: string, hour: string): void };
   costBetween(fromDay: string, toDay: string, agentIds?: string[]): Map<string, number>;
   usageCursor(agentId: string): { lastTs: string; lastOk?: string; lastLimited?: string; lastOkProfile?: string } | undefined;
   setHibernated(agentId: string, at: string | null, mark?: number): void;
@@ -257,6 +259,7 @@ interface ExpectedBudgetLedger {
   addBudgetMark(scope: string, month: string, level: number, usd: number, at: string): boolean;
   markBudgetTold(scope: string, month: string, level: number, usd: number, at: string): void;
   budgetMark(scope: string, month: string, level: number, usd: number): { at: string; toldAt?: string } | undefined;
+  dropBudgetMarks(scope: string, month: string, spent: number, usd: number): void;
   pruneBudgetMarks(beforeMonth: string): number;
   addBudgetPause(agentId: string, month: string, scope: string, at: string,
     cheaper?: { fromModel: string | null; toModel: string }, opts?: { alreadyStopped?: boolean }): void;
@@ -270,7 +273,7 @@ interface ExpectedBudgetLedger {
 type ExpectedStore<Support, Ledger extends keyof ExpectedBudgetLedger> =
   Support & { budgets: Pick<ExpectedBudgetLedger, Ledger> };
 type Shape<T> = { [K in keyof T]: T[K] };
-type StorageShape<T extends { budgets: object }> = { [K in keyof T]: K extends 'budgets' | 'modelLedger' ? Shape<T[K]> : T[K] };
+type StorageShape<T extends { budgets: object }> = { [K in keyof T]: K extends 'budgets' | 'modelLedger' | 'usage' ? Shape<T[K]> : T[K] };
 type DepsWithStore<T extends { store: { budgets: object } }> = { [K in keyof T]: K extends 'store' ? StorageShape<T['store']> : T[K] };
 
 it('budget services receive exactly their ledger operations, supporting store operations and callbacks', () => {

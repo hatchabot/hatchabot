@@ -6,7 +6,7 @@ import { countOf, priceMix, type TokenMix } from '../../domain/modelOptions.js';
 import { effectiveModel } from '../../domain/modelRefs.js';
 import { channelHandlerTimeoutMs, OPENCLAW_HANDLER_TIMEOUT_MS } from '../channels/channelTimeout.js';
 import { compactingNow } from '../coordination/compactionState.js';
-export { LOOP_LINE, parseLoopLines, type LoopMark, type LoopMarkKind } from '../../domain/loopLines.js';
+export { parseLoopLines, type LoopMark, type LoopMarkKind } from '../../domain/loopLines.js';
 
 /**
  * The token steward's evidence (docs/features.md, "Token steward"): per agent,
@@ -309,7 +309,7 @@ export function incidentWords(s: LoopSignal, ctx: { conversationK?: number; agen
         text: Number(d.reruns) >= T.taskRerunLoop
           ? `Scheduled task "${String(d.task)}" re-ran ${String(d.reruns)} times after errors in a day`
           : `Scheduled task "${String(d.task)}" failed ${String(d.streak)} runs in a row (last ${clockOf(s.last, now)})`,
-        fix: 'Look at the task and its last error (its Schedules tab, or ask Hatchabot); turn it off until it is fixed. '
+        fix: 'Look at the task and its last error (its Schedule tab, or ask Hatchabot); turn it off until it is fixed. '
           + 'If it is an app\'s task (its page → App), the app says why: often an account it needs is not attached.',
       };
     case 'consult-ping-pong': {

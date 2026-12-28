@@ -778,7 +778,7 @@ export async function holdDoorForKnocks(
     if (err instanceof ChannelConfigBusyError) busy = err.userMessage;
     return 'failed' as const;
   });
-  if (out !== 'set' && out !== 'unchanged') {
+  if (out !== 'set' && out !== 'listed' && out !== 'unchanged') {
     // The door did not open: this press holds nothing open, and says so. The
     // window is put back as it was (an earlier press's, still counting down,
     // or none), or it said "open" for half an hour that nobody could knock in,

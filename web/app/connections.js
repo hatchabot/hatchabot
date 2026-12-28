@@ -74,7 +74,7 @@ function agentNotices(a, opts = {}) {
         <button class="primary" ${onAction('click', 'rebuild', [`${a.id}`, { $: 'el' }])}>Update</button></div>` : ''}
       ${rebuildOtherReasons(a).length && !isRechecking(a) ? html`<div class="pair">${a.rebuild.level === 'required' ? '⚠' : '🛠'} <span class="grow">Needs a rebuild: ${rebuildOtherReasons(a).join('; ')}. ${a.rebuild.level === 'required' && rebuildPolicyNow !== 'manual' ? 'This machine does it on its own once the agent is idle — or now:' : 'Memory is kept.'}</span>
         <button class="primary" ${onAction('click', 'rebuild', [`${a.id}`, { $: 'el' }])}>Rebuild</button></div>` : ''}
-      ${a.migratedTo ? html`<div class="pair">📦 <span class="grow">Moved to <b>${a.migratedTo}</b>. This copy is a leftover — starting it would make two agents fight over the same Telegram bot.</span>
+      ${a.migratedTo ? html`<div class="pair">📦 <span class="grow">Moved to <b>${a.migratedTo}</b>. This copy is a leftover — starting it would make two agents ${a.botStayed ? 'of one, each learning on its own' : 'fight over the same Telegram bot'}.</span>
         <button ${onAction('click', 'runsHere', [`${a.id}`, `${a.name ?? ''}`])}>Runs here again</button></div>` : ''}
       ${a.peersPending && !isRechecking(a) ? html`<div class="pair">🔗 <span class="grow">Peer changes apply on the next rebuild — that's what installs its consult tool.</span>
         <button class="primary" ${onAction('click', 'rebuild', [`${a.id}`, { $: 'el' }])}>Rebuild</button></div>` : ''}
@@ -89,7 +89,7 @@ function agentNotices(a, opts = {}) {
       ${attentionFingerprint(a) && v2Mine(a) ? (attentionCleared(a)
         ? html`<div class="pair sub">🔕 <span class="grow">Cleared from Alerts — it comes back if something new happens.</span><button ${onAction('click', 'clearAttention', [`${a.id}`, false])}>Show again</button></div>`
         : html`<div class="pair sub"><span class="grow"></span><button ${onAction('click', 'clearAttention', [`${a.id}`])} title="Take it out of Alerts until something new happens">🔕 Clear from Alerts</button></div>`) : ''}
-      ${a.state === 'ARCHIVED' ? html`<div class="pair">📥 <span class="grow">Archived — everything is kept.${a.webOnly ? '' : html` ${a.exportedAt ? '' : 'Its Telegram bot went back in the pool for another agent. '}Restore gives it a <b>new</b> bot; members will need the new link.`}</span></div>` : ''}
+      ${a.state === 'ARCHIVED' ? html`<div class="pair">📥 <span class="grow">Archived — everything is kept.${a.webOnly ? '' : html` ${a.exportedAt && !a.botStayed ? '' : 'Its Telegram bot went back in the pool for another agent. '}Restore gives it a <b>new</b> bot; members will need the new link.`}</span></div>` : ''}
       ${(isRechecking(a) ? [] : (a.dataSources ?? []).filter(d => d.syncError)).map(d => html`
         <div class="pair">
           <span class="grow">⚠ <b>${d.mountName}</b> didn't sync — ${opts.texts ? html`<span class="sub" ${opts.texts.slot(d.syncError)}></span>` : html`<span class="sub">${d.syncError}</span>`}</span>
@@ -148,11 +148,12 @@ async function submitToken(id, button) {
   const err = form ? form.querySelector('.err') : $(`tokerr-${id}`);
   const signal = sheetSession?.root.contains(err) ? sheetSession.lifetime.signal : undefined;
   try {
-    const token = (form ? form.querySelector('input') : $(`tok-${id}`)).value.trim();
+    const box = form ? form.querySelector('input') : $(`tok-${id}`), token = box.value.trim();
     // No answer from Telegram, or none at all, is sent again as adopt sends it.
     const { username } = await handOverBot(id, { token }, (m) => { if (!signal?.aborted && err) err.textContent = m; }, signal);
     if (signal?.aborted) return;
     if (err) err.textContent = '';
+    if (box.value.trim() === token) box.value = ''; // taken: no longer an unsaved edit, which held the redraw and was asked about on closing (HB-2151)
     toast(`${username ? `@${username}` : 'The bot'} connected — booting…`);
     await refresh(false);
   } catch (e) { if (!signal?.aborted && err) err.textContent = e.message; }
@@ -240,7 +241,8 @@ async function pickEditFile() {
     return loadEditFile();
   }
 }
-async function loadEditFile() {
+/** `keep`: what is in the editor stays until the file is read, and stays when it cannot be (openNewerFile). */
+async function loadEditFile(keep = false) {
   const session = sheetSession;
   // For the agent the forms are filled for, the latest read, and of the file still chosen: no other fills the editor.
   const file = $('editFile').value;
@@ -249,12 +251,13 @@ async function loadEditFile() {
   if (!r.id) return;
   turn = latest('editFile');
   if (editReverting.has(r.id)) editReverting.set(r.id, restored => reloadAfterRestore(session, restored));
-  session.editLoaded = null;
-  sheetFill(['editContent'], () => { // each value put in here is the page's, not typed
-    $('editErr').textContent = '';
-    $('editSaveBtn').disabled = true;
-    $('editContent').value = 'Loading…';
-  });
+  $('editErr').textContent = '';
+  $('editChangedRow').hidden = true;
+  $('editSaveBtn').disabled = true;
+  if (!keep) {
+    session.editLoaded = null;
+    sheetFill(['editContent'], () => { $('editContent').value = 'Loading…'; }); // the page's, not typed
+  }
   try {
     const got = await r.request(`/v1/agents/${r.id}/files/${file}`);
     r.fill(['editFile', 'editContent'], () => { // the file chosen, as it is on the agent: nothing unsaved
@@ -263,11 +266,16 @@ async function loadEditFile() {
         $('editErr').textContent = EDIT_REVERTING;
         return;
       }
-      session.editLoaded = { agentId: r.id, file };
+      session.editLoaded = { agentId: r.id, file, revision: got.revision };
       sheetButton('editSaveBtn', r.id); // on, unless its own Save is still out (HB-1484)
     });
   } catch (e) {
-    r.fill(['editFile', 'editContent'], () => { // the file chosen stays, with nothing in it to save
+    if (keep) r.draw(() => { // as it was: what was typed, and the two ways on
+      $('editChangedRow').hidden = false;
+      sheetButton('editSaveBtn', r.id);
+      r.fail(e);
+    });
+    else r.fill(['editFile', 'editContent'], () => { // the file chosen stays, with nothing in it to save
       $('editContent').value = '';
       // Under the forms while they are in sight, else in a toast with its name: written in the shared error box out of
       // sight, nobody saw it (HB-1487).
@@ -276,7 +284,12 @@ async function loadEditFile() {
   }
 }
 
-async function saveEditFile() {
+/**
+ * Save the file open in the editor. It is saved over the one that was opened: changed since (an
+ * agent writes to its own MEMORY.md), nothing is saved, what was typed stays, and #editChangedRow
+ * offers the newer file or this one over it (HB-2111). `over`: that second answer.
+ */
+async function saveEditFile(over = false) {
   const session = sheetSession;
   const file = $('editFile').value, f = sheetSave('editContent');
   if (!session.editLoaded || session.editLoaded.agentId !== f.id || session.editLoaded.file !== file) {
@@ -288,17 +301,32 @@ async function saveEditFile() {
   // (with whatever is typed there) as it is (review, 2026-10-22).
   const loaded = session.editLoaded; // loaded for the agent the forms are filled for (above)
   f.hold('editSaveBtn');
+  $('editErr').textContent = '';
+  $('editChangedRow').hidden = true;
   try {
-    await f.request(`/v1/agents/${f.id}/files/${file}`, {
-      method: 'PUT', body: { content: $('editContent').value },
+    const saved = await f.request(`/v1/agents/${f.id}/files/${file}`, {
+      method: 'PUT', body: { content: $('editContent').value, ...(!over && { expectedRevision: loaded.revision }) },
     });
-    f.say(`${file} saved`);
-    if (session.editLoaded === loaded) f.saved();
+    f.say(saved.warning ? `${file} saved, but ⚠ ${saved.warning}` : `${file} saved`, saved.warning ? 15000 : undefined);
+    if (session.editLoaded === loaded) {
+      loaded.revision = saved.revision; // the next save is over this one
+      f.saved();
+    }
   } catch (e) {
-    if (session.editLoaded === loaded) f.fail(e);
-    else f.say(`${file} was not saved: ${e.message}`, 8000);
+    if (session.editLoaded !== loaded) f.say(`${file} was not saved: ${e.message}`, 8000);
+    else if (e.code === 'changed') f.draw(() => {
+      $('editChangedText').textContent = `${e.message} What you typed is still here.`;
+      $('editChangedRow').hidden = false;
+    });
+    else f.fail(e);
   }
   finally { f.done(); } // on again while a file of its agent's is loaded (SHEET_BUTTONS)
+}
+/** The file as it is now, in place of what was typed: asked first, as another file is (pickEditFile), and read before that goes. */
+async function openNewerFile() {
+  const session = sheetSession, loaded = session.editLoaded;
+  if (!await session.confirm(`Your changes to ${loaded.file} are not saved. Open the newer one and lose them?`, { yes: 'Discard changes', danger: true })) return;
+  if (session.editLoaded === loaded) return loadEditFile(true);
 }
 
 async function openLogs(id, name) {
@@ -416,6 +444,7 @@ function pickPeer() {
   const id = sheetSession.id, c = sheetSession.peersLoadedFor === id ? sheetSession.peerCandidates.find(x => x.id === $('peerPick').value) : undefined;
   // As filled, not an edit: the link as it is. Ticked "can ask this agent too" when it already can, in the list or not.
   sheetFill(['peerActs', 'peerAsksBack'], () => { $('peerActs').checked = !!c?.allowActions; $('peerAsksBack').checked = !!c?.asksBack; });
+  sheetSession.opened = c?.granted ? { peerPick: c.id } : undefined; // a link that is there, shown to be edited: nothing to lose yet (v2UnsavedTabs)
   peerTickWords(id, c);
   $('peerApplyBtn').textContent = c?.granted ? 'Save changes' : 'Apply';
 }
@@ -667,9 +696,9 @@ async function loadConnections() {
       const rows = agents.length ? agents.map(a => {
         const old = !c.needsReconnect && a.secretPending;
         const badge = a.stale || old ? '⚠' : (a.materializedAt ? '✓' : '·');
-        const when = a.attachedAt ? `attached ${a.attachedAt.slice(0, 10)}` : 'attached before this was tracked';
+        const when = a.attachedAt ? `attached ${localDay(a.attachedAt)}` : 'attached before this was tracked';
         const pull = a.materializedAt ? `, token pulled ${ago(a.materializedAt)}` : ', token pull not tracked yet';
-        const warn = a.stale ? html` · <b>stale — reconnect this account, then re-attach this agent to pull the new token</b>`
+        const warn = a.stale && !c.needsReconnect ? html` · <b>still has the sign-in from before this account was connected again — it gets the new one within about ten minutes while it runs, or at its next start</b>`
           : old ? html` · <b>still has the old client secret — it gets the new one at its next start or rebuild; keep the old secret at Google until then</b>` : '';
         return html`
         <div class="sub" style="display:flex;gap:6px;align-items:baseline${a.stale || old ? ';color:var(--warn)' : ''}">
@@ -680,9 +709,10 @@ async function loadConnections() {
         : html`<div class="sub">not attached to any agent yet</div>`;
       return html`
       <div class="pair" style="flex-wrap:wrap;gap:6px;align-items:flex-start">
-        <span class="grow"><b class="pii">${c.email}</b>${c.staleCount ? html` <span style="color:var(--warn);font-size:12px">· ${c.staleCount} stale</span>` : ''}${c.secretPendingCount ? html` <span style="color:var(--warn);font-size:12px">· ${c.secretPendingCount} waiting for the new secret</span>` : ''}${c.needsReconnect ? html` <span class="conn-reconnect" style="color:var(--warn);font-size:12px">· ⚠ made with an earlier OAuth client — press Connect and pick this account again</span>` : ''}
-          <span class="sub">${((c.services ?? []).join(', ') || 'default services')} · last consent ${(c.createdAt || '').slice(0, 10)}${c.createdAt ? ` (${ago(c.createdAt)})` : ''}</span>
+        <span class="grow"><b class="pii">${c.email}</b>${c.staleCount ? html` <span style="color:var(--warn);font-size:12px">· ${c.staleCount} waiting for the new sign-in</span>` : ''}${c.secretPendingCount ? html` <span style="color:var(--warn);font-size:12px">· ${c.secretPendingCount} waiting for the new secret</span>` : ''}${c.needsReconnect ? html` <span class="conn-reconnect" style="color:var(--warn);font-size:12px">· ⚠ made with an earlier OAuth client — press Connect and pick this account again</span>` : ''}
+          <span class="sub">${((c.services ?? []).join(', ') || 'default services')} · last consent ${localDay(c.createdAt)}${c.createdAt ? ` (${ago(c.createdAt)})` : ''}</span>
           <div style="margin-top:4px;display:flex;flex-direction:column;gap:2px">${rows}</div></span>
+        <button ${onAction('click', 'startGoogleConnect', [c.services ?? []])}>Connect again</button>
         <button class="danger" ${onAction('click', 'removeConnection', [`${c.id ?? ''}`, `${c.email ?? ''}`])}>Remove</button>
       </div>`;
     })}` : 'None yet — press Connect above. Each person connects their own accounts from their own login.';
@@ -700,19 +730,18 @@ function renderConnEnding(ending) {
   const rows = ending || [];
   el.hidden = !rows.length;
   if (!rows.length) { el.innerHTML = ''; return; }
-  const day = (iso) => String(iso || '').slice(0, 10);
   // A token a reconnect with another Google Cloud project's client replaced (HB-1396): the account stays connected.
   const what = (x) => x.replaced ? 'the access it gave the OAuth client used before it was connected again' : 'its access';
   // Not only removed accounts: a reconnected one's replaced token is listed too (HB-1396).
   el.innerHTML = html`<h4 style="margin:16px 0 4px">Access still being ended</h4>${rows.map(x => x.givenUpAt ? html`
     <div class="pair conn-given-up" style="flex-wrap:wrap;gap:6px;align-items:flex-start;color:var(--warn)">
-      <span class="grow">⚠ <b class="pii">${x.email}</b> — Hatchabot asked Google ${String(x.tries)} times from ${day(x.since)} to end ${what(x)}, and Google never confirmed it. It stopped asking on ${day(x.givenUpAt)} and deleted its copy of the token.
+      <span class="grow">⚠ <b class="pii">${x.email}</b> — Hatchabot asked Google ${String(x.tries)} times from ${localDay(x.since)} to end ${what(x)}, and Google never confirmed it. It stopped asking on ${localDay(x.givenUpAt)} and deleted its copy of the token.
         <span class="sub">Remove the access by hand: in that Google Account, Security → Your connections to third-party apps &amp; services${x.replaced ? ' (the app of that earlier client, not the one connected now)' : ''}.${x.lastAnswer ? ` Its last answer: ${x.lastAnswer}.` : ''}</span></span>
       <button data-id="${x.id}" ${onAction('click', 'dismissConnEnding', [{ $: 'el' }])}>Done — I removed it</button>
     </div>` : html`
     <div class="sub conn-ending" style="display:flex;gap:6px;align-items:baseline">
       <span>·</span>
-      <span class="grow"><b class="pii" style="font-weight:600">${x.email}</b> — ${x.replaced ? `connected again with another OAuth client ${day(x.since)}` : `removed ${day(x.since)}`}${x.since ? ` (${ago(x.since)})` : ''}; ${x.copyLeft
+      <span class="grow"><b class="pii" style="font-weight:600">${x.email}</b> — ${x.replaced ? `connected again with another OAuth client ${localDay(x.since)}` : `removed ${localDay(x.since)}`}${x.since ? ` (${ago(x.since)})` : ''}; ${x.copyLeft
         // Google's part is done; only the secret store kept Hatchabot's copy (HB-1336 review).
         ? `Google's part is done, but Hatchabot's copy of its token could not be deleted yet${x.lastAnswer ? ` (${x.lastAnswer}${x.lastTriedAt ? `, ${ago(x.lastTriedAt)}` : ''})` : ''}. Hatchabot tries again every ten minutes.`
         : `ending ${what(x)} at Google is not confirmed yet${x.lastAnswer ? ` (${x.lastAnswer}${x.lastTriedAt ? `, ${ago(x.lastTriedAt)}` : ''})` : ''}. Hatchabot tries again every ten minutes, for at least a week.`}</span>
@@ -752,9 +781,10 @@ async function removeOAuthClient() {
   try { await api('/v1/google-oauth/client', { method: 'DELETE' }); await loadConnections(); } catch (e) { toast(e.message, 10000); }
 }
 
-async function startGoogleConnect() {
+/** `again`: the services of an account connected again from its row, which the new sign-in is to keep (HB-2113); without it, those ticked. */
+async function startGoogleConnect(again) {
   const request = openingRequest($('aiDlg'));
-  const services = [...$('connServices').querySelectorAll('input:checked')].map(i => i.dataset.svc);
+  const services = again ?? [...$('connServices').querySelectorAll('input:checked')].map(i => i.dataset.svc);
   try {
     const { url } = await api('/v1/connections/google/start', { requestSession: request, method: 'POST', body: { services } });
     if (!request.ok()) return;
@@ -810,8 +840,7 @@ function prepareEdit(id, name, tab) {
       $('editName').value = name;
       $('editDesc').value = cur?.persona ?? '';
       sheetSession.editLoaded = null;
-      sheetSession.editParams = (cur?.parameters ?? []).map(p => ({ ...p }));
-      sheetSession.editParamsSaved = JSON.stringify(sheetSession.editParams);
+      fillSetupFields(sheetSession, cur);
       sheetSession.editParamsFills++;
       renderSetupValues(cur);
       onParamTypeChange();
@@ -1329,7 +1358,7 @@ async function removeDataSource(id) {
 function renderEnvList(vars) {
   const list = vars ?? [];
   $('envList').innerHTML = list.length ? html`${list.map(v => html`<div class="pair"><span class="grow">🔑 <code>${v.name}</code>
-        <span class="sub">value hidden</span></span>
+        <span class="sub">value hidden</span>${v.note ? html`<div class="sub" style="color:var(--warn)">⚠ ${v.note}</div>` : ''}</span>
         <button class="danger" ${onAction('click', 'removeEnvVar', [`${v.id ?? ''}`, `${v.name ?? ''}`])}>×</button></div>`)}` : '<div class="sub">None set.</div>';
 }
 
@@ -1348,7 +1377,8 @@ async function addEnvVar() {
       }
       renderEnvList(updated.envVars);
     });
-    f.say(`${name} added — Rebuild to apply it.`, 9000);
+    const note = updated.envVars?.find(v => v.name === name)?.note; // a name the agent's commands do not get (HB-2202)
+    f.say(`${name} added — Rebuild to apply it.${note ? ` ${note}` : ''}`, note ? 20000 : 9000);
     await refresh(false);
   } catch (e) { f.fail(e); }
   finally { f.done(); }
@@ -1371,7 +1401,7 @@ async function removeEnvVar(id, name) {
 registerActions({
   act, addAskedFolder, addDataSource, addEnvVar, addGitSource, attachConnection, checkDataSource, deleteSnapshot,
   disconnectAccount, dismissConnEnding, editPeer, goSetupValues, loadConnections, loadLogs, loadSetupLog,
-  onEditProfileChange, onRepoPublic, openEdit, openLogs, openSetupLog, pickEditFile, pickPeer,
+  onEditProfileChange, onRepoPublic, openEdit, openLogs, openNewerFile, openSetupLog, pickEditFile, pickPeer,
   rebuildEmptyHere, removeConnection, removeDataSource, removeEnvVar, removeOAuthClient, removePeer,
   revertSnapshot, saveEditFile, saveOAuthClient, savePeers, setDataAccess, showDeployKey, skipTelegram,
   startGoogleConnect, submitToken, switchModel, switchProfile, takeSnapshot, testAgentGmail,

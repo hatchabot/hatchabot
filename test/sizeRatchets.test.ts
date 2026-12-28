@@ -21,11 +21,11 @@ import { countTestWorldCopies } from './helpers/testWorldCopies.js';
  */
 const CEILING = {
   /** HB-1667. Command method replacements, spies and answer edits, including named answers. Capability reads in tests share a fixture while other provider operations run normally. */
-  mockCommandAnswers: 1045, // 1047 since the practice tests answer through one helper (trial, test/skillTrials.test.ts). 1045 since the usage pass tests in test/usage.test.ts sample through one (sampledAgent).
+  mockCommandAnswers: 1064, // 1046 since the tests that price made-up transcripts answer through one helper (usagePass, test/helpers/transcriptRows.ts). 1047 since the practice tests answer through one helper (trial, test/skillTrials.test.ts). 1045 since the usage pass tests in test/usage.test.ts sample through one (sampledAgent). 1064 since the tests of the 2026-12-27 audit's fixes give their agents answers of their own: a real gog's (HB-2116), files written meanwhile (HB-2111), a group's rules (HB-2140).
   /** Of those sites, the ones outside the named shell operation table. The capability fixture handles lifecycle, schedule and HTTP reads. */
-  unnamedCommandAnswers: 974,
+  unnamedCommandAnswers: 991,
   /** HB-1660: move one feature's SQL at a time, keeping Store as the facade for existing callers. 7219 since HB-0007 (2026-12-07): its digests have their own store; Store keeps the four lines AGENTS.md asks of a new table (its CREATE TABLE, the field, its construction, the import). 6392 since HB-1709: the model revision is a column, not a Map, and the `owner-start` hold has its line. 6359 since a child's proposals to its master have a store of their own. 6363 since HB-1707: an Off the settings folder could not keep has its own store, and Store the four lines of a new table. 6293 since which agents may consult which, and their call tokens, have a store of their own. 6295 since the start sweeps a deleted agent's grants and call token with its other rows (HB-1661). 6278 since an app install waiting for its agent has a store of its own (Store keeps one-line delegators and the boot sweep's list). 6224 since six methods nothing called went: the management bot's heartbeat (its table stays), CLI tokens by label, a month's budget marks and a channel identity unbound everywhere. 6212 since "Report a problem" drafts have a store of their own (Store keeps one-line delegators). 6235 since deleting an account takes what is only theirs (HB-1742): Store holds the steps of OWNER_CLEANUP for the eleven tables it still holds, ten of one line. 6256 since its review (HB-1742): the usage pass leaves a removed account out (deletedAgentOwners, its comment and query), a class step that keeps an agent's limits, and the token actions' step, whose table Store still holds. 6242 since a schedule's quiet marks and phone notes have a store of their own (Store keeps one-line delegators). 6241 since planned agents have a store of their own (Store keeps one-line delegators, and their account clean-up step is the plan store's). 6220 since an agent's own environment values have a store of their own (Store keeps one-line delegators for the three its callers use, and an agent's delete and the start's sweep of tombstones take them through it). 6205 since the lost-context offer has a store of its own (Store keeps one-line delegators for the two its callers use, and an agent's delete takes it through it). 6113 since the management cards have a store of their own (Store keeps one-line delegators for the four its other callers use, and the guard claim's move and the start's release of one whose card is gone are the ledger store's). 6107 since Store no longer delegates the cards' put and resolve, which only tests called (HB-1762): they call store.mgmtCards. 6069 since what a deleted agent leaves is one list (AGENT_CLEANUP, agentCleanup.ts, with its runner forgetAgentRows) that the delete's scrub and the start's sweep both run, in place of their hand lists (HB-1661). 6049 since the moves another Hatchabot announced have a store of their own (Store keeps no delegator: only the receipts' two functions in migrate.ts call it). 6050 since the `judged-image` hold has its own line in the hold kinds' list (HB-1772 review 1). */
-  storeLines: 5930, // Derived image rows and their writes, the adopt carry claim, sleep records and member access tables live in their feature stores. 5930 since a derived image's Rebuild note is one more delegator and its two reads are one line each (HB-1572).
+  storeLines: 5940, // Derived image rows and their writes, the adopt carry claim, sleep records and member access tables live in their feature stores. 5930 since a derived image's Rebuild note is one more delegator and its two reads are one line each (HB-1572). 5940 since "no send" has a record of being in place in the agent (HB-2116), the outcome of a repo's sync ends the Clear of its trouble (HB-0473), and both writes of an operation's row ask for its sync, which lives in journalSync.ts (HB-2189).
   /** Dependencies whose annotated type resolves to the whole Store in orchestrator functions and service interfaces. 162 since the apps service and its waiting-install helpers take AppPendingStore. 161 since the Report a problem service takes ReportsServiceStore. 153 since the schedules' passes, tasks, permission and template tasks, where a task's results go and the model review take what they use (SweepsStore, TasksStore, TriggersStore, TemplateTasksStore, CronTargetStore, ModelReviewStore). 152 since the planned agents service takes PlansStore. 151 since the environment values service takes EnvValuesStore. 150 since the recovery service takes ContextRecoveryStore. 148 since the cards service takes MgmtCardsStore and the start's mark of the cards a restart cut off InterruptedCardsStore. 146 since the record of a move another Hatchabot announced takes ReceiveMoveStore and the answer about one MoveStateStore. 130 since Recommended and the checks it is built from take what they read (RecommendationsStore, RecommendedStore, InRecommendedStore, SourceUsageSummaryStore, ScorecardStore, ModelCheckStore, TokenHealthStore, CostsStore, CostAgentsStore, PracticeMixStore), and the hosts a Talk grant admits, whether one is ready and granting one theirs (VoiceNetworkStore, VoiceGrantStore; HB-1762). */
   wholeStoreDeps: 128,
   /**
@@ -61,8 +61,11 @@ const CEILING = {
    * passes on what was merely late. Wait with `until(what, ok)`
    * (test/helpers/until.ts), which fails naming what it waited for. A loop on
    * faked timers (vi.advanceTimersByTimeAsync) does not count.
+   * A loop written out in a test's own callback counts too, each one, judged
+   * by that callback: the rule passed over them and read 0 (HB-2127). The 38
+   * are all such loops, in 19 files; the number only falls from here.
    */
-  silentWaitsInTests: 0,
+  silentWaitsInTests: 38,
   /** Direct calls to registerRoutes in test/ outside the test world's builder, all in the files ROUTE_CALLERS names (HB-1675). */
   directRouteRegistrations: 1,
   /**
@@ -447,28 +450,35 @@ function namedFunctions(text: string): Array<{ start: number; end: number }> {
   }
   return out;
 }
+/** The callbacks of a file (`it('…', async () => {`), each with where its body starts and ends. */
+function callbacks(text: string): Array<{ start: number; end: number }> {
+  return [...text.matchAll(/=>\s*\{/g)].map((m) => { const start = m.index + m[0].length - 1; return { start, end: closing(text, start) }; });
+}
+/** The innermost of `bodies` that holds the place `at`. */
+const innermost = (bodies: Array<{ start: number; end: number }>, at: number) => bodies.filter((f) => f.start < at && at < f.end).sort((a, b) => b.start - a.start)[0];
 /**
  * Named functions that wait quietly: each holds (innermost) a `for (…)` or `while (…)` that awaits a
  * pause between its looks (PAUSE), its header bounded by the clock (`Date.now()`, `performance.now()`)
  * or by a count beside its condition (`i < 100 && !done()`), and nothing in the function throws or
- * asserts with a message (`expect(x, 'what').…`). A loop that moves faked timers (advanceTimers…) is
+ * asserts with a message (`expect(x, 'what').…`). A loop in no named function counts by itself, when
+ * the callback it is in does neither. A loop that moves faked timers (advanceTimers…) is
  * not a wait on the machine, nor one that awaits only the work it repeats (a speed check's best of
  * three, test/opsWeb.test.ts's cpuMsOf).
  */
 /** A pause between a wait's looks: a timer (`setTimeout`, a saved `realSetTimeout`) or a turn of the event loop, however it is named. */
 const PAUSE = /\b(?:\w*[sS]etTimeout|setImmediate|nextTick|sleep\w*|tick|settle\w*|delay|pause|nap)\s*\(/;
 function countSilentWaits(text: string): number {
-  const fns = namedFunctions(text), silent = new Set<{ start: number; end: number }>();
+  const fns = namedFunctions(text), silent = new Set<object>();
+  let calls: ReturnType<typeof callbacks> | undefined;
   for (const m of text.matchAll(/\b(?:for|while)\s*(?=\()/g)) {
     const at = m.index + m[0].length, hEnd = closing(text, at), h = text.slice(at, hEnd);
     if (!/\b(?:Date|performance)\.now\(\)/.test(h) && !(/&&|\|\|/.test(h) && /<=?\s*[\w.]+/.test(h))) continue;
     const after = text.slice(hEnd, hEnd + 300);
     const stmt = /^\s*\{/.test(after) ? text.slice(hEnd, closing(text, hEnd + after.indexOf('{'))) : after.split(/;\s*(?:\n|$)/)[0]!;
     if (!/\bawait\b/.test(h + stmt) || /advanceTimers/.test(h + stmt) || !PAUSE.test(h + stmt)) continue;
-    const fn = fns.filter((f) => f.start < m.index && m.index < f.end).sort((a, b) => b.start - a.start)[0];
-    if (!fn) continue;
-    const body = text.slice(fn.start, fn.end);
-    if (!/\bthrow\b/.test(body) && !/\bexpect\([^;]*?,\s*['"`]/.test(body)) silent.add(fn);
+    const fn = innermost(fns, m.index), around = fn ?? innermost(calls ??= callbacks(text), m.index);
+    const body = around ? text.slice(around.start, around.end) : '';
+    if (!/\bthrow\b/.test(body) && !/\bexpect\([^;]*?,\s*['"`]/.test(body)) silent.add(fn ?? m);
   }
   return silent.size;
 }
@@ -1379,6 +1389,12 @@ describe('size ratchets', () => {
       'const each = async () => { for (const f of files) await check(f); };',
       'async function cpuMsOf(prepare: () => Promise<() => Promise<unknown>>, budget: number) { let best = Infinity; for (let i = 0; i < 3 && !(best < budget); i++) { const call = await prepare(); await call(); } return best; }',
     ].join('\n'))).toBe(3);
+    // Written out in a test: each loop, unless the test says what it waited for (HB-2127).
+    const wait = (done: string) => `while (Date.now() < end && !${done}()) await sleep(20);`;
+    expect(countSilentWaits(`it('quiet', async () => { ${wait('seen')} expect(seen()).toBe(true); });`)).toBe(1);
+    expect(countSilentWaits(`it('twice', async () => { ${wait('begun')} act(); ${wait('ended')} });`)).toBe(2);
+    expect(countSilentWaits(`it('says it', async () => { ${wait('seen')} expect(seen(), 'the call was seen').toBe(true); });`)).toBe(0);
+    expect(countSilentWaits(`it('throws', async () => { ${wait('seen')} if (!seen()) throw new Error('never seen'); });`)).toBe(0);
   });
 
   it('counts route aliases and secret store stand-ins in TypeScript and JavaScript, whatever backs them (HB-1675)', () => {

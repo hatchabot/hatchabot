@@ -218,6 +218,16 @@ export function sameToken(a: string, b: string): boolean {
   return timingSafeEqual(h(a), h(b));
 }
 
+/**
+ * Telegram's own "no" to a bot's getMe: ok:false with 401 or 404. Anything
+ * else that is not a bot (a rate limit, a 5xx, an outage page) says nothing
+ * of the token: the bot was not checked (the agent's Re-check HB-1038, the
+ * pool's HB-1260), the bot inventory's verdict is unknown, not dead
+ * (HB-1261), and a spare may be leased (HB-2139).
+ */
+export const telegramRefusedToken = (status: number, body: { ok?: boolean } | null | undefined): boolean =>
+  body?.ok === false && (status === 401 || status === 404);
+
 /** The shape of a BotFather token: an id, a colon, URL-safe characters. Nothing else may reach the URL. */
 const BOT_TOKEN_SHAPE = /^\d+:[A-Za-z0-9_-]+$/;
 
@@ -260,8 +270,8 @@ export async function verifyBotToken(
     throw new TelegramUnavailableError(timedOut ? 'no answer in time' : err instanceof Error ? err.message : String(err));
   }
   if (body?.ok && body.result?.username) return body.result.username;
-  if (body?.ok === false && (status === 401 || status === 404)) {
-    throw new InvalidBotTokenError(body.description ?? 'Telegram rejected that token');
+  if (telegramRefusedToken(status, body)) {
+    throw new InvalidBotTokenError(body?.description ?? 'Telegram rejected that token');
   }
   throw new TelegramUnavailableError(`an answer that is not a bot (${status})`);
 }

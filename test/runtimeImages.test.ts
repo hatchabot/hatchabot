@@ -7,6 +7,7 @@ import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { buildRecipeOn, imageTagTurn } from '../src/orchestrator/machines/imageRecipe.js';
 import { checkTag } from '../src/orchestrator/machines/derivedImage.js';
+import { formatBuildInputs } from '../src/orchestrator/machines/buildInputs.js';
 import { needsSharedEmbedder } from '../src/orchestrator/machines/buildFailure.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -497,6 +498,95 @@ describe('POST /v1/runtime/images/promote', () => {
       expect(runner.tagged).toEqual([]);
       expect(installer.start).not.toHaveBeenCalled();
     } finally { installer.underWay.mockImplementation(() => false); installer.start.mockClear(); }
+  });
+
+  describe("a runner's default under an id of its own (HB-2130)", () => {
+    const files = (top: string) => ['sha256:' + '1'.repeat(64), 'sha256:' + top.repeat(64)];
+    /** The label of the same OpenClaw as `release` built it ('' = built on a machine). */
+    const built = (release: string, node = 'node:24') => formatBuildInputs({
+      openclaw: '2026.9.8', engine: 'none', packages: [], node, channels: ['discord', 'slack'], channelPlugins: '2026.9.8',
+      plugins: [], pluginInstall: 'npm', embedPlugin: '', claudeCode: '', byHand: [], release,
+    });
+    const mine = {
+      tag: 'hatchabot-runtime:latest', imageId: 'img-here', openclawVersion: '2026.9.8', extraPackages: ['jq'],
+      buildInputs: built('2.211.1'), layers: files('2'), config: 'v1:' + 'c'.repeat(64),
+    };
+    /** This machine, its default `here`, and a runner on `cpu` whose default is `there` under another id; Garage runs on it. */
+    async function withRunner(cpu: string, there: Partial<typeof mine>, here: Partial<typeof mine> = {}) {
+      const runner = new MockProvider();
+      runner.platform = cpu;
+      runner.tags = [{ ...mine, ...there, imageId: 'img-there' }];
+      const w = await world(undefined, new Map([['desk:ssh://desk', runner]]));
+      w.provider.tags = [{ ...mine, ...here }, { ...mine, ...here, tag: 'hatchabot-runtime:2026.9.8' }];
+      w.store.insertHost({ id: 'desk', ownerId: OWNER, kind: 'cloud', provider: 'remote-docker', name: 'desk', settings: { dockerHost: 'ssh://desk' }, createdAt: 'now' });
+      w.store.setAgentHost('a2', 'desk');
+      const listed = async () => (await w.f.inject({ url: '/v1/runtime/images?runnerDefaults=1', headers: as })).json();
+      const promoted = () => w.f.inject({ method: 'POST', url: '/v1/runtime/images/promote', headers: as, payload: { tag: 'hatchabot-runtime:2026.9.8' } });
+      return { runner, listed, promoted };
+    }
+
+    it.each([
+      ['its Docker keeps images another way: the same files, run the same way', 'linux/amd64', {}],
+      ['it is on another CPU: the published image of the same OpenClaw and packages', 'linux/arm64', { layers: files('3'), config: 'v1:' + 'd'.repeat(64), buildInputs: built('2.211.1', 'node:22') }],
+    ])('is current, on the page and after a Promote, when %s', async (_why, cpu, there) => {
+      const { runner, listed, promoted } = await withRunner(cpu, there);
+      expect(await listed()).toMatchObject({ runners: [{ id: 'desk', name: 'desk', status: 'current' }], confirmedFollowers: 2 });
+      const res = await promoted();
+      expect(res.statusCode, res.body).toBe(200);
+      expect(res.json().runners).toEqual([{ id: 'desk', name: 'desk', status: 'current' }]);
+      expect(res.json().followers.map((a: { id: string }) => a.id).sort()).toEqual(['a1', 'a2']);
+      expect(runner.tagged).toEqual([]);
+    });
+
+    it.each([
+      ['another CPU, an older OpenClaw', 'linux/arm64', { openclawVersion: '2026.9.6' }, {}],
+      ["another CPU, without this machine's extra packages", 'linux/arm64', { extraPackages: [] }, {}],
+      ['another CPU, neither image saying its OpenClaw', 'linux/arm64', { openclawVersion: undefined }, { openclawVersion: undefined }],
+      ['the same CPU, an image built again here since', 'linux/amd64', { layers: files('3') }, {}],
+      ['the same CPU, the same files run another way', 'linux/amd64', { config: 'v1:' + 'd'.repeat(64) }, {}],
+      ['the same CPU, neither image saying its files', 'linux/amd64', { layers: undefined }, { layers: undefined }],
+    ])('is behind when it is another image: %s', async (_why, cpu, there, here) => {
+      const { listed } = await withRunner(cpu, there, here);
+      expect(await listed()).toMatchObject({ runners: [{ id: 'desk', name: 'desk', status: 'behind' }], confirmedFollowers: 1 });
+    });
+
+    // Every release since v2.161.0 has the same OpenClaw; a later one's build of it is better (v2.208.0: no Linux capability).
+    it.each([
+      ['2.207.0', '2.211.1', 'behind'],
+      ['2.211.1', '2.211.1', 'current'],
+      ['2.211.1', '2.207.0', 'current'], // just installed there: an upgrade here does not fetch the same OpenClaw again
+      ['2.211.1', '', 'current'], // this machine's own build
+      ['', '2.211.1', 'behind'],
+      [undefined, '2.211.1', 'behind'], // from before the label
+      ['2.99.0', '2.211.1', 'behind'],
+    ])('on another CPU, built for release %j there and %j here, is %s, on the page and after a Promote', async (theirs, ours, status) => {
+      const { runner, listed, promoted } = await withRunner('linux/arm64',
+        { layers: files('3'), buildInputs: theirs === undefined ? undefined : built(theirs) }, { buildInputs: built(ours) });
+      const follow = status === 'current' ? ['a1', 'a2'] : ['a1'];
+      expect(await listed()).toMatchObject({ runners: [{ id: 'desk', name: 'desk', status }], confirmedFollowers: follow.length });
+      const res = await promoted();
+      expect(res.json().runners).toEqual([{ id: 'desk', name: 'desk', status }]);
+      expect(res.json().followers.map((a: { id: string }) => a.id).sort()).toEqual(follow);
+      expect(runner.tagged).toEqual([]);
+    });
+
+    it('is behind when it is built for another CPU than its machine has', async () => {
+      const { runner, listed } = await withRunner('linux/arm64', {});
+      runner.daemonPlatform = async () => 'linux/riscv64';
+      expect((await listed()).runners).toEqual([{ id: 'desk', name: 'desk', status: 'behind' }]);
+    });
+
+    it('pinned by its digest, is current wherever that image is, and behind on a runner that has not pulled it', async () => {
+      const pin = 'example-runtime@sha256:' + 'a'.repeat(64);
+      vi.stubEnv('HATCHABOT_IMAGE', pin);
+      try {
+        const { runner, listed } = await withRunner('linux/amd64', { tag: pin, layers: undefined }, { tag: pin, layers: undefined });
+        expect((await listed()).runners).toEqual([{ id: 'desk', name: 'desk', status: 'current' }]);
+        // As Docker answers for an image it does not have.
+        vi.spyOn(runner, 'currentImageInfo').mockResolvedValue({});
+        expect((await listed()).runners).toEqual([{ id: 'desk', name: 'desk', status: 'behind' }]);
+      } finally { vi.unstubAllEnvs(); }
+    });
   });
 
   it('upward across 2026.8 is the normal path; only an older default could strand migrated agents', async () => {

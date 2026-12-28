@@ -9,6 +9,7 @@ import { AgentBusyError } from '../../orchestrator/coordination/busy.js';
 import { NoLongerSleepy } from '../../orchestrator/lifecycle/hibernate.js';
 import { AgentEditBody } from '../../orchestrator/lifecycle/agentEdits.js';
 import { MAX_REBUILD_CONCURRENCY } from '../../orchestrator/lifecycle/rebuildQueue.js';
+import { agentTimeZone } from '../../orchestrator/schedules/timezone.js';
 import { snapshotModels } from '../../orchestrator/usage/modelLedger.js';
 import { publicOperation } from '../../orchestrator/coordination/operations.js';
 import { RecoverError } from '../../orchestrator/lifecycle/operationsResume.js';
@@ -72,7 +73,7 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
       // Name the actual situation instead.
       if (/aiProfileId/.test(zodMessage(parsed.error)) && store.listAIProfiles(ownerIdOf(req)).length === 0) {
         return reply.code(400).send({
-          error: 'No AI source is available to your account yet. Ask whoever runs this server to share one with you (⚙ Settings → AI sources → Shared), or add your own API key there.',
+          error: 'No AI source is available to your account yet. Ask whoever runs this server to share one with you (⚙ Settings → AI → Shared), or add your own API key there.',
         });
       }
       return reply.code(400).send({ error: zodMessage(parsed.error) });
@@ -194,6 +195,7 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
     policy: rebuildPolicy(),
     policies: REBUILD_POLICIES,
     quietHours: process.env.HATCHABOT_REBUILD_QUIET_HOURS ?? '3-5',
+    quietZone: agentTimeZone(), // whose clocks they are by (HB-2223)
     // The age at which a container is rebuilt on its own, in the quiet hours (0 = never), and the most it can be set to (HB-1611).
     maxAgeDays: rebuildMaxAgeDays(),
     maxAgeMost: REBUILD_MAX_AGE_MOST,

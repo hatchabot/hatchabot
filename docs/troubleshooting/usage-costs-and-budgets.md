@@ -11,7 +11,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** In the agent menu’s Usage dialog, refresh while the first read is still loading, or close it and immediately reopen the same agent. Check whether the newest totals appear before the earlier request finishes.
 - **Cause:** The dialog accepted replies by agent ID. Two reads of the same agent could finish in reverse order. A pending spend chart could also draw after another refresh started or the dialog closed.
 - **Fix:** Refresh once and let that read finish. With the fix, only the most recent read of the open dialog updates its totals and chart.
-- **Fixed in:** — (unreleased, HB-1672)
+- **Fixed in:** `v2.205.0` (HB-1672)
 - **Code:** `web/app/spend.js` — `openUsage`, `loadUsage`, `loadSpendChart`
 
 ### Usage shows small, flat token numbers for an agent that is busy all day
@@ -29,7 +29,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/usage/usageAlerts.ts` — `usageSpikeText`
 
 ### An agent's tile: "Paused — its monthly budget is used up"
-- **Check:** the agent's Usage tab → Monthly budget, or Settings → AI sources → Budgets.
+- **Check:** the agent's Usage tab → Monthly budget, or Settings → AI → Budgets.
 - **Cause:** its budget (or the machine's) was set to pause at the limit.
 - **Fix:** raise the budget, or start the agent by hand (it then runs until the 1st). It starts again on its own on the 1st.
 - **Fixed in:** —
@@ -45,7 +45,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### A budget at 80% or a "tell me every $X" step no longer shows under Alerts
 - **Check:** the agent's Usage tab → Recommended, and the tile's tooltip.
 - **Cause:** since v2.158.0, Alerts keeps only a live loop, a budget at 100% and today's spike; an 80% budget before mid-month is a Recommended item; steps are still messaged and shown on the tile.
-- **Fix:** none needed; look under Usage → Recommended. The help under Settings → AI sources → 💵 Budgets still promised a line under Alerts for each step and at 80%; it now says what each does.
+- **Fix:** none needed; look under Usage → Recommended. The help under Settings → AI → 💵 Budgets still promised a line under Alerts for each step and at 80%; it now says what each does.
 - **Fixed in:** `v2.158.0`; the Budgets help — `v2.211.0` (HB-0460)
 - **Code:** `src/orchestrator/usage/recommendations.ts` — `buildRecommendations`; `web/app/spend.js` — `renderBudgets`
 
@@ -64,7 +64,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/memory/compaction.ts` — `compactAgent`
 
 ### The machine's budget is used up and set to pause, but an agent keeps running (it was on a cheaper model)
-- **Check:** Settings → Budgets shows the machine's budget past 100% with "pausing at the limit"; the agent still running has its own budget set to "cheaper" and was moved to a cheaper model this month.
+- **Check:** Settings → AI → Budgets shows the machine's budget past 100% with "pausing at the limit"; the agent still running has its own budget set to "cheaper" and was moved to a cheaper model this month.
 - **Cause:** before v2.160.0 an agent a budget had moved to a cheaper model counted as "already acted on", so the machine's pause skipped it and it went on spending past the hard limit.
 - **Fix:** upgrade. A pause now wins over a cheaper model: the agent is paused, its own model is put back so it starts on it, and when the pause ends a budget still reached moves it to the cheaper model again.
 - **Fixed in:** `v2.160.0`
@@ -76,6 +76,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade, and set the agent's model again on its page (AI). Now the agent's own model is put back before the pause.
 - **Fixed in:** `v2.168.0`
 - **Code:** `src/orchestrator/usage/budgets.ts` — `runBudgets`
+
 ### The budget message says the agent "was already on the cheapest model", but it still runs on its expensive one
 - **Check:** the agent's Setup log has `budget.downgrade_failed`; its model is unchanged.
 - **Cause:** before v2.160.0 a switch that failed was read as "nothing cheaper on its source": the 100% message went out, once, saying so.
@@ -237,8 +238,16 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.168.0`
 - **Code:** `web/app/spend.js` — `loadSpendChart`; `web/app/core.js` — `latest`
 
+### Usage → Spend over time says "All agents" and $0.00 while the agents are working
+
+- **Check:** An agent was once ticked in the chart's list of agents (the button that says "All agents"), and has been deleted since, or moved to a local model. In another browser the chart is right.
+- **Cause:** The browser remembers the agents ticked. The chart was still drawn for the one ticked, which was gone or cost nothing, under the words "All agents". With only one agent left there is no list to change the choice in.
+- **Fix:** In the chart's list, press "All agents". With one agent left there is no list: clear the site's data in that browser. Since the fix, a deleted agent no longer counts as ticked, and one on a local model is named over its own $0.00.
+- **Fixed in:** `v2.212.0` (HB-2112).
+- **Code:** `src/orchestrator/usage/agentCosts.ts` — `spendSeries`; `web/app/spend.js` — `loadSpendChart`, `spendChartHTML`
+
 ### Usage → Spend over time says $0.00 (or too little) for a model that costs money
-- **Check:** the agent runs a cloud model Hatchabot has no price for (Settings → AI sources → Model prices lists it under "No price known"); the chart counts its tokens, but the pies say $0.00, or less than the agent spends.
+- **Check:** the agent runs a cloud model Hatchabot has no price for (Settings → AI → Model prices lists it under "No price known"); the chart counts its tokens, but the pies say $0.00, or less than the agent spends.
 - **Cause:** tokens on a model with no known price were counted at no cost, and the chart did not say so.
 - **Fix:** read that model's cost from the provider's own console. Since v2.168.0 the chart says "No price" when nothing in the range has a price, adds "+" when part of it has none, and names the models and tokens left out.
 - **Fixed in:** `v2.168.0`
@@ -264,6 +273,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade, and stop the agents again. The record now remembers that the budget stopped nothing: it closes on the 1st or a raise with no start (`budget.pause_closed`), and the 100% message says "it was already stopped, so it stays stopped" (or how many "already stopped stay so").
 - **Fixed in:** `v2.166.0`; `v2.169.0` for a pause v2.165.0 had already recorded before the upgrade (still read as the budget's own; it is now marked from its `budget.paused` event)
 - **Code:** `src/orchestrator/usage/budgets.ts` — `runBudgets`, `alreadyStopped`, `budgetMessage`; `src/store/budgetStore.ts` — `addBudgetPause`, `already_stopped`; `src/store/store.ts` — `2026-10-26-budget-pause-already-stopped`
+
 ### Usage → Spend over time: the day you deleted your last agent shows less than it spent
 - **Check:** every agent of yours was deleted (or the last one was) after it had been working that day; the day's bar in Spend over time is lower than the Usage tab showed before the delete, and it stays so the next day, while a day on which some agent of yours survived is right.
 - **Cause:** the daily point was made for the owners of active agents only. Once your last agent was gone, your days were never finished, so the readings its last hours had added were never counted, though deleted agents' use is meant to stay (v2.164.2).
@@ -293,9 +303,9 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/settings/searchUsage.ts` — `monthBefore`, `searchPeriod`
 
 ### Brave searches this month counts an agent's own Brave key against the fleet's free credit
-- **Check:** the agent has `BRAVE_API_KEY` in its Environment tab, and its searches show in the Brave column, the credit used and the estimated cost, though its key is billed on its own.
+- **Check:** the agent has `BRAVE_API_KEY` under Advanced → Environment, and its searches show in the Brave column, the credit used and the estimated cost, though its key is billed on its own.
 - **Cause:** searches were stored by the provider that answered, without which key made them, so every Brave search counted as the fleet key's.
-- **Fix:** upgrade. Searches an agent makes with its own key are stored apart from when they are counted, and listed as its other searches. The split starts at the upgrade: searches counted before it stay in the Brave column, against the fleet's credit, so the month of the upgrade still shows some of an agent's own-key searches there. The key that counts is the one its container was built with: a key saved or taken off in the Environment tab counts from the agent's next rebuild, when it reaches the agent. Until an agent's first rebuild after the upgrade, its saved key is used, and one equal to the fleet's key counts as the fleet's, as the build does. Searches already counted keep the key they were counted under: in an hour a rebuild changed the key in, only the searches after it go under the new key.
+- **Fix:** upgrade. Searches an agent makes with its own key are stored apart from when they are counted, and listed as its other searches. The split starts at the upgrade: searches counted before it stay in the Brave column, against the fleet's credit, so the month of the upgrade still shows some of an agent's own-key searches there. The key that counts is the one its container was built with: a key saved or taken off under Advanced → Environment counts from the agent's next rebuild, when it reaches the agent. Until an agent's first rebuild after the upgrade, its saved key is used, and one equal to the fleet's key counts as the fleet's, as the build does. Searches already counted keep the key they were counted under: in an hour a rebuild changed the key in, only the searches after it go under the new key.
 - **Fixed in:** `v2.178.0`
 - **Code:** `src/orchestrator/usage/sourceUsage.ts` — `attributeBrave`, `storeSearchHours`; `src/orchestrator/settings/searchUsage.ts` — `OWN_BRAVE`, `ownSearchKey`, `searchUsageReport`; `src/orchestrator/provisioning/runtimeSpec.ts` — `recordApplied`
 
@@ -314,21 +324,21 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/usage/usage.ts` — `USAGE_READER_SCRIPT` (`files`, `knownSizes`, `ocv`); `src/orchestrator/usage/tokenHealth.ts` — `promptFiles`, `injectedSize`
 
 ### The Costs chart under an AI source stayed the same while Settings was open
-- **Check:** Settings → AI sources stayed open while agents worked. The Costs chart under a source did not change, though Usage showed new spend. Closing and opening Settings updated it.
+- **Check:** Settings → AI stayed open while agents worked. The Costs chart under a source did not change, though Usage showed new spend. Closing and opening Settings updated it.
 - **Cause:** the regular poll updated each source's status line only. The chart was read only when the list was drawn.
 - **Fix:** close and open Settings. Since the fix, the poll reads a chart again at most once a minute while its Costs drawer is open and on screen. If that read fails, the chart stays as drawn with a short note under it.
 - **Fixed in:** `v2.178.0`
 - **Code:** `web/app/sources.js` — `loadSourceUsage`; `web/app/spend.js` — `loadSpendChart`
 
 ### Fable 5.2 has "no price known", or Sonnet 5.5's cache reads cost twice what Anthropic charges
-- **Check:** Settings → AI sources → Model prices has no Fable 5.2 row, or lists Sonnet 5.5's cache reads at $0.20 per million tokens.
+- **Check:** Settings → AI → Model prices has no Fable 5.2 row, or lists Sonnet 5.5's cache reads at $0.20 per million tokens.
 - **Cause:** the price list was last read from Anthropic's pricing page on 2026-10-03, before Fable 5.2, and gave Sonnet 5.5 the usual tenth for a cache read where Anthropic charges a twentieth.
 - **Fix:** upgrade. Fable 5.2 is priced at $8 in and $40 out per million tokens, cache reads at $0.20; Sonnet 5.5's cache reads at $0.10. Within ten minutes, costs and budget spend for the last 30 days are worked out again at these prices (from the hourly token counts); older days keep what they were counted at.
 - **Fixed in:** `v2.179.1`
 - **Code:** `src/orchestrator/usage/pricing.ts` — `MODEL_PRICES`, `CACHE_READ_SHARE`; `src/domain/modelOptions.ts` — `MODEL_CATALOG`
 
 ### A "pause" budget said the agent is paused, Start ran it, and it was stopped again minutes later in silence
-- **Check:** the agent was already stopped by hand when the budget reached 100%; the message said "start it in the app (it then runs on until the 1st)"; after Start, the next budget pass stopped it with no message; Settings → Budgets shows no pause for the month before the fix.
+- **Check:** the agent was already stopped by hand when the budget reached 100%; the message said "start it in the app (it then runs on until the 1st)"; after Start, the next budget pass stopped it with no message; Settings → AI → Budgets shows no pause for the month before the fix.
 - **Cause:** with nothing running to pause, the pass recorded no pause, so Start had nothing to mark as the owner's take-over.
 - **Fix:** upgrade, then Start it again (the pass records the pause for a stopped agent now; Start is the take-over). Or raise the budget.
 - **Fixed in:** `v2.165.0`
@@ -377,7 +387,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/usage/budgets.ts` — `runBudgets`
 
 ### Usage shows "no price known" for a model Hatchabot prices
-- **Check:** the model name has its vendor in front (`anthropic/claude-opus-4-8`) or a date after it (`claude-opus-4-8-20261001`), and the bare name is listed in Settings → AI sources → Model prices.
+- **Check:** the model name has its vendor in front (`anthropic/claude-opus-4-8`) or a date after it (`claude-opus-4-8-20261001`), and the bare name is listed in Settings → AI → Model prices.
 - **Cause:** the cost estimate looked up the name exactly as written, so those spellings had no price.
 - **Fix:** upgrade. Every spelling of a known model now gets the same price.
 - **Fixed in:** `v2.164.2`
@@ -412,7 +422,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/usage/modelReview.ts` — `syncModelReviewCron`
 
 ### An agent paused by its budget started again although the machine's budget was still used up
-- **Check:** the agent's timeline shows "started again: its budget was raised" while Settings → Budgets shows the machine's budget (set to pause) at or over 100%. It is paused again at the next budget pass, a few minutes later.
+- **Check:** the agent's timeline shows "started again: its budget was raised" while Settings → AI → Budgets shows the machine's budget (set to pause) at or over 100%. It is paused again at the next budget pass, a few minutes later.
 - **Cause:** when its own budget was raised, the budget pass checked only the budget that had paused it, not the machine's, so it started an agent another budget still held.
 - **Fix:** upgrade. Since the fix, an agent stays paused while any pause budget that covers it (its own or the machine's) is still reached.
 - **Fixed in:** `v2.164.2`
@@ -561,7 +571,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/usage/fleetUsage.ts` — `snapshotDailyUsage`, `dayRates`
 
 ### A budget box shows its old amount right after Save
-- **Symptom:** in Settings → AI sources → Budgets, a box shows its old amount right after Save, when another row was saved just before.
+- **Symptom:** in Settings → AI → Budgets, a box shows its old amount right after Save, when another row was saved just before.
 - **Check:** close and reopen Budgets: the saved amount shows.
 - **Cause:** each save reads the list again, and the older read was drawn last.
 - **Fix:** before upgrading, reopen Budgets. After upgrading nothing is needed.
@@ -709,6 +719,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.204.0` (HB-1709).
 - **Code:** `src/orchestrator/usage/monthlyBudgets.ts` — `setAgentBudget`, `setMachineBudget`; `src/api/usage/usageRoutes.ts`
 
+### A budget goes back to its old amount, and may stop the agent, after "At the limit" was changed on another page
+
+- **Check:** The budget was raised (or lowered) on one page, a phone for example, while the budgets were open on another one. On that other page only what happens at the limit was changed afterwards, and saved. The answer named the older amount; an agent that had already used more than it was paused, or moved to a cheaper model, at once.
+- **Cause:** Save sent the whole row, so the amount went along as it was when the row was drawn. "Raise it" and "Set it to warn" under Recommended sent both in the same way.
+- **Fix:** Upgrade: only what was changed is sent, and the rest stays as it is now. Two changes add up: an amount lowered on one page and "pause it" chosen on another give the lower amount with the pause, as the answer says, and an agent already past it is paused at once. Until then, set the amount again, and close and open the budgets on the other page before changing them there.
+- **Fixed in:** `v2.212.0` (HB-2206).
+- **Code:** `web/app/spend.js` — `saveBudget`, `bgChanged`; `src/orchestrator/usage/monthlyBudgets.ts` — `setAgentBudget`, `setMachineBudget`; `src/orchestrator/usage/recommendations.ts` — `budgetItems`
+
 ### A running agent shows as paused by this Hatchabot's budget
 - **Symptom:** a running agent's Alerts say it is "paused by this Hatchabot's monthly budget — it starts again on the 1st".
 - **Check:** the machine budget's at-limit action is "move to a cheaper model", and the agent is running.
@@ -754,7 +772,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** two processes ran at the moment (two services on one data folder, or a start while another was running); with one Hatchabot process every one of these steps runs with nothing between its look and its write, so with one process this is not the problem.
 - **Cause:** each was a look and then a write: the guard looked at the agent's model and the cards waiting before its claim's transaction; an evaluation wrote its verdict whatever another evaluator had written since its read; the start-up backfill's "already recorded" look came before its insert (HB-1715).
 - **Fix:** upgrade. Cancel the extra card; the verdict now stands as the first evaluator wrote it. Since the fix the guard's looks run in its claim's transaction under the writer lock, a verdict is written only while the change is as it was read (its verdict, and the agent's next change), and the backfill looks for a recording of the card in its insert's own statement. A duplicate row already written stays; it is pruned with the rest after about 13 months.
-- **Fixed in:** — (HB-1715, unreleased)
+- **Fixed in:** `v2.205.0` (HB-1715)
 - **Code:** `src/orchestrator/usage/modelLedger.ts` — `fileGuardProposals`, `evaluateModelChanges`, `backfillModelLedger`; `src/store/modelLedgerStore.ts` — `setModelChangeOutcome`, `addModelChange`
 
 ### The usage trend's total tokens jump on the days Usage was opened
@@ -848,7 +866,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ### A class moved an agent to another AI source while its budget had it on a cheaper model, and it ran over its budget on the new source until the 1st
 - **Symptom:** an agent whose budget is set to *cheaper model* at the limit runs on its class's model, past 100% of its budget, and its Usage says "(you took over after its budget acted: left alone until the 1st)" though nobody changed its model by hand.
-- **Check:** this month the agent's budget moved it to a cheaper model, and then an edit of its class moved it to another AI source and off the cheaper model (to the class's own model, or to a source without the cheaper one); Settings → Budgets shows the agent's budget past 100%, set to *cheaper model* at the limit.
+- **Check:** this month the agent's budget moved it to a cheaper model, and then an edit of its class moved it to another AI source and off the cheaper model (to the class's own model, or to a source without the cheaper one); Settings → AI → Budgets shows the agent's budget past 100%, set to *cheaper model* at the limit.
 - **Cause:** the class wrote the new source's model over the cheaper one, and the next budget check took that model for one its owner chose: it ended the switch as the owner's taking over and left the agent alone until the 1st. A class with only a source also dropped the model the owner had chosen for the source's default, for good.
 - **Fix:** before upgrading, set the agent's model to the new source's cheapest model by hand, or raise its budget. After upgrading, a class that moves the agent to another source ends the switch as the class's doing, and its Usage says "its class moved it to another AI source, which ended its budget's cheaper model: its budget's first check after it is rebuilt there moves it to that source's cheapest model, if one costs less". After the rebuild, the next budget check (within 10 minutes) moves it down, or says "it is already on the cheapest model it can run there". The class's model (with a class of only a source, the model you chose, if that source offers it and can run it) comes back on the 1st or when the budget is raised. A model set by hand after the class's move wins for the rest of the month. A class whose model is the cheaper one keeps it, and its line says only that it is over, on its class's model. The second switch, after the rebuild, is not told by message: its Usage line says it, and so do the Alerts unless you cleared the budget's earlier line.
 - **Fixed in:** `v2.193.0`
@@ -856,9 +874,9 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ### An agent runs on a cheaper model and its tile does not say why
 - **Symptom:** an agent answers on a cheaper model (for example claude-haiku-4-5) though its own budget is not reached and nobody changed its model; nothing under Alerts on its tile says so.
-- **Check:** Settings → Budgets shows this Hatchabot's monthly budget (the whole machine's) past 100%, set to *cheaper model* at the limit.
+- **Check:** Settings → AI → Budgets shows this Hatchabot's monthly budget (the whole machine's) past 100%, set to *cheaper model* at the limit.
 - **Cause:** before v2.193.0 a move by the machine's budget was said only by that budget's line on the Hatchabot agent's tile; the agent's own tile said nothing, and its owner, if not the machine's owner, saw it nowhere.
-- **Fix:** before upgrading, look in Settings → Budgets; the machine's owner raises that budget to switch the agent back now, or it switches back on the 1st. After upgrading, the agent's tile says so under Alerts, to its owner: "On claude-haiku-4-5 until December 1: this Hatchabot's monthly budget moved it — raise that budget to switch back now" ("ask the machine's owner" to an owner who is not the machine's).
+- **Fix:** before upgrading, look in Settings → AI → Budgets; the machine's owner raises that budget to switch the agent back now, or it switches back on the 1st. After upgrading, the agent's tile says so under Alerts, to its owner: "On claude-haiku-4-5 until December 1: this Hatchabot's monthly budget moved it — raise that budget to switch back now" ("ask the machine's owner" to an owner who is not the machine's).
 - **Fixed in:** `v2.193.0`
 - **Code:** `src/orchestrator/lifecycle/agentList.ts` — `view` (`budgetCheaper`); `web/app/operations.js` — `agentAttention`
 
@@ -867,7 +885,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** the whole machine's budget paused every agent but the Hatchabot agent (or moved them to a cheaper model), and the month's spend is far above the household's usual month. One agent holds most of it.
 - **Check:** the 100% message, and the machine's line on the Hatchabot agent's tile (Alerts) and its card in Usage → Recommended, which only the machine's owner sees. With the fix the message says "Most of it ($… of $…) is one agent's: "<agent>"" and the line "Most of it ($…) is one agent's: "<agent>"", with "(owned by <account>)" when it is another account's. Without the fix, compare by account: each account's 💵 Budgets (`GET /v1/budgets`) lists only that account's own agents, not deleted or archived ones, so each owner looks at theirs, or at their Usage page. The agent's owner then looks at it on the Usage page and in its Activity, where a skill practice run is `skills.practiced` with its `tokens`.
 - **Cause:** Hatchabot reads every figure it prices from the agent's own container: its transcripts, and what a skill practice run reports. The agent can write there, so a web page or a message it read can get it to write a false figure, and a bug can too. The machine's budget judges the household's plain total, so one agent's figures can reach it. This is an accepted risk until Hatchabot can see spend outside the agent's container. The message is how you find it.
-- **Fix:** set the machine's budget to warn, or raise it (Settings → AI sources → 💵 Budgets, the row for the whole machine, or the Recommended card's "Set it to warn"). The pass that runs when you save starts every agent only this budget paused, and puts back every model only it moved, whoever owns the agent. An agent whose own budget also holds it stays as that budget says. A start that does not take is tried again each pass, every ten minutes. Then the agent's owner looks at it (only they can open its Usage and Activity, or stop or rebuild it), and stops or rebuilds it if something it read made it write the figures; when it is another account's, the message says to ask that account. Its figures stay in this month's total until the 1st, even if it is deleted or archived. Warn stays until you set it back (nothing does on the 1st, and a "cheaper model" setting it replaced is not kept), so on the 1st set it back to pause, or to cheaper model if that is what it was; the message, the line and the card say which.
+- **Fix:** set the machine's budget to warn, or raise it (Settings → AI → 💵 Budgets, the row for the whole machine, or the Recommended card's "Set it to warn"). The pass that runs when you save starts every agent only this budget paused, and puts back every model only it moved, whoever owns the agent. An agent whose own budget also holds it stays as that budget says. A start that does not take is tried again each pass, every ten minutes. Then the agent's owner looks at it (only they can open its Usage and Activity, or stop or rebuild it), and stops or rebuilds it if something it read made it write the figures; when it is another account's, the message says to ask that account. Its figures stay in this month's total until the 1st, even if it is deleted or archived. Warn stays until you set it back (nothing does on the 1st, and a "cheaper model" setting it replaced is not kept), so on the 1st set it back to pause, or to cheaper model if that is what it was; the message, the line and the card say which.
   - **With the fix:** the 100% message, the Hatchabot agent's tile and the Recommended card name an agent with more than half of the month's spend, its account when it is not the reader's, and one deleted or archived since, and say how to undo the pause, and to set warn back on the 1st. The machine's card says that, left as it is, the agents it paused stay paused until the 1st (or run on a cheaper model), where it said it keeps working. The 80% message is unchanged. The agents' Activity says "started again: its budget was raised, or no longer pauses it".
   - **Practice's figures:** a practice run that reported only its total (its transcript held no call) is booked with no call count, so a count of one it claims never prices it as one long call, nor counts as a request (HB-2015). Two rows a run gives for one model are booked as one, so the tokens Practice counts and the run it stores agree (HB-2027), at no more than the rows cost alone: rows that add up to one call over the long-prompt line, none long alone, are booked at the base rate.
 - **Fixed in:** `v2.211.0` (HB-2025)
@@ -965,7 +983,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 - **Check:** the agent runs Haiku 5.5 and its conversations are long (Usage's context figures, or token health, show calls carrying over 100,000 tokens, cache included). Its costs on Usage, the home screen's badges, budgets or Right-size come to about a fifth of what Anthropic bills for those calls.
 - **Cause:** Haiku 5.5 costs five times as much for a call whose prompt (input, cache reads and cache writes) is over 100,000 tokens: $0.50 in and $2.50 out per million, the whole call. Hatchabot priced every call at the base rate, because it summed the calls before pricing them.
-- **Fix:** upgrade. Each reading then counts the long calls apart, call by call, and every cost prices them at the long rate: the badges, budgets, Usage and its history, Right-size and its what-ifs of moving another model's calls to Haiku 5.5, and the saving the Recommended card for a big conversation names. The next reading after the upgrade reads the transcripts again, so lifetime totals and the last 30 days, budgets' days among them, are right at once. What was written before it and is not read again is priced at the long rate only where it is of one call (an hour or a practice run of one call is long or not by its own prompt); of more calls, the base rate, an estimate low on long calls: budget days older than those 30, the usage history's earlier days, and practice runs. A practice run whose transcript could not be read (it reported only its total) is priced at the base rate too, an estimate either way. Settings → AI sources → Model prices shows the long rate under the table, and an agent's Usage line names it beside the base rate.
+- **Fix:** upgrade. Each reading then counts the long calls apart, call by call, and every cost prices them at the long rate: the badges, budgets, Usage and its history, Right-size and its what-ifs of moving another model's calls to Haiku 5.5, and the saving the Recommended card for a big conversation names. The next reading after the upgrade reads the transcripts again, so lifetime totals and the last 30 days, budgets' days among them, are right at once. What was written before it and is not read again is priced at the long rate only where it is of one call (an hour or a practice run of one call is long or not by its own prompt); of more calls, the base rate, an estimate low on long calls: budget days older than those 30, the usage history's earlier days, and practice runs. A practice run whose transcript could not be read (it reported only its total) is priced at the base rate too, an estimate either way. Settings → AI → Model prices shows the long rate under the table, and an agent's Usage line names it beside the base rate.
 - **Fixed in:** `v2.211.0` (HB-1922).
 - **Code:** `src/domain/modelOptions.ts` — `priceMix`, `priceParts`, `longPart`, `LONG_PROMPT_TOKENS`; `src/orchestrator/usage/usage.ts` — `USAGE_READER_SCRIPT`, `hourMix`; `src/orchestrator/usage/pricing.ts` — `estimateCost`, `priceList`; `src/orchestrator/usage/fleetUsage.ts` — `snapshotDailyUsage`, `dayRates`; `src/orchestrator/usage/recommendations.ts` — `buildRecommendations`; `src/orchestrator/skills/skillTrials.ts` — `spentOf`; `web/app/spend.js` — `modelRateText`
 
@@ -974,7 +992,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** an agent's costs on Usage, its home-screen badge, budgets or Right-size come to less than Anthropic bills its key for the same days, and the gap is in cache writes.
 - **Check:** the agent's OpenClaw asks for Anthropic's one-hour prompt cache: `cacheRetention: "long"` in its model's params in `openclaw.json` (OpenClaw 2026.9.8 asks for the five-minute cache unless told otherwise, and then this is not the cause). Anthropic's usage page for the key shows one-hour cache writes.
 - **Cause:** Anthropic prices a write to the five-minute cache at 1.25 times the input price and one to the one-hour cache at 2 times (on Haiku 5.5, a call over 100,000 prompt tokens: $0.625 and $1 a million). Hatchabot priced every cache write at the five-minute rate.
-- **Fix:** upgrade. OpenClaw (2026.9.8) records in the transcript how many of a call's cache writes went to the one-hour cache (`cacheWrite1h`, from Anthropic's `cache_creation`); each reading now counts them apart (a whole number of tokens, no more than the call's writes; anything else is read as none), and every cost prices them at 2 times input: Usage, the badges, budgets, Right-size and its what-ifs, the model ledger and token health. A skill's practice runs count them apart too, from the run's transcript (or from what the run reported, when its transcript held no call), and keep them with the run, so the run's cost and every figure it is added to price them so (HB-1984). Settings → AI sources → Model prices names both rates, and how long each cache holds a conversation.
+- **Fix:** upgrade. OpenClaw (2026.9.8) records in the transcript how many of a call's cache writes went to the one-hour cache (`cacheWrite1h`, from Anthropic's `cache_creation`); each reading now counts them apart (a whole number of tokens, no more than the call's writes; anything else is read as none), and every cost prices them at 2 times input: Usage, the badges, budgets, Right-size and its what-ifs, the model ledger and token health. A skill's practice runs count them apart too, from the run's transcript (or from what the run reported, when its transcript held no call), and keep them with the run, so the run's cost and every figure it is added to price them so (HB-1984). Settings → AI → Model prices names both rates, and how long each cache holds a conversation.
   - **What the first usage pass after the upgrade corrects:** it reads each awake agent's transcripts again, so that agent's lifetime totals, its last 30 days and its budget's month are priced by cache at once.
   - **What it does not:** the usage history's days are rewritten for today and yesterday only, so the history's points older than yesterday keep the five-minute price (they are not backfilled: Hatchabot keeps no record of those days' calls to price them again from). An agent asleep or stopped keeps its last reading, at the five-minute price, until it is read again awake. A write whose transcript does not say which cache stays at the five-minute rate, and so do the practice runs recorded before the upgrade (their split was not kept).
   - **A budget can act on that pass:** the budget pass runs right after it, so a budget whose month comes out higher can reach its limit then, and pause the agent or move it to a cheaper model, as its setting says. To avoid that, raise the budget before upgrading.
@@ -998,3 +1016,39 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade. Hatchabot then checks the reader's whole output before it keeps any of it: every count a count, each part (the 5-minute slots, the last day, the long calls, the one-hour writes, an hour's buckets) no more than the whole it is part of, the 30 days' models with every field and hours inside the 30 days, token health and the Purposes as the reader writes them. A reading that is not is refused whole: the pass keeps the last good counter, model profile and token health, logs `usage.sample_refused` with the agent and the first field that failed (`slots`, `window.models`, `health.conv` and so on), and Usage says it could not read the agent. Rows stored before the upgrade stay as they are.
 - **Fixed in:** `v2.211.0` (HB-2016)
 - **Code:** `src/orchestrator/usage/usage.ts` — `usageFromReader`, `readerOutputProblem`, `healthProblem`, `hourHolds`, `ReadingRefused`, `agentUsage`; `src/orchestrator/usage/sourceUsage.ts` — `sampleAgentUsage`, `usage.sample_refused`
+
+### Hatchabot stops answering everyone for seconds, again about every ten minutes
+
+- **Symptom:** the whole app stops answering, for every person and agent, for a second to half a minute, and does so again about every ten minutes; Hatchabot's own process uses a full CPU core meanwhile. Opening Usage and reading it now does the same.
+- **Check:** the version is `v2.211.1` or older, and one agent's log holds a very long line: `docker logs --since 24h <container> 2>&1 | awk 'length > 2000' | cut -c1-200` prints one with `[model-fetch] response`, `spooled update`, `stalled for event` or `compaction-diag]` in it. With that agent stopped it does not happen.
+- **Cause:** the usage pass reads what each running agent has logged since the last one, for its model calls, its stuck messages and its failed compactions. It looked for them with patterns whose time grew with the square of a line's length, or faster: a line of 20 KB took more than a second, one of 120 KB about fifteen, and nobody else was answered meanwhile. OpenClaw's own lines are a few hundred characters; anything running in the agent's container can write a longer one.
+- **Fix:** upgrade. Hatchabot then reads each line once, by its first 16,384 characters, so the length no longer matters. Until then leave that agent stopped, or rebuild it (its new container starts with an empty log), and look at what it installed or was told to run.
+- **Fixed in:** `v2.212.0` (HB-2160).
+- **Code:** `src/domain/loopLines.ts` — `inOrder`, `parseLoopLines`; `src/domain/modelCallLines.ts` — `readCallLine`; `src/providers/localDockerProvider.ts` — `modelCallLog`.
+
+### An agent's tokens and cost jump to about twice what it used, on a day it did little, and its budget stops it early
+
+- **Symptom:** Usage, the budget, "tell me every $X" or a spike warning show far more than the agent did that day: about as much again as everything in its conversation since it was last compacted. Its number of calls is about twice the replies it gave.
+- **Check:** the agent's log says `[session-recovery] stripped thinking blocks after provider rejected replay: repaired=…` (or, after a conversation grew too long, `[tool-result-truncation] Truncated … tool result(s) in session`) at about that time.
+- **Cause:** OpenClaw 2026.9 sends an agent's earlier thinking back with each message. When the source refuses it (the agent's instructions, memory, tools or model changed since), OpenClaw asks once more without it and writes the conversation again: a copy of every entry, under a new id and at the time of the repair, beside the ones it had. Hatchabot knew an entry by its id only, so it counted each copy as a new call, web search and turn.
+- **Fix:** upgrade: a message is then also known by itself (its own time, its source's response id and its tokens, or its words). The next reading, within ten minutes, corrects the last 30 days' cost and the month's budget; nothing is told for it. An agent the wrong figure had stopped is not read while it is stopped, so it would stay stopped until the 1st: raise the budget that stopped it (its own, or this Hatchabot's), and set it back once Usage shows the right figure. Not Start: every budget leaves an agent alone that was started by hand, until the 1st or until the figure is right. The token charts of the last 8 days and the web search counts keep what they were given until they age out.
+- **Fixed in:** `v2.212.0` (HB-2170).
+- **Code:** `src/openclaw/messageKey.ts` — `MESSAGE_KEY_SCRIPT`, `messageKey`; `src/orchestrator/usage/usage.ts` — `USAGE_READER_SCRIPT`, `readBefore`
+
+### A budget's message says an agent is paused until the 1st, and the agent goes on working
+
+- **Symptom:** the message at 100% says "it is paused until November 1" (or "its agents are paused"; with the cheaper model, "its source offers nothing cheaper it can run"), and the agent answers as before.
+- **Check:** earlier in the month the budget paused the agent (or moved it to a cheaper model), and someone pressed Start (or gave it another model). Then the budget was raised, and reached again.
+- **Cause:** a budget leaves an agent alone until the 1st once it was taken over by hand, as its first message says. The second one did not.
+- **Fix:** upgrade: the message then says that the agent is left as it is. Press Stop to stop it.
+- **Fixed in:** `v2.212.0` (HB-2170).
+- **Code:** `src/orchestrator/usage/budgets.ts` — `runBudgets`, `budgetMessage`
+
+### After restoring or importing an agent, this Hatchabot's month jumps by what that agent had spent, and the budget stops every agent
+
+- **Symptom:** an agent was deleted and restored from its downloaded copy, imported, or moved here from another Hatchabot. Within minutes the month's total (Settings → AI → Budgets) is higher by all it had spent in the last 30 days, though nobody has used it since. With "pause at the limit" every agent can stop; "tell me every $X" and the web search count go up in the same way.
+- **Check:** the restored agent's own month shows what the deleted one had spent, on days before it was restored.
+- **Cause:** the copy brings the agent's conversations, and the agent gets a new id. Hatchabot counted the calls in them under the new id as well, while the deleted agent's days stay in the month (or the other Hatchabot has counted them).
+- **Fix:** upgrade: an agent that came from a copy counts from when it came, at the next whole hour. What was counted twice goes at the first usage pass after the upgrade, within ten minutes, and the agents the budget had stopped for it start again by themselves. Before the upgrade: raise this Hatchabot's budget, or set it to warn. A restored agent that has been deleted again keeps its doubled days until they age out (100 days).
+- **Fixed in:** `v2.212.0` (HB-2169).
+- **Code:** `src/store/usageStore.ts` — `importedAt`, `dropUseBefore`; `src/orchestrator/usage/budgets.ts` — `recordCostDays`, `dailyCosts`, `firstOwnHour`; `src/orchestrator/usage/fleetUsage.ts` — `snapshotDailyUsage`; `src/orchestrator/usage/sourceUsage.ts` — `sampleAgentUsage`

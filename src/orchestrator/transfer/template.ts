@@ -33,6 +33,7 @@ export function stripManagedSections(agentsMd: string): string {
 import { cronShapeOk, listCrons } from '../schedules/crons.js';
 import { zoneIntlTakes } from '../schedules/timezone.js';
 import { createAgentRecord } from '../provisioning/setup.js';
+import { newNameRefusal } from '../coordination/agentName.js';
 import { MACHINE_LOGIN_NO_RUNNER, machineLoginOnly } from '../../domain/sourceRules.js';
 import { inflateWhole, TemplateTaskRefused, TransferError } from './transfer.js';
 import { MAX_TEMPLATE_PARAMS } from './templateLimits.js';
@@ -524,6 +525,7 @@ function visit(rel, source, directory, depth) {
         else visit(child, handle + '/' + entry.name, entry.isDirectory(), depth + 1);
       }
     } else if (!directory && st.isFile()) {
+      if (st.nlink > 1) { skipped.push(rel + ' (a hard link: its file has another name)'); return; }
       if (st.size > PER || total + st.size > TOTAL) { skipped.push(rel + ' (clone memory size limit)'); return; }
       const buffer = Buffer.alloc(st.size + 1);
       let bytes = 0, count;
@@ -1007,6 +1009,8 @@ export function importTemplate(
   const name = (opts.name ?? manifest.agent.name).trim();
   // The same rule as creating one: a name of 1–64 characters.
   if (!name || name.length > 64) throw new TransferError('Give the agent a name of 1 to 64 characters.');
+  const nameProblem = newNameRefusal(store, opts.ownerId, name);
+  if (nameProblem) throw new TransferError(nameProblem);
 
   // The trained files as they will be seeded (and MEMORY.md if the template
   // carried it). Setup-field values are substituted into the TRAINED files

@@ -294,6 +294,8 @@ const REBUILD_POLICY_TEXT = {
   auto: 'Required rebuilds happen once an agent is idle; the rest overnight (quiet hours).',
   manual: 'Nothing happens on its own — the cards say what needs a rebuild.',
 };
+/** "3-5h, America/Toronto time": the quiet hours, and whose clocks they are by (HB-2223). */
+const quietHoursText = (r) => `${r.quietHours}h${r.quietZone ? `, ${r.quietZone} time` : ''}`;
 /** Automatic rebuilds, under Settings → Hosts since v2.157.0: the machine owner's. */
 function loadRebuildSection() {
   $('rbSection').hidden = $('rbHead').hidden = !myAccount.hostOwner;
@@ -306,7 +308,7 @@ async function loadRebuildPolicy() {
     rebuildPolicyNow = r.policy;
     const sel = $('rbPolicy'); if (!sel) return;
     sel.value = r.policy;
-    $('rbPolicyNote').textContent = REBUILD_POLICY_TEXT[r.policy] + (r.policy === 'auto' ? ` Quiet hours: ${r.quietHours}h.` : '');
+    $('rbPolicyNote').textContent = REBUILD_POLICY_TEXT[r.policy] + (r.policy === 'auto' ? ` Quiet hours: ${quietHoursText(r)}.` : '');
     renderRebuildMaxAge(r);
   } catch { /* older server — leave the default */ }
 }
@@ -322,7 +324,7 @@ function renderRebuildMaxAge(r) {
   sel.innerHTML = html`${days.map((d) => html`<option value="${d}">${d} days</option>`)}<option value="0">Never</option>`;
   sel.value = String(r.maxAgeDays);
   note.textContent = r.policy === 'manual' ? 'Not while "Only when I press Rebuild" is chosen: nothing happens on its own.'
-    : r.maxAgeDays > 0 ? `An agent whose last rebuild is ${r.maxAgeDays} days back is rebuilt in the quiet hours (${r.quietHours}h), once it is idle: it picks up the current image and setup. Never a stopped agent or the Hatchabot agent.`
+    : r.maxAgeDays > 0 ? `An agent whose last rebuild is ${r.maxAgeDays} days back is rebuilt in the quiet hours (${quietHoursText(r)}), once it is idle: it picks up the current image and setup. Never a stopped agent or the Hatchabot agent.`
     : 'No agent is rebuilt for its age alone.';
 }
 async function setRebuildMaxAge(days) {

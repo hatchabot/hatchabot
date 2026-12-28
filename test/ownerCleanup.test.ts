@@ -344,6 +344,25 @@ describe('deleting an account takes what is only theirs (HB-1742)', () => {
     }
   });
 
+  it("does not re-scrub an id an active seat holds again, so a restore cannot lock out the person who is back (HB-2100)", () => {
+    const { store } = fullSchema();
+    agentOf(store, 'garden', STAYING, 'RUNNING');
+    const RETURNER = 'acct-returner';
+    store.insertLocalAccount({ id: RETURNER, username: RETURNER, pwHash: 'made-up-hash', pwSalt: 'made-up-salt', hostOwner: false, disabled: false, createdAt: AT });
+    // Removed on one seat (which keeps the id, as the test above), then back on a
+    // fresh seat with the same Discord id.
+    store.insertMembership({ id: 'seat-old', agentId: 'garden', userId: LEAVING, role: 'user', status: 'active', displayName: 'Robin (made up)', invitedBy: STAYING });
+    expect(store.bindMemberIdentity('garden', LEAVING, 'discord', '100000000000000001')).toBe(true);
+    store.members.revokeMembership('garden', LEAVING);
+    store.insertMembership({ id: 'seat-new', agentId: 'garden', userId: RETURNER, role: 'user', status: 'active', displayName: 'Robin (made up)', invitedBy: STAYING });
+    expect(store.bindMemberIdentity('garden', RETURNER, 'discord', '100000000000000001')).toBe(true);
+    // The restore re-scrubs the people removed since the backup; it must leave an
+    // id an active seat now holds, or the person who is back is locked off the agent.
+    const scrub = revokedScrubTargets(store, 'garden');
+    expect(scrub.targets.map((t) => t.id)).not.toContain('100000000000000001');
+    expect(scrub.people).toEqual([]);
+  });
+
   it("after the delete and the machine's next passes, the removed id is left only in columns the registry keeps", () => {
     const { db, store } = fullSchema();
     // What the account did, written by the stores' own operations: its id lands wherever they put it.

@@ -215,9 +215,11 @@ export function computePosture(store: Store, input: PostureInput): PostureReport
     const capabilities: string[] = [];
     // Send-email capability: a connection attached with sending NOT blocked,
     // that holds Gmail (HB-0600). A calendar-only one sends nothing. One with no
-    // services recorded is taken as able to: this page must not understate.
+    // services recorded is taken as able to: this page must not understate. Nor
+    // is "no send" taken as blocked before it is in place in the agent (HB-2116);
+    // an account that was never there comes with it, or not at all.
     for (const c of store.listAgentConnections(a.id)) {
-      if (c.gmailNoSend) continue;
+      if (c.noSendInPlace || (c.gmailNoSend && !c.materializedAt)) continue;
       const conn = store.getConnection(c.connectionId);
       if (!conn?.email) continue;
       if (conn.services.length && !conn.services.includes('gmail')) continue;

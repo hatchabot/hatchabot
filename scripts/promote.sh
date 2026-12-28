@@ -259,6 +259,10 @@ if [ -n "$SKIPPED" ]; then
   [ -n "$REASON" ] || die "Nothing changed: promoting $TAG to $CH this way does not check $SKIPPED. Say why in HATCHABOT_PROMOTE_REASON='<one line>': it is printed and kept in the promote commit's message."
   echo "⚠ Not checked: $SKIPPED. Why: $REASON"
 fi
+# The two overrides that go on past something still waiting for the publisher
+# are kept there too (this one, and IGNORE_WAITING below), with no reason
+# asked for them (HB-2126).
+[ "${HATCHABOT_PROMOTE_IGNORE_PENDING:-}" != 1 ] || SKIPPED="${SKIPPED:+$SKIPPED; }releases waiting for the publisher (HATCHABOT_PROMOTE_IGNORE_PENDING=1)"
 # The yes comes from a terminal, or a line on stdin; with no terminal and
 # nothing on stdin the question used to end the script with no word (read
 # failing under set -e), or wait for ever on a pipe nobody wrote to (HB-0071).
@@ -376,7 +380,10 @@ undo() {
 # not after the promote is on main with no tag asking for it. Asked before
 # channels.json is edited, so a failed read (it dies) leaves it as it was.
 waiting_tag "$(sed -E "s/(\"$CH\"[[:space:]]*:[[:space:]]*\")v[^\"]*(\")/\1$TAG\2/" channels.json | git hash-object --stdin)"
-[ -z "$WAITING_OTHER" ] || waiting_refusal "$WAITING_OTHER"
+if [ -n "$WAITING_OTHER" ]; then
+  waiting_refusal "$WAITING_OTHER"
+  SKIPPED="${SKIPPED:+$SKIPPED; }the fast-lane tag $WAITING_OTHER, still waiting for the publisher (HATCHABOT_PROMOTE_IGNORE_WAITING=1)"
+fi
 sed -i.bak -E "s/(\"$CH\"[[:space:]]*:[[:space:]]*\")v[^\"]*(\")/\1$TAG\2/" channels.json && rm -f channels.json.bak
 grep -q "\"$CH\": \"$TAG\"" channels.json || { undo; die "Could not update channels.json."; }
 # Trailers only when the caller passes them (HATCHABOT_PROMOTE_TRAILERS, one
@@ -386,7 +393,8 @@ MSG="Promote $TAG to $CH"
 # What it did not check, and why (SKIPPED, above): the promote's own record.
 [ -z "$SKIPPED" ] || MSG="$MSG
 
-Not checked: $SKIPPED.
+Not checked: $SKIPPED."
+[ -z "$SKIPPED" ] || [ -z "$REASON" ] || MSG="$MSG
 Why: $REASON"
 [ -z "${HATCHABOT_PROMOTE_TRAILERS:-}" ] || MSG="$MSG
 

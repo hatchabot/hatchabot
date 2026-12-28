@@ -8,6 +8,7 @@
  */
 import { open, readdir, stat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
+import { folderShare } from '../apps/folderShare.js';
 
 // Directories that are never useful to share: the OS, and volatile/system trees.
 export const SYSTEM_PREFIXES: readonly string[] = [
@@ -72,7 +73,8 @@ async function kindOf(p: string): Promise<'file' | 'dir' | 'other' | undefined> 
  * Absolute directories referenced in an adopted workspace's own text that
  * actually exist on the host and sit OUTSIDE the workspace itself — i.e. real
  * external data the agent reads. Files collapse to their parent directory;
- * nested hits collapse to the shallowest shared ancestor already in the list.
+ * one that may not be shared (folderShare) is left out; nested hits collapse
+ * to the shallowest shared ancestor already in the list.
  * `systemPrefixes` is for tests whose checkout itself sits under one (a
  * self-hosted CI runner's work dir in /var/lib).
  *
@@ -156,8 +158,11 @@ export async function scanWorkspacePaths(workspaceDir: string, systemPrefixes: r
     // doesn't all cover. Real data folders are not dot-directories.
     if (p.split('/').some((seg) => seg.startsWith('.'))) continue;
     if (systemPrefixes.some((s) => p === s || p.startsWith(`${s}/`))) continue;
-    // Skip trivially-shallow roots ("/", "/home", "/home/user", "/mnt").
+    // Skip trivially-shallow roots ("/", "/home", "/mnt").
     if (p.split('/').filter(Boolean).length < 2) continue;
+    // What the add route refuses is not offered, and takes the place of nothing it would accept: one file kept straight
+    // in the home folder offered the whole of it instead of the folders in it that the agent reads (HB-2152).
+    if (folderShare(p, true).problem) continue;
     dirs.add(p);
   }
 

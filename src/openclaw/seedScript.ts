@@ -37,6 +37,17 @@ export const renderSeedScript: ProvisionSpec['renderSeedScript'] = (workspace, s
     'export NPM_CONFIG_PREFIX="$HOME/.npm-global"',
     'EOF',
   );
+  // Python libraries go in ~/.openclaw/pylibs (HB-2201). The entrypoint's
+  // PYTHONPATH does not have the agent's own commands find them: OpenClaw keeps
+  // it from those, and it is set only when a container starts with the folder
+  // there. A .pth in the user folder of the image's own Python names the folder
+  // to every start of it. Its path holds the version, so that Python is asked
+  // (-I: nothing the agent put there runs here). Ours alone, written once; no
+  // Python, or a folder it cannot be written to, and the seed goes on.
+  script.push(
+    `__hb_pth="$(python3 -Ic 'import site; print(site.getusersitepackages())' 2>/dev/null || true)/hatchabot-pylibs.pth"`,
+    `case "$__hb_pth" in "$HOME"/*) [ -s "$__hb_pth" ] || { mkdir -p "\${__hb_pth%/*}" && printf '%s\\n' "$HOME/.openclaw/pylibs" > "$__hb_pth"; } 2>/dev/null || true ;; esac`,
+  );
   // A first build replaces what `agents add` is about to scaffold with the
   // files this agent was given (replaceScaffold): OpenClaw 2026.9 writes
   // its own SOUL.md, AGENTS.md and USER.md, and the copy-if-absent below

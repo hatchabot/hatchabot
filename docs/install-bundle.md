@@ -69,7 +69,7 @@ themselves (`gh attestation verify` does, for anyone who wants to).
 - **The runtime image** is pulled by the digest the manifest names
   (`ghcr.io/hatchabot/runtime@sha256:…`), never by a tag. Its OpenClaw version
   label must agree with the manifest, or it is refused. The same goes for
-  `scripts/build-runtime-image.sh` (install, upgrade, Settings → Images), a base
+  `scripts/build-runtime-image.sh` (install, upgrade), a base
   image fetched for a recipe, and **Install image** on a runner with another CPU.
   An OpenClaw version other than the one the release names is built on the
   machine, not pulled. `HATCHABOT_IMAGE_REGISTRY` can point at a mirror; the

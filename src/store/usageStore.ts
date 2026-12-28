@@ -334,12 +334,11 @@ export class UsageStore {
       : this.db.prepare(`SELECT MIN(at) at FROM token_samples`).get()) as { at: string | null } | undefined;
     return r?.at ?? undefined;
   }
-  /** When token counting began for these agents on a source (their earliest sample), if at all. */
-  firstTokenSampleAt(profileId: string, agentIds: Set<string>): string | undefined {
-    if (!agentIds.size) return undefined;
-    const r = this.db.prepare(`SELECT MIN(at) AS at FROM token_samples WHERE profile_id = ? AND agent_id IN (${[...agentIds].map(() => '?').join(',')})`)
-      .get(profileId, ...agentIds) as { at: string | null };
-    return r.at ?? undefined;
+  /** When token counting began for these agents, by source (their earliest sample on it). Every source in one read, as tokenIncreases. */
+  firstTokenSampleAt(agentIds: Set<string>): Map<string, string> {
+    if (!agentIds.size) return new Map();
+    return new Map((this.db.prepare(`SELECT profile_id, MIN(at) AS at FROM token_samples WHERE profile_id IS NOT NULL AND agent_id IN (${[...agentIds].map(() => '?').join(',')}) GROUP BY profile_id`)
+      .all(...agentIds) as Array<{ profile_id: string; at: string }>).map((r) => [r.profile_id, r.at]));
   }
   /** The newest reading before a time (a day's close, for a day snapshotted late). */
   latestTokenTotalBefore(agentId: string, beforeIso: string): number | undefined {
@@ -385,36 +384,41 @@ export class UsageStore {
     }
     return out.sort((x, y) => (x.agentId < y.agentId ? -1 : x.agentId > y.agentId ? 1 : x.at < y.at ? -1 : x.at > y.at ? 1 : 0));
   }
-  /** Tokens consumed since `fromIso` per agent on a source: the sum of each agent's counter
-   *  increases. A drop counts nothing (see tokenRise). */
-  tokenIncreasesByAgent(profileId: string, fromIso: string, agentIds: Set<string>): Map<string, number> {
-    const out = new Map<string, number>();
-    if (!agentIds.size) return out;
+  /**
+   * Tokens consumed since each of `froms`: for each, in the order given, by
+   * source and then agent, the sum of the agent's counter increases on that
+   * source. A drop counts nothing (see tokenRise). The samples are read once
+   * for every source and window: read again for each, sixty agents on eight
+   * sources held everybody for over a second whenever a home screen asked
+   * (HB-2213).
+   */
+  tokenIncreases(froms: readonly string[], agentIds: Set<string>): Array<Map<string, Map<string, number>>> {
+    const out = froms.map(() => new Map<string, Map<string, number>>());
+    if (!agentIds.size || !froms.length) return out;
+    const add = (profileId: string, agentId: string, at: string, tokens: number) => froms.forEach((from, i) => {
+      if (at < from) return;
+      const agents = out[i]!.get(profileId) ?? new Map<string, number>();
+      out[i]!.set(profileId, agents.set(agentId, (agents.get(agentId) ?? 0) + tokens));
+    });
+    // From the oldest window's baseline. A later window's own (BASELINE_AT) is what `prev` holds at its first sample.
+    const oldest = froms.reduce((a, b) => (b < a ? b : a));
     const rows = this.db.prepare(
       `SELECT agent_id, profile_id, at, total FROM token_samples WHERE agent_id IN (${[...agentIds].map(() => '?').join(',')})
          AND at >= ${BASELINE_AT}
        ORDER BY agent_id, at`,
-    ).all(...agentIds, fromIso, fromIso, fromIso) as Array<{ agent_id: string; profile_id: string | null; at: string; total: number }>;
+    ).all(...agentIds, oldest, oldest, oldest) as Array<{ agent_id: string; profile_id: string | null; at: string; total: number }>;
     let prev: (typeof rows)[number] | undefined;
     for (const r of rows) {
       if (zeroAfterReading(prev, r)) continue;
-      if (prev && prev.agent_id === r.agent_id && r.profile_id === profileId && prev.profile_id === profileId && r.at >= fromIso) {
-        out.set(r.agent_id, (out.get(r.agent_id) ?? 0) + tokenRise(prev.total, r.total));
-      }
+      if (prev && prev.agent_id === r.agent_id && r.profile_id && prev.profile_id === r.profile_id) add(r.profile_id, r.agent_id, r.at, tokenRise(prev.total, r.total));
       prev = r;
     }
-    // Its practice runs on this source, which its transcripts do not hold (HB-0933): a plan's tokens, as the agent's own are.
-    for (const p of this.practiceUsageFor(agentIds, fromIso)) {
-      if (p.profileId !== profileId) continue;
+    // Its practice runs, on the source each ran on, which its transcripts do not hold (HB-0933): a plan's tokens, as the agent's own are.
+    for (const p of this.practiceUsageFor(agentIds, oldest)) {
       const d = p.input + p.output + p.cacheRead + p.cacheWrite;
-      if (d > 0) out.set(p.agentId, (out.get(p.agentId) ?? 0) + d);
+      if (d > 0 && p.profileId) add(p.profileId, p.agentId, p.at, d);
     }
     return out;
-  }
-  tokenIncreases(profileId: string, fromIso: string, agentIds: Set<string>): number {
-    let n = 0;
-    for (const v of this.tokenIncreasesByAgent(profileId, fromIso, agentIds).values()) n += v;
-    return n;
   }
   setAgentTokenRate(agentId: string, usdPerToken: number, partial: boolean, at: string): void {
     this.db.prepare(`INSERT INTO agent_token_rates (agent_id, usd_per_token, partial, at) VALUES (?, ?, ?, ?)
@@ -482,6 +486,28 @@ export class UsageStore {
       ? this.db.prepare(`SELECT agent_id, SUM(usd) AS usd FROM ${days} WHERE day >= ? AND day <= ? AND agent_id IN (SELECT value FROM json_each(?)) GROUP BY agent_id`).all(fromDay, toDay, JSON.stringify(agentIds))
       : this.db.prepare(`SELECT agent_id, SUM(usd) AS usd FROM ${days} WHERE day >= ? AND day <= ? GROUP BY agent_id`).all(fromDay, toDay)) as Array<{ agent_id: string; usd: number }>;
     return new Map(rows.map((r) => [r.agent_id, r.usd]));
+  }
+  /**
+   * When each of these agents came here from a copy (Restore, Import, a move
+   * from another Hatchabot), ISO. Its transcripts came with it, and what they
+   * tell from before that was used by the agent it was, here or on another
+   * Hatchabot, and is counted there (HB-2169). Told by its import's journal
+   * row, which is kept longer than the 30 days transcripts are read for. Not a
+   * clone or an agent from a template, which bring no conversations; nor an
+   * adopted agent, whose earlier use is counted nowhere else.
+   */
+  importedAt(agentIds: string[]): Map<string, string> {
+    const rows = this.db.prepare(`SELECT id, created_at AS at FROM agents WHERE id IN (SELECT value FROM json_each(?)) AND julianday(created_at) IS NOT NULL AND EXISTS (
+      SELECT 1 FROM operations o WHERE o.agent_id = agents.id AND o.kind = 'import' AND json_valid(o.params) AND json_extract(o.params, '$.template') IS NULL)`)
+      .all(JSON.stringify(agentIds)) as Array<{ id: string; at: string }>;
+    return new Map(rows.map((r) => [r.id, r.at]));
+  }
+  /** Cost days before `day` and web searches before `hour` go: an imported agent's, from before it came (releases before HB-2169 filed them). */
+  dropUseBefore(agentId: string, day: string, hour: string): void {
+    this.db.transaction(() => {
+      this.db.prepare(`DELETE FROM agent_cost_days WHERE agent_id = ? AND day < ?`).run(agentId, day);
+      this.db.prepare(`DELETE FROM search_hours WHERE agent_id = ? AND hour < ?`).run(agentId, hour);
+    })();
   }
   /** Cost days, and practice runs, from before `beforeDay` go. */
   pruneCostDays(beforeDay: string): number {

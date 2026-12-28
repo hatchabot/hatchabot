@@ -6,7 +6,7 @@ import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Agent, ChannelKind } from '../../domain/types.js';
 import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
 import { PAIRING_DB } from '../members/claim.js';
-import { gogAccounts, recordGoogleSeen, withConnectionLock } from './googleConnections.js';
+import { gogAccounts, noSendGone, recordGoogleSeen, withConnectionLock } from './googleConnections.js';
 import { filesReplacingCount } from '../coordination/operations.js';
 
 /**
@@ -176,7 +176,7 @@ export function parseProbe(stdout: string): ProbeResult | null {
 }
 
 export interface VerifyDeps {
-  store: AccessIntentStore & Pick<ConnectionStore, 'recordAccessCheck' | 'getConnection'>
+  store: AccessIntentStore & Pick<ConnectionStore, 'recordAccessCheck' | 'getConnection' | 'attachmentsWithNoSend' | 'markNoSend'>
     & Pick<Store, 'getAgent' | 'listAccessChecks' | 'listAgentConnections' | 'connectionRemovals'
       | 'listConnections' | 'listMemberships' | 'memberIdentities'>;
   secrets: SecretStore;
@@ -265,6 +265,9 @@ async function verifyNow(deps: VerifyDeps, agent: Agent, runtimeRef: string, sam
       ...store.listConnections(agent.ownerId).map((c) => c.email),
       ...prior.filter((c) => c.kind === 'google').map((c) => c.subject),
     ], at));
+    // "No send" the agent switched off itself: said at once, and put back by the pass (noSendPass.ts).
+    const gone = await noSendGone(deps, agent.id, runtimeRef);
+    writes.push(() => { for (const connectionId of gone) store.markNoSend(agent.id, connectionId, null); });
     checked++;
   } else skipped.push('Google accounts (gog did not answer)');
 
@@ -372,6 +375,17 @@ async function verifyNow(deps: VerifyDeps, agent: Agent, runtimeRef: string, sam
   return done({ status: 'checked', at, checked, ...(skipped.length ? { skipped } : {}) });
 }
 
+/** An account attached with "no send" (HB-2116): what is known of the switch in the agent, never that it cannot send. */
+function noSendWords(at: { gmailNoSend: boolean; noSendInPlace: boolean; materializedAt: string | null }, services: string[]): string {
+  if (at.noSendInPlace) return 'sending is switched off in its mail tool';
+  // One without Gmail sends nothing; one with no services recorded is taken as able to (as computePosture).
+  if (!at.gmailNoSend || (services.length && !services.includes('gmail'))) return '';
+  // Never in the agent: the import brings both, or neither.
+  return at.materializedAt ? NO_SEND_OWED : NO_SEND_COMES;
+}
+const NO_SEND_OWED = '“no send” is not in place yet, so it can still send mail: it is tried at its next start, and every ten minutes while it runs';
+const NO_SEND_COMES = 'comes with sending switched off';
+
 export type AccessOverviewStore = AccessIntentStore & Pick<ConnectionStore, 'getConnection'>
   & Pick<Store, 'listAccessChecks' | 'listConnections' | 'listAgentConnections' | 'connectionRemovalsSince'
     | 'getAIProfile' | 'listAgentActionPeers' | 'listAgentPeers' | 'getAgent' | 'listMemberships' | 'memberIdentities' | 'getAgentApp'>;
@@ -405,7 +419,7 @@ export function accessOverview(store: AccessOverviewStore, agent: Agent, now = D
     google.push({
       kind: 'google', subject: conn.email.toLowerCase(), label: conn.email, intended: true, managed: true, verified: v,
       mismatch: missingIf(true, v),
-      note: [conn.services.join(', '), at.gmailNoSend ? 'cannot send mail' : ''].filter(Boolean).join(' · ') || undefined,
+      note: [conn.services.join(', '), noSendWords(at, conn.services)].filter(Boolean).join(' · ') || undefined,
     });
   }
   for (const r of store.connectionRemovalsSince(agent.id)) {
@@ -541,7 +555,7 @@ export function accessOverview(store: AccessOverviewStore, agent: Agent, now = D
         : {
           kind: 'person-unknown', subject: kind, label: `${n} other ${n === 1 ? 'person' : 'people'} on ${app}`,
           intended: false, managed: false, verified: { status: 'present', at: c.checkedAt },
-          note: 'admitted inside OpenClaw (its own console or pairing list) with no member in Hatchabot — Hatchabot does not manage them',
+          note: 'admitted inside OpenClaw (its own console or pairing list) with no member in Hatchabot — Hatchabot does not manage them; its next rebuild clears the pairing list',
         });
     }
   }
@@ -574,6 +588,7 @@ export function accessOverview(store: AccessOverviewStore, agent: Agent, now = D
     'Keys, passwords or accounts the agent saved for itself in its workspace — from a chat, a script or its own browser — are not checked.',
     'Accounts added to gog inside the agent show here once Hatchabot sees them, marked "not managed"; Hatchabot never removes them.',
     ...(app ? [`Its app (${app.app}) keeps its own settings, which may hold an account or a password; they are not checked.`] : []),
+    ...(store.listAgentConnections(agent.id).some((a) => a.gmailNoSend) ? ['Whether sending is still switched off between two looks: it is a switch in the agent\'s mail tool, not a Google permission, and an agent set on it can switch it on again or get round it. Hatchabot switches it off again every ten minutes while the agent runs.'] : []),
   ];
   return {
     agentId: agent.id, name: agent.name, state: agent.state,

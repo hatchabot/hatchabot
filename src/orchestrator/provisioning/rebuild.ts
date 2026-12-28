@@ -10,7 +10,7 @@ import { checkCapabilities } from '../health/capabilities.js';
  * same volume, and the steps after it answers, finished after a restart
  * that cut one off. (HB-1620: this was in lifecycle/provision.ts.)
  */
-import { CommandNotStartedError, type GatewayHealthCredential, type RuntimeInfo } from '../../providers/provider.js';
+import { CommandNotStartedError, containerIn, type GatewayHealthCredential, type RuntimeInfo, type RuntimeStatus } from '../../providers/provider.js';
 import { needsPortHeal } from '../../openclaw/configWriter.js';
 import { sampleAgentUsage } from '../usage/sourceUsage.js';
 import { whileBusy, type Reservation } from '../coordination/busy.js';
@@ -106,16 +106,30 @@ async function markRebuilt(
     if (!daemon || recorded !== daemon) return { agent: unidentifiedRebuild(store, agentId, op), live: false };
   }
   if (op || credential) {
+    // Its gateway may be away for a moment as the last steps end: it quit (out of
+    // memory in the re-index, or the hook) and Docker is starting it again, or it is
+    // too busy to answer. Waited for as after its start, not judged on one look
+    // (HB-2098). Asked with a credential, running and not healthy is its refusal.
+    const ours = String(op ? params?.replacementRef : credential?.instanceRef);
+    const away = (s: RuntimeStatus) => s.phase === 'unknown'
+      || (containerIn(s) === ours && s.phase !== 'error' && !(s.phase === 'running' && (s.healthy || credential)));
+    const deadline = Date.now() + 240_000;
     let actual = await provider.status(runtimeRef, true, credential);
-    for (let retry = 0; credential && actual.phase === 'unknown' && retry < 2; retry++) {
+    for (let look = 1; look < 120 && away(actual) && Date.now() < deadline; look++) {
       await (deps.sleep ?? defaultSleep)(1000);
       actual = await provider.status(runtimeRef, true, credential);
     }
-    if (actual.phase === 'unknown' || actual.phase === 'starting') throw new Error('The replacement could not be checked. Hatchabot will check again.');
-    if (op && (!params?.buildRevision || actual.phase !== 'running' || actual.buildRevision !== params.buildRevision || actual.instanceRef !== params.replacementRef)) {
+    if (actual.phase === 'unknown') throw new Error('The replacement could not be checked. Hatchabot will check again.');
+    if (op && (!params?.buildRevision || actual.phase === 'absent' || actual.buildRevision !== params.buildRevision || actual.instanceRef !== ours)) {
       return { agent: unidentifiedRebuild(store, agentId, op), live: false };
     }
-    const authenticated = actual.phase === 'running' && actual.instanceRef === credential?.instanceRef && actual.gatewayAuthenticated;
+    if (actual.phase !== 'running' || !(actual.healthy || credential)) {
+      // Stopped, as one that never came up is: under a FAILED card it would go on quitting, or polling its bot.
+      // Not confirmed stopped, it is not called so: the operation is held, and Try again checks it again.
+      await stopAndConfirm(provider, ours);
+      return { agent: unidentifiedRebuild(store, agentId, op, 'It was rebuilt, but its gateway stopped answering before the rebuild was finished. We stopped it. Choose Try again to rebuild it.'), live: false };
+    }
+    const authenticated = actual.instanceRef === credential?.instanceRef && actual.gatewayAuthenticated;
     const refused = credential && (!authenticated || !await savedGatewayMatches(provider, runtimeRef, credential.value, credential.mode));
     if (verifying && credential && daemon) await checkGatewaySeedDaemon(provider, verifying, credential.value, daemon);
     if (credential && refused) {
@@ -124,7 +138,6 @@ async function markRebuilt(
         : 'The rebuilt gateway did not accept its new credential. Choose Try again to rebuild it.';
       return { agent: unidentifiedRebuild(store, agentId, op, reason), live: false };
     }
-    if (op && (actual.phase !== 'running' || !actual.healthy)) return { agent: unidentifiedRebuild(store, agentId, op), live: false };
   }
   // The operation keeps the verified result in the same commit as the state.
   // If writing its final operation outcome fails, a retry needs no runtime call.
@@ -274,12 +287,15 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string, op?: OpHa
   };
   // Stopped, before REBUILDING: a refusal leaves its record as it was.
   if (!agent.ops && agent.state === 'STOPPED' && !(await renderedEarly())) return store.getAgent(agentId)!;
-  // Visible immediately: the chip must not read RUNNING while the container
-  // is being replaced.
+  // The container it has, whatever that is doing: one whose gateway keeps
+  // quitting, which Docker starts again and again, is the very one a Rebuild
+  // is asked for (HB-2095).
   const before = op && await provider.status(agent.runtimeRef, true);
-  const removalRef = before && (before.phase === 'running' || before.phase === 'stopped') ? before.instanceRef : undefined;
+  const removalRef = before && containerIn(before);
   const predecessor = retryOwed ? undefined : removalRef;
   if (before && before.phase !== 'absent' && !removalRef) throw new Error('The current container could not be identified. Try again when the runtime answers.');
+  // Visible immediately: the chip must not read RUNNING while the container
+  // is being replaced.
   store.transact(() => {
     if (op) {
       store.recordRebuildPredecessor(op.id, predecessor);
@@ -303,9 +319,7 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string, op?: OpHa
   if (!agent.ops && agent.state === 'RUNNING' && !(await renderedEarly())) {
     if (op) {
       const current = await provider.status(agent.runtimeRef, true);
-      if (!predecessor || (current.phase !== 'running' && current.phase !== 'stopped') || current.instanceRef !== predecessor) {
-        return unidentifiedRebuild(store, agentId, op);
-      }
+      if (!predecessor || containerIn(current) !== predecessor) return unidentifiedRebuild(store, agentId, op);
       if (current.phase === 'stopped') return store.setAgentState(agentId, 'STOPPED');
     }
     return store.setAgentState(agentId, 'RUNNING');
@@ -399,10 +413,8 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string, op?: OpHa
     }
     if (op && verifiedRef) {
       if (err instanceof CommandNotStartedError) {
-        const current = await provider.status(agent.runtimeRef, true);
-        if ((current.phase === 'running' || current.phase === 'stopped') && current.instanceRef && current.instanceRef !== verifiedRef) {
-          return unidentifiedRebuild(store, agentId, op);
-        }
+        const current = containerIn(await provider.status(agent.runtimeRef, true));
+        if (current && current !== verifiedRef) return unidentifiedRebuild(store, agentId, op);
       }
       const paused = await pauseAfterLostHook(deps, agentId, verifiedRef, op);
       if (paused) return paused;
@@ -414,16 +426,17 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string, op?: OpHa
     // The container may be up and POLLING THE BOT (a health timeout means
     // "slow", not "dead") while the card says FAILED — and reconcile never
     // mends running+FAILED. Stop it so a failed rebuild is actually stopped,
-    // which is also what the health-timeout message promises the user.
+    // which is also what the health-timeout message promises the user. One
+    // that keeps quitting too: Docker went on starting it for good (HB-2096).
     let ref = store.getAgent(agentId)?.runtimeRef;
     if (ref && op) {
       const seen = await provider.status(ref, true);
       if (seen.phase === 'unknown') throw err;
-      if (seen.phase === 'running' || seen.phase === 'stopped') {
-        const replacement = seen.instanceRef === op.get().params.replacementRef && seen.buildRevision === op.id;
-        if (!seen.instanceRef || (!replacement && seen.instanceRef !== predecessor)) return unidentifiedRebuild(store, agentId, op);
-        ref = seen.instanceRef;
-      } else ref = undefined;
+      ref = containerIn(seen);
+      if (seen.phase !== 'absent') {
+        const replacement = ref === op.get().params.replacementRef && seen.buildRevision === op.id;
+        if (!ref || (!replacement && ref !== removalRef)) return unidentifiedRebuild(store, agentId, op);
+      }
     }
     if (ref) await provider.stop(ref).catch(() => {});
     store.transact(() => {

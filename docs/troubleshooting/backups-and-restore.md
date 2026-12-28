@@ -10,7 +10,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** open Settings → Backups as the machine owner on a 360 px wide phone. Under Sets, the Delete set button shows one word per line beside a dated backup.
 - **Cause:** the backup summary and button share a single flex row, which squeezes the button on a narrow screen.
 - **Fix:** turn the phone sideways on an affected release. With the fix, the summary takes the first line and the button sits below it.
-- **Fixed in:** — unreleased.
+- **Fixed in:** `v2.205.0`.
 - **Code:** `web/app/backups.js` — `loadBackups`; `scripts/ui/phone.js` — `phoneEveryScreenFits`
 
 ### `hatchabot backup --out <folder>` stopped the agent and saved nothing ("EISDIR")
@@ -61,12 +61,20 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade and run the backup again. For a key no quoting carries, choose a new passphrase only together with re-entering every stored credential, or keep your own copy of `.env`.
 - **Fixed in:** `v2.168.0`
 - **Code:** `scripts/backup-volumes.sh` — `parseEnv`; `scripts/restore-drill.sh` — `HATCHABOT_DRILL_KEYFILE`
+
 ### After restoring an agent from a nightly backup, removed people are back in, or its old bot runs on two agents
 - **Check:** the restore restored the whole volume (a release before v2.105.0).
 - **Cause:** the backup carries the agent's settings of that night.
 - **Fix:** upgrade: a restore now takes memory and files from the backup and puts back the current bot, members and model. To bring someone back, add them again.
 - **Fixed in:** `v2.105.0`
 - **Code:** `src/orchestrator/backups/backupFiles.ts` — `restoreAgentFromBackup`, `revokedScrubTargets`
+
+### After restoring an agent from an older backup, a removed-then-readmitted person loses access to it
+- **Check:** someone who was taken off an agent and later added back can no longer reach it after a restore from a backup older than the removal; it affects only people who left and returned, not those still removed.
+- **Cause:** a restore brings back the backup night's approvals, so Hatchabot removes again everyone taken off the agent since. Older versions worked from the person's old removed seat alone, and someone who came back on a fresh seat still had that old seat too, so the restore took their chat-app id off the agent even though an active seat now held it.
+- **Fix:** upgrade Hatchabot. The restore now leaves alone any id an active seat holds — that person is back — and removes again only the ids that were taken off and not returned. Existing agents need no rebuild.
+- **Fixed in:** `v2.212.0` (HB-2100).
+- **Code:** `src/orchestrator/members/members.ts` — `revokedScrubTargets`. `src/orchestrator/backups/backupFiles.ts` — `applyCurrentSettingsOver`.
 
 ### A backup set says incomplete: an agent's volume is missing
 - **Check:** the newest set's `backup-status.json` lists the volume under `missing` (and in `failedVolumes`), and the run's log says an agent on this machine uses it but Docker has no volume by that name; `docker volume ls` does not show it.
@@ -101,8 +109,25 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the set's `backup-status.json` lists the volume in `failedVolumes` (and in `missing` if the runner has no volume by that name); the run's log says "on <runner> failed (exit N)" or "that runner has no volume by that name".
 - **Cause:** the runner answered but its archive failed (tar error, torn gzip, no `alpine` image), or the agent's volume is not on that runner. Before v2.153.0 the first was recorded as skipped and the set said complete; the second made an empty archive and an empty volume on the runner.
 - **Fix:** check the runner (`docker -H <host> volume ls`, `docker -H <host> pull alpine`), then run `scripts/backup-volumes.sh` again. If the volume is gone, rebuild the agent, which makes a new, empty volume, then restore it from the newest set that holds its volume. An ordinary missing volume suspends pruning for the run. If runtime reconcile already marked the agent FAILED because its runtime disappeared and the runner confirms the volume is gone, the set still names it as missing. Normal retention continues when the rest of the run permits it and keeps the newest copy of that volume, even past its expiry.
-- **Fixed in:** `v2.153.0` for runner archive failures. Retention for a reconciled loss is pending release (HB-1740).
+- **Fixed in:** `v2.153.0` for runner archive failures; retention for a reconciled loss is in `v2.206.0` (HB-1740).
 - **Code:** `scripts/backup-volumes.sh` — `failed_list`, `missing_list`
+
+### An agent restored from a nightly backup says "database disk image is malformed", or its conversations stop part way
+
+- **Symptom:** a restore from a set that said complete, and passed its drill, gives back an agent that errors in its conversations or has lost some; its log has "database disk image is malformed".
+- **Check:** in the agent's volume, `PRAGMA quick_check` on `.openclaw/agents/<agent>/agent/openclaw-agent.sqlite` says more than "ok". `scripts/restore-drill.sh <set>` of a fixed release names a damaged database in a set, an older one too.
+- **Cause:** the backup copied the volume with tar while the agent was running. When the agent wrote a few MB (photos, a long answer) during the seconds tar read its database, SQLite rewrote parts of the file, and the copy was part old and part new. Nothing looked at it: the set said complete and the drill counted files.
+- **Fix:** upgrade, and **Back up now**. Each database now goes into the set as SQLite's own snapshot. For an agent restored damaged, restore an older set; or, with the agent stopped, `sqlite3 <file> .recover` gets back most of a damaged one.
+- **Fixed in:** `v2.212.0` (HB-2134).
+- **Code:** `scripts/volume-databases.cjs` — `snapshot`, `damage`; `scripts/backup-volumes.sh` — `another_way`, `not_whole`
+
+### A backup set says incomplete: an agent "with a damaged database"
+
+- **Check:** the run's output (`journalctl --user -u hatchabot-backup -n 40`) says "a database in it came out damaged twice, so this copy is not whole" and names the file; `damaged` in the set's `backup-status.json` names the volume. "copied as the agent had it open, not as a snapshot", with a reason, is only a note: that copy was checked (`liveDatabases` in the record).
+- **Cause:** a program in the agent keeps that database locked, or its disk has too little room for a copy, so it was copied as it stood, half-way through a write, two times. The archive is in the set for all else it holds, and can still be restored from the set's list; the agent's newest whole copy is kept however old.
+- **Fix:** **Back up now** again when the agent is not at work, or stop the agent first. For "too little room", free disk space: a snapshot needs the size of the database beside the archive. "this database is damaged in the agent itself" is about the agent's own file, not the copy: restore it from an older set, or let the agent recreate it.
+- **Fixed in:** `v2.212.0` (HB-2134).
+- **Code:** `scripts/backup-volumes.sh` — `not_whole`, `databases_said`; `web/app/backups.js` — `loadBackups`
 
 ### An old backup set is still there past the retention ("kept <date> past N days")
 - **Check:** the run's log says "kept <date> past N days: the newest copy of <volume>"; that agent's runner was skipped (asleep) in the newer sets.
@@ -110,6 +135,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** keep the runner awake at 03:30 (or run a backup while it is up). The old set goes once a newer set holds that agent.
 - **Fixed in:** `v2.153.0`
 - **Code:** `scripts/backup-volumes.sh` — `newer_vols`
+
+### Old backup sets are never removed, or every restore drill says "No complete backup set under …", with a backups folder that is a link
+- **Symptom:** the disk that holds the backups fills up: sets far older than the keep days are all still there, though every night's run says it is complete. Every restore drill fails with "✗ No complete backup set under …", and Alerts says so. Settings → Backups lists the sets as usual.
+- **Check:** `ls -ld ~/hatchabot-backups` (or the folder `HATCHABOT_BACKUP_DIR` names) starts with `l`: it is a link to a folder elsewhere, as after moving the backups to a bigger disk and leaving a link in their place.
+- **Cause:** the nightly clean-up and the drill looked for the sets with a `find` that stops at a link it is given. The backup itself, and the app, go through it.
+- **Fix:** on a disk that is full already, first delete the oldest sets by hand (Settings → Backups, **Delete set**) until a night's set fits: old sets are removed only after a complete backup, and with no room there is none. Delete set takes the whole folder of that day, so if you keep files of your own in it, move them out first. Then upgrade. The first complete backup after that removes at once every set that piled up past the keep days (`HATCHABOT_BACKUP_KEEP_DAYS`, 14 unless set), and says how many and from when; a set that holds the newest copy of an agent stays. Only what a backup wrote goes. A folder named like a day that holds no backup (photos filed by day in the same place, or what a run cut off at its very start left) is left alone, and the run names it; so are your own files in the folder of a set, and that folder. To keep more of them, set a higher number, or move those sets to another folder, before that night. Before upgrading, naming the folder itself in `.env` (`HATCHABOT_BACKUP_DIR=<where the link leads>`) and restarting Hatchabot does the same.
+- **Fixed in:** `v2.212.0` (HB-2175).
+- **Code:** `scripts/backup-volumes.sh` — `old_sets`, `newer_vols`, `remove_set`; `scripts/backup-owner.sh` — `holds_set`; `scripts/restore-drill.sh`
 
 ### A backup run stops with "Another backup run (pid N) is writing …"
 - **Check:** `ps -p N`; `<backup dir>/<today>/.backup-lock/pid`.
@@ -175,8 +208,8 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/backups/recoveryReadiness.ts` — `computeReadiness`
 
 ### The last restore drill failed (Alerts: "the last restore drill (<date>) failed")
-- **Check:** the drill line in Settings → Backups; the newest `<backups>/drills/*.json`, whose `volumes[].note` is unreadable, layout, extract, timeout, nodocker or missing, and its `database` and `key` fields.
-- **Cause:** an archive is torn or holds no OpenClaw files, did not extract into a fresh volume, took over 15 minutes, or Docker did not answer; or one the set's record says was captured is not in the set (missing); or the database copy or the saved key did not pass.
+- **Check:** the drill line in Settings → Backups; the newest `<backups>/drills/*.json`, whose `volumes[].note` is unreadable, layout, extract, database, timeout, nodocker or missing, and its `database` and `key` fields.
+- **Cause:** an archive is torn or holds no OpenClaw files, did not extract into a fresh volume, has a damaged database in it (checked since the release after v2.211.1), took over 15 minutes, or Docker did not answer; or one the set's record says was captured is not in the set (missing); or the database copy or the saved key did not pass.
 - **Fix:** for an archive, **Back up now** and drill again; for nodocker, start Docker; for the key, compare `secret-key.env` in the set with your `.env`.
 - **Fixed in:** `v2.157.0`
 - **Code:** `scripts/restore-drill.sh` — `write_record`
@@ -428,14 +461,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/providers/localDockerProvider.ts` — `importStateFromFile`, `stopVolumeWriters`, `#clearVolumeWriters`, `#settleOneShot`, `sweepOneShots`; `src/orchestrator/backups/backupFiles.ts` — `rollBack`, `confirmStopped`, `backupRunning`; `src/providers/provider.ts` — `OneShotNotGoneError`; `src/index.ts` — `sweepOneShots`
 
 ### Uninstall --backups leaves the backup folder with a `drills` folder in it, and said it "holds more than Hatchabot's backup sets"
-- **Check:** `ls <backups>/drills` shows dated `.json` records after `hatchabot uninstall --purge --backups`. Its plan and "kept" note may also have counted more sets than there are dated folders.
+- **Check:** `ls <backups>/drills` shows dated `.json` records after `./scripts/uninstall.sh --purge --backups`. Its plan and "kept" note may also have counted more sets than there are dated folders.
 - **Cause:** the removal took only dated sets and restore-safety folders, so a restore drill's records stayed, naming agents' volumes, and the count was every entry in the folder.
 - **Fix:** delete `<backups>/drills` by hand if no other install shares that folder, then the folder itself. Now `--backups` removes the records it can tell are this install's: by the mark a record carries from `v2.173.0`, or for an older one by the set it names, if that set is still there and says so. Whatever it cannot tell stays (a `drills` folder may be another machine's on a NAS), with `kept what is left in <backups>/drills`, so an older record whose set was pruned may be left for you to delete. The counts are of sets.
 - **Fixed in:** `v2.173.0`
 - **Code:** `scripts/uninstall.sh` — `is_set`, `backup_sets`, `drill_is_mine`; `scripts/restore-drill.sh` — `write_record`
 
 ### Uninstall --backups keeps this install's own backup sets and says another install made them
-- **Check:** `HATCHABOT_SECRET_KEY` in `.env` is a passphrase with a `$`, a quote or a `#` in it; `hatchabot uninstall --purge --backups` says "kept N sets another Hatchabot install made there", and those sets (and their `secret-key.env`) are still on disk.
+- **Check:** `HATCHABOT_SECRET_KEY` in `.env` is a passphrase with a `$`, a quote or a `#` in it; `./scripts/uninstall.sh --purge --backups` says "kept N sets another Hatchabot install made there", and those sets (and their `secret-key.env`) are still on disk.
 - **Cause:** uninstall read `.env` one way, and the nightly backup got it another, so such a key gave two different owner fingerprints. On Linux the backup gets `.env` from systemd (no expansion; a `#` inside a value is kept), on a Mac from the launchd job, which sources it (a `$` expands), and by hand from Node's dotenv parser (a `#` starts a comment). Generated keys are not affected. The same difference could hide a `HATCHABOT_DB` or `HATCHABOT_BACKUP_DIR`: a hand-edited Mac `.env` with `$HOME/...` read as no database, and `--purge` removed `.env` and said the agents were gone while they ran on.
 - **Fix:** upgrade, then run it again; `.env` is now read the way the service reads it on that machine, and a set made under Node's reading by a backup run by hand also counts as this install's. Without upgrading, delete those dated sets by hand if you are sure they are this install's.
 - **Fixed in:** `v2.172.0`
@@ -568,6 +601,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.191.0` (HB-1228).
 - **Code:** `scripts/backup-volumes.sh` — the key check after "secret-key.env"
 
+### .env, or its HATCHABOT_SECRET_KEY line, is gone and the database is still there
+- **Symptom:** Hatchabot does not start and says `HATCHABOT_SECRET_KEY is not set`, or `hatchabot doctor` says `.env is missing` or `.env has no HATCHABOT_SECRET_KEY`. After a new key was made, no agent's bot, AI source or sign-in works.
+- **Check:** `data/hatchabot.sqlite` is there. Each backup set saved the key of its day, in `~/hatchabot-backups/<date>/secret-key.env`.
+- **Cause:** the key in `.env` is the only thing that reads the credentials in the database. The doctor, the start's error, `setup-host.sh` and `install-service.sh` all led to a new key, without saying that it loses every one of them.
+- **Fix:** do not make a new key. Put back the line of the newest set made before the key was lost (one made after a new key has the new one), in the install's folder: with a `.env`, `{ echo; cat ~/hatchabot-backups/<date>/secret-key.env; } >> .env && ./scripts/restart.sh`; with none, `HATCHABOT_SETUP_ENV="$(cat ~/hatchabot-backups/<date>/secret-key.env)" ./scripts/setup-host.sh`. This works after a new key was made too: the last line of a name wins. After upgrading, `hatchabot doctor` names the set whose key reads the database and prints the command, and the setup scripts stop before they write a new key. With no set that has it, the credentials have to be entered again; `HATCHABOT_SETUP_NEW_KEY=1 ./scripts/setup-host.sh` then makes a new key on purpose.
+- **Fixed in:** `v2.212.0` (HB-2190).
+- **Code:** `src/orchestrator/backups/lostKey.ts` — `lostKey`, `lostKeySteps`; `scripts/lost-key.ts`; `scripts/setup-host.sh`
+
 ### The machine line keeps saying a backup is a day old while backups are late
 - **Symptom:** the home screen's machine line keeps saying `💾 Backup <date> (1d ago)`, with no late warning and no Alert, for days, though no backup has been made since.
 - **Check:** the page cannot read the machine just now (Settings → Backups shows an error, or the server's log shows `/v1/backups` failing), and the date shown is older than the "ago" says.
@@ -628,7 +669,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the signed-in account owns the machine and another account owns the agent. The restore request returned 202, then reading the operation returned 404. The agent owner can check its progress on the agent's page. If the restore was refused before it started, check whether the agent has a runtime and whether it is running, stopped or failed.
 - **Cause:** the CLI and page tried to follow an operation that only the agent owner can read. A refusal could quote the agent owner's held operation, and a completed restore could name former members.
 - **Fix:** check the existing operation with the agent owner before retrying a restore. After upgrading, a running restore reports its start. If the restore is held, the agent owner must choose a recovery action in Alerts. The CLI exits unsuccessfully for a known hold. If a nightly backup is running, retry once it finishes. If the selected backup lacks the agent, choose a set that includes it. If the archive is unreadable, check that Hatchabot can read the archive or choose another set. This refusal happens before an operation starts. If the agent has no runtime yet, finish provisioning before retrying. For a state refusal, retry once the agent is running, stopped or failed. The agent owner receives progress, recovery choices and details of restored access.
-- **Fixed in:** — (HB-1696, pending release)
+- **Fixed in:** `v2.204.0` (HB-1696)
 - **Code:** `src/api/data/backupRoutes.ts` — `registerBackupRoutes`; `src/api/agentChecks.ts` — `operationRefuses`; `web/app/backups.js` — `restoreFromBackup`; `src/cli.ts` — `startedOperation`
 
 ### A custom restore-drill script sees the previous schedule
@@ -636,7 +677,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Compare the schedule shown in Settings with the value of `HATCHABOT_DRILL_EVERY` the custom script receives after a schedule change.
 - **Cause:** The schedule changed immediately in the running service. The child process inherited the value the service had started with.
 - **Fix:** Update to the fixed release. Each new drill receives the service's current settings, including changes and clears made since startup.
-- **Fixed in:** — (unreleased, HB-1650).
+- **Fixed in:** `v2.204.0` (HB-1650).
 - **Code:** `src/orchestrator/backups/drills.ts` — `startDrill`, `src/config/liveSettings.ts` — `serviceEnvironment`.
 
 ### Download copy proceeds after switching agents during second-factor confirmation
@@ -645,7 +686,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Download copy was confirmed for the first agent and the sheet changed before the second-factor question was answered.
 - **Cause:** the earlier download could retry after the account's shared question completed.
 - **Fix:** on affected versions, cancel the second-factor question before switching agents. If a copy finished, its filename identifies the downloaded agent. Keep the private copy secure.
-- **Fixed in:** — awaiting release (HB-1671).
+- **Fixed in:** `v2.205.0` (HB-1671).
 - **Code:** `web/app/templates.js` — `downloadAgent`; `web/app/signin.js` — `sfFetch`.
 
 ### A SQL restore marks an agent’s export history uncertain
@@ -701,21 +742,21 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Compare the listed size with the UTF-8 size of the saved file contents. Accented letters and emoji can show the difference.
 - **Cause:** The history added JavaScript string lengths.
 - **Fix:** Upgrade to see the corrected sizes for existing snapshots.
-- **Fixed in:** — unreleased (HB-1873).
+- **Fixed in:** `v2.209.0` (HB-1873).
 - **Code:** `src/store/store.ts` — `listSnapshots`
 
 ### Restore asks to retry while checking a Telegram bot
 - **Check:** Look at the restore response. “Telegram did not answer” indicates the token could not be checked.
 - **Cause:** Older releases returned HTTP 400 for both an outage and a rejected token.
 - **Fix:** Retry the same archive after Telegram recovers. Updated releases return 503 during the outage and 400 when Telegram rejects the token.
-- **Fixed in:** — unreleased (HB-1876).
+- **Fixed in:** `v2.209.0` (HB-1876).
 - **Code:** `src/orchestrator/transfer/transfer.ts` — `importAgent`; `src/api/data/transferRoutes.ts`
 
 ### A complete older SQL dump is refused for a missing table
 - **Check:** The dump has a complete ledger through step 149, but startup asks for a member access or adopt route table introduced later.
 - **Cause:** Recovery compared the dump with the current list of bootstrap tables.
 - **Fix:** Start the original complete dump with the fixed release.
-- **Fixed in:** — unreleased (HB-1871).
+- **Fixed in:** `v2.209.0` (HB-1871).
 - **Code:** `src/store/schemaVersion.ts` — `effectiveSchemaVersion`.
 
 ### An agent restored by hand from an old volume backup starts as if new
@@ -724,7 +765,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** list the backup with `tar tzf <volume>.tgz | head`: an archive from before the home layout has `agents/` and `openclaw.json` at its top, not under `.openclaw/`.
 - **Cause:** the manual steps extracted every archive at the volume's top. The app's own restore puts an old-layout archive under `.openclaw` and marks it moved; a current agent's start does not move it.
 - **Fix:** restore it again with the current README steps, which detect the layout as the app does, or restore it from the app. By hand: move the archive's top entries into `.openclaw/` and create the empty file `.openclaw/.agentclaw-home-v2`, with the agent stopped.
-- **Fixed in:** — (unreleased, HB-1917).
+- **Fixed in:** `v2.210.0` (HB-1917).
 - **Code:** `README.md`; `src/providers/localDockerProvider.ts` — `.agentclaw-home-v2`
 
 ### Restore refused: "A rebuild of this agent is not over yet"
@@ -744,3 +785,28 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** kill that process by its PID. After upgrading, a run ended at its hard limit lets go of both as it is recorded, and a run the stop killed is recorded as stopped before the store closes if its output has not closed by then.
 - **Fixed in:** `v2.211.0` (HB-1698).
 - **Code:** `src/orchestrator/backups/backupFiles.ts` — `scriptDeadline`, `startBackup`; `src/orchestrator/backups/drills.ts` — `startDrill`
+
+### A restore drill is dated the day before the backup it checked
+- **Check:** the machine Hatchabot runs on keeps a zone east of UTC (Australia, Japan, India…), and Settings → Backups says "Last drill 2026-12-27 on the 2026-12-28 backup".
+- **Cause:** the drill's date was UTC's, while a backup is named by that machine's day. The drill is right.
+- **Fix:** nothing to mend: upgrade. A drill now has that machine's day too, wherever the page is open. The page's other dates that were cut the same way (an account's consent, an image's build) are the day where you are.
+- **Fixed in:** `v2.212.0` (HB-2196).
+- **Code:** `src/orchestrator/backups/drills.ts` — `drillDay`; `web/app/core.js` — `localDay`
+
+### An agent's Restore… offers only 14 backups, though more nights are kept
+
+- **Symptom:** an agent's settings → Advanced → Recovery → **Restore…** lists its 14 newest backups and says nothing of older ones, though `HATCHABOT_BACKUP_KEEP_DAYS` keeps more nights than that.
+- **Check:** Settings → Backups lists more dates than the agent's **Restore…** does.
+- **Cause:** the list was cut at 14 sets, however many were kept.
+- **Fix:** upgrade: **Restore…** offers every night this install kept, the newest 14 first and the others under **Show N older**. Before that, restore from Settings → Backups, which lists every set with the agents in it. Sets made by another install, or under an earlier key, still only fill the list up to 14: Settings → Backups has them all.
+- **Fixed in:** `v2.212.0` (HB-2214).
+- **Code:** `src/orchestrator/backups/recoveryReadiness.ts` — `computeReadiness`; `web/app/backups.js` — `v2PaintRecovery`, `v2RecoveryOlder`
+
+### All of Hatchabot hangs while the backup folder is on a NAS that is asleep or off
+
+- **Symptom:** soon after somebody opens Hatchabot, every page, web chat and agent stops for as long as the NAS (or external disk) takes to wake; while it is off, Hatchabot may not answer at all, and a restart helps only until a page is opened again.
+- **Check:** `HATCHABOT_BACKUP_DIR` in the service's `.env` is on a NAS or an external disk, and `time ls` of that folder on the machine takes as long, or does not come back.
+- **Cause:** each open home screen looks at the backup folder once a minute, and Hatchabot read it with calls that let nothing else run until the folder answered.
+- **Fix:** upgrade: only what is said of backups waits. When the folder has not answered for 15 seconds, Settings → Backups says so, and the home screen keeps the newest backup it knew of. Before that, wake or reconnect the NAS, or keep the backups in a folder on the machine. Still open: a restore from a set, **Delete set** and the end of a restore drill read the folder the old way.
+- **Fixed in:** `v2.212.0` (HB-2215).
+- **Code:** `src/orchestrator/backups/backupFolder.ts` — `backupFolder`, `BackupFolderSilentError`; `src/orchestrator/backups/backupFiles.ts` — `FolderReads`, `listBackups`; `src/orchestrator/backups/restoreDrills.ts` — `readiness`, `drillSweep`

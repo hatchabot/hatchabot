@@ -27,6 +27,13 @@ export const RECENT_CAP = 8;
 /** Conversations kept per agent (the newest), and read per capture. */
 const KEEP_SESSIONS = 40;
 const READ_SESSIONS = 16;
+/** The in-container script cuts each preview to this (`body.slice(0, 600)`);
+ *  parseRecentRead holds it again in case the container answered with more. */
+const READ_TEXT_MAX = 600;
+/** A real session key is short; the script drops keys this long or longer on input. */
+const READ_KEY_MAX = 300;
+/** An id, name or task field is collapsed from at most this many raw characters. */
+const READ_FIELD_MAX = 4096;
 
 /** One conversation's last line, as captured (already cleaned and cut). */
 export interface RecentLine {
@@ -117,7 +124,7 @@ const usable = (m) => {
   if (!raw || raw === "NO_REPLY" || raw === "HEARTBEAT_OK" || raw.indexOf("<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>") === 0) return null;
   // What OpenClaw itself put in a conversation as a "user" message (a
   // finished background task) is nobody's line; a web-app line is a person's.
-  if (m.role === "user" && m.provenance && !/^\s*\[[^\]\n]{1,60} via the web app\]/.test(raw)) return null;
+  if (m.role === "user" && m.provenance && !/^\s*\[[^\]\n]{1,60} via the web app(?:; message [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\]/.test(raw)) return null;
   return raw;
 };
 let sqlite = null; try { sqlite = require("node:sqlite"); } catch {}
@@ -226,24 +233,37 @@ export function parseRecentFailed(stdout: string): Set<string> {
   return new Set(Array.isArray(f) ? f.filter((k): k is string => typeof k === 'string') : []);
 }
 
-/** What RECENT_SCRIPT printed, checked field by field (it reads the agent's own files: not trusted). */
+/**
+ * What RECENT_SCRIPT printed, checked field by field and held to the sizes the
+ * script promises before anything else touches it (HB-2093). It reads the
+ * agent's own files, so a container under someone else's control can answer
+ * with megabytes of text or a flood of keys. `mergeRecent` runs the preview
+ * clean-up — whose patterns go line by line — once per conversation, so an
+ * unbounded line or an unbounded count would be unbounded work. Each line is
+ * cut to the script's own 600 characters, the whole answer to KEEP_SESSIONS
+ * conversations, and a key no longer than a real session key.
+ */
 export function parseRecentRead(stdout: string): Record<string, { role: 'user' | 'assistant'; text: string; senderId?: string; senderName?: string; task?: string }> {
   let j: unknown;
   try { j = JSON.parse(stdout); } catch { return {}; }
   const s = (j as { v?: unknown; s?: unknown })?.s;
   if ((j as { v?: unknown })?.v !== 1 || !s || typeof s !== 'object') return {};
   const out: ReturnType<typeof parseRecentRead> = {};
+  const str = (v: unknown, n: number) => (typeof v === 'string' && v.trim() ? oneLine(v.slice(0, READ_FIELD_MAX)).slice(0, n) : undefined);
+  let kept = 0;
   for (const [key, raw] of Object.entries(s as Record<string, unknown>)) {
+    if (kept >= KEEP_SESSIONS) break;
+    if (key.length >= READ_KEY_MAX) continue;
     const r = raw as Record<string, unknown> | null;
     if (!r || (r.role !== 'user' && r.role !== 'assistant') || typeof r.text !== 'string') continue;
-    const str = (v: unknown, n: number) => (typeof v === 'string' && v.trim() ? oneLine(v).slice(0, n) : undefined);
     out[key] = {
       role: r.role,
-      text: r.text,
+      text: r.text.slice(0, READ_TEXT_MAX),
       ...(str(r.senderId, 64) ? { senderId: str(r.senderId, 64) } : {}),
       ...(str(r.senderName, 64) ? { senderName: str(r.senderName, 64) } : {}),
       ...(str(r.task, 80) ? { task: str(r.task, 80) } : {}),
     };
+    kept++;
   }
   return out;
 }
@@ -263,7 +283,7 @@ const oneLine = (s: string) => s.replace(CONTROL, '').replace(/\s+/g, ' ').trim(
  */
 export function cleanPreview(raw: string, max = PREVIEW_MAX): string {
   let t = String(raw ?? '');
-  t = t.replace(/^\s*\[[^\]\n]{1,60} via the web app\]\s*/, '');
+  t = t.replace(/^\s*\[[^\]\n]{1,60} via the web app(?:; message [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\]\s*/, '');
   t = t.replace(/^\[[A-Za-z]{3} \d{4}-\d{2}-\d{2} \d{2}:\d{2}[^\]]*\] */, '');
   t = t.replace(/```[^\n]*\n?/g, ' ') // code fences (keep what was inside)
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1') // images

@@ -468,7 +468,9 @@ export function spendSeries(store: Store, viewer: string, range: SpendRange, opt
   const mine = store.listAgents(viewer).filter((a) => a.state !== 'DELETED' && a.state !== 'DELETING');
   // On a local model now: the source its container runs, during a switch of source too (HB-1498).
   const isLocal = (a: Agent) => sourceRecord(store, runsOnId(a))?.vendor === 'local';
-  const picked = opts.agentId ? new Set([opts.agentId]) : opts.agentIds?.length ? new Set(opts.agentIds) : undefined;
+  // The picks still there: a browser remembers one of an agent deleted since, which alone drew $0 under "All agents" (HB-2112).
+  const picks = opts.agentIds?.filter((id) => mine.some((a) => a.id === id));
+  const picked = opts.agentId ? new Set([opts.agentId]) : picks?.length ? new Set(picks) : undefined;
   // One AI source (Settings → AI): the agents on it NOW. Spend is kept per agent and model, not per source,
   // so an agent that switched sources brings its earlier spend with it (rare; the panel says "agents on it now").
   const onSource = (a: { aiProfileId: string }) => !opts.sourceId || a.aiProfileId === opts.sourceId;
@@ -542,7 +544,7 @@ export function spendSeries(store: Store, viewer: string, range: SpendRange, opt
     refused,
     monthly: r2((totals.cost * 720) / hours),
     models: [...byModel].map(([model, cost]) => ({ model, cost: r2(cost) })).filter((m) => m.cost > 0).sort((x, y) => y.cost - x.cost),
-    choices: (opts.agentId ? [] : mine.filter((a) => onSource(a) && (!isLocal(a) || (perAgent.get(a.id) ?? 0) > 0)).map((a) => ({ id: a.id, name: a.name, cost: r2(perAgent.get(a.id) ?? 0) })).sort((x, y) => y.cost - x.cost || x.name.localeCompare(y.name))),
+    choices: (opts.agentId ? [] : mine.filter((a) => onSource(a) && (!isLocal(a) || (perAgent.get(a.id) ?? 0) > 0 || picked?.has(a.id))).map((a) => ({ id: a.id, name: a.name, cost: r2(perAgent.get(a.id) ?? 0) })).sort((x, y) => y.cost - x.cost || x.name.localeCompare(y.name))),
     ...(Math.round(unpricedTokens) > 0 ? { unpriced: { tokens: Math.round(unpricedTokens), models: [...unpricedModels].sort() } } : {}),
   };
 }

@@ -22,7 +22,7 @@ import { syncConnections } from '../google/googleConnections.js';
 import { verifyAgentAccess } from '../google/accessOverview.js';
 import { forgetDmPolicy } from '../coordination/dmPolicyMemo.js';
 import type { Agent } from '../../domain/types.js';
-import { slugify } from '../../domain/slug.js';
+import { slugForNew } from '../coordination/agentName.js';
 import { wearerViewer, wearerWords } from '../../domain/botWearer.js';
 import { applyPendingSchedules } from '../schedules/templateTasks.js';
 import { syncGitDataSources, scrubRemovedDataSources } from '../apps/gitDataSources.js';
@@ -64,7 +64,7 @@ export function createAgentRecord(store: Store, input: CreateAgentInput): Agent 
   if (!host) throw new Error(`No such host: ${input.hostId}`);
 
   const now = new Date().toISOString();
-  const slug = slugify(input.name);
+  const slug = slugForNew(store, input.ownerId, input.name);
   // A deleted agent's tombstone row still holds UNIQUE(owner_id, slug) —
   // free it so names are reusable after deletion.
   store.releaseDeletedSlug(input.ownerId, slug);

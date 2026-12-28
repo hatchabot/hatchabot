@@ -72,7 +72,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### Every Google account stopped working after a new OAuth client was saved
 - **Check:** ⚙ Settings → Connections marks accounts "made with an earlier OAuth client"; the agents' Google tools fail to refresh their token; the trail shows `google.client_replaced`. Before v2.160.0 nothing was marked: the client had been removed and a different one saved, or saved over the old one.
 - **Cause:** a refresh token works only with the OAuth client that issued it. Saving a client with a different client ID paired every stored token with the new client.
-- **Fix:** put the original client back if you still have it, or press Connect and pick each marked account again (each person, from their own login). From v2.160.0 saving a different client ID asks first, naming how many accounts will need connecting again; a new secret for the same client ID does not.
+- **Fix:** put the original client back if you still have it, or press **Connect again** beside each marked account and pick it (each person, from their own login; on a page without that button, tick every service the account has, then Connect). From v2.160.0 saving a different client ID asks first, naming how many accounts will need connecting again; a new secret for the same client ID does not.
 - **Fixed in:** `v2.160.0`
 - **Code:** `src/api/data/googleRoutes.ts` — `/v1/google-oauth/client`; `src/orchestrator/google/googleClient.ts` — `save`, `countConnectionsFromOtherClient`; `src/orchestrator/google/googleConnections.ts` — `materializeConnection`
 
@@ -100,16 +100,32 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### A Google account shows Drive (or Calendar, …) as connected, but the agent gets permission errors there
 - **Check:** in the agent, `gog auth list --json` lists the account with the service, yet every call to it fails with "insufficient permission" / 403; at Google, myaccount.google.com → Security → Third-party connections shows the Hatchabot app without that access.
 - **Cause:** Google's consent screen lets you untick a service. The connection recorded every service asked for, not the ones Google granted.
-- **Fix:** upgrade, then press Connect for the account again and leave the service ticked. The connection now lists only what was granted, and the page after consent names any service that was not.
+- **Fix:** upgrade, tick every service the account should have, press Connect, pick the account and leave them all ticked at Google. The connection now lists only what was granted, and the page after consent names any service that was not.
 - **Fixed in:** `v2.160.0` (#174)
 - **Code:** `src/orchestrator/google/googleConnections.ts` — `grantedServices`, `exchangeGoogleCode`, `isGoogleService`
+
+### After connecting a Google account again, its agents can no longer use Sheets, Docs or Contacts
+
+- **Check:** ⚙ Settings → Connections lists fewer services under the account than before (often only gmail, calendar, drive), and its last consent is the day the trouble began; the agents get "insufficient permission" on the others.
+- **Cause:** A new sign-in has the services ticked beside **Connect** and takes the old one's place. After every page load those are Gmail, Calendar and Drive, whatever the account had, and nothing said that the others went.
+- **Fix:** Tick every service the account should have, press **Connect Google account…**, pick the account and leave them all ticked at Google; then attach it to its agents again if the page asks for it. Since the fix, **Connect again** beside an account asks for the services it has, and the page after Google's names any it had and no longer has.
+- **Fixed in:** `v2.212.0` (HB-2113).
+- **Code:** `web/app/connections.js` — `startGoogleConnect`; `src/orchestrator/google/googleClient.ts` — `link`, `dropped`; `src/api/data/googleRoutes.ts` — `'/v1/connections/google/callback'`
 
 ### An agent says it cannot read Gmail, and you need to know why
 - **Check:** the agent's Connections → **Test Gmail** beside the account, with the agent running. It checks the sign-in, then asks Gmail for the inbox's counts, and says which failed: the sign-in expired or was revoked, the OAuth client, an administrator's block, the Gmail API off in your Google Cloud project, Gmail unticked at consent, no mailbox, Google limiting or down, or no way out to Google.
 - **Cause:** one of those; the test names it. Before it there was no way to tell them apart short of asking the agent. `gog` also keeps using an access token for up to an hour after the sign-in behind it was revoked, so a call that works does not prove the sign-in is good, which is why the test checks that first.
-- **Fix:** the one the test gives. Most often: press Connect for the account under ⚙ Settings → Connections, then attach it to the agent again. A pass does not cover sending, which the test does not try.
+- **Fix:** the one the test gives. Most often: press **Connect again** beside the account under ⚙ Settings → Connections, then attach it to the agent again. A pass does not cover sending, which the test does not try.
 - **Fixed in:** `v2.172.0`
 - **Code:** `src/orchestrator/google/googleConnections.ts` — `testGmail`, `gmailFailure`; `web/app/connections.js` — `testAgentGmail`
+
+### "Cannot send mail" is gone from an agent's Google account after an App was installed in it
+- **Symptom:** a Google account was attached to an agent with **no send** ticked. Later an App that uses the same account was installed in that agent (its Overview → **Run an app from a repo…**), and since then "cannot send mail" is gone from the account on the agent's **Access**, and nothing keeps the agent from sending mail from it.
+- **Check:** the agent has an App whose settings name that account, and the account's line on **Access** says nothing about sending, though it was attached with "no send".
+- **Cause:** the App's install attached the account again without a word about "no send", and that was read as "may send".
+- **Fix:** upgrade: an install keeps the choice the account is attached with, and its dialog says beside the account whether the app can send mail from it. A choice already lost is not put back: on the agent's **Data** tab, Connections, disconnect the account and attach it again with **no send** ticked. (Before the upgrade "no send" does not keep an agent from sending at all: see "An agent could send mail from a Google account attached with "no send"" below.)
+- **Fixed in:** `v2.212.0` (HB-2205).
+- **Code:** `src/orchestrator/google/connectionVault.ts` — `attach`; `src/api/data/googleRoutes.ts`; `web/app/sheet.js` — `appConnPicked`
 
 ### An agent says it has no Google account, no Gmail or Drive tool and no shell, although one is attached
 - **Check:** the agent's Connections → **Test Gmail** passes, or `gog auth list --json` inside the agent names the account, while the agent denies having it and may offer to set up OAuth or install a Google plugin. Hatchabot shows the account attached, and the agent's Setup log has `connection.materialized`. The agent's model is on OpenClaw's preferred list for Code Mode (`docs/tools/code-mode/configuration.md` in the OpenClaw package, for example `claude-sonnet-5`), and `tools.codeMode` is not set.
@@ -118,10 +134,18 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.172.1`
 - **Code:** `src/openclaw/workspace.ts` — `googleAccountsSection`; `src/orchestrator/google/googleConnections.ts` — `attachedGoogleAccounts`; `src/orchestrator/files/agentsMd.ts` — `syncDataSourceDocs`; `src/openclaw/skills.ts` — `GOG_SKILL_MD`
 
+### After connecting a Google account again, a running agent still fails with the old sign-in
+- **Symptom:** an account's sign-in at Google ran out (`invalid_grant`; after 7 days while your OAuth app is in Testing), you pressed **Connect** again and signed in, and the agent's Gmail, Calendar or Drive still fail. Settings → Connections said "stale — reconnect this account, then re-attach this agent to pull the new token" beside it.
+- **Check:** the agent has been running since before you connected the account again, and its Setup log has no `connection.materialized` after that. Now the same row says "still has the sign-in from before this account was connected again" while the new one is on its way.
+- **Cause:** an agent was given an account's sign-in when it was started, rebuilt or attached to it, and not when the account was connected again: one that kept running kept the one Google had ended.
+- **Fix:** upgrade: a running agent is given the new sign-in at once, a busy one within about ten minutes, and any other at its next start; the first pass after the upgrade also mends agents that are behind now. Until then, stop and start the agent. If the row stays, its Setup log says why the import failed (`connection.materialize_failed`), and Hatchabot tries again, less often each time. Signing in as another Google account adds that one to the list and changes nothing for the agents: attach it to them yourself. To end the 7 days, press **Publish app** on Google's consent screen.
+- **Fixed in:** `v2.212.0` (HB-1574).
+- **Code:** `src/orchestrator/google/clientSecretDelivery.ts` — `deliverSignIn`, `clientSecretSweep`; `src/orchestrator/google/googleClient.ts` — `link`; `src/store/connectionStore.ts` — `connectionsOwedClientSecret`, `OWED_SIGN_IN`; `test/reconnectedGoogleAccount.test.ts`
+
 ### After connecting a Google account again, an agent still fails with the old sign-in, while Connections says every agent is up to date
-- **Check:** Settings → Connections shows the account with no agent needing a re-attach, yet the agent's Google calls fail as before the reconnect (an expired or revoked sign-in); its Setup log has `connection.materialized` for that account a little before the reconnect finished.
+- **Check:** Settings → Connections shows the account with no agent marked as behind, yet the agent's Google calls fail as before the reconnect (an expired or revoked sign-in); its Setup log has `connection.materialized` for that account a little before the reconnect finished.
 - **Cause:** the agent was importing the account's old sign-in (a rebuild, a wake or an attach) when it was connected again. The import was recorded as done when it ended, after the new consent, so it counted as current although it carried the old token.
-- **Fix:** upgrade: the import is now dated by when it read the token, so the agent shows as needing a re-attach. Until then, detach the account from the agent and attach it again (or rebuild the agent).
+- **Fix:** upgrade: the import is now dated by when it read the token, so the agent counts as behind and is given the new sign-in (the entry above; before that fix it was shown as stale). Until then, detach the account from the agent and attach it again (or rebuild the agent).
 - **Fixed in:** `v2.168.0`
 - **Code:** `src/orchestrator/google/googleConnections.ts` — `materializeConnection`; `src/store/connectionStore.ts` — `markConnectionMaterialized`; `src/api/data/googleRoutes.ts` — `'/v1/connections'`; `src/orchestrator/google/connectionVault.ts` — `stale`
 
@@ -285,3 +309,11 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade: the restore also takes such an account off the agent's volume while it is stopped, before it starts. The removal stays queued, and the start's sync still takes it off and confirms it, as before. Before upgrading, the account still comes off within seconds of the start; to be sure, check the agent's Connections once it is up.
 - **Fixed in:** `v2.193.0` (HB-1207).
 - **Code:** `src/orchestrator/backups/backupFiles.ts` — `applyCurrentSettingsOver`; `src/orchestrator/google/googleConnections.ts` — `removeQueuedOnVolume`, `queueRemovalsSince`, `GOG_HOME`
+
+### An agent could send mail from a Google account attached with "no send"
+- **Symptom:** a Google account was attached to an agent with **no send** ticked (it is ticked by default), and the agent could send mail from it all the same: when it decided to, when someone in its chat asked, or when a mail or page it read told it to. The app said it could not: "cannot send mail" on the agent's **Access**, and nothing about sending under ⚙ Settings → Security.
+- **Check:** every account attached with "no send" by a release before this one, on every agent, was open this way from the day it was attached, even if nothing was ever sent. To see whether anything was: open that Google account's **Sent** folder and look for mail nobody in the household wrote; the agent's own conversations show what it was asked. `docker exec <container> gog config no-send list` names the accounts that cannot send from that agent now: before upgrading, none. After upgrading, the agent's **Access** says "sending is switched off in its mail tool" once it is in place, and until then `“no send” is not in place yet, so it can still send mail`; its Activity shows `“no send” put in place for a Google account` with the time it was closed.
+- **Cause:** Hatchabot gave the agent's mail tool the flag `--gmail-no-send` as it brought the account in. In that tool (`gog`) the flag holds only for the one command it is given to; the lasting switch is `gog config no-send set <account>`, which was never run.
+- **Fix:** upgrade. Agents that run have it within a few minutes of the upgrade, with nothing to press; a stopped or sleeping one within seconds of its next start. Before upgrading, run `docker exec <container> gog config no-send set <account>`, or disconnect the account from it. An agent that has been sending from such an account on purpose stops being able to: disconnect the account from the agent and attach it again with "no send" cleared. It is still a switch in the agent's mail tool, not a Google permission: an agent set on it could switch it back. Hatchabot switches it off again at every start and every ten minutes while the agent runs, and **Verify now** shows it when the agent has switched it on. If Access keeps saying that it is not in place while the agent runs, the log has `no send could not be put in place` with the reason, once.
+- **Fixed in:** `v2.212.0` (HB-2116).
+- **Code:** `src/orchestrator/google/googleConnections.ts` — `importCommand`, `putNoSendInPlace`, `noSendOnRestoredVolume`; `src/orchestrator/google/noSendPass.ts` — `createNoSendPass`; `src/store/connectionStore.ts` — `noSendInPlace`, `attachmentsWithNoSend`; `src/orchestrator/google/googleConnections.ts` — `noSendGone`; `src/orchestrator/google/accessOverview.ts` — `noSendWords`; `src/orchestrator/health/posture.ts` — `computePosture`

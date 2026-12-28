@@ -1,5 +1,5 @@
 import { factoryPhases, type FactoryStartup } from '../../util/startPhases.js';
-import { buildRelease, isPublishedRelease, pastMemoryPort } from '../../openclaw/compatibility.js';
+import { buildRelease, isPublishedRelease, pastMemoryPort, versionBehind } from '../../openclaw/compatibility.js';
 import { envSettings } from '../../config/envCatalog.js';
 import { serviceEnvironment } from '../../config/liveSettings.js';
 import { randomUUID } from 'node:crypto';
@@ -14,15 +14,17 @@ import { beginOperation, currentBootId, handleFor, type OperationRecorder, type 
 import { heldFor } from '../coordination/busy.js';
 import type { EmbedEngine, ImagesInUse, ImageTagInfo, RuntimeInfo, RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { type BuildLog, appendBuildLogLine, baseProblem, buildDerivedImage, buildLogPath, checkTag, INSTALL_STAGE, openBuildLog, readLogTail, removeBuildLogs } from './derivedImage.js';
+import { type BuildLog, type BuildResult, appendBuildLogLine, baseProblem, buildDerivedImage, buildLogPath, checkTag, INSTALL_STAGE, openBuildLog, readLogTail, removeBuildLogs } from './derivedImage.js';
 import { descendants } from '../../util/processTree.js';
-import { isDerived } from './buildInputs.js';
+import { chainId, isDerived, parseBuildInputs, sameSet, standsFor } from './buildInputs.js';
 import { buildFailureReason, needsSharedEmbedder } from './buildFailure.js';
 import { APT_PACKAGE_NAME, imageTagTurn } from './imageRecipe.js';
 import { judgeFollower, UnknownFollowerVersion } from './tagPublish.js';
 export { UnknownFollowerVersion } from './tagPublish.js';
 import { imageRepository } from '../../domain/imageRepository.js';
 import { cachedReads, coalescer, underWay } from '../../util/queues.js';
+import { currentShutdown } from '../../util/appShutdown.js';
+import { waitWithBackoff } from '../../util/backoffWait.js';
 
 /** One thing that stops a runtime image tag being deleted (imageBlockers). */
 export type ImageBlocker = { kind: 'pin' | 'class' | 'derived' | 'container'; name: string; label: string; fix: string; mine: boolean; agentId?: string };
@@ -352,6 +354,32 @@ interface PendingBuild {
 
 type PromotionStore = Pick<Store, 'listRunnerHostIds' | 'getHost' | 'listHosts' | 'listAllActiveAgents' | 'agentHold'>;
 const listedId = (row?: ImageTagInfo) => row?.fullImageId ?? row?.imageId;
+/** This machine's default as its listing has it, and the CPU it is built for. */
+type DefaultHere = ImageTagInfo & { platform?: string };
+
+/** The Hatchabot release an image was built for, as its label says; undefined for one built on a machine, or from before the label. */
+const releaseOf = (t: ImageTagInfo): string | undefined => {
+  const said = parseBuildInputs(t.buildInputs ?? '');
+  return (said.ok && said.inputs.release) || undefined;
+};
+
+/**
+ * Whether `theirs`, a runner's default on a Docker for `on`, is this
+ * machine's image whatever its id there (HB-2130): each Docker gives an image
+ * its own. One that keeps images another way has the same files, run the same
+ * way; one on another CPU can only have the published image of the same
+ * OpenClaw with this one's extra packages, which is what Install image puts
+ * there. Releases build the same OpenClaw again, better (v2.208.0's agents
+ * keep no Linux capability): when this one names the release it is of, theirs
+ * names one no older.
+ */
+function sameThere(here: DefaultHere, theirs: ImageTagInfo, on: string | undefined): boolean {
+  if (here.platform === on) return standsFor(theirs, { layers: chainId(here.layers), config: here.config }).ok;
+  const release = releaseOf(here), its = releaseOf(theirs);
+  return !!here.platform && !!here.openclawVersion && theirs.openclawVersion === here.openclawVersion
+    && sameSet(theirs.extraPackages ?? [], here.extraPackages ?? [])
+    && (!release || (!!its && !versionBehind(its, release)));
+}
 
 export function confirmedFollowers(agents: Agent[], localId: string | undefined, runners: { id: string; status: string }[]): Agent[] {
   const updated = new Set(runners.filter(r => r.status === 'current').map(r => r.id));
@@ -369,28 +397,36 @@ export function createImagePromotion(store: PromotionStore, providerFor: Runtime
   });
   const busy = (id: string) => removing?.(id) ? 'being removed' : installs.underWay(id) ? 'installing' : undefined;
 
-  async function runnerDefaults(imageId?: string, promote?: RuntimeInfo) {
+  async function runnerDefaults(here?: DefaultHere, promote?: RuntimeInfo) {
+    const imageId = listedId(here);
     return Promise.all(runners().map(async host => {
       const row = { id: host.id, name: host.name };
       const status = busy(host.id);
       if (status) return { ...row, status };
-      if (!imageId) return { ...row, status: 'local image unknown' };
+      if (!here || !imageId) return { ...row, status: 'local image unknown' };
       try {
         const provider = providerFor(host.id);
-        const defaultId = async () => base.includes('@') ? (await provider.currentImageInfo(base)).imageId
-          : listedId((await provider.listImageTags()).find(t => t.tag === base));
-        const current = await defaultId();
+        // A digest is in no listing, and names the one image wherever it is.
+        const pinned = base.includes('@');
+        const theirDefault = async (): Promise<ImageTagInfo | undefined> => pinned
+          ? { tag: base, imageId: (await provider.currentImageInfo(base)).imageId ?? '' }
+          : (await provider.listImageTags()).find(t => t.tag === base);
+        const theirs = await theirDefault();
+        const on = await provider.daemonPlatform();
+        const runsThere = async (id: string) => {
+          const image = await provider.currentImageInfo(id);
+          return image.imageId === id && !!image.platform && image.platform === on;
+        };
         const behind = { ...row, status: 'behind' };
-        if (current !== imageId && !promote) return behind;
-        const image = await provider.currentImageInfo(imageId);
-        if (image.imageId !== imageId || !image.platform || image.platform !== await provider.daemonPlatform()) return behind;
-        if (current === imageId) return { ...row, status: 'current' };
-        const stuck = await strandedFollowers(store, host.id, provider, promote!.openclawVersion, { tag: base, defaultBase: base, requireKnown: true });
+        const theirId = listedId(theirs);
+        if (theirs && theirId && (theirId === imageId || pinned || sameThere(here, theirs, on)) && await runsThere(theirId)) return { ...row, status: 'current' };
+        if (!promote || !await runsThere(imageId)) return behind;
+        const stuck = await strandedFollowers(store, host.id, provider, promote.openclawVersion, { tag: base, defaultBase: base, requireKnown: true });
         if (stuck.length) return { ...behind, reason: 'The older image cannot read agent data on this runner.' };
         const nowBusy = busy(host.id);
         if (nowBusy) return { ...row, status: nowBusy };
         await provider.tagImage(imageId, base);
-        return { ...row, status: await defaultId() === imageId ? 'current' : 'behind' };
+        return { ...row, status: listedId(await theirDefault()) === imageId ? 'current' : 'behind' };
       } catch { return { ...row, status: 'unconfirmed' }; }
     }));
   }
@@ -399,8 +435,9 @@ export function createImagePromotion(store: PromotionStore, providerFor: Runtime
     const local = store.listHosts(owner).find(h => h.kind === 'local');
     if (!local) return { code: 400, error: 'No local host.' } as const;
     const provider = providerFor(local.id);
-    const id = listedId((await provider.listImageTags()).find(t => t.tag === tag));
-    if (!id) return { code: 404, error: `${tag} is not built on this machine.` } as const;
+    const chosen = (await provider.listImageTags()).find(t => t.tag === tag);
+    const id = listedId(chosen);
+    if (!chosen || !id) return { code: 404, error: `${tag} is not built on this machine.` } as const;
     const target = await provider.currentImageInfo(id).catch(() => undefined);
     if (!target || target.imageId !== id || !buildRelease(target.openclawVersion) || !target.embedEngine ||
         !target.platform || target.platform !== await provider.daemonPlatform().catch(() => undefined)) {
@@ -415,7 +452,7 @@ export function createImagePromotion(store: PromotionStore, providerFor: Runtime
     if (listedId((await provider.listImageTags()).find(t => t.tag === base)) !== id) {
       return { code: 409, error: `Could not confirm that ${base} names the selected image.` } as const;
     }
-    const results = await runnerDefaults(id, target);
+    const results = await runnerDefaults({ ...chosen, platform: target.platform }, target);
     const followers = confirmedFollowers(store.listAllActiveAgents(), local.id, results);
     return { promoted: tag, now: base, runners: results, followers: followers.map(a => ({ id: a.id, name: a.name, mine: a.ownerId === owner })) };
   }
@@ -742,8 +779,8 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
     const ready = (): boolean => {
       if (!pending) return store.setDerivedImageStatus(name, 'READY', null, rec.buildId);
       if (pending.outcome?.ok) return true;
-      pending.outcome = { ok: true };
       const written = store.finishDerivedBuild(name, { base: pending.base, basePackages: pending.basePackages, dockerfile: pending.dockerfile, machine: DERIVED_HERE, buildId: entry!.id });
+      pending.outcome = { ok: true }; // once the write is in: one the database refused is asked again (recorded)
       if (written) pending.onWritten?.();
       return written;
     };
@@ -757,6 +794,41 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
     const unchanged = pending ? ' Nothing changed: the image is as it was.' : '';
     const built = buildingImages.enter(name);
     const { signal } = derivedHalt;
+    /**
+     * How it ended, in its record: asked again while the database refuses it.
+     * A build is what fills a disk, and a record left BUILDING refuses its
+     * Rebuild and its Delete until a restart (HB-0374). False: another
+     * build's record, a deleted one, or a stop came first, and the start
+     * after marks it failed.
+     */
+    const recorded = async (write: () => boolean): Promise<boolean> => {
+      let written = false, refusal: unknown;
+      await waitWithBackoff(currentShutdown(), () => {
+        if (signal.aborted) return true;
+        try { written = write(); return true; } catch (err) { refusal = err; return false; }
+      }, { maxMs: 60_000, waiting: () => log.error({ err: refusal, name }, 'a derived image build ended and its record could not be written; trying again until it is') });
+      return written;
+    };
+    const ended = async (res: BuildResult): Promise<void> => {
+      // Stopped with the service: the database may be closing. The start
+      // after marks it failed (failInterruptedImageBuilds), unless its
+      // image took its tag before the stop: then it is READY, if the
+      // database still takes it.
+      if (signal.aborted) {
+        if (res.ok) { try { ready(); } catch { /* closing: the start after marks it failed */ } }
+        log.info({ name, ok: res.ok }, 'derived image build stopped with the service');
+        return;
+      }
+      if (!(await recorded(() => (res.ok ? ready() : failed(res.error ?? 'unknown error'))))) return;
+      log.info({ name, ok: res.ok }, 'derived image build finished');
+      // Docker's output is quoted as such; Hatchabot's own reason (the
+      // image would run as root, a time limit) is said as the reason.
+      notify(job.createdBy, res.ok
+        ? `The derived image "${name}" (${job.tag}) finished building. It can now be pinned to an agent.`
+        : res.fromDocker
+          ? `The derived image "${name}" FAILED to build. Its last output: "${quoteOutput(res.error)}"${unchanged}`
+          : `The derived image "${name}" FAILED to build: ${quoteOutput(res.error, 400)}${unchanged}`);
+    };
     const build = deps.buildImage ?? buildDerivedImage;
     void localImageTurn(job.tag).run(() => build({
       name, base: job.base, basePackages: job.basePackages, dockerfile: job.dockerfile, tag: job.tag, dataDir: buildDataDir, signal,
@@ -764,33 +836,14 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
       // READY as soon as its image has taken its tag, not once its log has
       // closed: a service stop in the log's grace (up to 10 seconds) left the
       // record BUILDING, and the start after marked a good image failed (HB-1292).
-      onOutcome: (res) => { if (res.ok) { try { ready(); } catch { /* closing: the start after marks it failed */ } } },
+      onOutcome: (res) => { if (res.ok) { try { ready(); } catch { /* asked again below, or closing: the start after marks it failed */ } } },
     }))
-      .then((res) => {
-        // Stopped with the service: the database may be closing. The start
-        // after marks it failed (failInterruptedImageBuilds), unless its
-        // image took its tag before the stop: then it is READY, if the
-        // database still takes it.
-        if (signal.aborted) {
-          if (res.ok) { try { ready(); } catch { /* closing: the start after marks it failed */ } }
-          log.info({ name, ok: res.ok }, 'derived image build stopped with the service');
-          return;
-        }
-        if (!(res.ok ? ready() : failed(res.error ?? 'unknown error'))) return;
-        log.info({ name, ok: res.ok }, 'derived image build finished');
-        // Docker's output is quoted as such; Hatchabot's own reason (the
-        // image would run as root, a time limit) is said as the reason.
-        notify(job.createdBy, res.ok
-          ? `The derived image "${name}" (${job.tag}) finished building. It can now be pinned to an agent.`
-          : res.fromDocker
-            ? `The derived image "${name}" FAILED to build. Its last output: "${quoteOutput(res.error)}"${unchanged}`
-            : `The derived image "${name}" FAILED to build: ${quoteOutput(res.error, 400)}${unchanged}`);
-      })
-      .catch((err) => {
-        if (!failed(String(err?.message ?? err))) return;
+      .then(ended, (err) => {
         log.error({ err, name }, 'derived image build threw');
-        notify(job.createdBy, `The derived image "${name}" FAILED to build: ${quoteOutput(err, 400)}${unchanged}`);
+        return ended({ ok: false, error: String(err?.message ?? err) });
       })
+      // Its record says how it ended by now. Nothing here may throw: a rejection nobody handles ends the server (HB-0374).
+      .catch((err) => log.error({ err, name }, 'derived image build: its owner could not be told how it ended'))
       .finally(() => { localTagsRead.clear(); built(); });
   };
 

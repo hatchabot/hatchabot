@@ -4,8 +4,8 @@ import { CURATED_SKILLS, CuratedSkillSelectionSchema } from '../../openclaw/skil
 import type { SkillCaller, SkillRefusal } from '../../orchestrator/skills/skills.js';
 import { zodMessage, type RouteContext } from '../routeContext.js';
 
-/** PUT /v1/agents/:id/skills: the library's choices, and nothing else. */
-const SaveSkills = z.object({ selected: CuratedSkillSelectionSchema }).strict();
+/** PUT /v1/agents/:id/skills: the library's choices, those they were changed from (HB-2211; left out: all are as sent), and nothing else. */
+const SaveSkills = z.object({ selected: CuratedSkillSelectionSchema, selectedWas: CuratedSkillSelectionSchema.optional() }).strict();
 /** POST /v1/agents/:id/skills/:skill/file: a library action, against the revision the preview showed. */
 const SkillFileAction = z.object({ action: z.enum(['update', 'replace', 'rollback']), expectedRevision: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 /** POST /v1/agents/:id/skills/:skill/try: a practice task, against the revision the preview showed. */
@@ -50,7 +50,7 @@ export function registerSkillRoutes(app: FastifyInstance, ctx: RouteContext): vo
     if (agent.ops) return reply.code(400).send({ error: 'The manager uses Hatchabot’s own tools and instructions.' });
     const parsed = SaveSkills.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: zodMessage(parsed.error) });
-    const r = skills.save(agent, parsed.data.selected);
+    const r = skills.save(agent, parsed.data.selected, parsed.data.selectedWas);
     return r.ok ? r.body : refusal(reply, r);
   });
 

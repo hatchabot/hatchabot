@@ -9,7 +9,8 @@ import { MemberAccessPendingError, type AccessIntent } from '../../store/memberS
 import type { Store } from '../../store/store.js';
 import { ACCOUNT_SHAPE, ID_SHAPE } from '../../domain/channelIds.js';
 import { approvePairing, listPairingRequests, PAIRING_DB, PAIRING_DB_JS, pairingStorePath } from './pairingRequests.js';
-import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
+import { CHANNEL_ACCOUNT, telegramGroups } from '../../openclaw/configWriter.js';
+import { OPEN_DB_JS } from '../../openclaw/volumeDb.js';
 import { keyedLock, sixAtATimeWhenReady, type KeyedLock } from '../../util/queues.js';
 import { beginDmPolicyAssertion, dmPolicyAsserted, forgetDmPolicy, rememberDmPolicy } from '../coordination/dmPolicyMemo.js';
 
@@ -118,6 +119,28 @@ const WRITE_JSON_ATOMIC_JS = `
         try { fs.unlinkSync(tmp); } catch (e) { if (e.code !== "ENOENT") throw e; }
       }
     };`;
+
+/**
+ * Telegram's groups follow the account's list in the write that changes it
+ * (telegramGroups, HB-2140): closed with the last person, as a group named by
+ * its id answers everyone in it while the list is empty; opened as the owner
+ * set them with the first. Groups already open for somebody are left as they
+ * are, a setting that waits for its Rebuild included. `tg`: the config's
+ * channels.telegram; `open`: the agent's own groups (without them it only
+ * closes). Says whether it changed anything.
+ */
+const GROUPS_FOLLOW_JS = `
+    const groupsFollow = (tg, acc, open) => {
+      const somebody = Array.isArray(acc.allowFrom) && acc.allowFrom.length > 0;
+      const named = Object.keys(tg.groups || {}).length > 0;
+      if (somebody === named || (somebody && !(open && Object.keys(open.groups).length))) return false;
+      Object.assign(tg, somebody ? open : ${JSON.stringify(telegramGroups(undefined, false))});
+      return true;
+    };`;
+
+/** The groups the agent answers in once somebody is let in, for a Telegram list's writer. */
+const groupsOf = (store: ChannelConfigData, agentId: string, kind: ChannelKind) =>
+  kind === 'telegram' ? { groups: telegramGroups(store.getAgent(agentId)?.groupAccess, true) } : {};
 
 interface MemberRuntimeDeps<S> {
   store: S;
@@ -683,10 +706,12 @@ export async function grantChannelAccessInTurn(
     acct: opts.accountId,
     id: opts.channelUserId,
     cred: `/home/node/.openclaw/credentials/${opts.kind}-${opts.accountId.toLowerCase()}-allowFrom.json`,
+    ...groupsOf(deps.store, opts.agentId, opts.kind),
   };
   const script = `node -e '
     const fs = require("fs");
     ${WRITE_JSON_ATOMIC_JS}
+    ${GROUPS_FOLLOW_JS}
     const t = ${JSON.stringify(target)};
     const add = (arr) => {
       const a = Array.isArray(arr) ? arr.slice() : [];
@@ -717,6 +742,7 @@ export async function grantChannelAccessInTurn(
         && cfg.channels[t.channel].accounts[t.acct];
       let changed = false;
       if (acc) { acc.allowFrom = add(acc.allowFrom); changed = true; }
+      if (acc && t.groups) groupsFollow(cfg.channels.telegram, acc, t.groups);
       ${ROOM_USERS_ADD_JS}
       if (changed) writeAtomic(cfgPath, cfg);
     }'`;
@@ -867,13 +893,14 @@ export async function scrubChannelAllowlist(
  */
 export async function setDmPolicy(deps: MemberRuntimeDeps<DoorData>, opts: DmPolicyTarget): Promise<boolean> {
   const out = await writeDmPolicy(deps, opts);
-  return out === 'set' || out === 'unchanged';
+  return out === 'set' || out === 'listed' || out === 'unchanged';
 }
 
 /** Which agent, app, account and door setDmPolicy writes. */
 export interface DmPolicyTarget {
   agentId: string; runtimeRef: string; kind: ChannelKind; accountId: string;
-  policy: 'allowlist' | 'pairing';
+  /** Left out: the door stays as it stands, and only Telegram's groups are looked at (GROUPS_FOLLOW_JS). */
+  policy?: 'allowlist' | 'pairing';
   /**
    * Who the config itself must admit. A fresh agent is written with NO
    * allowFrom key at all (configWriter only writes one when there is
@@ -894,14 +921,15 @@ export interface DmPolicyTarget {
 }
 
 /**
- * What a door write found: written; already so; no such account (or no
+ * What a door write found: written; already so, with who it admits or
+ * Telegram's groups written; all already so; no such account (or no
  * config at all) on the volume, so nothing there to change, as when the
  * agent's image has no plugin for that app and its build left it out
  * (provisioning/runtimeSpec.ts); or a write that failed. setDmPolicy is this as a yes or
  * no; a caller that must tell "nothing to change" from "refused" asks this
  * (HB-0995).
  */
-export type DmPolicyOutcome = 'set' | 'unchanged' | 'no-account' | 'no-config' | 'failed';
+export type DmPolicyOutcome = 'set' | 'listed' | 'unchanged' | 'no-account' | 'no-config' | 'failed';
 
 /** setDmPolicy, answering what it found (DmPolicyOutcome). */
 export async function writeDmPolicy(deps: MemberRuntimeDeps<DoorData>, opts: DmPolicyTarget): Promise<DmPolicyOutcome> {
@@ -929,12 +957,13 @@ async function writeDmPolicyInTurn(
   // one with nobody on it (an allowlist of nobody admits nobody, the owner too).
   if (opts.policy === 'allowlist' && asked.length && !admit.length) return 'unchanged';
   // Already asserted, and nothing since could have changed it: no container (review, 2026-09-29).
-  if (dmPolicyAsserted(opts, opts.policy, admit)) return 'unchanged';
-  const target = { channel: opts.kind, acct: opts.accountId, policy: opts.policy, admit };
+  if (dmPolicyAsserted(opts, opts.policy ?? '', admit)) return 'unchanged';
+  const target = { channel: opts.kind, acct: opts.accountId, policy: opts.policy, admit, ...groupsOf(deps.store, opts.agentId, opts.kind) };
   const script = `node -e '
     const fs = require("fs");
     const t = ${JSON.stringify(target)};
     ${WRITE_JSON_ATOMIC_JS}
+    ${GROUPS_FOLLOW_JS}
     const cfgPath = "/home/node/.openclaw/openclaw.json";
     if (!fs.existsSync(cfgPath)) { console.log("no-config"); process.exit(0); }
     const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
@@ -943,13 +972,15 @@ async function writeDmPolicyInTurn(
     if (!acc) { console.log("no-account"); process.exit(0); }
     const have = Array.isArray(acc.allowFrom) ? acc.allowFrom.map(String) : [];
     const missing = t.admit.filter((id) => !have.includes(String(id)));
-    if (acc.dmPolicy === t.policy && !missing.length) { console.log("unchanged"); process.exit(0); }
-    acc.dmPolicy = t.policy;
     // The config must carry the list it is about to enforce: an allowlist with
     // nobody in it admits nobody, including the owner.
     if (t.admit.length) acc.allowFrom = [...have, ...missing];
+    const groups = !!t.groups && groupsFollow(cfg.channels.telegram, acc, t.groups);
+    const stands = !t.policy || acc.dmPolicy === t.policy;
+    if (stands && !missing.length && !groups) { console.log("unchanged"); process.exit(0); }
+    if (!stands) acc.dmPolicy = t.policy;
     writeAtomic(cfgPath, cfg);
-    console.log("set");'`;
+    console.log(stands ? "listed" : "set");'`;
   const finish = beginDmPolicyAssertion(opts);
   try {
     const res = await deps.provider.execShellOnVolume(opts.runtimeRef, script);
@@ -957,10 +988,10 @@ async function writeDmPolicyInTurn(
     // A sweep re-asserts the policy every few minutes; "unchanged" is not news
     // (it filled one agent's Setup log, 2026-09-24).
     if (!(res.code === 0 && out === 'unchanged')) log('channel.dm_policy', { agentId: opts.agentId, policy: opts.policy, result: res.code === 0 ? out : `failed:${res.code}` });
-    const ok = res.code === 0 && (out === 'set' || out === 'unchanged');
-    if (finish() && ok) rememberDmPolicy(opts, opts.policy, admit);
+    const ok = res.code === 0 && (out === 'set' || out === 'listed' || out === 'unchanged');
+    if (finish() && ok) rememberDmPolicy(opts, opts.policy ?? '', admit);
     if (res.code !== 0) return 'failed';
-    return out === 'set' || out === 'unchanged' || out === 'no-account' || out === 'no-config' ? out : 'failed';
+    return ok || out === 'no-account' || out === 'no-config' ? out as DmPolicyOutcome : 'failed';
   } finally { finish(); }
 }
 
@@ -1015,10 +1046,11 @@ export async function revokeMember(
     for (const kind of Object.keys(now) as ChannelKind[]) {
       const id = now[kind]!;
       const channel = store.getChannelForAgent(agentId, kind);
-      // A Telegram bot that is gone takes its account key with it (a restore
-      // gets a different bot). Discord and Slack always use one account key, and
-      // an archived agent gets the same bot back on restore with the volume's
-      // approvals intact — so scrub those even with no channel row (night review).
+      // A Telegram bot that is gone took its account key with it: what was
+      // approved under it goes at the build that brings a bot back
+      // (configWriter.ts FORGET_APPROVALS). Discord and Slack always use one
+      // account key, and an archived agent gets the same bot back on restore,
+      // so scrub those even with no channel row (night review).
       if (!channel && kind === 'telegram') continue;
       const acct = kind === 'telegram' ? channel!.accountId : CHANNEL_ACCOUNT;
       // Identities and account names only ever reach the script if they are the
@@ -1094,7 +1126,7 @@ export async function revokeMember(
  * 2026-09-29). An odd-shaped id is left out rather than failing the restore:
  * it never reaches a script.
  */
-export function revokedScrubTargets(store: Pick<Store, 'listMemberships' | 'memberIdentities' | 'getChannelForAgent'>, agentId: string): {
+export function revokedScrubTargets(store: Pick<Store, 'listMemberships' | 'memberIdentities' | 'getChannelForAgent' | 'getMemberByIdentity'>, agentId: string): {
   targets: Array<{ channel: string; acct: string; id: string; cred: string }>;
   people: Array<{ userId: string; name: string; ids: string[] }>;
 } {
@@ -1110,6 +1142,11 @@ export function revokedScrubTargets(store: Pick<Store, 'listMemberships' | 'memb
       if (!channel && kind === 'telegram') continue;
       const acct = kind === 'telegram' ? channel!.accountId : CHANNEL_ACCOUNT;
       if (!ID_SHAPE[kind].test(id) || !/^[A-Za-z0-9_]{1,64}$/.test(acct)) continue;
+      // An id an active seat now holds is back — the same person re-admitted, or
+      // another who claimed it — so a restore from an older backup must not scrub
+      // it out from under them. Only ids removed and not returned are re-scrubbed
+      // (HB-2100). getMemberByIdentity returns an active holder alone.
+      if (store.getMemberByIdentity(agentId, kind, id)) continue;
       targets.push({ channel: kind, acct, id, cred: `/home/node/.openclaw/credentials/${kind}-${acct.toLowerCase()}-allowFrom.json` });
       mine.push(id);
     }
@@ -1137,9 +1174,8 @@ export const RESTORED_ACCESS_SCRIPT = `node -e '
   try { for (const f of fs.readdirSync(cd)) if (f.endsWith("-allowFrom.json")) { try { for (const x of (JSON.parse(fs.readFileSync(path.join(cd, f), "utf8")).allowFrom || [])) add(x); } catch {} } } catch {}
   try {
     if (fs.existsSync(${JSON.stringify(PAIRING_DB)})) {
-      const { DatabaseSync } = require("node:sqlite");
-      const db = new DatabaseSync(${JSON.stringify(PAIRING_DB)}, { readOnly: true });
-      for (const r of db.prepare("select entry from channel_pairing_allow_entries").all()) add(r.entry);
+      ${OPEN_DB_JS}
+      for (const r of openDb(${JSON.stringify(PAIRING_DB)}).prepare("select entry from channel_pairing_allow_entries").all()) add(r.entry);
     }
   } catch {}
   process.stdout.write(JSON.stringify(out));'`;
@@ -1198,6 +1234,7 @@ export function allowlistScrubScript(targets: Array<{ channel: string; acct: str
   return `node -e '
     const fs = require("fs");
     ${WRITE_JSON_ATOMIC_JS}
+    ${GROUPS_FOLLOW_JS}
     const targets = ${JSON.stringify(targets)};
     const cfgPath = "/home/node/.openclaw/openclaw.json";
     const cfg = fs.existsSync(cfgPath) ? JSON.parse(fs.readFileSync(cfgPath, "utf8")) : null;
@@ -1220,6 +1257,8 @@ export function allowlistScrubScript(targets: Array<{ channel: string; acct: str
       const acc = cfg && cfg.channels && cfg.channels[t.channel] && cfg.channels[t.channel].accounts
         && cfg.channels[t.channel].accounts[t.acct];
       if (acc && Array.isArray(acc.allowFrom)) { acc.allowFrom = drop(acc.allowFrom); cfgChanged = true; }
+      // The last person gone, no group stays named, in this same write: it would answer everyone in it (HB-2140).
+      if (acc && t.channel === "telegram" && groupsFollow(cfg.channels.telegram, acc)) cfgChanged = true;
       // OpenClaw also admits ids listed for the whole app (channels.<app>.allowFrom
       // and groupAllowFrom, on every account) and the groupAllowFrom of the account
       // (its groups): the access overview reads them all, and a removed member listed

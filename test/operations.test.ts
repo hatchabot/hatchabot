@@ -385,6 +385,104 @@ describe('move-host: undone after a restart, and its source will not start again
   });
 });
 
+describe('move-host: an undo deletes no copy it cannot replace (HB-2189)', () => {
+  const memory = (m: Awaited<ReturnType<typeof moveWorld>>) => m.target.stateStore.get(m.ref)?.toString();
+  /** Cut off at `key`, and the copy on the machine it left is gone: this record is older than the end of the move. */
+  async function cutOff(key: string, running = true, sourceSays: 'gone' | 'nothing' = 'gone') {
+    const m = await moveWorld(running);
+    crashAt(key);
+    await expect(moveAgentToHost(m.deps, m.id, 'h2')).rejects.toBeInstanceOf(SimulatedCrash);
+    reboot(m.id);
+    if (sourceSays === 'gone') await m.w.provider.destroy(m.ref, { purge: true });
+    else m.w.provider.statusUnavailable = true;
+    return m;
+  }
+  const last = (m: Awaited<ReturnType<typeof moveWorld>>) => m.w.store.listOperations([m.id])[0]!;
+
+  it('copied over whole: the move is finished with it', async () => {
+    const m = await cutOff('host-flipped');
+    expect(last(m).step).toBe('state-copied');
+    m.w.store.setAgentHost(m.id, 'h1'); // the record of the flip was lost with the power
+    await resumeOperations(m.ctx);
+    expect(memory(m)).toBe('remembered');
+    expect(m.w.store.getAgent(m.id)).toMatchObject({ hostId: 'h2', state: 'RUNNING' });
+    expect(last(m)).toMatchObject({ status: 'succeeded', outcome: 'Moved to Test Runner.' });
+    expect(await m.running2()).toEqual([false, true]);
+  });
+
+  it('copied over whole, onto a machine that does not answer now: held there until it does, never put back', async () => {
+    const m = await cutOff('host-flipped');
+    m.w.store.setAgentHost(m.id, 'h1');
+    m.up.h2 = false;
+    await resumeOperations(m.ctx);
+    expect(last(m)).toMatchObject({ status: 'held', outcome: "The move to Test Runner was interrupted, and Test Runner isn't answering." });
+    await expect(recoverOperation(m.ctx, last(m).id, 'put-back')).rejects.toThrow(/can't go back to box: box has no copy of it any more/);
+    expect(memory(m)).toBe('remembered');
+    m.up.h2 = true;
+    await recoverOperation(m.ctx, last(m).id, 'retry');
+    expect(memory(m)).toBe('remembered');
+    expect(m.w.store.getAgent(m.id)).toMatchObject({ hostId: 'h2', state: 'RUNNING' });
+    expect(last(m).status).toBe('succeeded');
+  });
+
+  it('not known to be whole: left there, over and not held, with words that name both machines', async () => {
+    const m = await cutOff('state-copied', false);
+    await resumeOperations(m.ctx);
+    expect(memory(m)).toBe('remembered');
+    expect(last(m).status).toBe('failed');
+    expect(last(m).outcome).toMatch(/box has no copy of it any more\. Nothing was deleted.*still on Test Runner.*"Rebuild here, empty".*restore its newest backup/);
+    expect(m.w.store.getAgent(m.id)).toMatchObject({ hostId: 'h1', state: 'STOPPED', stateReason: last(m).outcome });
+    expect(operationRefusal(m.w.store, m.id)).toBeUndefined();
+  });
+
+  it('the machine it goes back to does not say: undone, and the copy stays where it is', async () => {
+    const m = await cutOff('state-copied', false, 'nothing');
+    await resumeOperations(m.ctx);
+    expect(memory(m)).toBe('remembered');
+    expect(m.w.store.getAgent(m.id)).toMatchObject({ hostId: 'h1', state: 'STOPPED' });
+    expect(last(m).outcome).toMatch(/stays on box.*A copy that never started may be left on Test Runner/);
+  });
+
+  for (const says of ['gone', 'nothing'] as const) {
+    it(`recorded there already and it will not start there, the other machine ${says === 'gone' ? 'without a copy' : 'not answering'}: it stays there`, async () => {
+      const m = await cutOff('target-configured', true, says);
+      m.target.start = async () => { throw new Error('no room'); };
+      const told: string[] = [];
+      await resumeOperations({ ...m.ctx, tellOwner: async (_owner, _agent, text) => { told.push(text); return true; } });
+      expect(told).toEqual([expect.stringMatching(/"Test Agent" is not answering.*stays on Test Runner/)]);
+      expect(memory(m)).toBe('remembered');
+      expect(m.w.store.getAgent(m.id)).toMatchObject({ hostId: 'h2', state: 'STOPPED' });
+      expect(last(m).status).toBe('failed');
+      expect(last(m).outcome).toMatch(says === 'gone' ? /box has no copy of it any more/ : /box isn't answering/);
+      expect(m.w.store.getAgent(m.id)!.stateReason).toMatch(/stays on Test Runner.*press Start, or Rebuild/);
+      expect(operationRefusal(m.w.store, m.id)).toBeUndefined();
+    });
+  }
+
+  it('in the same process too: the machine it left stops answering as the other one fails', async () => {
+    const m = await moveWorld();
+    const start = m.target.start.bind(m.target);
+    m.target.start = async (ref) => { await start(ref); m.w.provider.statusUnavailable = true; throw new Error('no answer'); };
+    await expect(moveAgentToHost(m.deps, m.id, 'h2')).rejects.toThrow(/failed \(no answer\), and it cannot go back: box isn't answering\. Nothing was deleted\. It stays on Test Runner/);
+    expect(memory(m)).toBe('remembered');
+    expect(m.w.store.getAgent(m.id)).toMatchObject({ hostId: 'h2', state: 'STOPPED' });
+    expect((await m.target.status(m.ref)).phase, 'its start may still have gone through').toBe('stopped');
+  });
+
+  it('Put it back is refused while that copy is the only one', async () => {
+    const m = await cutOff('target-started');
+    m.up.h2 = false;
+    await resumeOperations(m.ctx);
+    const op = last(m);
+    expect(op.status).toBe('held');
+    m.up.h2 = true;
+    await expect(recoverOperation(m.ctx, op.id, 'put-back')).rejects.toThrow(/can't go back to box: box has no copy of it any more\. Nothing was deleted, and its copy on Test Runner may be the only one/);
+    expect(memory(m)).toBe('remembered');
+    expect((await recoverOperation(m.ctx, op.id, 'retry')).status).toBe('succeeded');
+    expect(m.w.store.getAgent(m.id)).toMatchObject({ hostId: 'h2', state: 'RUNNING' });
+  });
+});
+
 describe('move-host: a copy on the target that could not be removed is held, not failed (A087)', () => {
   it('a target lost after the flip can be recovered after its owner removes the copy (HB-0481)', async () => {
     const m = await moveWorld();
@@ -423,6 +521,26 @@ describe('move-host: a copy on the target that could not be removed is held, not
     m.target.destroy = async () => { throw new Error('daemon hung'); };
     return () => { m.target.status = status; m.target.destroy = destroy; };
   };
+
+  it('held with its two choices, while the machine it goes back to does not answer, then has no copy: nothing is removed, and the move can be finished (HB-2189)', async () => {
+    const m = await moveWorld();
+    const unstick = stuckTarget(m);
+    await expect(moveAgentToHost(m.deps, m.id, 'h2')).rejects.toThrow(/STOPPED to avoid two bots/);
+    const op = m.w.store.listOperations([m.id])[0]!;
+    const memory = () => m.target.stateStore.get(m.w.store.getAgent(m.id)!.runtimeRef!)?.toString();
+    unstick();
+    m.w.provider.statusUnavailable = true;
+    await expect(recoverOperation(m.ctx, op.id, 'remove-copy')).rejects.toThrow(/can't go back to box: box isn't answering\..*may be the only one\. Try again when box answers/);
+    expect(memory()).toBe('remembered');
+    m.w.provider.statusUnavailable = false;
+    await m.w.provider.destroy(m.ref, { purge: true });
+    const again = await recoverOperation(m.ctx, op.id, 'remove-copy');
+    expect(memory()).toBe('remembered');
+    expect(again).toMatchObject({ status: 'held', outcome: expect.stringMatching(/box has no copy of it any more.*Choose "Try again"/) });
+    expect((await recoverOperation(m.ctx, op.id, 'retry')).status).toBe('succeeded');
+    expect(memory()).toBe('remembered');
+    expect(m.w.store.getAgent(m.id)).toMatchObject({ hostId: 'h2', state: 'RUNNING' });
+  });
 
   it('in one go: held with its two choices, Start refused, then removed and started on the source', async () => {
     const m = await moveWorld();

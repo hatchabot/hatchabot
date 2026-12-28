@@ -19,7 +19,6 @@ import { primeSpendAlert, QUEUE_FULL_TOLD, stepLine, stepView, STEP_TELL_EVERY_M
 import { createAgentRecord } from '../src/orchestrator/provisioning/setup.js';
 import { evaluateModelChanges, recordChange, rightSizeSavings } from '../src/orchestrator/usage/modelLedger.js';
 import { REST_BY_NAME } from '../src/mgmt/restTools.js';
-import { riskOf } from '../src/mgmt/broker.js';
 import { COVERAGE } from '../src/mgmt/coverage.js';
 import { OPS_AGENTS_MD, OPS_MODEL_REVIEW_MESSAGE } from '../src/ops/opsAgent.js';
 import { midMonthClock } from './helpers/clock.js';
@@ -123,6 +122,90 @@ function world(path = ':memory:') {
 const NOW = Date.parse('2026-10-20T12:00:00Z');
 
 describe('runBudgets', () => {
+  it('a figure corrected downwards ends the pause it made, and the limit is told again when it is really reached (HB-2170)', async () => {
+    const { store, agent, told, deps } = world();
+    agent('a1', 'Garden Notes');
+    store.setBudget('a1', OWNER, 50, 'pause', iso(NOW));
+    const spent = (usd: number, at: number) => store.setModelProfile('a1', profile(at, opus(NOW - 2 * DAY, usd)), iso(at));
+    spent(80, NOW); // its conversation counted twice
+    await runBudgets(deps, NOW);
+    expect(store.getAgent('a1')!.state).toBe('STOPPED');
+    expect(told.map((t) => t.text)).toEqual([expect.stringContaining('has used its $50 budget for October ($80.00)')]);
+    spent(42, NOW + 10 * MIN);
+    expect((await runBudgets(deps, NOW + 10 * MIN)).resumed).toEqual(['a1']);
+    expect(store.getAgent('a1')!.state).toBe('RUNNING');
+    expect(told).toHaveLength(1);
+    // The real limit, told once.
+    spent(51, NOW + 20 * MIN);
+    for (const at of [20, 30]) await runBudgets(deps, NOW + at * MIN);
+    expect(store.getAgent('a1')!.state).toBe('STOPPED');
+    expect(told).toHaveLength(2);
+    expect(told[1]!.text).toContain('has used its $50 budget for October ($51.00)');
+  });
+  /** `a1` with the budget of `scope`, read at so many dollars so many minutes on: what state and model it is in then. */
+  const metered = (scope: string, atLimit: 'pause' | 'cheaper' | 'warn', usd = 50) => {
+    const w = world(), { store, agent, told, deps } = w;
+    agent('ops', 'Hatchabot', { ops: true });
+    agent('a1', 'Garden Notes', { model: 'claude-opus-4-8' });
+    deps.downgrade = async (a) => { store.setAgentModel(a.id, 'claude-haiku-4-5'); return { from: a.model ?? null, to: 'claude-haiku-4-5' }; };
+    store.setBudget(scope, OWNER, usd, atLimit, iso(NOW));
+    const at = async (min: number, dollars: number) => {
+      store.setModelProfile('a1', profile(NOW + min * MIN, opus(NOW - 2 * DAY, dollars)), iso(NOW + min * MIN));
+      await runBudgets(deps, NOW + min * MIN);
+      const a = store.getAgent('a1')!;
+      return `${a.state} ${a.model}`;
+    };
+    /** Its owner takes over: Start, or a model of their own. */
+    const byHand = (min: number) => {
+      if (atLimit === 'cheaper') return store.setAgentModel('a1', 'claude-sonnet-5');
+      store.setAgentState('a1', 'RUNNING');
+      store.resumeBudgetPause('a1', '2026-10', iso(NOW + min * MIN), 'owner');
+    };
+    return { ...w, at, byHand, last: () => told.at(-1)!.text };
+  };
+  it.each(['a1', MACHINE])('taken over by hand for a figure that was wrong, an agent is the budget\'s again at the real limit: %s (HB-2170)', async (scope) => {
+    const p = metered(scope, 'pause');
+    expect(await p.at(0, 80)).toBe('STOPPED claude-opus-4-8');
+    p.byHand(5);
+    expect(await p.at(10, 80)).toBe('RUNNING claude-opus-4-8');
+    expect(await p.at(20, 42)).toBe('RUNNING claude-opus-4-8');
+    expect(p.told).toHaveLength(1);
+    expect(await p.at(30, 51)).toBe('STOPPED claude-opus-4-8');
+    expect(p.last()).toMatch(/has used its \$50 budget for October \(\$51\.00\): .* paused .*until November 1/);
+    const c = metered(scope, 'cheaper');
+    expect(await c.at(0, 80)).toBe('RUNNING claude-haiku-4-5');
+    c.byHand(5);
+    expect(await c.at(10, 80)).toBe('RUNNING claude-sonnet-5');
+    expect(await c.at(20, 42)).toBe('RUNNING claude-sonnet-5');
+    expect(await c.at(30, 51)).toBe('RUNNING claude-haiku-4-5');
+    expect(c.last()).toMatch(/\(\$51\.00\): .* on (claude-haiku-4-5|the cheapest model its source offers)/);
+  });
+  it.each([['a1', 'pause'], ['a1', 'cheaper'], [MACHINE, 'pause'], [MACHINE, 'cheaper']] as const)('taken over by hand at the real limit, it is left alone until the 1st, and a higher limit says so: %s, %s (HB-2170)', async (scope, atLimit) => {
+    const w = metered(scope, atLimit);
+    await w.at(0, 52);
+    w.byHand(5);
+    const own = await w.at(10, 52);
+    w.store.setBudget(scope, OWNER, 60, atLimit, iso(NOW + 15 * MIN));
+    for (const [min, usd] of [[20, 53], [30, 61], [40, 62]] as const) expect(await w.at(min, usd)).toBe(own);
+    expect(own).toBe(atLimit === 'pause' ? 'RUNNING claude-opus-4-8' : 'RUNNING claude-sonnet-5');
+    const said = w.told.filter((t) => t.text.includes('$60 budget') && !t.text.includes('%'));
+    expect(said).toHaveLength(1);
+    expect(said[0]!.text).toContain(`${scope === MACHINE ? '"Garden Notes" is' : 'it is'} left as it is until November 1, taken over by hand after a budget acted this month.`);
+    expect(said[0]!.text.split('\n')[0]).not.toMatch(/paused|nothing cheaper|cheaper model it can run/);
+  });
+  it('a figure that wavers around 80% or 100% is told once each (HB-2170)', async () => {
+    const w = metered('a1', 'warn');
+    for (const [i, usd] of [40.1, 39.9, 40.1, 39.9, 40.1, 50.1, 49.9, 50.1, 49.9, 50.1].entries()) await w.at(i * 10, usd);
+    expect(w.told.map((t) => /\$50 budget for October \((.*?)\)/.exec(t.text)![1])).toEqual(['$40.10', '$50.10']);
+  });
+  it('"every $X" tells the steps really passed once a figure that was wrong is corrected, and no step twice for one that wavers (HB-2170)', async () => {
+    const w = metered('a1', 'warn', 1000);
+    w.store.setSpendAlert('a1', OWNER, 5, iso(NOW));
+    const heard = () => w.told.map((t) => /has spent (\S+) in October/.exec(t.text)![1]);
+    await w.at(0, 16); // counted twice
+    for (const [min, usd] of [[70, 8], [140, 9], [210, 10.1], [280, 9.9], [350, 10.2], [420, 15]] as const) await w.at(min, usd);
+    expect(heard()).toEqual(['$16.00', '$10.10', '$15.00']);
+  });
   it('warns once at 80% and once at 100%; a warn budget never pauses', async () => {
     const { store, agent, told, deps } = world();
     agent('a1', 'Garden Notes');
@@ -919,6 +1002,30 @@ describe('the budget routes', () => {
     expect(store.getBudget('r1')).toBeUndefined();
   });
 
+  // HB-2206: a page sends only what was changed in its row (web/app/spend.js `saveBudget`).
+  it('what happens at the limit, changed alone, leaves an agent given a bigger budget meanwhile running; with no budget it is refused', async () => {
+    midMonthClock();
+    const { f, store } = await app();
+    const { machineTz } = await import('../src/orchestrator/usage/budgets.js');
+    store.setCostDays('r1', new Map([[`${monthKey(Date.now(), machineTz())}-10`, 60]]));
+    const put = async (url: string, payload: object) => { const r = await f.inject({ method: 'PUT', url, headers: as(OWNER), payload }); return { status: r.statusCode, ...r.json() }; };
+    for (const [url, key, name] of [['/v1/agents/r1/budget', 'r1', '"Garden Notes"'], ['/v1/budgets/machine', MACHINE, 'This Hatchabot']] as const) {
+      const none = { status: 409, error: `${name} has no monthly budget now. To set one, give an amount.`, code: 'no-budget' };
+      expect(await put(url, { atLimit: 'pause' })).toEqual(none);
+      expect(store.getBudget(key)).toBeUndefined();
+      expect((await put(url, {})).status).toBe(400);
+      await put(url, { usd: 50 });
+      await put(url, { usd: 100 }); // raised on the phone, past the $60 spent
+      const r = await put(url, { atLimit: 'pause' }); // the laptop, whose row still shows $50
+      expect(r.message).toContain(`${name}'s budget: $100 a month, pausing at the limit. Spent so far this month: $60.00 (60%).`);
+      expect(store.getBudget(key)).toMatchObject({ usd: 100, atLimit: 'pause' });
+      expect(store.getAgent('r1')!.state).toBe('RUNNING');
+      await put(url, { usd: null });
+      expect(await put(url, { atLimit: 'warn' })).toEqual(none); // removed meanwhile: not brought back
+    }
+    await f.close();
+  });
+
   it("a pause from a month that is over, still owed its start, is on its tile, and Start ends it (HB-1011)", async () => {
     midMonthClock();
     const { f, store, provider } = await app();
@@ -1114,8 +1221,7 @@ describe('the budget routes', () => {
     const get = REST_BY_NAME.get('get_budgets')!;
     const set = REST_BY_NAME.get('set_budget')!;
     expect(get.tier).toBe('read');
-    expect(set.tier).toBe('mutate');
-    expect(riskOf('set_budget')).toBe('disruptive');
+    expect(set).toMatchObject({ tier: 'mutate', risk: 'disruptive' });
     expect(COVERAGE['PUT /v1/agents/:id/budget']).toBe('set_budget');
     expect(COVERAGE['PUT /v1/budgets/machine']).toMatch(/^app: fleet-wide/);
     const agent = { id: 'r1', name: 'Garden Notes' } as Agent;
@@ -1837,6 +1943,25 @@ describe('spend on a model with no known price is unknown, not $0 (HB-0402)', ()
     expect(d.unpriced.get('2026-10-20')).toBe(6_110);
     expect(dailyCosts(p, 'UTC', { local: true }).unpriced.size).toBe(0);
     expect(dailyCosts(profile(t, opus(t, 1)), 'UTC').unpriced.size).toBe(0);
+  });
+
+  it('a day is judged by the source the agent runs, not by one it is still to be switched to (HB-1579)', async () => {
+    const { store } = await routes();
+    const { recordCostDays, machineTz } = await import('../src/orchestrator/usage/budgets.js');
+    const now = Date.now(), today = dayKey(now, machineTz());
+    const switching = (id: string, runs: string, chosen: string) => {
+      store.insertAgent({
+        id, ownerId: OWNER, name: `Agent ${id}`, slug: id, state: 'RUNNING', aiProfileId: chosen, hostId: 'h1', runtimeRef: `mock://${id}`,
+        persona: '', sharedMemory: true, webOnly: true, createdAt: '2026-08-01T00:00:00Z', updatedAt: 'now',
+      } as never);
+      store.setAgentApplied(id, runs, 'a-model');
+      store.setModelProfile(id, profile(now, { [NOPRICE]: model({ [now]: { input: 4_000 } }) }), iso(now));
+    };
+    switching('to-local', 'oa', 'lo');
+    switching('from-local', 'lo', 'oa');
+    recordCostDays(store, machineTz(), now);
+    const unpriced = store.unpricedBetween(today, today);
+    expect({ toLocal: unpriced.get('to-local'), fromLocal: unpriced.get('from-local') }).toEqual({ toLocal: 4_000, fromLocal: undefined });
   });
 
   it('the store keeps them per day, the partial day at the larger, and adds them up by month', () => {

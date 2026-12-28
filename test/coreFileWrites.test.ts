@@ -87,6 +87,20 @@ describe('atomic core-file replacement', () => {
       expect(readFileSync(destination, 'utf8')).toBe(content);
     });
 
+    it.each(['a file', 'a link that leads nowhere'])((large ? 'large' : 'small') + ' guarded saves over nothing refuse %s that came since', async found => {
+      const { home, provider } = fixture();
+      const destination = join(home, 'MEMORY.md');
+      const save = () => writeFileInAgent(provider, 'fixture', destination, Buffer.from(content).toString('base64'), {}, { sha256: null });
+      if (found === 'a file') writeFileSync(destination, 'New memory'); else symlinkSync(join(home, 'gone'), destination);
+      const refused = await save();
+      expect([refused.code, refused.stderr.trim()]).toEqual([3, 'it changed meanwhile']);
+      if (found === 'a file') expect(readFileSync(destination, 'utf8')).toBe('New memory');
+      expect(readdirSync(home).sort()).toEqual(['MEMORY.md', 'bin']);
+      rmSync(destination);
+      expect((await save()).code).toBe(0);
+      expect(readFileSync(destination, 'utf8')).toBe(content);
+    });
+
     it.each([false, true])((large ? 'large' : 'small') + ' verifies publication even if rename reports success (guarded: %s)', async guarded => {
       const { home, provider } = fixture();
       const destination = join(home, 'MEMORY.md');

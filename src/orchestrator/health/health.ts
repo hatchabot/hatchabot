@@ -32,6 +32,11 @@ import type { Agent, AgentHealth } from '../../domain/types.js';
 // finding of each line), anchored at both ends: a keyword anywhere hid a new
 // finding that merely named the token, such as a world-readable
 // gateway.auth.token (A072). And nothing above a warning is ever muted.
+//
+// What stands between two parts of a line has a bound: the agent's container
+// writes this text, and four open wildcards took time by the fourth power of
+// its length: a finding of 12 KB held the whole server for over four seconds
+// (HB-2161).
 const MUTED = [
   {
     // Hatchabot seeds gateway/bot tokens into openclaw.json on the private
@@ -41,7 +46,7 @@ const MUTED = [
       /^(?:WARNING: )?openclaw\.json contains plaintext secret-bearing config(?: fields)?\.?$/,
       /^Paths: [\w.*[\]-]+(?:, [\w.*[\]-]+)*(?: \(\+\d+ more\))?$/,
       /^Agents or workspace tools that can read config files may see these API keys\/tokens\.$/,
-      /^Migrate them to SecretRefs with [^\n]*openclaw secrets configure[^\n]*, then verify with [^\n]*openclaw secrets audit --check[^\n]*\.$/,
+      /^Migrate them to SecretRefs with [^\n]{0,80}openclaw secrets configure[^\n]{0,80}, then verify with [^\n]{0,80}openclaw secrets audit --check[^\n]{0,80}\.$/,
       // An agent with a console binds "auto" inside its container, behind its
       // password or the doorman's proxy auth; the host publishes the port on
       // loopback only (configWriter.buildConfigCommands). The no-auth variant

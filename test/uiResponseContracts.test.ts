@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { runInNewContext } from 'node:vm';
 import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,6 +11,7 @@ import type { testWorld } from './helpers/testWorld.js';
 
 // Common GET fixtures in scripts/ui/: the fields used by the page, independent
 // of their invented values. A populated fleet, machine and source exercise rows too.
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
 const string = expect.any(String), bool = expect.any(Boolean), list = expect.any(Array);
 const row = (fields: Record<string, unknown>) => ({
   asymmetricMatch: (rows: unknown) => Array.isArray(rows) && rows.length > 0 &&
@@ -221,10 +223,10 @@ it('the actual pilot fleet serves the saved SOUL.md through the editor route', a
     registered = await pilot.register();
     const file = await pilot.f.inject({ method: 'GET', url: '/v1/agents/a1/files/SOUL.md' });
     expect(file.statusCode).toBe(200);
-    expect(file.json()).toEqual({ name: 'SOUL.md', content: 'Garden notebook for this household.' });
+    expect(file.json()).toEqual({ name: 'SOUL.md', content: 'Garden notebook for this household.', revision: sha256('Garden notebook for this household.') });
     const memory = await pilot.f.inject({ method: 'GET', url: '/v1/agents/a1/files/MEMORY.md' });
     expect(memory.statusCode).toBe(200);
-    expect(memory.json()).toEqual({ name: 'MEMORY.md', content: 'The seedlings need water.' });
+    expect(memory.json()).toEqual({ name: 'MEMORY.md', content: 'The seedlings need water.', revision: sha256('The seedlings need water.') });
   } finally { await closeWorld(pilot, registered); }
 });
 

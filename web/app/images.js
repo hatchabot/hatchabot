@@ -274,6 +274,8 @@ async function promoteImage(tag) {
  * when Settings opens on it (openAiDlg('runtime') with the drawer open): it returned unread there, and the tab said
  * nothing (HB-1510); only the reads after it wait for Settings to be open. A read that answers once its poll was
  * stopped draws nothing: an older one, come last, put "Building an image…" back over the newer one's line (HB-1624).
+ * A read that fails (the server restarting, the network gone for a moment) is asked again: it used to be the last, and
+ * the line stayed at "Building an image…" when the build had ended. Only an answer that will not change ends it.
  */
 function pollBaseBuild() {
   rtBuildPoll?.();
@@ -290,8 +292,8 @@ function pollBaseBuild() {
       $('rtBuildLog').hidden = !line;
       if (b.running) return false;
       if (b.ok) loadRuntimeImages();
-    } catch { /* not host owner / transient */ }
-    return true;
+      return true;
+    } catch (e) { return e.status >= 400 && e.status < 500; } // not the machine's owner
   }, { every: 3000, until: () => !$('aiDlg').open });
 }
 /** GET /v1/runtime/build in a line (html`…`): the build running, or how the last one ended; '' before the first since the start. */
@@ -484,7 +486,7 @@ async function loadDerivedImages() {
       const key = img.name.replace(/[^a-z0-9]/gi, '_');
       return html`<tr>
         <td><b>${img.name}</b><div class="sub"><code title="${img.tag}">${imageTagOf(img.tag)}</code></div></td>
-        <td>${kind}<div class="sub">${img.builtAt ? `built ${img.builtAt.slice(0, 10)}` : 'never built'}</div>${builtOn}</td>
+        <td>${kind}<div class="sub">${img.builtAt ? `built ${localDay(img.builtAt)}` : 'never built'}</div>${builtOn}</td>
         <td>${contents}${under}<div class="sub">FROM ${imageTagOf(img.base)}</div></td>
         <td>${who}</td>
         <td><div class="rt-acts">

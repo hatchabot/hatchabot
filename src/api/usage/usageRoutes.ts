@@ -18,11 +18,14 @@ import { ownerIdOf } from '../principal.js';
 import { MACHINE_OWNER_ONLY, queryLimit, type RouteContext } from '../routeContext.js';
 
 // ---- budgets (budgets.ts, docs/features.md "Budgets") -------------------
+/** One of the two may be left out: it stays as it is (the page sends only what was changed in its row, HB-2206). */
 const budgetBody = z.object({
-  usd: z.number().min(MIN_BUDGET).max(MAX_BUDGET).nullable(),
+  usd: z.number().min(MIN_BUDGET).max(MAX_BUDGET).nullable().optional(),
   atLimit: z.enum(['warn', 'pause', 'cheaper']).optional(),
   why: z.string().max(400).optional(),
-});
+}).refine((b) => b.usd !== undefined || b.atLimit !== undefined);
+/** What to do at the limit, alone, where there is no budget (any more). The page reads its row again on this `code`. */
+const NO_BUDGET = (name: string) => ({ error: `${name} has no monthly budget now. To set one, give an amount.`, code: 'no-budget' });
 /**
  * "Tell me every $X" (budgets.ts): a message and an Alerts line each time
  * the month's spend passes the next multiple of `every` (at most one an
@@ -236,9 +239,10 @@ export function registerUsageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     const parsed = budgetBody.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(400).send({ error: `usd: a number from ${MIN_BUDGET} to ${MAX_BUDGET} (US dollars a month), or null to remove it; atLimit: "warn", "pause" or "cheaper".` });
     const meta = ledgerMeta(req, 'budget');
-    // An action left out is the one stored, read with the write (HB-1709).
+    // An amount or an action left out is the one stored, read with the write (HB-1709, HB-2206).
     ownerReplyFor(req, agent.id);
-    const set = await ctx.usage.budgets.setAgentBudget(agent, { usd: parsed.data.usd, ...(parsed.data.atLimit ? { atLimit: parsed.data.atLimit } : {}), ...(parsed.data.why !== undefined ? { why: parsed.data.why } : {}) }, meta);
+    const set = await ctx.usage.budgets.setAgentBudget(agent, parsed.data, meta);
+    if (set.refused === 'no-budget') return reply.code(409).send(NO_BUDGET(`"${agent.name}"`));
     if (set.refused) return reply.code(400).send({ error: 'Your Hatchabot agent is never paused or moved to another model by a budget (it is how you manage the others): its budget can only warn.' });
     const { budget: b, view, now } = set;
     return { budget: view ?? null, message: withNote(budgetMessage(`"${agent.name}"`, b ? { usd: b.usd, atLimit: b.atLimit } : null, view), b ? notesFor(priceNoteOf(agent, now), chatNoteOf(agent.ownerId, agent.id)) : '') };
@@ -248,8 +252,10 @@ export function registerUsageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     if (!ownsLocalHost(req)) return reply.code(403).send({ error: MACHINE_OWNER_ONLY });
     const parsed = budgetBody.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(400).send({ error: `usd: a number from ${MIN_BUDGET} to ${MAX_BUDGET} (US dollars a month), or null to remove it; atLimit: "warn", "pause" or "cheaper".` });
-    const { view: v, atLimit } = await ctx.usage.budgets.setMachineBudget(ownerIdOf(req), parsed.data.usd, parsed.data.atLimit, ledgerMeta(req, 'budget').by);
-    return { ...v, message: withNote(budgetMessage('This Hatchabot', parsed.data.usd === null ? null : { usd: parsed.data.usd, atLimit }, v.budget), parsed.data.usd === null ? '' : notesFor(machinePriceNote(), chatNoteOf(ownerIdOf(req)))) };
+    const set = await ctx.usage.budgets.setMachineBudget(ownerIdOf(req), parsed.data.usd, parsed.data.atLimit, ledgerMeta(req, 'budget').by);
+    if (!set) return reply.code(409).send(NO_BUDGET('This Hatchabot'));
+    const { view: v, usd, atLimit } = set;
+    return { ...v, message: withNote(budgetMessage('This Hatchabot', usd === null ? null : { usd, atLimit }, v.budget), usd === null ? '' : notesFor(machinePriceNote(), chatNoteOf(ownerIdOf(req)))) };
   });
 
   app.put<{ Params: { id: string } }>('/v1/agents/:id/spend-alert', async (req, reply) => {

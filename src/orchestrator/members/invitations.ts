@@ -180,7 +180,7 @@ export function createInvitations(deps: InvitationsDeps): Invitations {
     // Web chat is used signed in: with one shared password there is nobody
     // else to sign in as (2026-09-29).
     if (opts.webChat && (deps.authMode() ?? 'password') === 'password') {
-      return invalid('Chat on the web needs people to sign in to this Hatchabot — switch it to accounts or Google sign-in first (⚙ Settings → Access).');
+      return invalid('Chat on the web needs people to sign in to this Hatchabot — switch it to accounts or Google sign-in first (⚙ Settings → You).');
     }
     // Your Hatchabot agent runs your whole machine: nobody else is ever let in,
     // by any door (2026-09-30 — only web-chat invites refused it before).

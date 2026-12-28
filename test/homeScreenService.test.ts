@@ -245,6 +245,9 @@ describe('planned agents', () => {
     w.agent('a', 'Kitchen helper', { archived: true });
     expect(w.h.plans.add(OWNER, { name: '   ' })).toEqual({ ok: false, status: 400, error: 'Give the planned agent a name.' });
     expect(w.h.plans.add(OWNER, { name: 'kitchen HELPER' })).toEqual({ ok: false, status: 409, error: 'You already have an agent called "Kitchen helper" (archived). Plan another name.' });
+    // Not one Create would refuse for its slug, which an agent renamed since still has (HB-2185).
+    w.store.insertAgent({ ...w.store.getAgent('a')!, id: 'r', name: 'Cooking', slug: 'pantry' });
+    expect(w.h.plans.add(OWNER, { name: 'Pantry' })).toEqual({ ok: false, status: 409, error: '"Pantry" would need the short name "pantry", which your agent "Cooking" (archived) has kept since it was made. Plan another name.' });
     const r = w.h.plans.add(OWNER, { name: '  Garden planner ', note: ' for spring ' });
     expect(r).toMatchObject({ ok: true, body: { todo: { name: 'Garden planner', note: 'for spring' } } });
     expect(w.h.plans.list(OWNER).map((t) => t.name)).toEqual(['Garden planner']);

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { processAlive } from '../../domain/processAlive.js';
 import type { ImageBuilds } from '../../providers/provider.js';
 import type { ConsoleImageDigests } from '../../store/consoleImageDigests.js';
+import { trackedWork } from '../../util/appShutdown.js';
 import { cachedReads } from '../../util/queues.js';
 
 interface Entry { path: string; size: number; sha256: string }
@@ -81,6 +82,8 @@ export class ControlUiCopies {
     private readonly root: string,
     private readonly digests: Pick<ConsoleImageDigests, 'get' | 'pin'>,
     private readonly checkMounts?: () => Promise<void>,
+    /** The images our machines have, named or on a container, by the start of their ids. Rejects when one does not say. */
+    private readonly imagesHeld?: () => Promise<string[]>,
   ) {}
 
   async get(imageId: string, source?: Pick<ImageBuilds, 'copyControlUi'>): Promise<ControlUiCopy> {
@@ -116,6 +119,9 @@ export class ControlUiCopies {
             entries = await verify(dest, digest); // earlier copy or concurrent publication
           }
         } finally { await rm(temp, { recursive: true, force: true }); }
+        // The folder grows here and nowhere else, by some 60 MB an image. A machine
+        // that did not say what it has: they all stay, and the next new copy asks again.
+        void trackedWork(() => this.#dropUnheld(imageId)).catch(() => {});
       }
       return {
         digest: path => entries.get(path)?.sha256,
@@ -131,5 +137,22 @@ export class ControlUiCopies {
       };
     });
     return verified;
+  }
+
+  /** Remove the copies of images that no machine has any more. One wanted again after all is copied again. */
+  async #dropUnheld(justCopied: string): Promise<void> {
+    if (!this.imagesHeld) return;
+    // Listed before the machines are asked: a copy made meanwhile is of an image they may not have named yet.
+    const copies = (await readdir(this.root)).filter(name => /^[a-f0-9]{64}$/.test(name) && name !== justCopied.slice(7));
+    if (!copies.length) return;
+    const held = await this.imagesHeld();
+    for (const name of copies.filter(c => !held.some(id => c.startsWith(id)))) {
+      // Out of the way in one step, under the name an interrupted copy has: a reader finds all of it or none.
+      const temp = await mkdtemp(join(this.root, `.copy-${process.pid}-`));
+      try {
+        await rename(join(this.root, name), join(temp, 'ui'));
+        this.#verifiedCopies.forget('sha256:' + name);
+      } catch { /* gone already, or it stays until the next new copy */ } finally { await rm(temp, { recursive: true, force: true }); }
+    }
   }
 }

@@ -72,13 +72,13 @@ export function createTailscaleSetup(deps: TailscaleSetupDeps): TailscaleSetup {
       address.saw(found.url);
       const proxyPort = deps.proxyPort();
       const listener = deps.proxyListener();
-      // Another program's entry at the app's port holds the tailnet address itself and nothing reaches Hatchabot
+      // Another program's entry holds the tailnet address itself and nothing reaches Hatchabot
       // (HB-2057): the way on takes another HTTPS port, never that program's address. With 443 free, Turn on as before.
       const atRoot = (found.others ?? []).filter(takesTailnetRoot);
       const elsewhere = atRoot.length > 0 && !found.serving;
       return {
         ...found, port, proxyPort, serveCommand: elsewhere ? serveElsewhereCommand(proxyPort) : serveCommand(proxyPort), publicUrl: address.appUrl(),
-        ...(elsewhere ? { othersWhy: otherProgramWords(atRoot, deps.mainAddresses()) } : {}),
+        ...(elsewhere ? { othersWhy: otherProgramWords(atRoot, deps.mainAddresses(), proxyPort) } : {}),
         proxyListening: listener?.listening === true, ...(listener?.error ? { proxyError: listener.error } : {}),
         ...((deps.platform ?? process.platform) === 'darwin' ? { mac: true } : {}),
       };
@@ -104,11 +104,17 @@ export function createTailscaleSetup(deps: TailscaleSetupDeps): TailscaleSetup {
         deps.warn({ error }, 'tailscale.serve_no_listener');
         return { ok: false, refusal: { error, noListener: true } };
       }
-      // Another program's entry at the app's own port holds the tailnet address itself (443, `/`; HB-2057): turning
-      // serve on would take it. One elsewhere (another HTTPS port, a path) leaves 443 free, and Turn on goes ahead.
+      // Another program's entry holds the tailnet address itself (443, `/`; HB-2057), at whatever port of this machine it
+      // answers: turning serve on would take it. One elsewhere (another HTTPS port, a path) leaves 443 free, and Turn on
+      // goes ahead. What cannot be read may be another program's too.
+      if (!before.serving && before.unread) {
+        const error = 'Tailscale did not say what it serves now, so Hatchabot cannot tell whether another program has your tailnet address. Check that tailscale serve status --json answers, then try again.';
+        deps.warn({ error }, 'tailscale.serve_unread');
+        return { ok: false, refusal: { error } };
+      }
       const atRoot = (before.others ?? []).filter(takesTailnetRoot);
       if (!before.serving && atRoot.length) {
-        const error = otherProgramWords(atRoot, deps.mainAddresses());
+        const error = otherProgramWords(atRoot, deps.mainAddresses(), port);
         deps.warn({ error }, 'tailscale.serve_other_program');
         return { ok: false, refusal: { error, command: serveElsewhereCommand(port) } };
       }
@@ -132,7 +138,7 @@ export function createTailscaleSetup(deps: TailscaleSetupDeps): TailscaleSetup {
         if (!r.moved.length || after.oldPort) {
           // Another program's entry at that port (HB-2057) is named, with the way on that leaves it be.
           const theirs = !r.error && !!r.others?.length;
-          const error = r.error ?? (theirs ? otherProgramWords(r.others!, deps.mainAddresses())
+          const error = r.error ?? (theirs ? otherProgramWords(r.others!, deps.mainAddresses(), port)
             : `Tailscale still sends something to port ${deps.port()} from an entry Hatchabot does not move (a Funnel entry, say): run tailscale serve status to see it.`);
           deps.warn({ error, moved: r.moved }, 'tailscale.serve_repoint_failed');
           return { ok: false, refusal: { error, ...(theirs && r.others!.some(takesTailnetRoot) ? { command: serveElsewhereCommand(port) } : {}) } };

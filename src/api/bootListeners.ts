@@ -11,7 +11,8 @@ import type { RoutesHandle } from './routes.js';
 interface BootListeners {
   app: FastifyInstance;
   shutdown: AppShutdown;
-  notifyOwners(warning: string): void;
+  /** `once`: not again while the same words are among someone's notices, seen or not (what a person may have chosen). */
+  notifyOwners(warning: string, once?: 'public.beside'): void;
   publicAccess: PublicAccessApi;
   routes: RoutesHandle;
   port: number;
@@ -102,7 +103,7 @@ export function listenerPhase(plan: StartPlan, inputs: () => BootListeners): Sta
     }
 
     async function openSavedPublicListener() {
-      const { app, shutdown, publicAccess } = deps;
+      const { app, shutdown, publicAccess, notifyOwners, routes } = deps;
       // Public access (docs/public-access.md): off unless HATCHABOT_PUBLIC_ACCESS says
       // otherwise. When it is on, the public listener opens on loopback for
       // Tailscale Funnel, and serves only while every safeguard holds: with one
@@ -115,6 +116,13 @@ export function listenerPhase(plan: StartPlan, inputs: () => BootListeners): Sta
         if (!r.listening) app.log.error({ error: r.error }, 'public access is on but its listener did not open: nothing is served at the public address');
         else if (!st.serving) app.log.error({ failing: st.failing.map((c) => `${c.letter}. ${c.title}`) }, 'public access is on but REFUSED: fix the safeguards listed (hatchabot doctor), or turn it off (hatchabot reach off)');
         else app.log.warn({ url: st.url, port: st.port }, 'public access is ON: this Hatchabot\'s sign-in page is reachable from the internet');
+        // An On from before HB-2109 may have put another program's pages on the internet with it. Said, and never undone here: they may be meant.
+        void routes.publicBeside().then((beside) => {
+          if (!beside) return;
+          app.log.warn(`public.beside: ${beside.words}`);
+          // A notice holds 1,000 characters: one that would be cut, in the middle of a command, names the number and where the rest is.
+          notifyOwners(beside.words.length <= 1000 ? beside.words : `${beside.count} paths of other programs are on the internet at the same port as Hatchabot's public address. hatchabot reach status names them, with the commands that move them.`, 'public.beside');
+        }).catch((err: unknown) => app.log.warn({ code: switchErrorCode(err) }, 'public.beside_unread'));
       }
     }
 

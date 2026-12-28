@@ -483,6 +483,9 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
     WHEN NEW.machine_rev IS OLD.machine_rev AND (NEW.base IS NOT OLD.base OR NEW.base_packages IS NOT OLD.base_packages
       OR NEW.dockerfile IS NOT OLD.dockerfile OR NEW.built_at IS NOT OLD.built_at)
     BEGIN UPDATE derived_images SET machine = NULL WHERE name = NEW.name; END` },
+  // When an attachment's "no send" was put in place in the agent itself (HB-2116). NULL on every row from before: no release
+  // before this one did, whatever gmail_no_send said. An older release after a rollback leaves it (noSendInPlace, connectionStore.ts).
+  { n: 162, additive: true, sql: `ALTER TABLE agent_connections ADD COLUMN no_send_at TEXT` },
   // ↑ Append the next step above this line, with the next number. Then run
   //   test/schemaVersion.test.ts: it prints the fingerprint line to record.
 ];

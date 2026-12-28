@@ -125,7 +125,7 @@ size, and writes can continue beyond it.
 
 **P0 — do these or the member is not safe:**
 1. **Run identity mode** (`HATCHABOT_AUTH=identity`) and **confirm you own the
-   local host** (Settings → hosts shows it as yours) — i.e. you signed in first.
+   local host** (Settings → Hosts shows it as yours) — i.e. you signed in first.
 2. **Never mark a machine-login AI source Shared.** Share only setup-token — or
    better, give the member their own API-key profile.
 3. **Review the 10-agent member limit.** Set `HATCHABOT_MAX_AGENTS_PER_ACCOUNT` lower if needed.

@@ -17,6 +17,7 @@ import { principalOf } from '../src/api/principal.js';
 import { requestLogSerializer } from '../src/api/requestLog.js';
 import { readSigninKey, verifySigninToken } from '../src/api/signIn/signinLink.js';
 import { Store } from '../src/store/store.js';
+import { fullDisk } from './helpers/fullDisk.js';
 import { viaServe } from './helpers/viaServe.js';
 
 /**
@@ -162,6 +163,17 @@ describe('a sign-in link (accounts mode)', () => {
     expect(again.statusCode).toBe(400);
     expect(again.body).toMatch(EXPIRED);
     expect(cookieOf(again)).toBe('');
+  });
+
+  it('is refused on a full disk, which cannot mark it as used, and is good once there is room (HB-2167)', async () => {
+    const { f, store } = await accountsApp();
+    const t = tok();
+    const freeDisk = fullDisk(store.rawDb());
+    const refused = await open(f, t);
+    expect([refused.statusCode, cookieOf(refused)]).toEqual([500, '']);
+    freeDisk();
+    expect((await open(f, t)).statusCode).toBe(303);
+    expect((await open(f, t)).statusCode).toBe(400);
   });
 
   it('a link may live at most 10 minutes', async () => {

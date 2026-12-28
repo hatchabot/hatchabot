@@ -9,6 +9,7 @@ import { embedKeyHash } from '../src/embedder/embedder.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 import { createOperationRecorder, beginOperation, newBootForTests } from '../src/orchestrator/coordination/operations.js';
 import { recoverOperation, resumeOperations, retryHeldOperations } from '../src/orchestrator/lifecycle/operationsResume.js';
+import { isBusy } from '../src/orchestrator/coordination/busy.js';
 import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
 import * as connections from '../src/orchestrator/google/googleConnections.js';
 import * as readiness from '../src/orchestrator/provisioning/readiness.js';
@@ -17,6 +18,7 @@ import { onShell } from './helpers/modelCommands.js';
 import { deferred } from './helpers/agentRoutesWorld.js';
 import { createTrace } from '../src/orchestrator/coordination/trace.js';
 import { quietOperations } from './helpers/quietOperations.js';
+import { until } from './helpers/until.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -217,19 +219,232 @@ it('a budget stop observed during rebuild recovery still settles after a failed 
 });
 
 
-it.each([false, true])('a healthy old container at the replacement name cannot finish a rebuild (matching label %s)', async matching => {
+it('waits for a gateway that is away for a moment as the finish of a rebuild a restart cut off ends (HB-2098)', async () => {
   const w = await makeWorld();
   try {
     const id = await seedRunningAgent(w);
     w.store.setAgentState(id, 'REBUILDING');
     const op = beginOperation(quietOperations(w.store), 'rebuild', id, { buildRevision: 'replacement' });
-    if (matching) w.provider.runtimes.get(w.store.getAgent(id)!.runtimeRef!)!.spec.buildRevision = 'replacement';
+    const { runtimeRef, instanceRef } = await w.provider.provision({ ...w.provider.lastSpec!, buildRevision: 'replacement' });
+    op.step('replacing', { replacementRef: instanceRef });
+    await w.provider.start(runtimeRef);
+    const rt = w.provider.runtimes.get(runtimeRef)!;
+    let waits = 0;
+    newBootForTests();
+    await resumeOperations({ ...context(w),
+      logFor: () => (event) => { if (event === 'runtime.rebuilt') rt.phase = 'restarting'; },
+      sleep: async () => { if (rt.phase === 'restarting' && ++waits === 60) rt.phase = 'running'; } });
+    expect(waits).toBe(60);
+    expect(op.get().status).toBe('succeeded');
+    expect(w.store.getAgent(id)?.state).toBe('RUNNING');
+  } finally { await w.f.close(); }
+});
+
+/**
+ * A rebuild or a setup cut off with its container up and its gateway away: too
+ * busy to answer, or it quit and Docker is starting it again. `back`: it answers.
+ */
+async function cutOff(w: World, what: 'a rebuild' | 'a rebuild not begun' | 'a setup', how: 'busy' | 'restarting', seed: Parameters<typeof seedRunningAgent>[1] = {}) {
+  const id = await seedRunningAgent(w, seed);
+  const ref = w.store.getAgent(id)!.runtimeRef!;
+  const op = beginOperation(quietOperations(w.store), what === 'a setup' ? 'provision' : 'rebuild', id, what === 'a setup' ? {} : { buildRevision: 'replacement' });
+  if (what === 'a setup') w.db!.prepare("UPDATE agents SET state = 'PROVISIONING' WHERE id = ?").run(id);
+  else {
+    w.store.setAgentState(id, 'REBUILDING');
+    w.store.recordRebuildPredecessor(op.id, w.provider.runtimes.get(ref)!.instanceRef);
+  }
+  if (what === 'a rebuild') {
+    const { instanceRef } = await w.provider.provision({ ...w.provider.lastSpec!, buildRevision: 'replacement' });
+    op.step('replacing', { replacementRef: instanceRef });
+    await w.provider.start(ref);
+  }
+  const container = w.provider.runtimes.get(ref)!;
+  let answers = false;
+  if (how === 'restarting') container.phase = 'restarting';
+  else {
+    const status = w.provider.status.bind(w.provider);
+    vi.spyOn(w.provider, 'status').mockImplementation(async (at, ...rest) => {
+      const s = await status(at, ...rest);
+      return !answers && at.split('#')[0] === ref && s.phase === 'running' ? { ...s, healthy: false } : s;
+    });
+  }
+  w.store.updateOperation(op.id, { status: 'interrupted' });
+  newBootForTests();
+  return { id, op, container, back: () => { answers = true; if (how === 'restarting') container.phase = 'running'; } };
+}
+const cutOffs = (['a rebuild', 'a rebuild not begun', 'a setup'] as const).flatMap((what) => (['busy', 'restarting'] as const).map((how) => [what, how] as const));
+
+it.each(cutOffs)('%s a restart cut off waits for its gateway (%s), and goes on once it answers', async (what, how) => {
+  const w = await makeWorld();
+  try {
+    const { id, op, container, back } = await cutOff(w, what, how);
+    const hook = vi.spyOn(readiness, 'runRebuildHook');
+    let waits = 0;
+    await resumeOperations({ ...context(w), sleep: async () => { if (++waits === 60) back(); } });
+    expect(waits).toBeGreaterThanOrEqual(60);
+    expect(w.store.getAgent(id)?.state).toBe('RUNNING');
+    expect(container.phase).toBe('running');
+    // A rebuild not begun runs on as it was, and is owed; the others' last steps ran.
+    expect(op.get().status).toBe(what === 'a rebuild not begun' ? 'rolled_back' : 'succeeded');
+    expect(!!w.store.getAgent(id)?.rebuildOnStart).toBe(what === 'a rebuild not begun');
+    expect(hook).toHaveBeenCalledTimes(what === 'a rebuild not begun' ? 0 : 1);
+  } finally { await w.f.close(); }
+});
+
+it.each(cutOffs.flatMap(([what, how]) => (['the start', 'the ten-minute pass'] as const).map((by) => [what, how, by] as const)))(
+  '%s cut off whose gateway stays away (%s) is stopped before its card says so, by %s', async (what, how, by) => {
+    const w = await makeWorld();
+    try {
+      const { id, op, container } = await cutOff(w, what, how);
+      let waits = 0;
+      await (by === 'the start' ? resumeOperations : retryHeldOperations)({ ...context(w), sleep: async () => { waits++; } });
+      expect(waits).toBe(120);
+      expect(container.phase).toBe('stopped');
+      const why = what === 'a setup' ? 'Setup was interrupted — tap Retry.' : 'The rebuild was interrupted — tap Retry.';
+      expect(w.store.getAgent(id)).toMatchObject({ state: 'FAILED', stateReason: why });
+      expect(op.get()).toMatchObject({ status: 'failed', outcome: why });
+      expect(isBusy(id)).toBe(false);
+    } finally { await w.f.close(); }
+  });
+
+it('a setup that waits for a step from its owner is not waited for, nor stopped, when its gateway is away', async () => {
+  const w = await makeWorld();
+  try {
+    const { id, container } = await cutOff(w, 'a setup', 'restarting');
+    w.store.setAgentPendingAction(id, { type: 'bot_token', instructions: 'paste it' });
+    const sleep = vi.fn(async () => {});
+    await resumeOperations({ ...context(w), sleep });
+    expect(sleep).not.toHaveBeenCalled();
+    expect(container.phase).toBe('restarting');
+    expect(w.store.getAgent(id)).toMatchObject({ state: 'PROVISIONING', pendingAction: { type: 'bot_token' } });
+  } finally { await w.f.close(); }
+});
+
+it('another container that takes the name of a cut-off rebuild while it is waited for is left alone', async () => {
+  const w = await makeWorld();
+  try {
+    const { id, op, container } = await cutOff(w, 'a rebuild', 'restarting');
+    const other = { ...container.spec, buildRevision: 'another' };
+    let waits = 0;
+    await resumeOperations({ ...context(w), sleep: async () => {
+      if (waits++) return;
+      const { runtimeRef } = await w.provider.provision(other);
+      w.provider.runtimes.get(runtimeRef)!.phase = 'restarting';
+    } });
+    expect(op.get()).toMatchObject({ status: 'failed', outcome: expect.stringContaining('could not be identified') });
+    expect(w.provider.runtimes.get(w.store.getAgent(id)!.runtimeRef!)).toMatchObject({ phase: 'restarting', spec: { buildRevision: 'another' } });
+  } finally { await w.f.close(); }
+});
+
+it('a cut-off rebuild whose machine stops answering while it is waited for is left for the next pass', async () => {
+  const w = await makeWorld();
+  try {
+    const { id, op, container, back } = await cutOff(w, 'a rebuild', 'restarting');
+    await resumeOperations({ ...context(w), sleep: async () => { w.provider.statusUnavailable = true; } });
+    expect(op.get().status).toBe('interrupted');
+    expect(w.store.getAgent(id)?.state).toBe('REBUILDING');
+    expect(container.phase).toBe('restarting');
+    w.provider.statusUnavailable = false;
+    back();
+    await retryHeldOperations(context(w));
+    expect(op.get().status).toBe('succeeded');
+    expect(w.store.getAgent(id)?.state).toBe('RUNNING');
+  } finally { await w.f.close(); }
+});
+
+it('a cut-off rebuild is held while its gateway is waited for: the other pass leaves it alone', async () => {
+  const w = await makeWorld();
+  try {
+    const { id, op, container, back } = await cutOff(w, 'a rebuild', 'restarting');
+    const hook = vi.spyOn(readiness, 'runRebuildHook');
+    let other = 0;
+    await resumeOperations({ ...context(w), sleep: async () => {
+      if (other++) return;
+      await retryHeldOperations(context(w));
+      expect(op.get().status).toBe('interrupted');
+      expect(container.phase).toBe('restarting');
+      back();
+    } });
+    expect(op.get().status).toBe('succeeded');
+    expect(w.store.getAgent(id)?.state).toBe('RUNNING');
+    expect(hook).toHaveBeenCalledTimes(1);
+  } finally { await w.f.close(); }
+});
+
+it('two cut-off rebuilds wait for their gateways side by side in the ten-minute pass', async () => {
+  const w = await makeWorld();
+  try {
+    const one = await cutOff(w, 'a rebuild', 'restarting');
+    const two = await cutOff(w, 'a rebuild', 'restarting', { id: 'garden', slug: 'garden', accountId: 'gardenbot' });
+    const asked = new Set<string>();
+    const status = w.provider.status.bind(w.provider);
+    vi.spyOn(w.provider, 'status').mockImplementation(async (at, ...rest) => { asked.add(at.split('#')[0]!); return status(at, ...rest); });
+    await retryHeldOperations({ ...context(w), sleep: async () => {
+      await until('both to be waited for', () => asked.size === 2, { ms: 3000 });
+      one.back();
+      two.back();
+    } });
+    for (const { id, op } of [one, two]) {
+      expect(op.get().status).toBe('succeeded');
+      expect(w.store.getAgent(id)?.state).toBe('RUNNING');
+    }
+  } finally { await w.f.close(); }
+});
+
+it('a cut-off rebuild whose container cannot be stopped is held, not called stopped, and Try again stops it', async () => {
+  const w = await makeWorld();
+  try {
+    const { id, op, container } = await cutOff(w, 'a rebuild', 'restarting');
+    const stop = vi.spyOn(w.provider, 'stop').mockRejectedValue(new Error('fixture stop refused'));
+    await resumeOperations(context(w));
+    expect(op.get()).toMatchObject({ status: 'held', outcome: expect.stringContaining('Could not confirm the runtime stopped'), recovery: { recommended: 'retry' } });
+    expect(w.store.getAgent(id)?.state).toBe('REBUILDING');
+    expect(container.phase).toBe('restarting');
+    await expect(recoverOperation(context(w), op.id, 'retry')).rejects.toMatchObject({ userMessage: expect.stringContaining('Could not confirm the runtime stopped') });
+    expect(op.get().status).toBe('held');
+    stop.mockRestore();
+    await recoverOperation(context(w), op.id, 'retry');
+    expect(container.phase).toBe('stopped');
+    expect(w.store.getAgent(id)).toMatchObject({ state: 'FAILED', stateReason: 'The rebuild was interrupted — tap Retry.' });
+  } finally { await w.f.close(); }
+});
+
+it('a cut-off rebuild under its budget pause, its gateway away for good, is stopped as its pause has it', async () => {
+  const w = await makeWorld();
+  try {
+    const { id, op, container } = await cutOff(w, 'a rebuild', 'restarting');
+    const agent = w.store.getAgent(id)!;
+    const now = Date.now(), at = new Date(now).toISOString(), tz = machineTz();
+    w.store.setCostDays(id, new Map([[dayKey(now, tz), 25]]));
+    w.store.setBudget(id, agent.ownerId, 20, 'pause', at);
+    w.store.addBudgetPause(id, monthKey(now, tz), id, at);
+    op.step('replacing', { budgetResume: true });
+    w.store.updateOperation(op.id, { status: 'interrupted' });
+    await resumeOperations(context(w));
+    expect(op.get()).toMatchObject({ status: 'succeeded', outcome: expect.stringContaining('rebuilt at its next start') });
+    expect(container.phase).toBe('stopped');
+    expect(w.store.getAgent(id)).toMatchObject({ state: 'STOPPED', rebuildOnStart: expect.any(String) });
+  } finally { await w.f.close(); }
+});
+
+it.each([
+  ['running', false], ['running', true], ['restarting', true], ['paused', true],
+] as const)('an old container at the replacement name (%s) cannot finish a rebuild (matching label %s)', async (phase, matching) => {
+  const w = await makeWorld();
+  try {
+    const id = await seedRunningAgent(w);
+    w.store.setAgentState(id, 'REBUILDING');
+    const op = beginOperation(quietOperations(w.store), 'rebuild', id, { buildRevision: 'replacement' });
+    const old = w.provider.runtimes.get(w.store.getAgent(id)!.runtimeRef!)!;
+    if (matching) old.spec.buildRevision = 'replacement';
+    old.phase = phase;
     const hook = vi.spyOn(readiness, 'runRebuildHook');
     newBootForTests();
     await resumeOperations(context(w));
     expect(op.get()).toMatchObject({ status: 'failed', outcome: expect.stringMatching(/Try again.*rebuild/i) });
     expect(w.store.getAgent(id)).toMatchObject({ state: 'FAILED', rebuildOnStart: expect.any(String) });
     expect(hook).not.toHaveBeenCalled();
+    expect(old.phase).toBe(phase);
     const retry = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/provision`, headers: as() });
     expect(retry.statusCode).toBe(202);
     await w.routes!.services.lifecycle.queue.inFlight(id);

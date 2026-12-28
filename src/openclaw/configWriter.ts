@@ -2,6 +2,7 @@ import { channelMediaLimitKey, configKeys, memoryKeyPrefix, needsPortHeal, suppo
 export { memoryKeyPrefix, moveCrossesDown, needsPortHeal, supportsModelPolicy as hasModelPolicy } from './compatibility.js';
 import { BROWSER_CDP_URL, BROWSER_PROFILE } from '../providers/browserContainer.js';
 import { filesMb, FILES_MB_DEFAULT } from '../domain/filesLimit.js';
+import type { GroupAccess } from '../domain/types.js';
 import { WORKSPACE_DIR_TEMPLATE, type OpenClawConfigPatch } from '../providers/provider.js';
 export { WORKSPACE_DIR_TEMPLATE } from '../providers/provider.js';
 import { createHash } from 'node:crypto';
@@ -277,6 +278,54 @@ export function batchConfigCommands(cmds: ConfigCommand[]): ConfigCommand[] {
   flush();
   return out;
 }
+
+/**
+ * The Telegram groups an agent answers in, from the owner's setting and
+ * whether anybody is let in yet: for a build, and for every later change of
+ * who is let in (members.ts, GROUPS_FOLLOW_JS). Written by a build alone, an
+ * agent whose first person was let in after it answered in no group, and one
+ * whose last person was removed answered everybody in the group it was bound
+ * to, both until some later rebuild (HB-2140).
+ *
+ * The people answered in a group are those on the account's `allowFrom`,
+ * never everyone in it (the rule Discord's and Slack's rooms have had;
+ * Telegram's room was `open` until 2026-09-25), and only an @mention wakes it.
+ *  - `members`, the default: any group. It needs the "*" entry: under
+ *    `allowlist` OpenClaw reads an EMPTY map as "no group is allowed"
+ *    (resolveChannelGroupPolicy), so no group ever got an answer while the
+ *    app said "any group — people you admitted" (2026-09-30).
+ *  - `room`: the one chat the owner bound, so the accident blast radius is
+ *    the one room they picked.
+ *  - Nobody let in: none, whatever the setting. A group named by its id has
+ *    no other limit while `allowFrom` is empty: OpenClaw answers all of it.
+ */
+export function telegramGroups(access: GroupAccess | undefined, somebody: boolean): { groupPolicy: 'allowlist' | 'disabled'; groups: Record<string, object> } {
+  const mode = access?.mode ?? 'members';
+  if (somebody && mode === 'members') return { groupPolicy: 'allowlist', groups: { '*': { requireMention: true } } };
+  if (somebody && mode === 'room' && access?.roomId) return { groupPolicy: 'allowlist', groups: { [access.roomId]: { groupPolicy: 'allowlist', requireMention: true } } };
+  return { groupPolicy: 'disabled', groups: {} };
+}
+
+/**
+ * Forget whom OpenClaw's own pairing let in on this volume, at every build.
+ * The build has just written everyone Hatchabot lists into the config; a door
+ * that takes pairing requests lets the approved ones in as well, and an
+ * approval outlives a removal made while its bot was another one or parked.
+ * So somebody the app no longer listed was answered after an Unarchive, or on
+ * a bot changed back, with nothing in the app to show it (HB-2138). Anyone
+ * forgotten here who is not listed knocks like a stranger.
+ * Only the apps Hatchabot writes. 2026.7 keeps the approvals in files, 2026.9
+ * in its state database (a 2026.7 one has a table of the same name with other
+ * columns, or none: nothing to forget there). Failing fails the build.
+ */
+const FORGET_APPROVALS = `node -e '${[
+  'const fs=require("fs");const home="/home/node/.openclaw";const dir=home+"/credentials";',
+  'if(fs.existsSync(dir))for(const f of fs.readdirSync(dir))if(/^(telegram|discord|slack)-.*allowFrom[.]json$/.test(f))fs.unlinkSync(dir+"/"+f);',
+  'const file=home+"/state/openclaw.sqlite";',
+  'if(fs.existsSync(file)){const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(file);db.exec("PRAGMA busy_timeout=5000");let q;',
+  'try{q=db.prepare("delete from channel_pairing_allow_entries where channel_key in (?,?,?)")}catch(e){if(!/no such (table|column)/i.test(String(e&&e.message)))throw e}',
+  'if(q)q.run("telegram","discord","slack")}',
+].join('')}'`;
 
 export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[] {
   const cmds: ConfigCommand[] = [];
@@ -810,31 +859,10 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
     // Group-chat access — written UNCONDITIONALLY (audit 2026-09-04): with an
     // if-guard, clearing the setting back to default skipped the write and a
     // stale open-room entry survived on the durable volume forever — a silent
-    // hole the UI claimed was closed. Absent/`members` converge on OpenClaw's
-    // own default (allowlist: admitted members only; an accidental addee is
-    // ignored). 'room' is deliberately never channel-wide open: exactly one
-    // bound chat id, mention-gated, so the accident blast radius is the one
-    // room the owner picked.
-    // A room admits the people this agent admits (the group allow list falls
-    // back to the DM one), never everyone in it — the rule Discord's and
-    // Slack's rooms have had; Telegram's room was `open` until 2026-09-25.
-    // A room with nobody admitted yet is written closed, like theirs.
-    const admitted = (allowFrom?.length ?? 0) > 0;
-    const policy = groupAccess?.mode === 'off' || (groupAccess?.mode === 'room' && !admitted) ? 'disabled' : 'allowlist';
-    cmds.push({ argv: ['config', 'set', 'channels.telegram.groupPolicy', policy] });
+    // hole the UI claimed was closed.
+    const { groupPolicy, groups } = telegramGroups(groupAccess, !!allowFrom?.length);
+    cmds.push({ argv: ['config', 'set', 'channels.telegram.groupPolicy', groupPolicy] });
     cmds.push({ argv: ['config', 'set', channelMediaLimitKey('telegram'), String(filesMb('telegram', patch.filesMaxMb))] });
-    // `members` (the default) needs a "*" entry to mean anything: under
-    // groupPolicy allowlist, OpenClaw treats an EMPTY groups map as "no group
-    // is allowed" (resolveChannelGroupPolicy → allowed: false), so no group
-    // ever got an answer while the app said "any group — people you
-    // admitted" (2026-09-30). "*" admits the group itself; the senders are
-    // still filtered by the account's allowFrom, and only @mentions wake it.
-    const groups =
-      groupAccess?.mode === 'room' && groupAccess.roomId && admitted
-        ? { [groupAccess.roomId]: { groupPolicy: 'allowlist', requireMention: true } }
-        : policy === 'allowlist' && admitted && groupAccess?.mode !== 'room'
-          ? { '*': { requireMention: true } }
-          : {};
     cmds.push({ argv: ['config', 'set', 'channels.telegram.groups', JSON.stringify(groups), '--replace'] });
   } else {
     // No bot: turn Telegram OFF and empty its accounts, every build. The
@@ -972,6 +1000,7 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
     const binding = hasBinding(patch.agentId, 'telegram', patch.telegram.accountId);
     cmds.push({ argv: ['agents', 'bind', '--agent', patch.agentId, '--bind', `telegram:${patch.telegram.accountId}`], optional: true, skipIf: binding, verify: binding });
   }
+  cmds.push({ argv: [], rawShell: FORGET_APPROVALS });
   // The owner is the owner: written every build (a plain set, so it rides the
   // batch that runs anyway), so OpenClaw's pairing never promotes the first
   // member approved (2026-09-29).

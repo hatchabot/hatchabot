@@ -146,6 +146,13 @@ describe('a certificate the CLI cannot use for its install is said, never taken 
   }, 60_000);
 });
 
+it('login --email on a server with accounts says to sign in with a token, not to set a shared password it has not got (HB-2149)', () => {
+  const r = cli(newHome().home, [accounts], ['login', '--email', 'member@example.org'], {}, 'made-up-password\n');
+  expect(r.status).toBe(1);
+  expect(r.stderr).toMatch(/with a token.*run: hatchabot login\n.*Security → New token/);
+  expect(r.stderr).not.toMatch(/shared password|HATCHABOT_PASSWORD/);
+}, 60_000);
+
 describe('adopt (HB-0542, HB-0543, HB-0544)', () => {
   const agent = { id: 'agent-0001-test', name: 'Kitchen Helper', slug: 'kitchen-helper', state: 'RUNNING' };
   const waiting = { ...agent, state: 'PROVISIONING', pendingAction: { type: 'bot_token', instructions: 'made-up' } };

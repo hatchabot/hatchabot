@@ -1,10 +1,25 @@
 import type Database from 'better-sqlite3';
 import type { Agent } from '../domain/types.js';
 
-/** Attachments owed a client's last saved secret (kind, client id): never imported, or imported before it (HB-0463). */
-const OWED_CLIENT_SECRET = `agent_connections ac JOIN connections c ON c.id = ac.connection_id JOIN agents a ON a.id = ac.agent_id
-       WHERE c.kind = ? AND c.client_id = ? AND c.client_secret_at IS NOT NULL
-         AND (ac.materialized_at IS NULL OR ac.materialized_at < c.client_secret_at)`;
+/** The attachments of a client's connections (kind, client id), each with its agent. */
+const CLIENT_ATTACHMENTS = `agent_connections ac JOIN connections c ON c.id = ac.connection_id JOIN agents a ON a.id = ac.agent_id
+       WHERE c.kind = ? AND c.client_id = ?`;
+/** One owed the client's last saved secret: never imported, or imported before it (HB-0463). */
+const OWED_CLIENT_SECRET = `(c.client_secret_at IS NOT NULL AND (ac.materialized_at IS NULL OR ac.materialized_at < c.client_secret_at))`;
+/**
+ * One owed the account's last sign-in: connected again since the agent took it, or, never having taken it, since it was
+ * attached (HB-1574). An attachment from before either was recorded is not known to be behind, as the page has it.
+ */
+const OWED_SIGN_IN = `COALESCE(ac.materialized_at, ac.attached_at) < c.created_at`;
+
+/**
+ * Whether an attachment's "no send" is in place in its agent (HB-2116): put
+ * there with the import the agent holds, or after it. The owner's choice
+ * (gmail_no_send) alone says nothing of the agent, nor does an account
+ * imported since by a release from before `no_send_at`, which put none there.
+ */
+export const noSendInPlace = (r: { gmail_no_send: number; no_send_at: string | null; materialized_at: string | null }): boolean =>
+  !!r.gmail_no_send && !!r.no_send_at && r.no_send_at >= (r.materialized_at ?? '');
 
 /**
  * A deleted connection's refresh token still to end (`connection_cleanups`,
@@ -71,21 +86,22 @@ export class ConnectionStore {
    * secret: never imported, or imported before it. Who is still owed the new
    * secret (HB-0463), and the Connections page's secretPending: with what
    * the delivery judges each agent by, and only `ownerId`'s accounts when it
-   * is given.
+   * is given. With `orSignIn`, those owed their account's last sign-in too.
    */
-  connectionsOwedClientSecret(kind: string, clientId: string, opts: { ownerId?: string } = {}): Array<{ agentId: string; connectionId: string; state: Agent['state']; runtimeRef?: string; migratedTo?: string }> {
+  connectionsOwedClientSecret(kind: string, clientId: string, opts: { ownerId?: string; orSignIn?: boolean } = {}): Array<{ agentId: string; connectionId: string; state: Agent['state']; runtimeRef?: string; migratedTo?: string }> {
     return (this.db.prepare(
-      `SELECT ac.agent_id, ac.connection_id, a.state, a.runtime_ref, a.migrated_to FROM ${OWED_CLIENT_SECRET}
+      `SELECT ac.agent_id, ac.connection_id, a.state, a.runtime_ref, a.migrated_to FROM ${CLIENT_ATTACHMENTS}
+       AND (${OWED_CLIENT_SECRET}${opts.orSignIn ? ` OR ${OWED_SIGN_IN}` : ''})
        ${opts.ownerId === undefined ? '' : 'AND c.owner_id = ?'}
        ORDER BY ac.agent_id, ac.connection_id`,
     ).all(kind, clientId, ...(opts.ownerId === undefined ? [] : [opts.ownerId])) as any[])
       .map((r) => ({ agentId: r.agent_id, connectionId: r.connection_id, state: r.state, runtimeRef: r.runtime_ref ?? undefined, migratedTo: r.migrated_to ?? undefined }));
   }
 
-  /** One attachment, when it is owed the secret (the same rule): when it was last imported, null for never. */
+  /** One attachment, when it is owed the secret or its account's sign-in (the same rules): when it was last imported, null for never. */
   connectionOwedClientSecret(kind: string, clientId: string, agentId: string, connectionId: string): { materializedAt: string | null } | undefined {
     const r = this.db.prepare(
-      `SELECT ac.materialized_at FROM ${OWED_CLIENT_SECRET} AND ac.agent_id = ? AND ac.connection_id = ?`,
+      `SELECT ac.materialized_at FROM ${CLIENT_ATTACHMENTS} AND (${OWED_CLIENT_SECRET} OR ${OWED_SIGN_IN}) AND ac.agent_id = ? AND ac.connection_id = ?`,
     ).get(kind, clientId, agentId, connectionId) as { materialized_at: string | null } | undefined;
     return r ? { materializedAt: r.materialized_at } : undefined;
   }
@@ -245,11 +261,13 @@ export class ConnectionStore {
   attachConnection(agentId: string, connectionId: string, gmailNoSend: boolean): void {
     // attached_at is set on first link and preserved on re-attach (only
     // gmail_no_send changes on conflict) — it records when this agent first
-    // gained the account, not the latest bookkeeping touch.
+    // gained the account, not the latest bookkeeping touch. With sending
+    // allowed, its "no send" is on its way out: no longer known to be in place.
     this.db
       .prepare(
         `INSERT INTO agent_connections (agent_id, connection_id, gmail_no_send, attached_at) VALUES (?, ?, ?, ?)
-         ON CONFLICT(agent_id, connection_id) DO UPDATE SET gmail_no_send = excluded.gmail_no_send`,
+         ON CONFLICT(agent_id, connection_id) DO UPDATE SET gmail_no_send = excluded.gmail_no_send,
+           no_send_at = CASE WHEN excluded.gmail_no_send = 0 THEN NULL ELSE no_send_at END`,
       )
       .run(agentId, connectionId, gmailNoSend ? 1 : 0, new Date().toISOString());
   }
@@ -261,6 +279,27 @@ export class ConnectionStore {
     this.db
       .prepare(`UPDATE agent_connections SET materialized_at = ? WHERE agent_id = ? AND connection_id = ?`)
       .run(at, agentId, connectionId);
+  }
+
+  /**
+   * "No send" put in place in the agent for an attached account at `at`; null,
+   * not known to be: sending allowed again, the volume replaced by a copy, or
+   * the agent's mail tool did not take it or no longer names it.
+   * Never before the import it guards, whatever the clock did in between.
+   */
+  markNoSend(agentId: string, connectionId: string, at: string | null): void {
+    this.db.prepare(`UPDATE agent_connections SET no_send_at = CASE WHEN materialized_at > ? THEN materialized_at ELSE ? END WHERE agent_id = ? AND connection_id = ?`)
+      .run(at, at, agentId, connectionId);
+  }
+
+  /** Attachments with "no send", one agent's or everyone's: whether it is known to be in place, the address, and what the agent is judged by. */
+  attachmentsWithNoSend(agentId?: string): Array<{ agentId: string; connectionId: string; email: string; inPlace: boolean; state: Agent['state']; runtimeRef?: string; migratedTo?: string }> {
+    return (this.db.prepare(
+      `SELECT ac.*, c.email, a.state, a.runtime_ref, a.migrated_to FROM agent_connections ac
+       JOIN connections c ON c.id = ac.connection_id JOIN agents a ON a.id = ac.agent_id
+       WHERE ac.gmail_no_send = 1 ${agentId === undefined ? '' : 'AND ac.agent_id = ?'} ORDER BY ac.agent_id, ac.connection_id`,
+    ).all(...(agentId === undefined ? [] : [agentId])) as any[])
+      .map((r) => ({ agentId: r.agent_id, connectionId: r.connection_id, email: r.email, inPlace: noSendInPlace(r), state: r.state, runtimeRef: r.runtime_ref ?? undefined, migratedTo: r.migrated_to ?? undefined }));
   }
 
   detachConnection(agentId: string, connectionId: string): void {

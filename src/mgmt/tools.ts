@@ -1,7 +1,8 @@
+import { DEFINITION_CHARS } from './answer.js';
 import { REST_TOOLS } from './restTools.js';
 import type { ToolDef } from './toolDefinition.js';
 
-export type { Tier, ToolDef } from './toolDefinition.js';
+export type { Risk, Tier, ToolDef } from './toolDefinition.js';
 
 /**
  * The management broker's tool manifest — the SINGLE source of truth for what
@@ -53,7 +54,7 @@ export const MANIFEST: ToolDef[] = [
   {
     name: 'list_agents',
     tier: 'read',
-    description: "List the owner's agents with state, model, and last-active time.",
+    description: "List the owner's agents with state, model, and last-active time. notAnsweringSince: its container runs, but it has not answered since then. hostUnreachable: its machine isn't answering (dockerDown: Docker on it isn't), so a restart or a rebuild of the agent does not help.",
     input_schema: {
       type: 'object',
       additionalProperties: false,
@@ -154,7 +155,7 @@ export const MANIFEST: ToolDef[] = [
   // ---- mutate tier (propose only; each requires a human confirm) ----
   {
     name: 'start_agent',
-    tier: 'mutate',
+    tier: 'mutate', risk: 'routine',
     description: 'Start a stopped agent. Requires the owner to confirm.',
     input_schema: {
       type: 'object',
@@ -165,7 +166,7 @@ export const MANIFEST: ToolDef[] = [
   },
   {
     name: 'stop_agent',
-    tier: 'mutate',
+    tier: 'mutate', risk: 'disruptive',
     description: 'Stop a running agent. Requires the owner to confirm.',
     input_schema: {
       type: 'object',
@@ -176,7 +177,7 @@ export const MANIFEST: ToolDef[] = [
   },
   {
     name: 'rebuild_agent',
-    tier: 'mutate',
+    tier: 'mutate', risk: 'disruptive',
     description: 'Rebuild an agent (memory kept). Requires the owner to confirm.',
     input_schema: {
       type: 'object',
@@ -187,7 +188,7 @@ export const MANIFEST: ToolDef[] = [
   },
   {
     name: 'set_model',
-    tier: 'mutate',
+    tier: 'mutate', risk: 'disruptive',
     description: "Set an agent's model. Must be one its AI source offers.",
     input_schema: {
       type: 'object',
@@ -198,7 +199,7 @@ export const MANIFEST: ToolDef[] = [
   },
   {
     name: 'approve_member',
-    tier: 'mutate',
+    tier: 'mutate', risk: 'careful',
     description: 'Admit a pending pairing request (reference a code from list_pending).',
     input_schema: {
       type: 'object',
@@ -212,7 +213,7 @@ export const MANIFEST: ToolDef[] = [
   },
   {
     name: 'remove_member',
-    tier: 'mutate',
+    tier: 'mutate', risk: 'careful',
     description: 'Remove a member (reference a userId from list_members).',
     input_schema: {
       type: 'object',
@@ -263,7 +264,7 @@ export const MANIFEST: ToolDef[] = [
   },
   {
     name: 'build_base_candidate',
-    tier: 'mutate',
+    tier: 'mutate', risk: 'careful',
     description:
       'Build a CANDIDATE base image for an OpenClaw version (default: the newest on npm), optionally with extra system packages baked in. Nothing changes for any agent: the fleet keeps its current image until a candidate is tried on one agent and then promoted in the web app. Requires confirm; runs in the background — check get_base_build.',
     input_schema: {
@@ -280,7 +281,7 @@ export const MANIFEST: ToolDef[] = [
   },
   {
     name: 'try_base_candidate',
-    tier: 'mutate',
+    tier: 'mutate', risk: 'careful',
     description:
       "Try a built candidate on ONE running or stopped agent: pin that agent to the candidate's tag and rebuild it if it is running when confirmed (memory kept); a stopped or sleeping one takes it at its next start. Use a tag from list_base_images. Requires confirm.",
     input_schema: {
@@ -292,7 +293,7 @@ export const MANIFEST: ToolDef[] = [
   },
   {
     name: 'end_base_trial',
-    tier: 'mutate',
+    tier: 'mutate', risk: 'disruptive',
     description: 'End a trial on a running or stopped agent: unpin it from its candidate image and rebuild it back onto the fleet default if it is running when confirmed (memory kept); a stopped or sleeping one moves back at its next start. Requires confirm.',
     input_schema: {
       type: 'object',
@@ -303,7 +304,7 @@ export const MANIFEST: ToolDef[] = [
   },
   {
     name: 'build_image',
-    tier: 'mutate',
+    tier: 'mutate', risk: 'careful',
     description:
       'Build a NEW derived image: a name and the Dockerfile lines to append after FROM (apt/pip installs etc.). The owner reviews the snippet on a card; the build runs in the background after confirm — check list_images / get_image_log for the result.',
     input_schema: {
@@ -319,7 +320,7 @@ export const MANIFEST: ToolDef[] = [
   },
   {
     name: 'rebuild_image',
-    tier: 'mutate',
+    tier: 'mutate', risk: 'careful',
     description: 'Rebuild an existing derived image (same Dockerfile), optionally onto a newer base. Requires confirm.',
     input_schema: {
       type: 'object',
@@ -333,7 +334,7 @@ export const MANIFEST: ToolDef[] = [
   },
   {
     name: 'remove_image',
-    tier: 'mutate',
+    tier: 'mutate', risk: 'careful',
     description: 'Delete a derived image. The server refuses while any agent pins it. Requires confirm.',
     input_schema: {
       type: 'object',
@@ -346,7 +347,7 @@ export const MANIFEST: ToolDef[] = [
   // ---- authoring (mutate; one proposal card carries the FULL spec) ----
   {
     name: 'create_agent',
-    tier: 'mutate',
+    tier: 'mutate', risk: 'careful',
     description:
       'Draft a NEW agent for the owner to approve: name, one-line persona, full SOUL.md ' +
       '(identity & instructions), optional AGENTS.md (playbook), and optional setup fields ' +
@@ -362,10 +363,10 @@ export const MANIFEST: ToolDef[] = [
         soul: {
           type: 'string',
           minLength: 1,
-          maxLength: 24000,
+          maxLength: DEFINITION_CHARS,
           description: 'Full SOUL.md content. May contain {{key}} placeholders matching fields.',
         },
-        agents_md: { type: 'string', maxLength: 24000, description: 'Full AGENTS.md content (optional).' },
+        agents_md: { type: 'string', maxLength: DEFINITION_CHARS, description: 'Full AGENTS.md content (optional).' },
         fields: { type: 'array', maxItems: 24, items: SETUP_FIELD },
       },
       required: ['name', 'soul'],
@@ -373,10 +374,11 @@ export const MANIFEST: ToolDef[] = [
   },
   {
     name: 'update_definition',
-    tier: 'mutate',
+    tier: 'mutate', risk: 'careful',
     description:
       "Propose replacing an existing agent's definition: SOUL.md and/or AGENTS.md content " +
-      '(full replacement, not a patch), its one-line persona, and/or its setup-field ' +
+      '(full replacement, not a patch: read the file first, each time (read_agent_file); the owner and the agent change it too), ' +
+      'its one-line persona, and/or its setup-field ' +
       'declarations. The owner sees a diff-style summary and full preview before anything ' +
       'is written; a snapshot is taken automatically so the change is reversible. ' +
       'MEMORY.md is never editable here.',
@@ -385,8 +387,8 @@ export const MANIFEST: ToolDef[] = [
       additionalProperties: false,
       properties: {
         agent: agentRef,
-        soul: { type: 'string', minLength: 1, maxLength: 24000 },
-        agents_md: { type: 'string', minLength: 1, maxLength: 24000 },
+        soul: { type: 'string', minLength: 1, maxLength: DEFINITION_CHARS },
+        agents_md: { type: 'string', minLength: 1, maxLength: DEFINITION_CHARS },
         persona: { type: 'string', maxLength: 4000 },
         fields: { type: 'array', maxItems: 24, items: SETUP_FIELD },
       },
@@ -396,7 +398,9 @@ export const MANIFEST: ToolDef[] = [
 ];
 
 // The one-call tools (restTools.ts) join the menu with the same shape.
-MANIFEST.push(...REST_TOOLS.map(({ name, tier, description, input_schema }) => ({ name, tier, description, input_schema } as ToolDef)));
+MANIFEST.push(...REST_TOOLS.map((t): ToolDef => ({
+  name: t.name, ...(t.tier === 'mutate' ? { tier: t.tier, risk: t.risk } : { tier: t.tier }), description: t.description, input_schema: t.input_schema,
+})));
 
 const BY_NAME = new Map(MANIFEST.map((t) => [t.name, t]));
 

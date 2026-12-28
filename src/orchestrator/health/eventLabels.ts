@@ -222,6 +222,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   // read `toHost`, which nothing sends, so it always said "another host".
   'agent.moved': (d) => `moved to ${String(d.toName ?? d.toHost ?? 'another host')}`,
   'move.leftover': 'a copy that never started may be left on the other machine',
+  'move.not_undone': 'the move could not be undone, and nothing was deleted',
   // Durable operations (operations.ts): a move or an import, step by step.
   'op.started': (d) => `${String(d.label ?? 'an operation')} started`,
   'op.step': (d) => `${String(d.label ?? d.step ?? 'a step')}${d.n ? ` (step ${String(d.n)} of ${String(d.of)})` : ''}`,
@@ -237,7 +238,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'agentsmd.sync_error': 'AGENTS.md did not sync',
   'agentsmd.sync_failed': 'AGENTS.md did not sync',
   'agentsmd.sync_raced': 'AGENTS.md changed while it was being synced — read again',
-  // An AGENTS.md that is not a plain file of its own is left as it is (HB-2061).
+  // An AGENTS.md that is not a plain file of its own (HB-2061), or too large (HB-2162), is left as it is.
   'agentsmd.sync_skipped': (d) => {
     const { what, fix } = notPlainWords('AGENTS.md', d.kind);
     // The budget's sync runs at every start and wake, and once at Hatchabot's start, not only for a new cap.
@@ -247,7 +248,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   },
   'installdocs.skipped': (d) => {
     const { what, fix } = notPlainWords('TOOLS.md', d.kind);
-    return `TOOLS.md is ${what}, which Hatchabot does not read, so the old install notes in it were left as they are — ${fix}`;
+    return `TOOLS.md is ${what}, which Hatchabot does not read, so any old install notes in it were left as they are — ${fix}`;
   },
   'agentsmd.sync_unsure': 'its memory budget was not written into AGENTS.md: a code fence above "Memory budget" does not close the way it opens. Close that fence (the same backticks on a line of their own)',
   'runner_key.public_unchecked': (d) => `the runner key's public half (${String(d.key ?? 'the .pub file')}) was used without checking it against the key: ${String(d.error || 'ssh-keygen did not answer').trim()}`,
@@ -374,6 +375,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'member.windows_closed': 'the door stopped waiting for a removed member',
   'memory.checkpoint_failed': 'the conversation could not be written to memory',
   'memory.checkpoint_notified': 'told about the memory checkpoint',
+  'migrate.bot_not_given_back': 'its shared Telegram bot could not be put back in the pool: it stays with this copy until that is deleted',
   'migrate.done': 'moved to the other server',
   'migrate.exported': 'exported for the move',
   'migrate.landed_despite_error': 'landed on the other server despite an error here',
@@ -520,7 +522,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'app.removed': (d) => `app ${String(d.app ?? '')} stopped (its scheduled commands removed)`,
   'timezone.set': (d) => `its time zone set to ${String(d.now ?? '')}`,
   'owner.command_owner_set': 'you were set as the agent\'s owner in OpenClaw',
-  'cron.retargeted': 'scheduled tasks pointed at the owner\'s chat (they reached no one)',
+  'cron.retargeted': 'scheduled tasks that reached no one go to a chat it is in again',
   'cron.note_set': (d) => (d.on ? 'you will be told on your phone when a scheduled task runs' : 'no more phone notes when a scheduled task runs'),
   'cron.noted': (d) => `${d.told ? 'told you on your phone' : 'could not tell you on your phone'} that "${String(d.task ?? '')}" ${d.status === 'error' ? 'failed' : 'ran'}`,
   'restore.access_read_failed': "could not read who the backup let in",
@@ -573,6 +575,8 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'channel.name_abandoned': "its Telegram bot will not be named: Telegram refuses the bot's token (Settings → Messaging → Telegram)",
   'connection.materialize_failed': (d) => `a Google account could not be put into it${d.error ? ` — ${String(d.error)}` : ''}`,
   'connection.materialized': 'a Google account put into it',
+  'connection.no_send_failed': (d) => `“no send” could not be put in place for a Google account${d.beforeStart ? ' before it started (its start tries again)' : '; it is tried again'}${d.error ? ` — ${String(d.error)}` : ''}`,
+  'connection.no_send_in_place': (d) => `“no send” put in place for a Google account: its mail tool no longer sends from it${d.beforeStart ? ' (before it started)' : ''}`,
   'connection.removed_from_agent': (d) => d.beforeStart
     ? 'a Google account taken out of it before it started (its start takes it out again and confirms it)'
     : d.alreadyGone ? 'a Google account was already gone from it' : 'a Google account taken out of it',
@@ -605,6 +609,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'pool.unused_leases_unsettled': () => 'could not return unused Telegram pool leases at startup',
   'pool.archived_leases_marked': (d) => `${Number(d.count) || 0} pool bot${Number(d.count) === 1 ? '' : 's'} marked as left to a copy. The next Add or restore takes a different bot`,
   'pool.archived_leases_unmarked': () => 'the pool bots could not be marked as left to their copies. The next start tries again.',
+  'pool.dead_spare_skipped': 'a spare bot was passed over: Telegram refuses its token, or this server no longer has it (Settings → Messaging → Telegram shows which)',
   'pool.release_skipped': 'a bot was not put back in the pool: another agent runs on it now',
   'pool.updates_dropped': "a pooled bot's waiting messages were cleared",
   'pool.updates_not_dropped': (d) => `a pooled bot's waiting messages could not be cleared${d.error ? ` — ${String(d.error)}` : ''}`,

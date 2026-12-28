@@ -226,7 +226,7 @@ export function computeUsagePeriod(store: Store, ownerId: string, period: UsageP
   let countingSince: string | undefined;
   for (const a of agents) {
     const p = store.getAIProfile(a.aiProfileId); if (!p) continue;
-    const first = store.firstTokenSampleAt(p.id, new Set([a.id]));
+    const first = store.firstTokenSampleAt(new Set([a.id])).get(p.id);
     if (!first) continue;
     const reach = new Date(Date.parse(first) - FIRST_READ_REACH_MS).toISOString();
     if (!countingSince || reach > countingSince) countingSince = reach;
@@ -321,6 +321,7 @@ export function snapshotDailyUsage(store: Store, now = Date.now()): void {
     const all = [...list, ...gone];
     if (!all.length) continue;
     const ids = new Set(all.map((a) => a.id));
+    const imported = store.usage.importedAt([...ids]);
     const rates = new Map<string, Map<string, number>>();
     const rateOn = (id: string, day: string): number | undefined => {
       if (!rates.has(id)) {
@@ -336,7 +337,8 @@ export function snapshotDailyUsage(store: Store, now = Date.now()): void {
       // The day's own use, from per-sample deltas: differencing lifetime
       // sums counted an agent's whole history on the day it came back from
       // a long stop, or arrived by import (night review, 2026-09-28).
-      const deltas = store.tokenDeltas(ids, startIso).filter((d) => !endIso || d.at < endIso);
+      // So is a first reading's last 8 days, for an agent that came from a copy (HB-2169).
+      const deltas = store.tokenDeltas(ids, startIso).filter((d) => (!endIso || d.at < endIso) && !(d.prevAt < (imported.get(d.agentId) ?? '')));
       // Yesterday with no row (the service was down at midnight, or this is its first
       // day): made from the counters as they stood at midnight, or the backfill wrote
       // nothing (report B48, 2026-10-22).

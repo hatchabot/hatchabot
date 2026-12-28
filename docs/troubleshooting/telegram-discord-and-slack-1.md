@@ -11,7 +11,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** If Invite was opened twice before the first handle question was answered, check whether the browser sent two invitation requests.
 - **Cause:** Answering the earlier question could create an invitation after another opening had taken its place. Only the newer opening could display its link.
 - **Fix:** Cancel the older question. With the fix, ending an invitation dismisses its handle question, including a request to correct an invalid handle.
-- **Fixed in:** — (unreleased, HB-1672)
+- **Fixed in:** `v2.205.0` (HB-1672)
 - **Code:** `web/app/panels.js` — `invite`, `inviteCurrent`
 
 ### Invite loses the handle question or link when a pairing arrives
@@ -19,7 +19,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Open Invite in Sharing. Check whether a new pairing appeared for the same agent while you were entering the handle or waiting for the link.
 - **Cause:** A poll rebuilt the Sharing pane and cancelled work that belonged to the open sheet.
 - **Fix:** With the fix, continue entering the handle or waiting for the link. Closing the sheet, switching agents or losing ownership cancels the pending invitation.
-- **Fixed in:** — (unreleased, HB-1672)
+- **Fixed in:** `v2.205.0` (HB-1672)
 - **Code:** `web/app/sheet.js` — `v2RenderSheet`, `leaveSheet`. `web/app/panels.js` — `invite`, `askHandle`
 
 ### An invitation appears over another agent’s settings, or completing a second factor creates an earlier invitation
@@ -27,11 +27,11 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Check whether you changed agents while the invitation request was pending, or opened Invite again before completing the second factor. Compare the agent and recipient on the link with the settings you have open.
 - **Cause:** The pending result could outlive its originating sheet. A request waiting for the second factor could also retry after a newer invitation replaced it.
 - **Fix:** Open Invite on the intended agent and check the recipient before sharing. With the fix, a superseded opening drops its pending result and cancels its retry.
-- **Fixed in:** — (unreleased, HB-1672)
+- **Fixed in:** `v2.205.0` (HB-1672)
 - **Code:** `web/app/panels.js` — `invite`, `endInviteOpening`, `inviteCurrent`
 
 ### A new agent has no Telegram bot, and no Telegram link to tap
-- **Check:** the agent was made in the app (New agent, a clone, a template, an app from a repo) or drafted by the Hatchabot agent, on v2.176.0 or later, and **Use Telegram** was not ticked; its Telegram tab offers **Connect** and its tile has no Telegram mark. Its results, a scheduled task's among them, arrive in its console conversation (the red dot on its icon).
+- **Check:** the agent was made in the app (New agent, a clone, a template, an app from a repo) or drafted by the Hatchabot agent, on v2.176.0 or later, and **Use Telegram** was not ticked; its Telegram tab offers **Connect** and its tile has no Telegram mark. Its results, a scheduled task's among them, arrive in its console conversation (the blue dot on its icon).
 - **Cause:** a setting, not a fault. Telegram is off unless it is asked for: the web console is how most agents are talked to, and a new agent no longer takes a bot from the pool unless you tick it; one the Hatchabot agent drafts for you starts without one too. The command line keeps its old default (`hatchabot create` takes a bot; `--no-telegram` goes without), and so does the API when a request does not say. The Hatchabot agent was always made without a bot; its own Telegram (for alerts on your phone) is still attached from its Telegram tab.
 - **Fix:** on the agent's Telegram tab, **Connect** (instant from a spare bot in Settings → Messaging, or paste a BotFather token). For the next agent, tick **Use Telegram** in the New agent form.
 - **Fixed in:** `v2.176.0`
@@ -101,7 +101,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/channels/telegramPool.ts` — `release`
 
 ### An archived agent still has its Discord or Slack bot, and Archive again says it is already archived
-- **Check:** Hatchabot restarted while the agent was being archived; its Messaging tab still lists Discord or Slack, and the bot is not in the pool.
+- **Check:** Hatchabot restarted while the agent was being archived; its Discord or Slack tab still shows the bot, and the bot is not in the pool.
 - **Cause:** parking the Discord and Slack bots was the archive route's own last step, so the archive's finish after the restart did not do it.
 - **Fix:** upgrade: the archive's finish parks them, a restart's included. For an agent already affected, unarchive it and archive it again.
 - **Fixed in:** `v2.168.0`
@@ -145,9 +145,16 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### An agent's times are hours off (it thinks it is in UTC)
 - **Check:** `openclaw config get agents.defaults.userTimezone` in the agent (unset before 2.143.0); `date` in its container says UTC.
 - **Cause:** OpenClaw falls back to the process's zone, and containers run on UTC.
-- **Fix:** update to 2.143.0: every agent gets this machine's zone (or `HATCHABOT_TIMEZONE`); running agents take it within a day, or at once after a restart of Hatchabot; `TZ` at the next rebuild.
+- **Fix:** update to 2.143.0: every agent gets this machine's zone (or `HATCHABOT_TIMEZONE`); running agents take it within a day, or a few minutes after a restart of Hatchabot. The container's `TZ` comes at the next rebuild, and with it the hour of its tasks that have no zone of their own (see "A daily task still comes at the old hour" in [Scheduled tasks](scheduled-tasks.md)).
 - **Fixed in:** `v2.143.0`
 - **Code:** `src/orchestrator/schedules/timezone.ts` — `agentTimeZone`; `src/orchestrator/schedules/sweeps.ts` — `retargetCronSweep`
+
+### `HATCHABOT_TIMEZONE` is set, but the agents' shells and some tasks still run on UTC
+- **Check:** the zone is typed in other capitals than its own name (`america/toronto`); `date` in the agent says UTC although it was rebuilt since.
+- **Cause:** the setting was taken as typed. A container's `TZ` is the name of a file, where the capitals count, so its clock fell back to UTC.
+- **Fix:** write the zone as it is spelled (`America/Toronto`), restart Hatchabot and rebuild the agents. Since the fix, any capitals do; the agents built before it still need the rebuild, and say so.
+- **Fixed in:** `v2.212.0` (HB-2198).
+- **Code:** `src/orchestrator/schedules/timezone.ts` — `agentTimeZone`; `src/domain/zoneName.ts` — `spelledZone`
 
 ### An agent I just archived came back ("restoring", or waiting for a bot token)
 - **Check:** its Setup log: "archived", then minutes later a restore; Hatchabot's log shows `POST /v1/agents/<id>/restore` from a browser (nothing restores on its own).
@@ -157,7 +164,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `web/app/templates.js` — `confirmArchive`, `restoreAgent`
 
 ### Archive said "its bot is back in the pool", but the bot is not in the pool
-- **Check:** the agent's bot was one you pasted (not from the pool); its activity says "its bot could not go back to the pool; the token was discarded" (`archive.recycle_failed`) at the archive, and the pool (the machine's Settings → Telegram) does not list the bot.
+- **Check:** the agent's bot was one you pasted (not from the pool); its activity says "its bot could not go back to the pool; the token was discarded" (`archive.recycle_failed`) at the archive, and the pool (Settings → Messaging → Telegram) does not list the bot.
 - **Cause:** the page wrote what should have happened, not what did: parking a pasted bot in the pool can fail (its token could not be read or stored), and the archive goes on without it.
 - **Fix:** upgrade: the archive's answer says where the bot went, and the page says that ("its bot @… could not be put back in the pool"). To use the bot again, paste its token into an agent, or add it to the pool.
 - **Fixed in:** `v2.178.0`
@@ -166,7 +173,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### An unarchived agent hangs in PROVISIONING: "waiting for a bot token"
 - **Check:** after Restore (`hatchabot unarchive`), the Setup log ends with "waiting for a bot token" and Settings → Messaging → Telegram shows no spare bot. From 2.142.0 the same situation shows instead as an Alerts line on a running agent: "No Telegram bot was free — it is running in the web app; attach a bot later".
 - **Cause:** coming back means leasing a new bot, and none was free. Before 2.142.0 unarchive, clone, derive and template import then parked on the paste-a-token step, though nobody had been asked about Telegram.
-- **Fix:** on an older install, `hatchabot skip-telegram <agent>` (or **Continue without Telegram** on its sheet) finishes it web-only, or paste a @BotFather token. From 2.142.0 it goes on web-only by itself; attach a bot when one is free under its settings → Messaging → Telegram (archive or detach another agent to free one, or paste a token).
+- **Fix:** on an older install, `hatchabot skip-telegram <agent>` (or **Continue without Telegram** on its sheet) finishes it web-only, or paste a @BotFather token. From 2.142.0 it goes on web-only by itself; attach a bot when one is free on its Telegram tab (archive or detach another agent to free one, or paste a token).
 - **Fixed in:** `v2.142.0`
 - **Code:** `src/orchestrator/provisioning/setup.ts` — `provisionChannelOrGoWebOnly`, `webOnlyIfNoBot`; `src/store/store.ts` — `telegramSkippedForNoBot`; `src/orchestrator/agentSecrets/botTokenStep.ts` — `telegramSkippedByOwner`
 
@@ -187,7 +194,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### Two agents answer on one bot after you deleted or archived an agent whose downloaded copy runs elsewhere
 - **Check:** the agent was downloaded (or moved by file) while it stood stopped and imported on another Hatchabot; then the stopped original here was deleted or archived, and a new agent here got the same bot (its Messaging row names the same @username as the copy's).
 - **Cause:** delete left a pool bot's lease to go back to the pool, and archive parked even a pasted bot, although a copy elsewhere could be answering on it; the next new agent here leased it.
-- **Fix:** upgrade; such a bot leaves this machine's pool (a pool bot) or is not parked (a pasted one), without a goodbye through it, unless you delete with "recycle the bot" (`?recycleBot=1`). Already doubled: give the agent here another bot (Change bot) and remove the shared one from Settings → Bot pool.
+- **Fix:** upgrade; such a bot leaves this machine's pool (a pool bot) or is not parked (a pasted one), without a goodbye through it, unless you delete with "recycle the bot" (`?recycleBot=1`). Already doubled: give the agent here another bot (Change bot) and remove the shared one from the pool (Settings → Messaging → Telegram).
 - **Fixed in:** `v2.168.0`
 - **Code:** `src/orchestrator/lifecycle/archive.ts` — `leaveBotToCopy`, `copyElsewhere`, `archiveAgent`; `src/orchestrator/lifecycle/agentRecords.ts` — `bot.not_parked`
 
@@ -243,7 +250,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### After unlinking your Discord, an agent still admits it, and unlinking again does nothing
 - **Check:** Settings → You said "Unlinked." (before v2.166.0), yet one agent still answers your Discord DMs without asking "That's me". The agent runs on a runner that was asleep, or Docker was down, at the time; the log has `channel.unlink_scrub_failed` for it. Unlink again and it says it has no Discord to unlink (`agents: 0`). Or: two agents knew you under two different Discord ids (you linked another account on one), and the second id still works on its agent.
 - **Cause:** the unlink dropped every agent's binding first and then scrubbed the agents' allowlists on their volumes, where the pairing approval lives and survives a rebuild. A scrub that failed was only logged; the binding it needed to retry was gone. And it took one id (the newest binding) and scrubbed that from every agent, so an agent that knew you under another id kept it.
-- **Fix:** upgrade, then unlink again. Each agent is now scrubbed of the id it knows, and its binding goes only once the scrub is done; when an agent cannot be reached the reply names it (`unlinked: false`, `failed`) and the rest are done, so unlinking again finishes it when the machine is awake. On an older version, or for an agent that lost its binding already: remove your Discord id from that agent by hand (Access → the member's channels), or rebuild it after removing the approval from `credentials/discord-*-allowFrom.json` on its volume.
+- **Fix:** upgrade, then unlink again. Each agent is now scrubbed of the id it knows, and its binding goes only once the scrub is done; when an agent cannot be reached the reply names it (`unlinked: false`, `failed`) and the rest are done, so unlinking again finishes it when the machine is awake. On an older version, or for an agent that lost its binding already: take your Discord id out of `credentials/discord-*-allowFrom.json` on its volume by hand, then rebuild it.
 - **Fixed in:** `v2.166.0`
 - **Code:** `src/api/chat/channelRoutes.ts` — `/v1/account/discord`; `src/orchestrator/members/roster.ts` — `forgetDiscord`; `src/orchestrator/members/members.ts` — `allowlistScrubScript`; `src/store/store.ts` — `unbindMemberIdentity`, `memberIdentities`
 
@@ -273,7 +280,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the person still has web chat on one agent, but their only seat linked to the offered Discord or Slack identity was removed on another agent.
 - **Cause:** the known-person list combined an active seat with a chat identity retained on a removed seat.
 - **Fix:** use a fresh invite for the intended chat app. If the person was already added to another agent in error, remove them there. After upgrading, the list uses each identity only while its own seat is active.
-- **Fixed in:** — (unreleased, HB-1660).
+- **Fixed in:** `v2.204.0` (HB-1660).
 - **Code:** `src/store/memberStore.ts` — `knownPeopleFor`; `src/orchestrator/members/roster.ts` — `addKnown`
 
 ### "Add someone you know" fails with "UNIQUE constraint failed: memberships.agent_id, memberships.user_id" for a person removed from this agent before
@@ -287,13 +294,13 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the person chose Discord or Slack (or Telegram) on the invite page, and that app was removed from the agent between their opening the page and pressing Join; Members lists them, not linked on any app.
 - **Cause:** the join spent the single-use invite and made the seat before it looked for the app they chose; with the app gone there was nothing to link them on.
 - **Fix:** upgrade: such a join is refused ("… is no longer on Discord") and the invite stays good for an app the agent is on, after a reload. For someone already stranded: remove them and send a new invite. Until HB-1708 the app was looked for just before the redemption's write, not in it, so an app removed at that very moment still stranded them; and the app they chose was written after it, so a join that then failed (the page showed an error) left them in Members with the invite used. Now the app is checked again, the invite redeemed and the app recorded in one write: a failed join keeps nothing, and the same invite works again.
-- **Fixed in:** `v2.168.0`; the same-moment and failed-write cases — (unreleased, HB-1708).
+- **Fixed in:** `v2.168.0`; the same-moment and failed-write cases — `v2.204.0` (HB-1708).
 - **Code:** `src/api/chat/memberRoutes.ts` — `'/v1/join'`; `src/orchestrator/members/invitations.ts` — `joinOnApp`; `src/orchestrator/members/invite.ts` — `redeemInvite`, `refuseOnRead`; `test/memberRaces.test.ts`
 
 ### A web-chat invite keeps asking for the password: the right one brings the same form back, with no message
 - **Check:** the link is at the public address and the account has no second factor, owns an agent, or has a factor not yet given in this browser. In the browser's network tab `/v1/login` answers 200 and `/v1/join` answers 401.
 - **Cause:** the public address needs a second factor before a sign-in counts. That refusal is right, but it looked the same as no sign-in at all, so the page showed the form again and said nothing.
-- **Fix:** upgrade: the page says what is missing. With a factor: open Hatchabot, give it there, come back and press Join. With none: use a reset link from the owner and add one right after it, or add one at the private address, then open the invite again. The owner can instead let chat-only guests in without one (Settings → Reach it from anywhere), which works only for an account that owns nothing. Without upgrading, the same steps work: nothing but the message was missing.
+- **Fix:** upgrade: the page says what is missing. With a factor: open Hatchabot, give it there, come back and press Join. With none: use a reset link from the owner and add one right after it, or add one at the private address, then open the invite again. The owner can instead let chat-only guests in without one (Settings → You → Reach it from anywhere), which works only for an account that owns nothing. Without upgrading, the same steps work: nothing but the message was missing.
 - **Fixed in:** `v2.173.0`
 - **Code:** `web/app/join.js` — `joinWebAccount`, `postJoin`; `src/api/chat/memberRoutes.ts` — `joinForWebChat`, `joiningAccount`; `src/api/publicAccess.ts` — `factorRefusal`, `refuseSession`
 
@@ -368,9 +375,9 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `web/app/channels.js` — `chanAllowKnocks`, `chanRichMessages`, `chanSelectBack`
 
 ### A parked Discord or Slack bot left the pool for an agent that was being deleted
-- **Check:** you connected a Discord or Slack bot to an agent and deleted the agent before the connect answered. The bot is no longer parked under ⚙ Settings → Discord (or Slack), and no agent has it.
+- **Check:** you connected a Discord or Slack bot to an agent and deleted the agent before the connect answered. The bot is no longer parked under ⚙ Settings → Messaging → Discord (or Slack), and no agent has it.
 - **Cause:** the connect asked whether the agent could take an app only before the platform checked the token. Deleted meanwhile, the deleted agent got the channel and its stored token, and a parked bot taken for it left the pool.
-- **Fix:** park the bot again with its token under ⚙ Settings → Discord or Slack. Since the fix, the connect asks again once it holds the agent and answers "It was deleted.", and a parked bot stays parked.
+- **Fix:** park the bot again with its token under ⚙ Settings → Messaging → Discord or Slack. Since the fix, the connect asks again once it holds the agent and answers "It was deleted.", and a parked bot stays parked.
 - **Fixed in:** `v2.178.0`
 - **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/channels/:kind'` (POST); `src/orchestrator/channels/botChanges.ts` — `connectApp`, `agentGone`
 
@@ -539,7 +546,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Approve a pending Telegram identity as yourself while another account claims it, or while your owner seat becomes bound to another identity.
 - **Cause:** Admission checked identity ownership only before waiting and could persist an account link after seat binding failed.
 - **Fix:** Recheck identity and agent context after approval, commit account linking and seat binding together, and remove the just-granted channel access when admission fails. Until HB-1708 that recheck ran just before the linking transaction, not in it, so another account linking the same Telegram at that moment left two accounts with one recovery destination; it now runs under the database's write lock with the link.
-- **Fixed in:** `v2.186.0` (HB-0718); the same-moment case — (unreleased, HB-1708). Live voice/browser acceptance remains required where applicable.
+- **Fixed in:** `v2.186.0` (HB-0718); the same-moment case — `v2.204.0` (HB-1708). Live voice/browser acceptance remains required where applicable.
 - **Code:** `src/orchestrator/members/members.ts` — `admitMember`; `test/memberRaces.test.ts`
 
 ### Member admission races a stop, revoke or lifecycle operation
@@ -689,7 +696,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** Re-check read any answer that was not ok as a refusal.
 - **Fix:** before upgrading, wait and Re-check again; don't replace the token. After upgrading it says `Telegram did not answer properly just now (…), so the bot was not checked. Try again in a minute.`
 - **Fixed in:** `v2.191.0` (HB-1038).
-- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/channels/:kind/recheck'`; `src/orchestrator/channels/botChanges.ts` — `recheck`, `telegramRefusedToken`
+- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/channels/:kind/recheck'`; `src/orchestrator/channels/botChanges.ts` — `recheck`; `src/channels/telegramManual.ts` — `telegramRefusedToken`
 
 ### "This invite was already used" on a second press of Join
 - **Symptom:** "This invite was already used. Ask for a new one." on pressing Join again.
@@ -763,13 +770,21 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.191.0` (HB-1146).
 - **Code:** `src/orchestrator/members/invitations.ts` — `handleOf`
 
+### A new agent, or one after Change bot, is set up on a spare bot that is dead
+- **Symptom:** the agent runs and its Telegram bot never answers, while Settings → Messaging → Telegram shows another spare that works.
+- **Check:** Settings → Messaging → Telegram says of the agent's bot "Telegram rejects this token" (it was deleted at @BotFather, or its token was reset there), or that this server no longer has its token.
+- **Cause:** the next spare was given by name, with no look at whether Telegram still takes its token.
+- **Fix:** on the agent, **Change bot**, and take the dead spare out (**Remove**). After upgrading a dead spare is passed over (the service log has `pool.dead_spare_skipped` with its name) and the next one is taken; with none that works, a new agent asks for a bot token, and Change bot says there is no spare that works. While Telegram does not answer, a spare is given as before.
+- **Fixed in:** `v2.212.0` (HB-2139).
+- **Code:** `src/channels/telegramPool.ts` — `TelegramPoolProvisioner`; `src/channels/telegramManual.ts` — `telegramRefusedToken`
+
 ### Re-check says to delete a spare Telegram bot that works
 - **Symptom:** Re-check on a spare bot says "Telegram refused this token: the bot was deleted or its token reset at BotFather. Delete it here." for a bot that works.
 - **Check:** Re-check again a few minutes later, or check the token at BotFather: a working bot means it was an outage or a rate limit.
 - **Cause:** any getMe answer that was not a bot (a 429, a 5xx, an outage page) was read as a refused token.
 - **Fix:** before upgrading, don't delete the bot; re-check later. After upgrading an outage reads "Telegram did not answer properly just now (…), so the bot was not checked. Try again in a minute."
 - **Fixed in:** `v2.191.0` (HB-1260).
-- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/pool/:username/recheck'`; `src/orchestrator/channels/spareBots.ts` — `recheckTelegram`; `src/orchestrator/channels/botChanges.ts` — `telegramRefusedToken`
+- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/pool/:username/recheck'`; `src/orchestrator/channels/spareBots.ts` — `recheckTelegram`; `src/channels/telegramManual.ts` — `telegramRefusedToken`
 
 ### The bot inventory shows every bot dead at once
 - **Symptom:** Settings' bot inventory shows every bot ❌ with "Telegram rejects this token." at once, and spares get a Remove button.
@@ -777,7 +792,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** a 429 (the inventory asks about every bot in a burst) or an outage was read as a dead token.
 - **Fix:** before upgrading, remove nothing and reload later. After upgrading those bots show ❓ unknown.
 - **Fixed in:** `v2.191.0` (HB-1261).
-- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/bot-inventory'`; `src/orchestrator/channels/botChanges.ts` — `telegramRefusedToken`
+- **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/bot-inventory'`; `src/channels/telegramManual.ts` — `telegramRefusedToken`
 
 ### A member given web chat cannot be let in again on their chat app
 - **Symptom:** a member who joined by a Telegram (or Discord, Slack) invite and has not written yet shows as web chat only, with no "hasn't messaged yet" and no **Let them in again**; or Let them in again says "We do not know which app they joined with, so the door would open to whoever messages first. Give their @handle and only they are let in." though they joined on an app.
@@ -815,7 +830,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** after a Detach or a Change bot, the agent stays stopped and does not come back. Hatchabot restarted (an upgrade, a reboot) around that time.
 - **Check:** the agent's timeline has the bot change but no rebuild after it; since the fix it has "a change of its chat bot was cut off by a restart of Hatchabot", and Alerts shows the same.
 - **Cause:** a bot is handed on only once the agent is stopped, and its rebuild starts it again at the end. A restart in between left only the owed rebuild on record, for its next Start.
-- **Fix:** look at the agent's chat apps (Settings → Chat apps), repeat the change if it did not go through, then press Start: it rebuilds onto the bot its record names.
+- **Fix:** look at the agent's chat apps (its Telegram, Discord and Slack tabs), repeat the change if it did not go through, then press Start: it rebuilds onto the bot its record names.
 - **Fixed in:** `v2.199.0` (HB-1481): the cut-off is said on the timeline and in Alerts.
 - **Code:** `src/orchestrator/channels/chatBots.ts` — `stopForBotHandover`, `handoversCutOff`
 
@@ -827,7 +842,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **For a new knock:** compare the name and handle on the button with the invitation you sent. If two invitations expect the same handle, neither seat is offered, even when the display names differ. **Someone else** creates a separate member. If the window was reopened, refresh Alerts and confirm the current invitation.
 - A handle entered in the Telegram invite dialog belongs to Telegram. Choosing another app leaves that link available. Use Telegram to redeem it or explicitly approve the person's knock on the other app after checking their identity.
 - Confirming a guest on your agent links only that seat. For their own manager and account recovery, the person signs in and links their own chat account. If a manager was already set up using the wrong identity, disconnect that identity and pair the correct account before using it for private messages.
-- **Fixed in:** `v2.199.0` for a single Telegram invite. Slack, Discord and overlapping named invitations are fixed pending release (HB-1519).
+- **Fixed in:** `v2.199.0` for a single Telegram invite; Slack, Discord and overlapping named invitations are fixed in `v2.208.0` (HB-1519).
 - **Code:** `src/orchestrator/members/members.ts` — `waitingInvitees`, `admitMember`; `web/app/cards.js` — `renderV2Joins`
 
 ### Someone invited to a sleeping agent was never let in
@@ -912,9 +927,9 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ### The join page says the agent isn't running when it has no Telegram bot
 - **Symptom:** someone who joins with Telegram sees `You're in 🎉` with the step `Open … in Telegram below.`, no button below it, and `The agent isn't running right now — ask the owner to start it, then message the bot.`, though the agent is running. With Discord or Slack, a join whose app gave no link still says `Open … in Discord below` with no button there.
-- **Check:** the agent has no Telegram bot (its Messaging tab shows none), or, for Discord or Slack, the notice says `gave no link to it, so there is no button here`.
+- **Check:** the agent has no Telegram bot (its Telegram tab shows none), or, for Discord or Slack, the notice says `gave no link to it, so there is no button here`.
 - **Cause:** the join page took a missing bot name for a stopped agent, and its steps promised a button whether or not there was one.
-- **Fix:** give the agent a Telegram bot (its Messaging tab), then the person messages it. After upgrading, the page says `… has no Telegram bot yet, so there is no button here. Ask the person who invited you to give it one, then message it.`, and with no link its step reads `Find … in Discord and send it a direct message`.
+- **Fix:** give the agent a Telegram bot (its Telegram tab), then the person messages it. After upgrading, the page says `… has no Telegram bot yet, so there is no button here. Ask the person who invited you to give it one, then message it.`, and with no link its step reads `Find … in Discord and send it a direct message`.
 - **Fixed in:** `v2.193.0` (HB-1279).
 - **Code:** `web/app/join.js` — `join`
 
@@ -954,8 +969,8 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** Settings → Messaging → Telegram → the live check marks a bot ❌ with "Telegram rejects this token." (or "Telegram rejects this token — this agent cannot send or receive."), though the bot answers on Telegram and is listed at @BotFather.
 - **Check:** the bot's 🔑 Show fails, because this server has no stored token for it.
 - **Cause:** a bot whose stored token was missing was marked dead, and the page read that as Telegram refusing it, though Telegram was never asked.
-- **Fix:** put the token back: for a spare, Remove it in the inventory and add it again with its token from @BotFather (`/token`); for an agent's bot, Detach… it on the agent's card and add it again. After upgrading, such a bot is marked ⚠ with "This server no longer has this bot's token …" and these steps; one whose token could not be read is marked ⚠ "could not read … Look again in a moment; if this lasts, this install's secret key may have changed", with no Remove.
-- **Fixed in:** `v2.193.0` (HB-1384).
+- **Fix:** put the token back: for a spare, Remove it in the inventory and add it again with its token from @BotFather (`/token`); for an agent's bot, Detach… it on the agent's card and add it again. After upgrading, such a bot is marked ⚠ with "This server no longer has this bot's token …" and these steps; one whose token could not be read is marked ⚠ "could not read … Look again in a moment; if this lasts, this install's secret key may have changed", with no Remove, and no 🔑 Show either, which answered "The stored token is missing." though it is there.
+- **Fixed in:** `v2.193.0` (HB-1384); no Show: `v2.212.0` (HB-1547).
 - **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/bot-inventory'`; `web/app/messaging.js` — `loadBotInventory`
 
 ### A Slack card says the app lacks users:read, though it has it
@@ -1026,5 +1041,5 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Look for an invitation opened before the upgrade that should still be within its original time limit.
 - **Cause:** The first startup tried to copy windows before adding the expected-handle column.
 - **Fix:** Upgrade. Startup now carries the open seat and its expiry forward immediately. Reopen an invitation if it already expired.
-- **Fixed in:** — unreleased (HB-1872).
+- **Fixed in:** `v2.209.0` (HB-1872).
 - **Code:** `src/store/store.ts` — `pairingWindows`

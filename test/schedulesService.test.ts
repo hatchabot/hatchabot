@@ -127,21 +127,25 @@ describe('a task added', () => {
   const storeReads = (w: World) => w.provider.execLog.filter((a) => a[0] === 'sh' && a[1] === cronStoreReadShell('kitchen'));
 
   it('sent quiet with no one to post to yet and cut off: looked for at once in the task store under a short limit, only it marked, and pointed at the owner by the next pass once they write (HB-1660)', async () => {
+    vi.stubEnv('HATCHABOT_TIMEZONE', 'America/Toronto');
     const w = await world();
     inTelegram(w);
     w.cron('add', 'docker exec timed out', 124, true);
-    // Beside it, the owner's own quiet "Weekly menu"s: on Fridays, and of soups.
-    const theirs = [{ ...menu, id: 'menu-fri', schedule: { kind: 'cron', expr: '0 9 * * 5' } }, { ...menu, id: 'menu-soup', payload: { kind: 'agentTurn', message: 'Plan the soups' } }];
-    w.taskStore([menu, ...theirs]);
+    // It was sent with the agents' zone, and the store holds it so (HB-2193).
+    const schedule = { kind: 'cron', expr: '0 9 * * 1', tz: 'America/Toronto' }, sent = { ...menu, schedule };
+    // Beside it, the owner's own quiet "Weekly menu"s: on Fridays, of soups, and one with no zone (or another), made before.
+    const theirs = [{ ...sent, id: 'menu-fri', schedule: { ...schedule, expr: '0 9 * * 5' } }, { ...sent, id: 'menu-soup', payload: { kind: 'agentTurn', message: 'Plan the soups' } },
+      { ...menu, id: 'menu-old' }, { ...sent, id: 'menu-paris', schedule: { ...schedule, tz: 'Europe/Paris' } }];
+    w.taskStore([sent, ...theirs]);
     const shell = vi.spyOn(w.provider, 'execShell');
     expect(await addMenu(w)).toEqual({ refused: 'failed', error: 'docker exec timed out' });
-    expect(cli(w, 'add')[0]).toContain('--no-deliver');
+    expect(cli(w, 'add')[0]).toEqual(expect.arrayContaining(['--no-deliver', '--tz', 'America/Toronto']));
     // One read of the store, under its own short limit; no second `cron list` under the exec's.
     expect(shell.mock.calls.filter((c) => c[1] === cronStoreReadShell('kitchen')).map((c) => c[2])).toEqual([{ timeoutMs: CUT_OFF_LOOK_MS }]);
     expect(cli(w, 'list')).toEqual([]);
     expect(w.store.quietedCrons('a1')).toEqual(['menu-1']);
     ownerWrites(w);
-    w.cron('list', JSON.stringify({ jobs: [menu, ...theirs] }));
+    w.cron('list', JSON.stringify({ jobs: [sent, ...theirs] }));
     w.provider.execLog.length = 0;
     await w.schedules.sweeps.retargetCronSweep();
     expect(cli(w, 'edit').map((a) => a.slice(2))).toEqual([['menu-1', '--announce', '--best-effort-deliver', '--channel', 'telegram', '--to', '4242']]);

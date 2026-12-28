@@ -803,6 +803,22 @@ exit 0
     await expect(p.provision(spec({ image: 'registry.example:5000:1' }) as any)).rejects.toThrow(/bad image ref/);
   });
 
+  it('a default image pinned by its digest runs the agent on it, and gives the shared engine its model (HB-2129)', async () => {
+    const digest = `@sha256:${'a'.repeat(64)}`;
+    for (const image of [`ghcr.io/family/runtime${digest}`, `registry.example:5000/family/runtime:2026.9.8${digest}`]) {
+      writeFileSync(LOG, '');
+      const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image });
+      await p.provision(spec() as any);
+      expect(argv().split('\n').find((l) => l.startsWith('create '))).toContain(` ${image} openclaw gateway`);
+      writeFileSync(LOG, '');
+      expect(await p.copyFromImage(image, '/opt/model.gguf', join(tempDir('hb-digest-'), 'model.gguf'))).toBe(true);
+      expect(argv().split('\n').find((l) => l.startsWith('create '))).toMatch(new RegExp(` ${image}$`));
+      // A digest is no name to give an image, nor one to take from it.
+      await expect(p.tagImage('test-image:latest', image)).rejects.toThrow(/bad image ref/);
+      await expect(p.removeImageTag(image)).rejects.toThrow(/bad image ref/);
+    }
+  });
+
   it('an agent given no limit, with HATCHABOT_AGENT_MEMORY set but empty, gets the default 3g, not an empty --memory (HB-1401)', async () => {
     const prev = process.env.HATCHABOT_AGENT_MEMORY;
     process.env.HATCHABOT_AGENT_MEMORY = '';
@@ -1107,6 +1123,14 @@ describe('a running container is judged by the gateway\'s HTTP health (2026-09-2
     expect(await unlabelled.status('docker://hatchabot-garden', true)).toEqual({ phase: 'running', healthy: true });
     const down = new LocalDockerProvider({ volumeEvent: () => {}, docker: inspectStub('running 172.18.0.25 ').st, image: 'test-image:latest', fetchImpl: (async () => new Response('', { status: 503 })) as never });
     expect(await down.status('df918a55-88cd-4d00-a17c-b8415a26ceb6/kitchen-helper')).toEqual({ phase: 'running', healthy: false });
+  });
+  it('names its container and the build it came from when asked, whatever it is doing (HB-2095)', async () => {
+    const id = 'a'.repeat(64);
+    const named = { buildRevision: 'replacement', instanceRef: 'docker://hatchabot-garden#' + id };
+    const seen = (state: string) => new LocalDockerProvider({ volumeEvent: () => {}, docker: inspectStub(`${state} |||replacement|${id}`).st, image: 'test-image:latest' }).status('docker://hatchabot-garden', true);
+    expect(await seen('restarting')).toEqual({ phase: 'starting', ...named });
+    for (const state of ['exited', 'created']) expect(await seen(state)).toEqual({ phase: 'stopped', ...named });
+    for (const state of ['paused', 'dead', 'removing']) expect(await seen(state)).toEqual({ phase: 'error', message: `container state: ${state}`, ...named });
   });
   it('checks a replacement credential over stdin on the identified container and withholds it from another instance', async () => {
     const name = 'docker://hatchabot-garden';
@@ -1824,6 +1848,24 @@ describe('HB-0050: info() does not run docker inspect on every poll', () => {
     await p.start(ref);
     await p.info(ref);
     expect(inspects()).toBe(3);
+  });
+});
+
+describe('info() reads the zone a container\'s clock keeps from the inspection it already makes (HB-2193)', () => {
+  it.each([['TZ=America/Toronto', 'America/Toronto'], ['', 'UTC'], ['TZ=', 'UTC']])('an environment with %j', async (entry, zone) => {
+    const dd = mkdtempSync(join(tmpdir(), 'acl-info-zone-'));
+    const log = join(dd, 'argv.log');
+    const st = join(dd, 'docker');
+    writeFileSync(st, `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\ncase "$1" in inspect) echo 'sha256:abc|2026.9.6|telegram|3|hatchabot-agents,|2026-10-20T08:00:00Z||||0|2026-10-20T08:00:01Z|0|0|abcdef123456|0|${entry}';; esac\nexit 0\n`, { mode: 0o755 });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'test-image:latest' });
+    const info = await p.info('kitchen-helper-df918a55');
+    expect(info).toMatchObject({ containerGen: 3, memorySwapLimitBytes: 0 });
+    expect(info.timeZone).toBe(zone);
+    // Its environment holds keys: only the TZ entry is asked for, and in the one inspection.
+    const asked = readFileSync(log, 'utf8').split('\n').filter((l) => l.startsWith('inspect '));
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain('{{range .Config.Env}}{{if eq (index (split . "=") 0) "TZ"}}{{.}}{{end}}{{end}}');
+    expect(asked[0]!.match(/Config\.Env/g)).toHaveLength(1);
   });
 });
 

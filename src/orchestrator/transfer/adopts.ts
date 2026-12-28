@@ -18,6 +18,7 @@ import {
   selfPathReplacements,
   type SkippedWorkspaceFile,
 } from './cronImport.js';
+import { MAX_DATA_SOURCES } from '../apps/dataSourceLimits.js';
 import { scanWorkspacePaths } from './dataPaths.js';
 import { NO_OPS_DOOR } from '../../ops/opsServer.js';
 
@@ -91,8 +92,8 @@ export interface Adopts {
   openclawAgents(): ReturnType<typeof discoverOpenclawAgents>;
   /** Disable the named bots in OpenClaw and restart its gateway once (quiesceOpenclawBots). Its refusals are thrown. */
   quiesce(accountIds: string[]): ReturnType<typeof quiesceOpenclawBots>;
-  /** External host folders an adopted workspace references. */
-  scanPaths(path: string): ReturnType<typeof scanWorkspacePaths>;
+  /** External host folders an adopted workspace references: as many as one agent can hold, and how many more there are. */
+  scanPaths(path: string): Promise<{ candidates: string[]; more: number }>;
   /** What would be adopted from this folder, and the bot it already owns (never its token). AdoptError when it cannot be. */
   inspect(path: string): Promise<Record<string, unknown>>;
   /**
@@ -398,7 +399,10 @@ export function createAdopts(deps: AdoptsDeps): Adopts {
   return {
     openclawAgents: () => discoverOpenclawAgents({ store, secrets }),
     quiesce: (ids) => quiesceOpenclawBots(ids),
-    scanPaths: (path) => scanWorkspacePaths(path),
+    scanPaths: async (path) => {
+      const found = await scanWorkspacePaths(path);
+      return { candidates: found.slice(0, MAX_DATA_SOURCES), more: Math.max(0, found.length - MAX_DATA_SOURCES) };
+    },
 
     inspect: async (path) => {
       const preview = inspectWorkspace(path);

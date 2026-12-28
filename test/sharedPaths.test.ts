@@ -64,6 +64,32 @@ describe('sharePathProblem', () => {
   });
 });
 
+describe('a home folder, or a folder in it, that is reached through a link (HB-2224)', () => {
+  it('with /home a link to another disk, the whole home folder and its keys are refused by either name, and an ordinary folder is not', () => {
+    const disk = tempDir('share-disk-');
+    for (const d of ['ada/.ssh', 'ada/Documents', 'ada/.config']) mkdirSync(join(disk, d), { recursive: true });
+    const link = join(tempDir('share-link-'), 'home');
+    symlinkSync(disk, link);
+    const home = join(link, 'ada');
+    for (const at of [home, join(disk, 'ada')]) {
+      expect(sharePathProblem(at, { home }), at).toMatch(/whole home folder/);
+      expect(sharePathProblem(join(at, '.ssh'), { home }), at).toMatch(/^Refusing .*SSH keys/);
+      expect(sharePathProblem(join(at, '.config/rclone'), { home }), at).toMatch(/^Refusing .*application credentials/);
+      expect(sharePathProblem(join(at, '.aws'), { home }), at).toMatch(/^Refusing .*cloud credentials/); // not made yet
+      expect(sharePathProblem(join(at, 'Documents'), { home }), at).toBeUndefined();
+    }
+    expect(sharePathProblem(disk, { home })).toMatch(/^Refusing/); // the folder above every home
+  });
+
+  it('a folder of keys that is itself a link is refused where it really is, and so is the folder that holds it', () => {
+    const home = tempDir('share-dotfiles-');
+    for (const d of ['dotfiles/ssh', 'dotfiles-notes']) mkdirSync(join(home, d), { recursive: true });
+    symlinkSync(join(home, 'dotfiles/ssh'), join(home, '.ssh'));
+    for (const p of ['dotfiles/ssh', 'dotfiles']) expect(sharePathProblem(join(home, p), { home }), p).toMatch(/^Refusing .*SSH keys/);
+    expect(sharePathProblem(join(home, 'dotfiles-notes'), { home })).toBeUndefined();
+  });
+});
+
 describe('sharePathProblem (audit 2026-09-13)', () => {
   const home = '/home/alice';
   it('refuses ancestors of forbidden paths, not just descendants', () => {

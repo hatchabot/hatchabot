@@ -4,13 +4,15 @@ import Database from 'better-sqlite3';
 import type { FastifyInstance } from 'fastify';
 import { createServer, request, type IncomingHttpHeaders, type Server } from 'node:http';
 import { createHash } from 'node:crypto';
+import { readdir } from 'node:fs/promises';
 import { markBusy } from '../src/orchestrator/coordination/busy.js';
 import { encodeFrame, FrameReader } from '../src/api/console/consoleProxy.js';
 import { testWorld } from './helpers/testWorld.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import { WS_SAMPLE_KEY } from './support/fixtures.js';
-import { installImageFixture } from './helpers/controlUiImage.js';
+import { imageFixture, installImageFixture } from './helpers/controlUiImage.js';
 import { routesWorld } from './helpers/routesWorld.js';
+import { until } from './helpers/until.js';
 
 /**
  * The Control UI is reverse-proxied so the agent's gateway port can stay bound
@@ -107,7 +109,7 @@ async function world(principal: unknown) {
   await register({ sessions: { principalFromCookieHeader }, consoleImageCacheRoot: image.cache, channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
   await app.listen({ port: 0, host: '127.0.0.1' });
   toClose.push(app);
-  return { app, port: (app.server.address() as any).port, assets: '/v1/agents/a1/console-ui/assets/__hatchabot_image__/' + image.imageId.slice(7) };
+  return { app, provider, image, port: (app.server.address() as any).port, assets: '/v1/agents/a1/console-ui/assets/__hatchabot_image__/' + image.imageId.slice(7) };
 }
 
 /** Inspect the raw handshake and exchange a masked client frame and a server frame. */
@@ -243,6 +245,23 @@ describe('the 2026.9 Control UI page works from under the proxy prefix', () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toBe('/* image bundle */');
     expect(lastGatewayHeaders).toEqual({});
+  });
+  it('keeps a copy of the console for the image the agent runs on, not for each it ever ran on', async () => {
+    const { port, provider, image } = await world({ ownerId: OWNER, via: 'identity' });
+    const open = async () => (await withOwnerHeader(() => fetch(`http://127.0.0.1:${port}/v1/agents/a1/console-ui/assets/index-DsEuFQRE.js`, { headers: owner }))).status;
+    // Each upgrade: the agent rebuilt on a new image that takes the name over, the last one no longer on the machine.
+    const runs = async (on: typeof image) => {
+      vi.spyOn(provider, 'info').mockResolvedValue({ imageId: on.imageId, openclawVersion: 'mock' });
+      Object.assign(provider.images!, { copyControlUi: on.copyControlUi });
+      provider.tags = [{ tag: 'hatchabot-runtime:latest', imageId: on.imageId.slice(7, 19) }];
+      provider.imageContainers = [{ name: 'hatchabot-a', imageId: on.imageId.slice(7, 19), state: 'running' }];
+      expect(await open()).toBe(200);
+      await until('one copy to be left, of the image the agent runs on', async () => (await readdir(image.cache)).join() === on.imageId.slice(7));
+    };
+    await runs(image);
+    for (const version of ['the next', 'the one after']) {
+      await runs(await imageFixture({ 'index.html': CONTROL_UI_2026_9, 'assets/index-DsEuFQRE.js': `/* ${version} */` }));
+    }
   });
 });
 

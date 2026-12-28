@@ -37,7 +37,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### An app's task fails every run, flagged as a loop: "OAuth client credentials missing"
 - **Check:** the agent's Alerts ("Scheduled task \"<app>-tick\" failed 3 runs in a row") and the app's own status (`python3 -m <app> status` in the agent, or its page → App): the error names the missing login.
 - **Cause:** the app needs a Google account and none is attached to this agent (made before 2.146.0, the dialog only said to attach one).
-- **Fix:** first make sure no other agent runs the same app on that account (two copies both answer every email), then attach it: the agent's settings → Knowledge → Connections. From 2.146.0 the "run an app from a repo" dialog picks and attaches it.
+- **Fix:** first make sure no other agent runs the same app on that account (two copies both answer every email), then attach it: the agent's Data tab → Connections. From 2.146.0 the "run an app from a repo" dialog picks and attaches it.
 - **Fixed in:** `v2.146.0`
 - **Code:** `web/app/sheet.js` — `appConnPicked`, `appGo`
 
@@ -49,7 +49,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/apps/agentApps.ts` — `sharedAppConflicts`
 
 ### Installing an app is refused "on the same account", though the other agent's app uses another mailbox
-- **Check:** the agent the message names has the account attached (its settings → Connections), but its app's config (`config.json` under `~/.openclaw/apps/<app>/data` in that agent) names another address.
+- **Check:** the agent the message names has the account attached (its Data tab → Connections), but its app's config (`config.json` under `~/.openclaw/apps/<app>/data` in that agent) names another address.
 - **Cause:** before v2.170.0 the check counted every live agent with the account attached and the same app, not the account its app was configured with.
 - **Fix:** upgrade: the check reads the other agent's app config and refuses only when it names that account. An agent that is not running, or whose config cannot be read, still counts. On an older version, confirm in the dialog (`allowShared`), or detach the account from the other agent.
 - **Fixed in:** `v2.170.0`
@@ -59,11 +59,11 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the agent the warning names has the account attached, but its app's config (`config.json` under `~/.openclaw/apps/<app>/data` in that agent) names another address; the install itself would go through without the confirmation.
 - **Cause:** the dialog went by which agents had the account attached, while the install's check (since v2.170.0) reads the account the other copy is configured with.
 - **Fix:** upgrade: the dialog asks the server (`POST /v1/apps/shared-check`), which reads the other copies as the install does, and warns only of a real clash. When the server cannot be asked, it warns by attachment as before. On an older version, answering Yes is safe in this case: the install still refuses a real clash unless confirmed.
-- **Fixed in:** — (unreleased, HB-0268).
+- **Fixed in:** `v2.210.0` (HB-0268).
 - **Code:** `src/orchestrator/apps/agentApps.ts` — `sharedAppCheck`, `clashesOn`; `web/app/sheet.js` — `appSharedClashes`, `appConnPicked`, `appSharedOk`
 
 ### An app was installed and said "installed and running", but it cannot use the Google account picked for it
-- **Check:** the account shows attached in the agent's settings → Connections, the app's commands fail to sign in to Google, and the agent's log has `connection.attached` from that install.
+- **Check:** the account shows attached on the agent's Data tab, under Connections, the app's commands fail to sign in to Google, and the agent's log has `connection.attached` from that install.
 - **Cause:** before v2.170.0 "Run an app" went on with the install when attaching the account answered that it was attached but could not be set up in the agent.
 - **Fix:** upgrade: the dialog stops, says what failed, and installs nothing. Press Install again; if it fails again, connect the account again in ⚙ Settings → Connections. On an older version, restart the agent (the account is set up as it starts) or detach it and attach it again.
 - **Fixed in:** `v2.170.0`
@@ -74,18 +74,18 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** On the agent’s Overview, check the commit in the App row. Compare its instructions with the App notes in SOUL.md. **Update** reoffers the installed text only if the configured ref still resolves to that SHA. After a rollback it may reinstall the release you just left. To request the installed commit explicitly, run `hatchabot app update <agent> --ref <installed-sha>` and read the notice in **Overview → App**.
 - **Cause:** Creating an agent seeds its persona from the App. A later release can change commands or the values filled into them while the agent keeps its original notes.
 - **Fix:** At the public address, choose **Show instructions** and confirm your second factor if prompted. Use **Copy** in the App row and replace the old App notes in SOUL.md, keeping the rest of the file. If the release has no guidance and the row asks you to remove the old notes, delete just those notes. Choose **Dismiss** when finished.
-- **Fixed in:** — (unreleased, HB-0269).
+- **Fixed in:** `v2.208.0` (HB-0269).
 - **Code:** `src/orchestrator/apps/apps.ts` — `appChat`. `src/orchestrator/apps/appOperations.ts` — `guidanceAfterChange`. `web/app/sheet.js` — `v2LoadApp`.
 
 ### A new agent made from an app repo is on the wrong AI source
-- **Check:** "New agent from a repo" was used without touching its AI source box, and the ⭐ default source is not first in ⚙ Settings → AI sources.
+- **Check:** "New agent from a repo" was used without touching its AI source box, and the ⭐ default source is not first in ⚙ Settings → AI.
 - **Cause:** before v2.170.0 the app form preselected nothing, so the first source in the list was used (perhaps a paid API key), where regular creation and the CLI use the ⭐ default.
 - **Fix:** upgrade: the form preselects the ⭐ default. Move an agent made on the wrong one from its settings (its AI source).
 - **Fixed in:** `v2.170.0`
 - **Code:** `web/app/sheet.js` — `appRead`
 
 ### A new agent made from an app repo has "{app_dir}" or "{env}" in its instructions (SOUL.md)
-- **Check:** the app's `hatchabot.json` has a `chat` with placeholders, and the agent's SOUL.md (its settings → Files) shows them as written.
+- **Check:** the app's `hatchabot.json` has a `chat` with placeholders, and the agent's SOUL.md (its Files tab) shows them as written.
 - **Cause:** before v2.170.0 the page and `hatchabot app create` copied `chat` into the new agent as it was; only the app's tests and tasks had their placeholders filled in.
 - **Fix:** upgrade: a new agent's chat has `{app_dir}`, `{data_dir}`, `{agent}`, `{name}` and `{env}` filled in, as its tasks do. The text is written once, when the agent is made: an app update does not change it. For an agent made before, press **Update** on the current release to get the filled-in notes to copy into SOUL.md.
 - **Fixed in:** `v2.170.0`
@@ -242,7 +242,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the agent was made "from a repo" and its app was then installed by hand (Run an app from a repo, or `hatchabot app install`); after Stop app and a restart of Hatchabot, the App row names the app again and its Setup log shows `app.installed` with no install of yours.
 - **Cause:** before v2.170.0 the install that had waited for the new agent stayed recorded after a direct install replaced it, and Stop app did not remove it, so the start installed it again.
 - **Fix:** press **Stop app** for an installed app or **Cancel install** for a waiting install. Cancelling a waiting replacement keeps the installed App. Both discard the waiting request and its saved secrets. After upgrading, a request saved before v2.170.0 stays paused until you choose **Try again** or **Cancel install**.
-- **Fixed in:** `v2.170.0` for installed apps. Pending-only cancellation and pausing older requests are unreleased (HB-0270).
+- **Fixed in:** `v2.170.0` for installed apps; cancelling only the waiting request, and pausing older requests, are in `v2.208.0` (HB-0270).
 - **Code:** `src/api/data/appRoutes.ts` — `/v1/agents/:id/app`; `src/orchestrator/apps/agentApps.ts` — `installNow`, `runPendingApp`; `src/orchestrator/apps/appPending.ts` — `dropAppPending`
 
 ### Discarding a waiting install stopped the installed App after rollback
@@ -264,7 +264,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** since the page was read, the app went in, Stop app was pressed, or another request replaced the one that failed; reloading the agent's page shows no install waiting.
 - **Cause:** Try again with nothing waiting any more was taken for an install with no repo given.
 - **Fix:** reload the agent's page. Nothing is waiting, so there is nothing to try again; if the app is not in, install it from its repo. From this release Try again says "Nothing is waiting to install in it any more: it went in, or was stopped or replaced." and the page reloads the App.
-- **Fixed in:** — (unreleased, HB-1660).
+- **Fixed in:** `v2.204.0` (HB-1660).
 - **Code:** `src/api/data/appRoutes.ts` — `'/v1/agents/:id/app/pending'`; `src/orchestrator/apps/agentApps.ts` — `retryPending`
 
 ### An app install answers a database error, or "Internal Server Error", in place of its own result
@@ -272,7 +272,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the service log at that time shows the database error (a full disk, or another process writing the database), and the agent's Setup log shows `app.installed` or `app.test_failed` for that install.
 - **Cause:** after an install, Hatchabot looks for an install request saved while it ran; when that read of the database failed, its error replaced the install's own answer.
 - **Fix:** free disk space (`docs/troubleshooting/docker-disk-and-memory.md`), then reload the agent's page to see where the App is. From this release the install's own answer stands and the failed look is logged as `app.pending_run_failed`; a request saved meanwhile goes in at the next start. The same holds when the install went in over a request that was waiting and forgetting that request fails (logged as `app.pending_drop_failed`): a request whose drop failed may go in again at the next start; Stop app removes it.
-- **Fixed in:** — (unreleased, HB-1660).
+- **Fixed in:** `v2.204.0` (HB-1660).
 - **Code:** `src/orchestrator/apps/agentApps.ts` — `installNow`; `src/api/data/appRoutes.ts` — `appFail`
 
 ### A waiting app install fails after Unarchive: a password or key it was given is missing
@@ -295,6 +295,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade: the tasks that were off are recorded before they come off and go back on turned off, and the install says so when that cannot be confirmed. On an older version, turn the task off again on the agent's Schedule tab (or `openclaw cron disable <id>`).
 - **Fixed in:** `v2.170.0`
 - **Code:** `src/orchestrator/apps/agentApps.ts` — `installFromSource`; `src/orchestrator/apps/appOperations.ts` — `putTasksBack`; `src/orchestrator/apps/apps.ts` — `syncTasks`
+
+### Roll back puts the App on the newer release again
+- **Symptom:** an App was rolled back on one page, a phone for example. **Roll back** was pressed as well on another page that still showed the newer release, and the agent runs that newer release again. Its message, "Back on …", names the release that was to go.
+- **Check:** the agent's Setup log has two `app.rolled_back`, the second one back to the release the first one left.
+- **Cause:** Roll back goes to the release before the last change, and after a roll back that is the one just left. The page's button named the older release; the request named none.
+- **Fix:** press Roll back again on a page that is up to date. After the upgrade the page sends the release it shows as running and the one its button names: when they are others by now, nothing is changed, it says which release runs, and the App row is read again.
+- **Fixed in:** `v2.212.0` (HB-2209).
+- **Code:** `src/api/data/appRoutes.ts` — `'/v1/agents/:id/app/rollback'`; `web/app/sheet.js` — `v2AppRollback`
 
 ### A failed app Roll back leaves the agent on the earlier release while its App row names the newer one
 - **Check:** the Roll back answered an error, and the agent's `apps/<app>/current` link names the release it went back to while the App row (and its tasks' schedule) still name the newer one; its operation in Activity ended "failed" with nothing to choose.
@@ -515,7 +523,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** read the App's `data/config.json` in the agent.
 - **Cause:** a config that could not be read, or was not an object of settings, was taken for an up-to-date one, or crashed the install.
 - **Fix:** On the running agent’s Overview, the App row shows **Update needed** when its saved settings differ from what Hatchabot fills now. Press Update to refresh them. If Hatchabot could not check the settings, Update gives the reason. Before upgrading, install the App again from its source. After upgrading, fix or remove the file, then Update.
-- **Fixed in:** `v2.191.0` for checks during Update (HB-1016). The App row prompt is unreleased (HB-0462).
+- **Fixed in:** `v2.191.0` for checks during Update (HB-1016); the App row prompt is in `v2.208.0` (HB-0462).
 - **Code:** `src/orchestrator/apps/apps.ts` — `staleFilledFields`, `configFileValues`, `installRelease`; `src/orchestrator/apps/agentApps.ts` — `update`
 
 ### An App install says it is running as before, but the new release's tasks run
@@ -603,7 +611,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the second request did not save (it failed with a database error such as `SQLITE_FULL`, or Hatchabot restarted as it was saved), or a second Hatchabot process wrote the same database; the agent's Setup log shows `app.pending` for both requests.
 - **Cause:** every waiting request of an agent kept a secret field in one place in the secret store (`app-pending/<agent>/<key>`). A save that stored its value and then failed to write its request left the request already waiting with that value; and with a second writer, forgetting a request deleted a newer one's value, the start's move of old plain-text values wrote an older password over it, and a run could read the newer one's in place of its own.
 - **Fix:** upgrade, then give the install its values again: Install when ready on the agent's page, or `hatchabot app install <agent> <dir|url>`. Since HB-1735 each request keeps its secrets in a place of its own, written before its request and deleted only once its request is gone; what a save cut off stored is swept at the next start. Values an older release stored in the shared place are still read, and deleted with their request.
-- **Fixed in:** — (unreleased, HB-1735).
+- **Fixed in:** `v2.205.0` (HB-1735).
 - **Code:** `src/orchestrator/apps/appPending.ts` — `stashPendingSecrets`, `pendingSecretRef`, `pendingSecretRefs`, `dropAppPending`, `stashOldPendingSecrets`; `src/orchestrator/apps/agentApps.ts` — `savePending`, `runPendingOnce`; `src/store/store.ts` — `sweepOrphanAgentSecrets`
 
 ### After `hatchabot app install` failed, the agent's page still says "Installing its app from … once it is running…"
@@ -611,7 +619,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** `hatchabot app status <agent>` shows no app, the agent's page shows the waiting install with no error, and its Setup log shows the direct install's failure (`app.test_failed`, or the install's error) with no `app.install_failed` after it.
 - **Cause:** a direct install retires the request waiting when it began once it is in, and runs one saved while it ran; when it failed, the request it began over was left as it was, with no failure on it, so only the next start ran it.
 - **Fix:** restart Hatchabot to have it tried, or install the app you want directly once the cause of the failure is fixed. From this release the waiting request is marked at once: its page says "Its app could not be installed" with "Not installed: while this waited, an install of … was started on it directly, and it failed: …", and **Try again** installs it. It is not run in the direct install's place, which was your choice over it, and it is settled before the direct install lets the agent go, so a run of it under way (reading its repo, or waiting for the agent) finds it failed once it holds the agent and ends there: it does not install it after (or over the app that just went in). A direct install that took the agent and then asked you to confirm a second copy on one account (its mailbox filled from a default) marks it too: "Not installed: while this waited, an install of … was asked for on it directly and waits for you to confirm a second copy on one account. Try again to install this one instead." A request that already failed keeps its own failure; a direct install refused before it took the agent (the agent busy, or a second copy on one account in the values you gave) leaves it as it was.
-- **Fixed in:** — (unreleased, HB-1736).
+- **Fixed in:** `v2.205.0` (HB-1736).
 - **Code:** `src/orchestrator/apps/agentApps.ts` — `installNow`, `failedOver`, `retryPending`; `web/app/sheet.js` — `v2LoadApp`
 
 ### A started, woken or rebuilt agent's app does not go in: its page keeps saying "Installing its app from … once it is running…"
@@ -619,7 +627,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the agent is running; its page shows the waiting install with no error; its Setup log has no `app.installed` or `app.install_failed` since the start; restarting Hatchabot installs it (the start's sweep runs it). From the release that fixes it, a gateway that did not answer in time logs `app.install_failed` with "Not installed: the agent's gateway did not answer within two minutes of its start", and the page offers Try again: that is not this problem, but the gateway (look at the agent's own log).
 - **Cause:** only setup's end and Hatchabot's own start ran a waiting install. A plain Start, a wake, a restore and a rebuild did not, and a run that found the agent busy (with what a start runs beside it: its AGENTS.md sections, its template tasks) was skipped with nothing said.
 - **Fix:** upgrade. On an older version, restart Hatchabot while the agent runs: its start's sweep runs the waiting install. From this release what follows a start, a wake or a restore runs it once the agent's gateway answers (its task list is read from the gateway, so an install at once failed while it was starting), and so does the end of a rebuild that leaves the agent running; one that failed before waits for **Try again**. The wait goes on while the gateway is still starting (a container Docker restarts while it boots); one that does not answer within two minutes of the start, the agent still running, fails the install: the page says "Not installed: the agent's gateway did not answer within two minutes of its start. Try again once it answers." with **Try again**, and the Setup log has `app.install_failed` with that text. A run that finds the agent busy (a restore still finishing, other work of the start) waits for that work and runs after it; if the agent is busy every time it is tried (five waits of up to 30 minutes), the page says "Not installed: the agent was busy with other work every time this was tried. Try again once it is free." with **Try again**. A Stop while it reads its repo leaves it waiting, not failed, for the next start.
-- **Fixed in:** — (unreleased, HB-1737).
+- **Fixed in:** `v2.205.0` (HB-1737).
 - **Code:** `src/orchestrator/lifecycle/afterStart.ts` — `clearPinsWhenUp`, `gatewayAnswers`, `failUnanswered`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `kickRebuild`; `src/orchestrator/apps/agentApps.ts` — `runPendingApp`, `runPending`, `heldBack`, `runPendingOnce`
 
 ### A moved, imported, adopted or found-running agent's app does not go in: its page keeps saying "Installing its app from … once it is running…"
@@ -627,7 +635,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the agent is running; its page shows the waiting install with no error; its Setup log has no `app.installed` or `app.install_failed` since it came up; restarting Hatchabot installs it (the start's sweep runs it).
 - **Cause:** HB-1737 gave what follows a start (its waiting install among it) to Start, a wake, a restore, the owed start and a rebuild's end. The check that finds a container running, a move, an import, an adopt, a failed download's restart, an undone archive, the Hatchabot agent's tool refresh and a cut-off Start's settle each mark the agent running themselves, without it. The check at Hatchabot's own start, before its pass over interrupted work began, left the agent to that pass, which ran only what its record owed (and the waiting install), not the rest of what follows a start (its memory limits, web chat guests, Google accounts, access overview).
 - **Fix:** upgrade. On an older version, Stop and Start the agent, or restart Hatchabot while it runs. From this release each of those hands the agent to what follows a start, which runs the waiting install once the agent's gateway answers (or marks it with Try again if it does not answer within two minutes), as for a Start. An agent the check at Hatchabot's own start marks running, or whose owner's Start the start finds took, gets all of what follows a start once from the start's pass over interrupted work, its waiting install among it, once its own operations are settled. One that is brought up that way at the start and is owed what follows a start by its record as well (an archive a restart cut off, undone; the Hatchabot agent restarted for its tools) has it once, not twice. The Hatchabot agent restarted a while after the start (its tools asked for before the door opened) has it too, and one the start meant to restart for its tools but did not (its runtime refused or did not answer) has from the start's pass what that restart would have given it, or, owed nothing else, its waiting install once its gateway answers (a container that restart stopped and could not start again is not sent it: the install waits, unfailed, for the next start). Also from this release: when the database refuses that two-minute mark (locked or full), Hatchabot's journal warns `app.pending_mark_failed` and the request stays waiting, so a later Start or restart runs it; and when what follows a start cannot even begin (the database refuses its first reads), the journal warns `after_start.failed` and the move, import or adopt that brought the agent up is kept, not undone.
-- **Fixed in:** — (unreleased, HB-1756, HB-1783).
+- **Fixed in:** `v2.205.0` (HB-1756, HB-1783).
 - **Code:** `src/orchestrator/lifecycle/reconcile.ts` — `reconcileAgents`; `src/orchestrator/lifecycle/afterStart.ts` — `startHooksFor`, `failUnanswered`; `src/orchestrator/transfer/moveHost.ts` — `completeOnTarget`, `putBack`; `src/orchestrator/transfer/migrate.ts` — `undoSource`; `src/orchestrator/transfer/transfer.ts` — `importAgentInner`; `src/orchestrator/transfer/adopt.ts` — `copyIn`, `startAgain`; `src/orchestrator/transfer/transfer.ts` — `exportAgent`; `src/orchestrator/lifecycle/archive.ts` — `resumeArchive`; `src/orchestrator/ops/opsToolsRefresh.ts` — `refreshOpsAgentTools`, `toolsRestartOwed`, `lookForManagersThatAskedWithNoDoor`; `src/orchestrator/usage/budgets.ts` — `runBudgets`; `src/orchestrator/lifecycle/bootRecovery.ts` — `resumeBootOperations`; `src/api/bootManagement.ts` — `markedRunning`, `markedBeforePass`; `test/afterStartPaths.test.ts`
 
 ### A waiting app install went in as a second copy on one account without the question
@@ -635,13 +643,21 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the request was saved through the API (`POST /v1/agents/:id/app/pending`) with a value named `__allowShared` among its values, not with `allowShared: true` beside them; the agent's Setup log has `app.pending` and then `app.installed`.
 - **Cause:** a waiting request kept every value it was given, and its run read the owner's yes to a second copy from a value of the same name. Only the agent's owner who also owns the machine can save one, and that caller may say yes anyway, so nothing was reachable that was not already allowed.
 - **Fix:** upgrade. From this release a waiting request keeps only the app's own values: one whose name starts with `__` is dropped as it is saved, and only `allowShared: true` given beside the values is the owner's yes. A request an older release saved this way still holds the value until it runs or is saved again: Install when ready on the agent's page saves it again without it.
-- **Fixed in:** — (unreleased, HB-1755).
+- **Fixed in:** `v2.205.0` (HB-1755).
 - **Code:** `src/orchestrator/apps/appPending.ts` — `appOwnValues`, `ALLOW_SHARED`; `src/orchestrator/apps/agentApps.ts` — `savePending`
 
 ### A new agent made from a repo has instructions in SOUL.md that do not match the App it runs
 - **Symptom:** an agent made with **New agent → run an app from a repo**, or `hatchabot app create`, from a branch or `HEAD` runs commands its SOUL.md does not describe, or SOUL.md names commands the App does not have. Its App row offers no new instructions, and a later Update between two releases with the same text says nothing either.
 - **Check:** compare the App's commit (the agent's page → App, or `hatchabot app status <agent>`) with the commit the branch pointed to when the agent was made: the branch moved on (a push, or a commit in the folder) between reading the repo and the first install, which waits for the agent's setup, and across a restart of Hatchabot.
 - **Cause:** creation wrote SOUL.md from the repo as it was read, then asked for the install by source and ref; the install looked the ref up again when it ran, and installed where the branch had moved to.
-- **Fix:** upgrade. On an older version, replace the App notes in SOUL.md with the `chat` of the `hatchabot.json` at the installed commit. From this release the page and `hatchabot app create` send the commit they read with the install, and that commit goes in (by the waiting request after a restart too) whatever the branch points to by then; the App keeps the branch for **Update**, which offers the new instructions when they change. **Try again** on a waiting install that failed installs that same commit again, not a newer one (see "A new agent's page says "Its app could not be installed""). The branch is still held to a ref's rules when the install is asked for: one that no longer names a commit (a deleted branch) is refused with `No commit "<ref>" in the repo.`, as before. If the commit read is no longer in the repository (its history rewritten and cleaned), nothing is installed. The CLI, the waiting install's failure, and the page when it saves the install say "Commit …, the one read when this install was asked for, is no longer in …"; the page says `No commit "<the commit's id>" in the repo.` instead when the app's instructions name `{app_dir}`, `{agent}` or the like, which it reads again at that commit before it makes the agent. **Try again** fails the same way: cancel the waiting install and use Run an app from a repo on the agent, or read the repo again and create the agent again. Not yet fixed on one path: when `hatchabot app create` finds the agent not running at the end of its setup (it waits for a Telegram bot, for example), it prints `install with: hatchabot app install "<name>" <dir|url>`; that install takes what the branch points to then, not the commit read, and leaves out `--ref` and the settings given, so compare the App's instructions with SOUL.md after it.
+- **Fix:** upgrade. On an older version, replace the App notes in SOUL.md with the `chat` of the `hatchabot.json` at the installed commit. From this release the page and `hatchabot app create` send the commit they read with the install, and that commit goes in (by the waiting request after a restart too) whatever the branch points to by then; the App keeps the branch for **Update**, which offers the new instructions when they change. **Try again** on a waiting install that failed installs that same commit again, not a newer one (see "A new agent's page says "Its app could not be installed""). The branch is still held to a ref's rules when the install is asked for: one that no longer names a commit (a deleted branch) is refused with `No commit "<ref>" in the repo.`, as before. If the commit read is no longer in the repository (its history rewritten and cleaned), nothing is installed. The CLI, the waiting install's failure, and the page when it saves the install say "Commit …, the one read when this install was asked for, is no longer in …"; the page says `No commit "<the commit's id>" in the repo.` instead when the app's instructions name `{app_dir}`, `{agent}` or the like, which it reads again at that commit before it makes the agent. **Try again** fails the same way: cancel the waiting install and use Run an app from a repo on the agent, or read the repo again and create the agent again. Not yet fixed on one path: when `hatchabot app create` finds the agent not running at the end of its setup (it waits for a Telegram bot, for example), it prints `install with: hatchabot app install "<name>" <dir|url>`; that install takes what the branch points to then, not the commit read, so compare the App's instructions with SOUL.md after it.
 - **Fixed in:** `v2.211.0` (HB-1939).
 - **Code:** `src/orchestrator/apps/apps.ts` — `resolveRequested`, `refCommit`; `src/orchestrator/apps/agentApps.ts` — `installFromSource`, `savePending`, `runPendingOnce`; `src/store/appPendingStore.ts` — `getAppPending`, `setAppPending`; `src/api/data/appRoutes.ts`; `web/app/sheet.js` — `appGo`; `src/cli.ts`
+
+### The command `hatchabot app create` says to run installs another release of the App
+- **Symptom:** `hatchabot app create "<name>" <repo> --ref v2 …` ends with "… is <state>; install with: hatchabot app install …" (its agent waits for a Telegram bot, say), and running that installs the App's newest code, or asks for settings you had given.
+- **Check:** the command it printed has no `--ref`; `hatchabot app status <agent>` shows another commit than the ref you asked for.
+- **Cause:** the printed command left out the ref and the settings of the one you ran.
+- **Fix:** run it with the same `--ref` and settings; on an agent that has the App already, `hatchabot app update <agent> --ref <ref>`. After upgrading, the printed command has the ref, and each setting by its name (`key=…`, never the value).
+- **Fixed in:** `v2.212.0` (HB-1939).
+- **Code:** `src/cli.ts`; `test/cliCommands.test.ts`

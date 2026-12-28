@@ -97,6 +97,21 @@ export function importsTook(script: string): string {
   return Array.from(script.matchAll(/echo "IMPORTED (\d+) \$rc"/g), ([, i]) => `IMPORTED ${i} 0\n`).join('');
 }
 
+export function noSendTook(script: string): string {
+  return Array.from(script.matchAll(/ && echo "(NO SEND \d+)" \|\| echo "NOT TAKEN \d+"$/gm), ([, line]) => `${line}\n`).join('');
+}
+
+function googleNoSend(onVolume: boolean) {
+  const first = onVolume
+    ? ["export GOG_HOME='/home/node/.openclaw/connections/gog'", `[ -f "$GOG_HOME/keyring_password" ] || { echo 'NO ACCOUNTS'; exit 0; }`] : [];
+  return (script: string): boolean => {
+    const lines = script.split('\n');
+    return lines.length > first.length && first.every((line, i) => lines[i] === line)
+      && lines.slice(first.length).every((line, i) =>
+        /^\{ ~\/\.local\/bin\/gog config no-send set "([\w.%+@-]+)" \|\| gog config no-send set "\1"; \} >\/dev\/null && echo "NO SEND (\d+)" \|\| echo "NOT TAKEN \2"$/.exec(line)?.[2] === String(i));
+  };
+}
+
 function googleImport(script: string): boolean {
   if (!script.startsWith('set -e\nmkdir -p /home/node/.openclaw/connections/gog ')) return false;
   const [setup, batch, extra] = script.split('\nexec 3>&1\n');
@@ -107,9 +122,13 @@ function googleImport(script: string): boolean {
   if (lines.length % 4 !== 0) return false;
   for (let i = 0; i < lines.length; i += 4) {
     const n = i / 4;
-    const command = lines[i]!.replace(data, '\0').replace(/(?<=--email ")[\w.%+@-]+(?=")/, '\0')
-      .replace('--force --gmail-no-send;', '--force;');
-    const expected = `rc=0; err=$( { { echo "\0" | base64 -d | ~/.local/bin/gog auth import --email "\0" --refresh-token-stdin --no-input --force; } | sed 's/^/[${n}] /' >&3; exit "\${PIPESTATUS[0]}"; } 2>&1 ) || rc=$?`;
+    const command = lines[i]!.replace(data, '\0').replace(/(?<=(?:--email|no-send set|no-send remove) ")[\w.%+@-]+(?=")/g, '\0');
+    const put = 'echo "\0" | base64 -d | ~/.local/bin/gog auth import --email "\0" --refresh-token-stdin --no-input --force';
+    // "No send" first, and no import without it; with sending allowed, one left from before is taken out.
+    const first = command.includes('no-send set')
+      ? `{ why=$(~/.local/bin/gog config no-send set "\0" 2>&1 >/dev/null) || { echo "'no send' could not be put in place, so the account was not imported: $why" >&2; false; }; } && `
+      : '{ ~/.local/bin/gog config no-send remove "\0" >/dev/null 2>&1 || true; }; ';
+    const expected = `rc=0; err=$( { { ${first}${put}; } | sed 's/^/[${n}] /' >&3; exit "\${PIPESTATUS[0]}"; } 2>&1 ) || rc=$?`;
     if (command !== expected || lines[i + 1] !== `if [ "$rc" -ne 0 ]; then printf '%s\\n' "$err" | sed 's/^/[${n}] /' >&2; fi`
       || lines[i + 2] !== 'echo' || lines[i + 3] !== `echo "IMPORTED ${n} $rc"`) return false;
   }
@@ -212,9 +231,12 @@ function snapshotWrite(script: string): boolean {
   const digest = / = "([0-9a-f]{64})" \]/.exec(script)?.[1];
   const expected = / = "([0-9a-f]{64})" \]$/.exec(script)?.[1];
   if (nonce.length !== 8 || !digest || !expected) return false;
+  // Over the file read, or where there was none (ifUnchanged's null).
+  const none = `{ [ ! -e ${q} ] && [ ! -L ${q} ]; }`;
+  const same = script.includes(`${none} || `) ? none : `[ "$(sha256sum < ${q} | cut -d' ' -f1)" = "${digest}" ]`;
   const tmp = JSON.stringify(`${dest}.tmp-${nonce}`);
   const stage = data ? `echo ${data} | base64 -d > ${tmp}; ` : '';
-  return script === `set -e; ${stage}[ "$(sha256sum < ${q} | cut -d' ' -f1)" = "${digest}" ] || { echo 'it changed meanwhile' >&2; exit 3; }; mv -fT -- ${tmp} ${q}; [ ! -L ${q} ] && [ -f ${q} ] && [ "$(sha256sum < ${q} | cut -d' ' -f1)" = "${expected}" ]`;
+  return script === `set -e; ${stage}${same} || { echo 'it changed meanwhile' >&2; exit 3; }; mv -fT -- ${tmp} ${q}; [ ! -L ${q} ] && [ -f ${q} ] && [ "$(sha256sum < ${q} | cut -d' ' -f1)" = "${expected}" ]`;
 }
 
 // Each source is the literal path between pathPattern's two boundaries.
@@ -286,17 +308,17 @@ function appPaths(script: string): string {
 // own call logs and take their data from the individual mock instance.
 const operations = {
   probe: operation('either', "true"),
-  readUsage: operation('container', record("node -e \"$(echo ", "da02e35031c9a3b5f317fb2b"), usage, true),
-  webChatHistory: operation('either', record("set -e; T=/tmp/hatchabot-webchat-", "92fb936a55aeae4bf237b958", /(?<=SLUG=')[a-z0-9_-]+|(?<=SKEY=')agent:[a-z0-9_-]+:web:[a-f0-9]{16}|(?<=CAP=')\d+|(?<=PENDING=')[a-f0-9,-]*(?=')/g), history, true),
+  readUsage: operation('container', record("node -e \"$(echo ", "f002ee948f10133c0c238e1e"), usage, true),
+  webChatHistory: operation('either', record("set -e; T=/tmp/hatchabot-webchat-", "2d8b9267cd6c09e012e63aed", /(?<=SLUG=')[a-z0-9_-]+|(?<=SKEY=')agent:[a-z0-9_-]+:web:[a-f0-9]{16}|(?<=CAP=')\d+|(?<=PENDING=')[a-f0-9,-]*(?=')/g), history, true),
   webChatTurn: operation('container', record("T=/tmp/hatchabot-webturn-", "cf4235926031eeace90eac94", /(?<=REQ=')[A-Za-z0-9+\/=]+/g), turn, true),
-  inspectTranscript: operation('volume', record("set ", "22fec4ddd0a318f6d3183ffc", /(?<=SLUG=')[a-z0-9_-]+|(?<=MAX_TURNS=)\d+/g), () => success('{}\n')),
+  inspectTranscript: operation('volume', record("set ", "fcc633d311676175f0aa15bb", /(?<=SLUG=')[a-z0-9_-]+|(?<=MAX_TURNS=)\d+/g), () => success('{}\n')),
   importGoogleAccounts: operation('container', googleImport, (_mock, script) => success(importsTook(script))),
   readCronStore: operation('container', record("[ ", "65cc1c809f29d2b210489d5b", /(?<=' )[a-z0-9_-]+(?= 2>\/dev\/null)/g)),
   pairingRequests: operation('container', record("node ", "8836b4d0bdb616be198aef10 18b089e0a22a3297c129d581 68a5fdddbd2320946e3d6e45")),
   consoleState: operation('container', record("node ", "ab68f15c829e519bc578df57")),
   consoleConfigBatch: operation('container', record("( umask 077 &&", "cf8b55c7197a839b92b23784", /(?<=builtin printf %s ')\[(?:[^']|'\\'')*\](?=' >&3)/)),
   pendingDevices: operation('container', record("node ", "ffd96f4296fab86a610267b2")),
-  readSessions: operation('container', record("if ", "7a7042e3d14bda925c7f3cbf", agentSlugInPath)),
+  readSessions: operation('container', record("if ", "cfe52730fcd010c1ea61b0e3", agentSlugInPath)),
   hookKeys: operation('container', record('[ -x ', '1391d645259e0bd77cd99528'), (mock, _script, ref) => {
     const spec = mock.runtimes.get(ref)?.spec;
     const salt = 'fixture';
@@ -309,30 +331,34 @@ const operations = {
   writePeerHelper: operation('container', record("set ", "88d083a8b792ffa763338f29", /(?<=echo ")[A-Za-z0-9+\/=]*(?=" \| base64 -d > ~\/.openclaw\/peers.json)/g)),
   removePeerHelper: operation('container', "rm -f ~/.local/bin/call-agent ~/.openclaw/peers.json"),
   readSharedFile: operation('container', record('node - ', '1b5de0395efd0b6fab9a1a8b', /(?<=\/agents\/)[a-z0-9_-]+\/agent\/(?:SOUL|AGENTS|MEMORY)\.md/g)),
-  readOwnCoreFile: operation('either', record('node - ', '0ed189b3d5aca5f8659d49eb', /(?<=\/agents\/)[a-z0-9_-]+\/agent\/(?:SOUL|AGENTS|MEMORY)\.md/g)),
+  // As a snapshot reads it, and as the editor does, with its revision (readCoreFile's onRevision, HB-2111).
+  readOwnCoreFile: operation('either', record('node - ', '0ed189b3d5aca5f8659d49eb 58ca656c2e997d9f18e0dbb5', /(?<=\/agents\/)[a-z0-9_-]+\/agent\/(?:SOUL|AGENTS|MEMORY)\.md/g)),
   // The AGENTS.md docs syncs' reads (readWholeCoreFile, HB-2061): the text (TOOLS.md's too), and the memory budget's bytes.
-  readCoreFileText: operation('container', record('node - ', '862256bec8eccb39d481753f', /(?<=\/agents\/)[a-z0-9_-]+\/agent\/(?:SOUL|AGENTS|MEMORY|TOOLS)\.md/g)),
-  readCoreFileBase64: operation('container', record('node - ', '64afd427721fc59b1eb28f52', /(?<=\/agents\/)[a-z0-9_-]+\/agent\/(?:SOUL|AGENTS|MEMORY)\.md/g)),
+  readCoreFileText: operation('container', record('node - ', '9c7a286965d4b74a16288bcb', /(?<=\/agents\/)[a-z0-9_-]+\/agent\/(?:SOUL|AGENTS|MEMORY|TOOLS)\.md/g)),
+  readCoreFileBase64: operation('container', record('node - ', 'da8da2550a1593f817d44f0e', /(?<=\/agents\/)[a-z0-9_-]+\/agent\/(?:SOUL|AGENTS|MEMORY)\.md/g)),
   writeSnapshot: operation('either', snapshotWrite),
   removeQueuedGoogleAccounts: operation('volume', googleRemovalBatch),
+  putNoSend: operation('container', googleNoSend(false), (_mock, script) => success(noSendTook(script))),
+  putNoSendOnVolume: operation('volume', googleNoSend(true), (_mock, script) => success(noSendTook(script))),
   readGoogleAccounts: operation('container', "~/.local/bin/gog auth list --json 2>/dev/null || gog auth list --json 2>/dev/null"),
   listGoogleAccounts: operation('container', "gog auth list --json 2>/dev/null || true"),
+  listNoSend: operation('container', "~/.local/bin/gog config no-send list --json 2>/dev/null || gog config no-send list --json 2>/dev/null"),
   removeGoogleAccount: operation('container', record("~/.local/bin/gog ", "bae970342804770e6bb3c68b", mailbox)),
   removeVaultAccount: operation('container', record("gog ", "f31f1ac7f9c54e4a2afd09d6", mailbox)),
   probeAccess: operation('container', record(PROBE_INPUT, "0d44cc925f52ee3e41a480c9", /(?<=HB_ACCESS_PROBE=)[A-Za-z0-9+\/=]+/g)),
-  readRestoreIdentities: operation('volume', record("node ", "0090a40e9cc396f7323d8cae")),
+  readRestoreIdentities: operation('volume', record("node ", "75dbc51ef9d04b3d663b6bb6")),
   keepTelegramAccount: operation('volume', record("node ", "50639f50da09f525b8691c44", /(?<=const keep = )(?:"[A-Za-z0-9_]+"|null)/g)),
   disableRestoredChannels: operation('volume', record("node ", "6002da98459299df745ca289")),
-  scrubAllowlist: operation('volume', record("node ", "ede421233b3c5da299d91cea", jsonAssignment('targets'))),
-  setDmPolicy: operation('volume', record("node ", "317bc7f76e81f696da4c0ddb", memberTarget)),
+  scrubAllowlist: operation('volume', record("node ", "c0d60770a5db7f184c5d885d", jsonAssignment('targets'))),
+  setDmPolicy: operation('volume', record("node ", "1ccb8d323c2181b7737a94b3", memberTarget)),
   grantRoomAccess: operation('volume', record("node ", "2b93d45842b7904d3be99c6b", memberTarget)),
-  grantChannelAccess: operation('volume', record("node ", "a14ac16b71b9e93d1e466555", memberTarget)),
+  grantChannelAccess: operation('volume', record("node ", "11393d66ef64b5c73b517de0", memberTarget)),
   scrubChannelAllowlist: operation('volume', record("node ", "3b201e5cc7631a726988ac17", memberTarget)),
   denyPairing: operation('volume', record("node ", "a4d2213432cd34a9e16aa960", /(?<=\/credentials\/)[a-z]+(?=-pairing.json)|(?<=\.run\(")[a-z]+(?=",)|(?<=", ")[A-Za-z0-9_-]+(?="\)\.changes)|(?<=!== ")[A-Za-z0-9_-]+(?="\))/g)),
   memoryCheckpoint: operation('container', record("cd ", "e667e6fcd59d3b669e0605dd", agentSlugInPath)),
-  contextStats: operation('either', record("set ", "6babcd31e5f4ce42ede4c2a3", transcriptInputs)),
-  exportTranscript: operation('either', record("set ", "b5794830aa1dffb93e3a05ed", transcriptInputs)),
-  recoverTranscript: operation('container', record("set ", "7e1ebdcbbeeb2dc9b8de129f efc96865d2088306b63249f8", transcriptInputs)),
+  contextStats: operation('either', record("set ", "e38026766e1de758c4b5eec6", transcriptInputs)),
+  exportTranscript: operation('either', record("set ", "ace493bdfa5a7cc22577d082", transcriptInputs)),
+  recoverTranscript: operation('container', record("set ", "c8ed8644a4eaab07484562f3 f58abc8c68ec2f96c7cbfc3e", transcriptInputs)),
   launchRecordedRecovery: operation('container', record('receipt=', "41d98804e5adcb2684e298df", /(?<=recovered-turns\/)[a-f0-9]{64}|(?<=--agent )[a-z0-9_-]+|(?<=echo )[A-Za-z0-9+\/=]+(?= \| base64)/g)),
   launchRecovery: operation('container', record("nohup ", "43b3c7a96723dd39d1f3a76c", /(?<=--agent )[a-z0-9_-]+|(?<=echo )[A-Za-z0-9+\/=]+/g)),
   probeCronSession: operation('container', record("node ", "4d4e4307d86a566d3b2367c2", /(?<=\/agents\/)[a-z0-9_-]+(?=\/)|(?<=\.get\("agent:)[\w:-]+/g)),
@@ -345,7 +371,7 @@ const operations = {
   readOwnerAllowFrom: operation('container', "node -e 'const c=JSON.parse(require(\"fs\").readFileSync(\"/home/node/.openclaw/openclaw.json\",\"utf8\"));process.stdout.write(JSON.stringify(c?.commands?.ownerAllowFrom||[]))'"),
   readTimezone: operation('container', "node -e 'const c=JSON.parse(require(\"fs\").readFileSync(\"/home/node/.openclaw/openclaw.json\",\"utf8\"));process.stdout.write(String(c.agents?.defaults?.userTimezone||\"\"))'"),
   readChannelCaps: operation('container', record("node ", "c0c6718560b6134e716c6365", /(?<=\x27 )channels\.(telegram|slack|discord)\.mediaMaxMb \1(?: channels\.(telegram|slack|discord)\.mediaMaxMb \2)*$/g)),
-  readCloneMemory: operation('container', record("node -e ", "bcf2331fd3b7e55215895e3b", agentSlugInPath)),
+  readCloneMemory: operation('container', record("node -e ", "201afc726443e635abb9c01e", agentSlugInPath)),
   rewriteImportedPaths: operation('container', record("PAIRS=", "5de47dfe0baa5b12416178a9", rewriteInputs)),
   inspectWorkspace: operation('volume', record("if ", "d054d79f957db8c46d68320d", agentSlugInPath)),
   inspectFile: operation('volume', /^\[ -e '(\/home\/node\/\.openclaw\/agents\/[a-z0-9_-]+\/agent\/[\w.-]+)' \] \|\| exit 3; head -c \d+ '\1'$/),
@@ -359,12 +385,12 @@ const operations = {
   probeWebSearch: operation('container', record("T=/tmp/hatchabot-searchtest-$$.cjs; ", "6752b55c2d61d1fd8fe69485", /(?<=SLUG=')[a-z0-9_-]+/g)),
   syncRepository: operation('container', record("set ", "3b8fb0570f6c55ea1c35c76e 7e3389461b5942414f72b609", repositoryInputs)),
   removeRepository: operation('either', record("", "4e46f83d94cffbc674110d5c 100c5fdc4de55cbae672cf65 a9f6d59e2eae2a96784c5681 64a5bbcf5f7148719f469a5c 0eb05bed5ddd70ee306a218c cb92a1cab626cce7d6142441", repositoryInputs)),
-  recentMessages: operation('container', record("SLUG='", "651f4d5075ff2e755ca9b1a8", /(?<=SLUG=')[a-z0-9_-]+|(?<=KEYS_B64=')[A-Za-z0-9+\/=]+/g)),
+  recentMessages: operation('container', record("SLUG='", "f6205ae0a4e97560ef6d132b", /(?<=SLUG=')[a-z0-9_-]+|(?<=KEYS_B64=')[A-Za-z0-9+\/=]+/g)),
   readSkillFile: operation('either', skillFile('read')),
   updateSkillFile: operation('either', skillFile('update')),
   replaceSkillFile: operation('either', skillFile('replace')),
   rollbackSkillFile: operation('either', skillFile('rollback')),
-  runSkillTrial: operation('container', record("node ", "6047a155549d450df7be479b", /(?<= ')[A-Za-z0-9+\/=]+(?='$)/g)),
+  runSkillTrial: operation('container', record("node ", "84938a932cf2036fdd2cbca5", /(?<= ')[A-Za-z0-9+\/=]+(?='$)/g)),
   probeImageGeneration: operation('container', record("SLUG='", "a8cf98931769fcfe74482803", /(?<=SLUG=')[a-z0-9_-]+|(?<=PROBE_TIMEOUT_MS=)\d+/g)),
   readLockdown: operation('container', record("node ", "2ec0bed7a7216f3767ae428b")),
   checkRecoveryProcess: operation('container', record("t=''\nst=''; ", "9143526ce658f2e3eb25992b", /(?<=\/proc\/)\d+|(?<=\x22 = ')\d+/g)),

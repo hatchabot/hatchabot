@@ -6,6 +6,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ## Console and web chat
 
+### Hatchabot stops responding for everyone while an agent's chat or console is open
+
+- **Check:** the whole app — the home screen, every console, sign-in — stopped answering, and it came back once the agent whose chat or console was open was stopped. It is one agent, not the machine running out of memory or disk (Status → Resources is fine). Agents run code their AI writes and read what outsiders send them (docs/public-access.md, "Who Hatchabot trusts"), so one that misbehaves can answer the console with text shaped to jam it.
+- **Cause:** Hatchabot hides console identities from a gateway's answers before showing them. On older versions the search for text to hide could slow to a crawl on an answer shaped to jam it — one the gateway never finished (its cost rose as the square of the length), or a flood of tiny escape sequences each paid for on its own — so one such answer held the single process for minutes or longer; nothing else could be served meanwhile.
+- **Fix:** upgrade Hatchabot. The search is now quick on any answer, finished or not, so one agent can no longer hold up the rest. Existing agents need no rebuild. To free a stuck older version you cannot drive the app itself while it is jammed: restart Hatchabot from the machine (restart the service, or stop its Docker). The freeze clears and returns only if that agent's chat or console is opened again, so leave it closed until you have upgraded.
+- **Fixed in:** `v2.212.0` (HB-2092).
+- **Code:** `src/domain/consoleIdentityShape.ts` — `redactConsoleJsonText`. `src/api/console/consoleRelay.ts` — `consoleRelayBody`. `src/api/console/consoleProxy.ts` — `ownerDisplayMessage`.
+
 ### A console identity appears in logs, Activity or the browser
 
 - **Check:** Look at the installed version and an existing Hatchabot log excerpt. An affected gateway connection line shows an owner or guest address ending in `@hatchabot.invalid`. On a fixed version, the same line shows `<redacted>`. Keep original log text private.
@@ -120,7 +128,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### An adopted agent's tasks or notes point at a folder that does not exist (`/home/node/.openclaw/…-two/…`)
 - **Check:** the adopted workspace had a sibling folder whose name starts with the same text (`…/agent` and `…/agent-two`), and the broken path is the sibling's with only its first part rewritten.
 - **Cause:** adoption repointed the old workspace path at the container by plain text replacement, which also caught any longer path that started the same way.
-- **Fix:** upgrade; only whole paths (or paths inside them) are repointed now. For an agent already adopted, fix the task text (Tasks → edit) and the note, giving the sibling's original path back.
+- **Fix:** upgrade; only whole paths (or paths inside them) are repointed now. For an agent already adopted, fix the task text (its Schedule tab, ✏️ Edit) and the note, giving the sibling's original path back.
 - **Fixed in:** `v2.160.0` (#80)
 - **Code:** `src/orchestrator/transfer/cronImport.ts` — `pathPattern`, `applyReplacements`, `rewriteWorkspaceFiles`
 
@@ -233,14 +241,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** open Advanced on a 360 or 390 px wide phone. The image selector shows only the beginning of the fleet default beside the Pin & rebuild button.
 - **Cause:** the button shares a line with the selector and takes the space needed for the image name.
 - **Fix:** turn the phone sideways. With the fix, the selector uses the full line and the button wraps below it.
-- **Fixed in:** — unreleased.
+- **Fixed in:** `v2.205.0`.
 - **Code:** `web/index.html` — `editImage`; `scripts/ui/phone.js` — `phoneEveryScreenFits`
 
 ### An agent’s messaging settings scroll sideways on a phone
 - **Check:** open an agent’s Telegram, Discord or Slack tab on a 360 or 390 px wide phone with that app connected. The Group chats control extends past the right edge. On Telegram the bot details share the same wide column.
 - **Cause:** the longest group-chat option sets the minimum width of the whole column, even when a shorter option is selected.
 - **Fix:** turn the phone sideways on an affected release. With the fix, the selector fits the card and its controls wrap onto another line when needed.
-- **Fixed in:** — unreleased.
+- **Fixed in:** `v2.205.0`.
 - **Code:** `web/app/channels.js` — `v2LoadChans`, `web/index.html`, `scripts/ui/phone.js` — `phoneEveryScreenFits`
 
 ### A file opened from Files on a phone has no way back
@@ -513,7 +521,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the agent's timeline reads "a console device could not be approved: <OpenClaw's error>", "N console devices could not be approved: …" or "console device approved; N more could not be approved: …".
 - **Cause:** `openclaw devices approve` failed for this browser's request (perhaps while another was approved), another approval took it first, or the waiting requests could not be read; the page took any approval, or an unreadable list, for this browser's.
 - **Fix:** before upgrading, close and reopen the console and press Approve; if it keeps failing, rebuild the agent. After upgrading the failure is said, and the button comes back on its own while this browser is still unpaired.
-- **Fixed in:** `v2.191.0` (HB-1134). Pending release (HB-1840) also covers a thrown device-list error. Both the pending check and the Approve button say the list could not be read. Activity and the service journal mask credentials from the agent’s vault before recording the last line. An incomplete reply or an unavailable vault gives a fixed diagnostic.
+- **Fixed in:** `v2.191.0` (HB-1134); `v2.205.0` (HB-1840) also covers a thrown device-list error. Both the look for waiting browsers and the Approve button say the list could not be read. Activity and the service journal mask credentials from the agent’s vault before recording the last line. An incomplete reply or an unavailable vault gives a fixed diagnostic.
 - **Code:** `src/api/console/consoleRoutes.ts` — `'/v1/agents/:id/console/approve'`, `pendingConsoleRequests`; `web/app/console.js` — `autoApproveConsole`, `approveConsoleBrowser`, `consolePairingWatch`, `consoleNothingWaiting`
 
 ### A console opens on "pairing required" with no Approve button
@@ -554,7 +562,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Reopen the console. If the message persists, have the machine owner check that the exact runtime image is available on the agent's machine and that a runner is online. On the Hatchabot machine, check existing writable shares against the configured database directory, the directory containing the resolved SQLite file, and the console image cache. Include shares above or inside those directories.
 - **Cause:** Hatchabot could not verify the console files for that image, or found a writable agent mount over its data or console folder.
 - **Fix:** Remove any such share and rebuild the agent that mounted it. Restore the exact runtime image on the agent’s machine, or rebuild the agent with a supported image that includes the console and its asset manifest. If the saved copy is damaged, stop Hatchabot and remove that image's directory under `console-images` beside the database. Start Hatchabot and reopen the console to create a fresh copy.
-- **Fixed in:** — (unreleased, HB-0007).
+- **Fixed in:** — (the message is new in `v2.204.0`, HB-0007).
 - **Code:** `src/api/console/consoleRoutes.ts` — `registerConsoleRoutes`; `src/orchestrator/console/controlUiCopies.ts` — `ControlUiCopies`.
 
 ### After upgrading, the browser shows the previous console or asks you to reopen Hatchabot
@@ -562,7 +570,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Open the console from the Hatchabot home screen. An old bookmark might still show a cached page. Hatchabot may ask you to close all its tabs and app windows.
 - **Cause:** The browser kept an older console page or service worker.
 - **Fix:** Close every tab and installed app window for this Hatchabot address. Open the Hatchabot home address in a fresh tab, launch the console there and update the bookmark. If the home page itself still shows old content, use the browser's developer tools for that site. Under **Application → Service Workers**, unregister entries whose script address is under an agent’s old `/ui/` path. Under **Cache Storage**, delete old `openclaw-control-…` caches. Close all Hatchabot tabs and app windows again before reopening the home address. If you cannot identify the worker, clear site data for that address in browser settings. Clearing site data signs you out and removes local drafts and preferences.
-- **Fixed in:** — (unreleased, HB-0007).
+- **Fixed in:** — (manual recovery for the upgrade to `v2.204.0`, HB-0007).
 - **Code:** `web/app/console-workers.js` — `consoleWorkerProblem`; `web/app/console.js` — `openGateway`, `openGuestConsole`.
 
 ### A guest's pinned conversations disappear from the sidebar after upgrading
@@ -570,7 +578,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Open the conversation list in the guest chat. Previously pinned conversations still appear there.
 - **Cause:** The browser stores sidebar pins under the console address, which changed in this upgrade.
 - **Fix:** Open each conversation you want to keep in the sidebar and use its pin action again on this browser.
-- **Fixed in:** — (manual recovery for the HB-0007 upgrade). Re-pin once per browser and console.
+- **Fixed in:** — (manual recovery for the upgrade to `v2.204.0`, HB-0007). Re-pin once per browser and console.
 - **Code:** `src/api/console/consoleProxy.ts` — `GUEST_VIEW_SCRIPT`.
 
 ### Reloading a plugin’s settings opens a plain or unavailable page
@@ -578,7 +586,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Open the plugin’s settings in the owner console and reload. The address ends in the plugin name with an encoded dot.
 - **Cause:** Hatchabot previously read the last part of a dotted plugin name as a file extension.
 - **Fix:** Upgrade Hatchabot and reopen the plugin’s settings.
-- **Fixed in:** — (unreleased, HB-0007).
+- **Fixed in:** `v2.204.0` (HB-0007).
 - **Code:** `src/api/console/controlUiDocument.ts` — `consoleImageFile`.
 
 ### The console says “Hatchabot could not read the console settings”
@@ -587,8 +595,17 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Reopen the console after a few seconds. Check that the agent and its machine are running if the message persists.
 - **Cause:** Hatchabot could not read valid settings from the agent in time.
 - **Fix:** Wait for the gateway to finish starting, then reopen the console. If it keeps happening, have the owner check the gateway status and logs on the agent’s machine.
-- **Fixed in:** — (unreleased, HB-0007).
+- **Fixed in:** — (the message is new in `v2.204.0`, HB-0007).
 - **Code:** `src/api/console/consoleRelay.ts` — `readConsoleSettings`; `src/api/console/consoleRoutes.ts` — `registerConsoleRoutes`.
+
+### After an agent was imported again from its own copy, the people who chatted with it on the web no longer can
+
+- **Symptom:** an agent was deleted and its download (or kept copy) imported on the same Hatchabot. Sharing → Members lists everyone, but those who chatted with it on the web are listed without **web chat**, and the agent on their home screen has no **Chat** button.
+- **Check:** the import was on the Hatchabot the copy was made on, and the people sign in there.
+- **Cause:** the copy says who has web chat; the import did not read it.
+- **Fix:** give each of them web chat again (Sharing → Members, **Allow web chat…**). After upgrading, an import on the Hatchabot the copy was made on gives it back to those who had it, older copies included. On another Hatchabot nobody gets it by an import: web chat goes with an account there, so share the agent with them there.
+- **Fixed in:** `v2.212.0` (HB-2186).
+- **Code:** `src/orchestrator/transfer/transfer.ts` — `importAgent`
 
 ### A web chat invite was used, but the member still cannot chat
 
@@ -596,7 +613,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** check the seat in Sharing → Members and confirm that an independent SQLite writer revoked it while the person was redeeming the invite.
 - **Cause:** redemption read the seat before taking SQLite's write lock. Another process could revoke it between that read and the web chat update, leaving the invite spent without granting access.
 - **Fix:** if the person should still have access, give them a fresh web chat invite. The fix puts the seat check, invite claim and seat update in the same write transaction.
-- **Fixed in:** — (unreleased, HB-1660).
+- **Fixed in:** `v2.204.0` (HB-1660).
 - **Code:** `src/orchestrator/members/invite.ts` — `redeemInvite`
 
 ### Console asset requests or CLI requests take unusually long to process
@@ -605,14 +622,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** In a CPU profile from the slow request, look for time spent matching a regular expression in either parser listed below. For CLI requests, use header lengths when diagnosing the issue and keep credential values private.
 - **Cause:** The encoding and bearer parsers could repeatedly scan the same whitespace.
 - **Fix:** Upgrade to a release containing HB-1857. It reads each header in linear time.
-- **Fixed in:** — (unreleased, HB-1857).
+- **Fixed in:** `v2.207.0` (HB-1857).
 - **Code:** `src/api/console/controlUiAsset.ts` — `consoleAssetRepresentation`, `src/api/principal.ts` — `cliTokenFromHeader`.
 
 ### Activity shows part of a console identity after a downgrade
 - **Check:** Check an import or app rollback recorded while an older release was running.
 - **Cause:** Older releases could mark clipped outcomes as safe or replace an outcome while keeping its previous marker.
 - **Fix:** Upgrade. Activity and operation details mask historical fragments on read, including rows written after an earlier upgrade.
-- **Fixed in:** — unreleased (HB-1858).
+- **Fixed in:** `v2.209.0` (HB-1858).
 - **Code:** `src/store/store.ts` — `operationFromRow`; `src/domain/consoleIdentityShape.ts` — `redactStoredEventDetail`
 
 ### The console closes when the gateway selects the window size the client offered
@@ -620,7 +637,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Compare the `Sec-WebSocket-Extensions` headers. For example, the client offers `server_max_window_bits="1\2"` and the gateway selects `server_max_window_bits=12`.
 - **Cause:** The console checked the digits before decoding the quoted value, so it refused a matching selection.
 - **Fix:** Use plain digits in the client offer, or upgrade to the release containing HB-1859. The fixed parser accepts escaped digits in either offered window limit. Use only spaces or tabs around parameters and plain digits in the gateway selection.
-- **Fixed in:** — unreleased (HB-1859).
+- **Fixed in:** `v2.210.0` (HB-1859).
 - **Code:** `src/api/console/consoleHandshake.ts` — `deflateParameters`, `validConsoleHandshake`.
 
 ### A console opened as Hatchabot stopped connected, then closed, and the stop took its whole ten seconds
@@ -640,3 +657,12 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade. Until then leave that agent stopped, and look at what it installed or was told to run.
 - **Fixed in:** `v2.211.1` (HB-2090).
 - **Code:** `src/api/console/consoleRelay.ts` — `parseType`, `consoleRelayType`.
+
+### The chat in the app shows a stretch of the conversation twice (and so does what "Recover context" saves)
+
+- **Symptom:** the same questions and answers appear a second time, all with one time of day.
+- **Check:** the agent's log says `[session-recovery] stripped thinking blocks after provider rejected replay: repaired=…` at that time.
+- **Cause:** OpenClaw 2026.9 wrote the conversation again, a copy of every entry under a new id, because the source refused the agent's earlier thinking. The app knew a message by its entry's id only.
+- **Fix:** upgrade: each message is shown once, at the time it was said. Nothing in the conversation itself was lost or doubled for the agent. A file "Recover context" saved before the upgrade keeps its repeats: recover again.
+- **Fixed in:** `v2.212.0` (HB-2171).
+- **Code:** `src/openclaw/messageKey.ts` — `messageKey`; `src/orchestrator/conversation/webChat.ts` — `HISTORY_SCRIPT`; `src/orchestrator/memory/transcript.ts` — `RENDER_SCRIPT`

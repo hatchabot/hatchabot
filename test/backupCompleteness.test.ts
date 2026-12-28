@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { gzipSync } from 'node:zlib';
 import { createRequire } from 'node:module';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, realpathSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, realpathSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { agentsMissingFromSet, keepDays, listBackups, readSetStatus } from '../src/orchestrator/backups/backupFiles.js';
 import { usableFor } from '../src/orchestrator/backups/recoveryReadiness.js';
@@ -138,7 +138,7 @@ describe('agents a set does not cover', () => {
 function scriptWorld(volumes: string[], agentRefs: string[], day?: string, root = tmp('hb-bkscript-')) {
   const home = join(root, 'home'); mkdirSync(home);
   const repo = join(root, 'install'); mkdirSync(join(repo, 'scripts'), { recursive: true }); mkdirSync(join(repo, 'data'));
-  for (const f of ['backup-volumes.sh', 'backup-owner.sh', 'service-env.sh']) writeFileSync(join(repo, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
+  for (const f of ['backup-volumes.sh', 'backup-owner.sh', 'service-env.sh', 'volume-databases.cjs']) writeFileSync(join(repo, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
   writeFileSync(join(repo, '.env'), 'HATCHABOT_SECRET_KEY=not-a-real-key\n');
   const db = new Database(join(repo, 'data', 'hatchabot.sqlite'));
   db.exec(`CREATE TABLE agents (id TEXT, state TEXT, runtime_ref TEXT)`);
@@ -202,7 +202,8 @@ case "$1 $2" in
       # single quotes, so a single quote in the backups folder is still not handled; /data is a bare word there, so its folder is quoted for bash.
       exec bash -c "$cmd"
     fi
-    echo fake > "$out/$f" ;;
+    # As scripts/volume-databases.cjs ends, when the archive is its (HB-2134).
+    echo fake > "$out/$f"; echo '@db done' >&2 ;;
 esac
 `, { mode: 0o755 });
   // Every run of this world on one day, the one it was made on unless given: two
@@ -335,11 +336,12 @@ describe('scripts/backup-volumes.sh records how the run ended', { timeout: 30_00
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/hatchabot-killed-2-vol failed \(exit 137\)/);
     const runs = w.localLog().split('\n').filter((l) => l.startsWith('run '));
-    expect(runs).toHaveLength(2);
     for (const l of runs) expect(l).toMatch(/^run --rm --name hatchabot-bk-\d+-\d+ --label hatchabot\.oneshot=hatchabot --sig-proxy=false --network none --user root -v /);
-    const killed = runs.find((l) => l.includes('killed-2-vol:/data'))!.split(' ')[3];
-    const kept = runs.find((l) => l.includes('kitchen-1-vol:/data'))!.split(' ')[3];
-    expect(w.localLog()).toContain(`rm -f ${killed}\n`);
+    // Tried again by tar alone (HB-2134), in a container of its own.
+    const killed = runs.filter((l) => l.includes('killed-2-vol:/data')).map((l) => l.split(' ')[3]);
+    const [kept, ...more] = runs.filter((l) => l.includes('kitchen-1-vol:/data')).map((l) => l.split(' ')[3]);
+    expect([new Set(killed).size, more]).toEqual([2, []]);
+    for (const k of killed) expect(w.localLog()).toContain(`rm -f ${k}\n`);
     expect(w.localLog()).not.toContain(`rm -f ${kept}`);
     expect(existsSync(join(w.setDir(), 'hatchabot-killed-2-vol.tgz.part'))).toBe(false);
     expect(w.record()).toMatchObject({ state: 'incomplete', failedVolumes: ['hatchabot-killed-2-vol'], captured: ['hatchabot-kitchen-1-vol'] });
@@ -393,8 +395,8 @@ describe('scripts/backup-volumes.sh records how the run ended', { timeout: 30_00
     expect(spawnSync('gzip', ['-dc', join(w.setDir(), 'hatchabot-notes-3-vol.tgz')], { encoding: 'utf8' }).stdout).toBe('runner data');
     const lines = w.remoteLog().split('\n').filter(Boolean);
     const tcp = lines.filter((l) => l.startsWith('tcp://'));
-    // For each volume: is it awake, inspect, run; the failed one's container removed.
-    expect(tcp.map((l) => l.split(' ')[2])).toEqual(['version', 'volume', 'run', 'version', 'volume', 'run', 'rm']);
+    // For each volume: is it awake, inspect, its agent's image, run; the failed one's container removed.
+    expect(tcp.map((l) => l.split(' ')[2])).toEqual(['version', 'volume', 'container', 'run', 'version', 'volume', 'container', 'run', 'rm']);
     for (const l of tcp) expect(l.split(' ')[1], l).toBe('--tlsverify');
     expect(lines.filter((l) => l.startsWith('ssh://')).every((l) => !l.includes('--tlsverify'))).toBe(true);
     expect(w.record()).toMatchObject({ captured: ['hatchabot-notes-3-vol', 'hatchabot-garden-4-vol'], failedVolumes: ['hatchabot-broken-5-vol'] });
@@ -1020,6 +1022,62 @@ describe('scripts/backup-volumes.sh: a fleet that lives on runners only (issue #
     expect(existsSync(recent)).toBe(true);
   });
 
+  it('a backups folder that is a link (moved to a bigger disk, the link left in its place) loses its old sets as any other does, each agent\'s newest copy kept (HB-2175)', () => {
+    const w = scriptWorld(['hatchabot-kitchen-1-vol'], ['docker://hatchabot-kitchen-1']);
+    const disk = join(w.root, 'bigger disk'); mkdirSync(disk);
+    symlinkSync(disk, w.backups);
+    const kitchen = ['hatchabot.sqlite', 'hatchabot-kitchen-1-vol.tgz'];
+    // Nights that piled up behind the link; the garden's only copy is in one of them.
+    w.oldSet(kitchen, '2026-01-01', 60);
+    w.oldSet([...kitchen, 'hatchabot-garden-2-vol.tgz'], '2026-01-02', 59);
+    for (let day = 3; day <= 9; day++) w.oldSet(kitchen, `2026-01-0${day}`, 61 - day);
+    w.oldSet(kitchen, '2026-02-20', 5); // within the 14 days
+    // A dated link in the folder leads elsewhere: no set of this folder's, whatever its age (HB-0328).
+    const elsewhere = join(w.root, 'elsewhere'); mkdirSync(elsewhere);
+    writeFileSync(join(elsewhere, 'hatchabot-kitchen-1-vol.tgz'), 'old'); utimesSync(elsewhere, new Date(0), new Date(0));
+    symlinkSync(elsewhere, join(disk, '2026-01-10'));
+    const r = w.run();
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(w.record()).toMatchObject({ state: 'complete', volumes: 1 });
+    expect(r.stdout).toContain('kept 2026-01-02 past 14 days: the newest copy of hatchabot-garden-2-vol');
+    expect(r.stdout).toContain('removed 8 set(s) older than 14 days (2026-01-01 … 2026-01-09)');
+    expect(readdirSync(disk).sort()).toEqual(['2026-01-02', '2026-01-10', '2026-02-20', basename(w.today())]);
+    expect(existsSync(join(elsewhere, 'hatchabot-kitchen-1-vol.tgz'))).toBe(true);
+    expect(lstatSync(w.backups).isSymbolicLink()).toBe(true);
+  });
+
+  // The folder may be one where a person files their own things by day too: a disk the photos are on.
+  it.each([['a folder', false], ['a link to one', true]])('with %s for the backups, only what a backup wrote is cleaned up: somebody\'s own folders named like a day stay, and so do their files in the folder of a set (review of HB-2175)', (_what, linked) => {
+    const w = scriptWorld(['hatchabot-kitchen-1-vol'], ['docker://hatchabot-kitchen-1']);
+    const disk = linked ? join(w.root, 'bigger disk') : w.backups; mkdirSync(disk);
+    if (linked) symlinkSync(disk, w.backups);
+    const set = ['hatchabot.sqlite', 'hatchabot.sqlite-journal', 'secret-key.env', 'backup-status.json', 'hatchabot-kitchen-1-vol.tgz', 'agentclaw-vol-0123456789ab.tgz', 'hatchabot-kitchen-1-vol.tgz.part', 'hatchabot-shared.tgz'];
+    // One as a run makes it today, grown old: whatever a run writes in its folder goes with it.
+    const first = w.run();
+    expect(first.status, first.stdout + first.stderr).toBe(0);
+    renameSync(w.today(), join(disk, '2026-01-04')); utimesSync(join(disk, '2026-01-04'), new Date(0), new Date(0));
+    w.oldSet(['IMG_0001.jpg'], '2025-12-24', 90);
+    w.oldSet(['hatchabot-kitchen-1-vol.tgz.part'], '2025-12-30', 80); // a run cut off at its very start
+    const both = w.oldSet([...set, 'IMG_0002.jpg', 'holiday.zip'], '2026-01-01', 60);
+    w.oldSet(set, '2026-01-02', 59);
+    w.oldSet([...set, '.DS_Store'], '2026-01-03', 58); // looked into on a Mac: the Finder's own file, nobody's
+    w.oldSet(set, '2026-02-20', 5); // within the 14 days, with a newer copy of each volume
+    const r = w.run();
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    const left = () => Object.fromEntries(readdirSync(disk).filter((d) => d !== basename(w.today())).sort().map((d) => [d, readdirSync(join(disk, d)).sort()]));
+    const kept = { '2025-12-24': ['IMG_0001.jpg'], '2025-12-30': ['hatchabot-kitchen-1-vol.tgz.part'], '2026-01-01': ['IMG_0002.jpg', 'holiday.zip'], '2026-02-20': [...set].sort() };
+    expect(left()).toEqual(kept);
+    expect(r.stdout).toContain('removed 4 set(s) older than 14 days (2026-01-01 … 2026-01-04)');
+    expect(r.stdout).toContain('(kept 1 of those folders, 2026-01-01: other files are in there too, not the backup\'s)');
+    expect(r.stdout).toContain('left alone 2 old folder(s) named like a day that hold no backup (2025-12-24 … 2025-12-30)');
+    // Old again with only somebody's files in it, it is no set any more.
+    utimesSync(both, new Date(0), new Date(0));
+    const next = w.run();
+    expect(next.status, next.stdout + next.stderr).toBe(0);
+    expect(left()).toEqual(kept);
+    expect(next.stdout).not.toMatch(/removed \d+ set/);
+  });
+
   it('a new machine set up with the old one\'s key and backups folder, its database not restored yet: no agent known, so each volume\'s newest copy is kept (review of HB-1110)', () => {
     const w = scriptWorld([], []);
     const mark = spawnSync('bash', ['-c', '. scripts/backup-owner.sh; HATCHABOT_SECRET_KEY=not-a-real-key key_owner'], { encoding: 'utf8' }).stdout.trim();
@@ -1385,6 +1443,7 @@ describe('scripts/restore-drill.sh picks a set worth drilling (2026-10-09)', () 
     const set = (date: string, state?: string) => {
       mkdirSync(join(base, date));
       if (state) writeFileSync(join(base, date, 'backup-status.json'), JSON.stringify({ state, startedAt: '2026-10-01T03:30:00Z' }));
+      else writeFileSync(join(base, date, 'hatchabot.sqlite'), '');
     };
     set('2026-10-01'); set('2026-10-02', 'complete'); set('2026-10-03', 'incomplete'); set('2026-10-04', 'running');
     const r = drill(base);

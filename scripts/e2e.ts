@@ -31,7 +31,10 @@ const secrets = new LocalSecretStore(
     ? LocalSecretStore.keyFromEnv()
     : Buffer.from('0'.repeat(64), 'hex'),
 );
-const channel = new TelegramPoolProvisioner(db, secrets);
+// Telegram is answered here: the tokens below are made up, and a lease asks
+// whether a spare's still works (HB-2139), which the real one denies.
+const telegram: typeof fetch = async () => new Response(JSON.stringify({ ok: true, result: { is_bot: true } }));
+const channel = new TelegramPoolProvisioner(db, secrets, { fetchImpl: telegram });
 
 const log = (event: string, detail: Record<string, unknown>) =>
   console.log(`  · ${event}`, JSON.stringify(detail));

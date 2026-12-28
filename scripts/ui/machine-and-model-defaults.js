@@ -38,7 +38,7 @@
     newDeviceNotice: async () => {
       window.__answer['POST /v1/security/sign-out/acct-9'] = [{ body: { ok: true, cliTokens: 0 } }];
       window.__answer['POST /v1/security/notices/sn-1/seen'] = [{ body: { ok: true } }];
-      const text = 'New sign-in to Hatchabot as sam: Chrome on Android, from about 203.0.113.x, 2026-10-01 12:00 UTC, through the public address. If they do not recognise it: Settings → Reach it from anywhere → sign sam out everywhere.';
+      const text = 'New sign-in to Hatchabot as sam: Chrome on Android, from about 203.0.113.x, 2026-10-01 12:00 UTC, through the public address. If they do not recognise it: Settings → You → Reach it from anywhere → sign sam out everywhere.';
       window.__override['/v1/security/notices'] = { notices: [{ id: 'sn-1', at: new Date().toISOString(), kind: 'new-device', aboutOwner: 'acct-9', text }], canSignOutOthers: true };
       try {
         await loadSecurityNotices();
@@ -56,6 +56,11 @@
         window.__override['/v1/security/notices'] = { notices: [{ id: 'sn-2', at: new Date().toISOString(), kind: 'new-device', aboutOwner: 'me', text: 'New sign-in to Hatchabot as casey: Safari on iOS. If this was not you: change your password and choose "Sign out on every device".' }], canSignOutOthers: false };
         await loadSecurityNotices();
         ok('your own notice offers your own sign-out', !!byText('#secNotice button', 'Sign out on every device') && !byText('#secNotice button', 'Sign them out'));
+        // About public access, nobody's sign-in: read, and dismissed (HB-2109).
+        window.__override['/v1/security/notices'] = { notices: [{ id: 'sn-3', at: new Date().toISOString(), kind: 'public.beside', text: 'Tailscale Funnel publishes box.example.com:8443/photos → http://127.0.0.1:2342 at the same port as Hatchabot\'s public address.' }], canSignOutOthers: true };
+        await loadSecurityNotices();
+        ok('one about public access is there: ' + el.textContent, !el.hidden && el.textContent.includes('/photos'));
+        eq('and offers no signing out', [...el.querySelectorAll('button')].map((b) => b.textContent.trim()), ['Dismiss']);
       } finally {
         delete window.__override['/v1/security/notices'];
         document.getElementById('secNotice').hidden = true;

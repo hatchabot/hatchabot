@@ -1082,7 +1082,7 @@ describe('a copy is made only of the settings file Hatchabot can account for (HB
     const w = await world(), id = await seedRunningAgent(w);
     w.store.insertAgentEnv({ id: 'garden-config', agentId: id, name: 'OPENCLAW_CONFIG_PATH', secretRef: 'env/gone', createdAt: 'now' });
     f.useDocker(w);
-    await refused(f, w, id, ['Env var \\"OPENCLAW_CONFIG_PATH\\" has no stored value (its secret is missing). Remove it in Settings → Environment, then export again.']);
+    await refused(f, w, id, ['Env var \\"OPENCLAW_CONFIG_PATH\\" has no stored value (its secret is missing). Remove it on the agent\'s Advanced tab (Environment), then export again.']);
   });
 
   it.each([

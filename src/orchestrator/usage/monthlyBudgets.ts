@@ -128,14 +128,16 @@ export interface MonthlyBudgets {
    * Set (or with `usd` null, remove) one agent's monthly budget: stored, in
    * the token actions as `meta` says, on its timeline, and a pass run at once
    * (a raised budget frees a paused agent; a lowered one pauses it, if
-   * quiet). `atLimit` left out keeps the action it has (else "warn"), read
-   * with the write under the write lock, so an amount alone never writes
-   * back an action another request set meanwhile (HB-1709). `refused`: the
-   * Hatchabot agent's budget only warns, and nothing was written. Its budget and view after.
+   * quiet). `atLimit` left out keeps the action it has (else "warn"), and
+   * `usd` left out the amount, read with the write under the write lock, so
+   * one alone never writes back the other as it was before another request
+   * set it (HB-1709, HB-2206). `refused`, and nothing was written: the
+   * Hatchabot agent's budget only warns; or there is no budget to take the
+   * amount from. Its budget and view after.
    */
-  setAgentBudget(agent: Agent, set: { usd: number | null; atLimit?: AtLimit; why?: string }, meta: ChangeMeta): Promise<{ refused?: 'warn-only'; budget: BudgetRow | undefined; view: BudgetView | undefined; now: number }>;
-  /** Set (or remove) the whole machine's budget, then a pass at once; `atLimit` left out keeps its action, as for an agent's. The machine's view after, and the action stored. */
-  setMachineBudget(ownerId: string, usd: number | null, atLimit: AtLimit | undefined, by: string): Promise<{ view: MachineBudgetView; atLimit: AtLimit }>;
+  setAgentBudget(agent: Agent, set: { usd?: number | null; atLimit?: AtLimit; why?: string }, meta: ChangeMeta): Promise<{ refused?: 'warn-only' | 'no-budget'; budget: BudgetRow | undefined; view: BudgetView | undefined; now: number }>;
+  /** Set (or remove) the whole machine's budget, then a pass at once; what is left out is kept, as for an agent's. The machine's view after, and what was stored; undefined: no budget to take the amount from. */
+  setMachineBudget(ownerId: string, usd: number | null | undefined, atLimit: AtLimit | undefined, by: string): Promise<{ view: MachineBudgetView; usd: number | null; atLimit: AtLimit } | undefined>;
   /** Set (or with `every` null, remove) an agent's "tell me every $X", counted from now. Its view after. */
   setAgentSpendAlert(agent: Agent, every: number | null, meta: ChangeMeta): { view: StepView | undefined; now: number };
   /** The same for the whole machine's spend. */
@@ -464,18 +466,19 @@ export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
   };
 
   const setAgentBudget: MonthlyBudgets['setAgentBudget'] = async (agent, set, meta) => {
-    const { usd } = set;
     const nowIso = new Date().toISOString();
     // An action named that the Hatchabot agent's budget may not take is
     // refused at once, as before, without waiting for the write lock.
-    if (agent.ops && set.atLimit !== undefined && set.atLimit !== 'warn' && usd !== null) {
+    if (agent.ops && set.atLimit !== undefined && set.atLimit !== 'warn' && set.usd !== null) {
       return { refused: 'warn-only', budget: store.getBudget(agent.id), view: undefined, now: Date.now() };
     }
-    // The action left out, judged and written with its token action under the
+    // What is left out, judged and written with its token action under the
     // write lock: read before it, a newer action another request set in between
     // was written back over (HB-1709).
     const decided = store.transact(() => {
       const before = store.getBudget(agent.id);
+      const usd = set.usd === undefined ? before?.usd : set.usd;
+      if (usd === undefined) return { refused: 'no-budget' as const, before };
       const atLimit = set.atLimit ?? before?.atLimit ?? 'warn';
       if (agent.ops && atLimit !== 'warn' && usd !== null) return { refused: 'warn-only' as const, before };
       store.setBudget(agent.id, agent.ownerId, usd, atLimit, nowIso, meta.by);
@@ -484,10 +487,10 @@ export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
         by: meta.by, via: meta.via, ...(meta.why || set.why ? { why: (meta.why ?? set.why)!.slice(0, 400) } : {}), ...(meta.proposalId ? { proposalId: meta.proposalId } : {}),
         detail: { from: before ? { usd: before.usd, atLimit: before.atLimit } : null, to: usd === null ? null : { usd, atLimit } }, outcome: 'applied',
       });
-      return { atLimit };
+      return { usd, atLimit };
     }, 'immediate');
     if ('refused' in decided) return { refused: decided.refused, budget: decided.before, view: undefined, now: Date.now() };
-    const { atLimit } = decided;
+    const { usd, atLimit } = decided;
     trace(agent.id)('budget.set', { usd, atLimit, by: meta.by, via: meta.via });
     // A raised budget frees a paused agent at once; a lowered one pauses at once (if quiet).
     await runBudgetPass({ record: false });
@@ -497,15 +500,18 @@ export function createMonthlyBudgets(deps: MonthlyBudgetsDeps): MonthlyBudgets {
     return { budget: b, view, now };
   };
   const setMachineBudget: MonthlyBudgets['setMachineBudget'] = async (ownerId, usd, asked, by) => {
-    // Its action left out: the one stored as this commits, as for an agent's (HB-1709).
-    const atLimit = store.transact(() => {
-      const kept = asked ?? store.getBudget(MACHINE)?.atLimit ?? 'warn';
-      store.setBudget(MACHINE, ownerId, usd, kept, new Date().toISOString(), by);
-      return kept;
+    // What is left out: what is stored as this commits, as for an agent's (HB-1709, HB-2206).
+    const stored = store.transact(() => {
+      const before = store.getBudget(MACHINE);
+      const kept = { usd: usd === undefined ? before?.usd : usd, atLimit: asked ?? before?.atLimit ?? 'warn' };
+      if (kept.usd === undefined) return undefined;
+      store.setBudget(MACHINE, ownerId, kept.usd, kept.atLimit, new Date().toISOString(), by);
+      return { usd: kept.usd, atLimit: kept.atLimit };
     }, 'immediate');
-    trace('admin')('budget.machine_set', { usd, atLimit });
+    if (!stored) return undefined;
+    trace('admin')('budget.machine_set', stored);
     await runBudgetPass({ record: false });
-    return { view: machineBudgetView(undefined, ownerId), atLimit };
+    return { view: machineBudgetView(undefined, ownerId), ...stored };
   };
   const setAgentSpendAlert: MonthlyBudgets['setAgentSpendAlert'] = (agent, every, meta) => {
     const now = Date.now(), tz = machineTz(), nowIso = new Date(now).toISOString();

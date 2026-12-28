@@ -116,6 +116,70 @@ describe('POST /v1/agents/:id/env', () => {
   });
 });
 
+/**
+ * OpenClaw takes some names out of the environment of the commands an agent
+ * runs, without a word (HB-2202). They are saved all the same, for a scheduled
+ * shell-command task gets them, and the answer says so.
+ */
+describe('a name OpenClaw keeps from the agent’s commands (HB-2202)', () => {
+  const KEPT = ['DATABASE_URL', 'REDIS_URL', 'MONGODB_URI', 'AMQP_URL', 'GITLAB_TOKEN', 'NPM_TOKEN', 'ENV',
+    'PIP_INDEX_URL', 'UV_INDEX_URL', 'GOPRIVATE', 'EDITOR', 'database_url'];
+  const noteOf = (res: any, name: string) => res.json().envVars.find((v: any) => v.name === name)?.note;
+
+  it.each(KEPT)('%s is saved, says who gets it, and offers a name that gets through', async (name) => {
+    const { store, f } = await world();
+    const res = await addEnv(f, { name, value: 'made-up' });
+    expect(res.statusCode).toBe(200);
+    expect(store.listAgentEnv('a1').map((v) => v.name)).toEqual([name]);
+    const note = noteOf(res, name);
+    expect(note).toContain(`OpenClaw keeps ${name} from the commands the agent runs (a scheduled shell-command task does get it).`);
+    const other = /such as (\w+),/.exec(note)![1]!;
+    expect(other).not.toBe(name);
+    const again = await addEnv(f, { name: other, value: 'made-up' });
+    expect(again.statusCode).toBe(200);
+    expect(noteOf(again, other)).toBeUndefined();
+  });
+
+  it.each(['GITHUB_TOKEN', 'GH_TOKEN'])('%s is said to be kept back at times: one of the ways an agent runs commands gives it', async (name) => {
+    const { f } = await world();
+    expect(noteOf(await addEnv(f, { name, value: 'made-up' }), name)).toBe(
+      `OpenClaw can keep ${name} from the commands the agent runs (a scheduled shell-command task does get it). `
+      + `If its scripts find it empty, save it under another name, such as MY_${name}, and have them read that.`);
+  });
+
+  it('says nothing of a name that gets through', async () => {
+    const { f } = await world();
+    for (const name of ['MARKETDATA_API_KEY', 'MY_DATABASE_URL', 'DATABASE_URL_GARDEN', 'BRAVE_API_KEY']) {
+      const res = await addEnv(f, { name, value: 'made-up' });
+      expect(res.statusCode, name).toBe(200);
+      expect(noteOf(res, name), name).toBeUndefined();
+    }
+  });
+
+  it('says it of a variable saved before Hatchabot knew the name, wherever the agent is shown', async () => {
+    const { store, f } = await world();
+    store.insertAgentEnv({ id: 'e1', agentId: 'a1', name: 'DATABASE_URL', secretRef: 'env/e1', createdAt: '2026-12-01T08:00:00.000Z' });
+    for (const url of ['/v1/agents/a1', '/v1/agents']) {
+      const body = (await f.inject({ url, headers: as })).json();
+      const agent = Array.isArray(body) ? body.find((a: any) => a.id === 'a1') : body;
+      expect(agent.envVars, url).toEqual([expect.objectContaining({ id: 'e1', name: 'DATABASE_URL', note: expect.stringContaining('MY_DATABASE_URL') })]);
+    }
+  });
+
+  it('says it of a template’s field for such a variable, and keeps the note out of what is stored', async () => {
+    const { store, f } = await world();
+    const field = (key: string, target: string) => ({ key, label: 'The garden’s database', required: true, type: 'text', target });
+    const patch = (parameters: unknown) => f.inject({ method: 'PATCH', url: '/v1/agents/a1', headers: as, payload: { parameters } });
+    const saved = await patch([field('database_url', 'env'), field('garden_key', 'env'), field('redis_url', 'soul')]);
+    expect(saved.statusCode).toBe(200);
+    const fields = saved.json().parameters;
+    expect(fields.map((p: any) => p.note && /such as (\w+),/.exec(p.note)![1])).toEqual(['MY_DATABASE_URL', undefined, undefined]);
+    // The page sends the fields back as it was given them.
+    expect((await patch(fields)).statusCode).toBe(200);
+    expect(store.getAgent('a1')!.parameters).toEqual([field('database_url', 'env'), field('garden_key', 'env'), field('redis_url', 'soul')]);
+  });
+});
+
 describe('DELETE /v1/agents/:id/env/:envId', () => {
   it('removes the var and scrubs its secret', async () => {
     const { store, secrets, f } = await world();

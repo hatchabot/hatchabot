@@ -168,7 +168,7 @@ describe('reusing the bot a workspace already owns', () => {
       ],
       channels: { telegram: { accounts: {
         OtherBot: { botToken: 'nope' },
-        GardenAdvisorBot: { botToken: '123:secret', allowFrom: ['10001', 'bogus'] },
+        GardenAdvisorBot: { botToken: '123:secret', allowFrom: ['10001', 10002, 'bogus'] },
       } } },
     }));
     return p;
@@ -183,7 +183,8 @@ describe('reusing the bot a workspace already owns', () => {
 
   it('carries only well-formed Telegram ids, so the owner skips pairing', () => {
     // The whole point: adopting used to make you approve yourself.
-    expect(findExistingBot(ws, cfgFor(ws))?.allowFrom).toEqual(['10001']);
+    // One written as a number, which OpenClaw takes too, as text: the new agent was refused over it (HB-2142).
+    expect(findExistingBot(ws, cfgFor(ws))?.allowFrom).toEqual(['10001', '10002']);
   });
 
   it('returns nothing for a workspace with no bot, rather than throwing', () => {

@@ -172,8 +172,8 @@ describe('a practice run is recorded as the agent spending it (HB-0933)', () => 
     store.addTokenSample('a1', 'p1', iso(now - 2 * DAY), 1_000);
     store.addTokenSample('a1', 'p1', iso(now - DAY), 1_000);
     recordPracticeUsage(store, agent, 'hatchabot-writing', 'completed', [MIX], now - 600_000);
-    expect(store.tokenIncreasesByAgent('p1', iso(now - 3_600_000), new Set(['a1'])).get('a1')).toBe(tokensOf(MIX));
-    expect(store.tokenIncreasesByAgent('p2', iso(now - 3_600_000), new Set(['a1'])).get('a1') ?? 0).toBe(0);
+    expect(store.tokenIncreases([iso(now - 3_600_000)], new Set(['a1']))[0]!.get('p1')?.get('a1')).toBe(tokensOf(MIX));
+    expect(store.tokenIncreases([iso(now - 3_600_000)], new Set(['a1']))[0]!.get('p2')?.get('a1') ?? 0).toBe(0);
     const plan = summarizeSourceUsage(store, OWNER, now).find((s) => s.id === 'p1')!;
     expect(plan.window1h.tokens).toBe(tokensOf(MIX));
     expect(plan.window5h.tokens).toBe(tokensOf(MIX));

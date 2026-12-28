@@ -536,18 +536,50 @@ export function privateValues({ db, envFiles, machine = true, remember = true, g
       for (const r of rows('select name, slug from agents')) { add(r.name, 'agent name'); add(r.slug, 'agent slug', { min: 5 }); }
       for (const r of rows('select agent_name, from_email, to_email from agent_shares')) { add(r.agent_name, 'agent name'); add(r.from_email, 'email'); add(r.to_email, 'email'); }
       for (const r of rows('select email, telegram_user_id from accounts')) { add(r.email, 'email'); add(r.telegram_user_id, 'person id', { min: 6 }); }
-      for (const r of rows('select email from connections')) add(r.email, 'email');
+      // A Google account taken off is still somebody's.
+      for (const t of ['connections', 'connection_removals', 'connection_removed', 'connection_cleanups']) for (const r of rows(`select email from ${t}`)) add(r.email, 'email');
       for (const r of rows('select username, display_name from local_accounts')) { add(r.username, 'person name', { min: 4 }); add(r.display_name, 'person name'); }
       for (const r of rows('select channel_user_id, display_name from memberships')) { add(r.channel_user_id, 'person id', { min: 6 }); add(r.display_name, 'person name'); }
       for (const r of rows('select channel_user_id from member_identities')) add(r.channel_user_id, 'person id', { min: 6 });
       for (const r of rows('select expect_handle from invites')) add(r.expect_handle, 'person name', { min: 4 });
+      for (const r of rows('select expect from pairing_windows')) add(r.expect, 'person name', { min: 4 });
+      // People no seat or account names any more: a Telegram id unlinked, a sender whose removal is still under way, those a bot in the pool
+      // talked with in its earlier lives (HB-2122's review).
+      for (const r of rows('select channel_user_id from telegram_unlinks')) add(r.channel_user_id, 'person id', { min: 6 });
+      for (const r of rows('select sender_id from member_access_intents')) add(r.sender_id, 'person id', { min: 6 });
+      for (const [t, c] of [['telegram_pool', 'prior_chat_ids'], ['telegram_pool', 'farewell_told'], ['discord_bots', 'prior_chat_ids'], ['pairing_windows', 'exclude_ids']]) {
+        for (const r of rows(`select ${c} as kept from ${t}`)) {
+          // A list of ids, or what they are kept for with the list in it ({ agent, reason, ids }).
+          let kept; try { kept = JSON.parse(r.kept || '[]'); } catch { continue; }
+          const ids = Array.isArray(kept) ? kept : kept?.ids;
+          if (Array.isArray(ids)) for (const id of ids) if (typeof id === 'string' || typeof id === 'number') add(id, 'person id', { min: 6 });
+        }
+      }
       for (const r of rows('select username, desired_name from telegram_pool')) { add(r.username, 'bot', { min: 5 }); add(r.desired_name, 'bot', { min: 6 }); }
       for (const r of rows('select bot_user_id, bot_name from discord_bots')) { add(r.bot_user_id, 'bot', { min: 8 }); add(r.bot_name, 'bot', { min: 6 }); }
+      // A bot given to an agent by its token is in no pool, only on the agent's
+      // channel, so its name passed every gate (HB-2122). Telegram's is the
+      // channel's account; Slack's and Discord's is in its settings.
+      for (const r of rows('select * from channels')) {
+        add(r.account_id, 'bot', { min: 5 });
+        try { const st = JSON.parse(r.settings || '{}'); add(st.botName, 'bot', { min: 6 }); add(st.botUserId, 'bot', { min: 8 }); } catch { /* settings that do not parse name nothing */ }
+      }
+      for (const r of rows('select bot_username from mgmt_heartbeat')) add(r.bot_username, 'bot', { min: 5 });
       for (const r of rows('select name, settings from hosts')) {
         add(r.name, 'machine', { min: 5 });
         try { for (const s of Object.values(JSON.parse(r.settings || '{}'))) if (typeof s === 'string' && /ssh:\/\/|tcp:\/\/|\.ts\.net|\d+\.\d+\.\d+\.\d+/.test(s)) add(s.replace(/^\w+:\/\//, '').replace(/^[^@]*@/, '').replace(/[:/].*$/, ''), 'machine', { min: 6 }); } catch { /* not JSON */ }
       }
       for (const r of rows('select name from peers')) add(r.name, 'machine', { min: 5 });
+      for (const r of rows('select rp_id from second_factors')) add(r.rp_id, 'machine', { min: 6 });
+      // The machine in another Hatchabot's address, or a model server's: its tailnet name, its IP, its name on the home network. Not this
+      // machine by a name every install has, nor a public service.
+      for (const [t, c] of [['peers', 'url'], ['ai_profiles', 'base_url']]) {
+        for (const r of rows(`select ${c} as url from ${t}`)) {
+          let h; try { h = new URL(r.url).hostname; } catch { continue; }
+          if (/^(127\.|0\.0\.0\.0$|172\.17\.0\.1$|host\.docker\.internal$)/.test(h)) continue;
+          if (/^\d+\.\d+\.\d+\.\d+$/.test(h) || /\.(ts\.net|local|lan|home|internal|home\.arpa)$/.test(h)) add(h, 'machine', { min: 6 });
+        }
+      }
       for (const r of rows('select host_path from data_sources')) add(r.host_path, 'path', { min: 8 });
       d.close();
     }
@@ -652,7 +684,8 @@ function allowedHere(cwd, revs, fileRev) {
 }
 
 // ---- git helpers ---------------------------------------------------------------
-const git = (cwd, ...a) => spawnSync('git', ['-C', cwd, ...a], { encoding: 'utf8', maxBuffer: 1 << 30 });
+/** With file names as they are: git escapes an accent in one ("Cr\303\250me.md"), and a private name in it was not found (HB-2125). */
+const git = (cwd, ...a) => spawnSync('git', ['-C', cwd, '-c', 'core.quotePath=false', ...a], { encoding: 'utf8', maxBuffer: 1 << 30 });
 /** Contents of many objects at once: [{ id, type, data }]. */
 function catBatch(cwd, ids) {
   if (!ids.length) return [];
@@ -675,17 +708,20 @@ export { textInside };
 
 /**
  * The history the maintainer decided to keep, not rewrite (docs/releasing.md,
- * "Retained history"): up to the scrub (2026-10-09, #40), and since 2026-10-27
+ * "Retained history"): up to the scrub (2026-10-09, #40), since 2026-10-27
  * up to 9673997 (2026-10-12), whose files name agents split across two lines,
- * which the check found only from v2.164.3. --public checks what came after
+ * which the check found only from v2.164.3, and since 2026-12-28 up to
+ * v2.211.1, whose older files hold a value the check did not know before
+ * v2.212.0 (HB-2236). --public checks what came after
  * it, main's files as they are now, and every release note and issue, and
  * says how many commits it leaves out.
  */
-export const ACCEPTED_HISTORY = '967399720cf7bff73717a8063e57af36a135fd1d';
+export const ACCEPTED_HISTORY = '9a8682cc16f9d2588091e3a22aca3fbb321fa1b3';
 /**
  * Pull request branches of the public repo from that same time (2026-10-09 to
  * 10-11), kept by GitHub for good and not on main, that hold the same split
- * names: accepted with it (2026-10-27).
+ * names: accepted with it (2026-10-27); #197's older files hold the value
+ * accepted on 2026-12-28.
  */
 export const ACCEPTED_PULL_HEADS = [
   'ec947d01252bfde648e6ec6bfb8ae4e2eadd8a2c', // #36
@@ -693,6 +729,7 @@ export const ACCEPTED_PULL_HEADS = [
   '5a4e25738a2558d440effa0b5bf3fbcf42446f4a', // #187
   '0d016d23d4b777f10f8b27a12f737e6f1ca74fa0', // #188
   'ecb8d9983bdd40080a9794161e1580f354eadbfd', // #229
+  '8df9e931dc718dd528248b3e864bc65caa6ef83e', // #197 (since 2026-12-28, with v2.211.1)
 ];
 
 /** v0.* tags, and tags whose commit is not on main: what --tags once leaked. */

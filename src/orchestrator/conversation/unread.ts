@@ -6,6 +6,8 @@
  * and the web console share the agent's main conversation, and the record
  * remembers which way the last exchange went. Telegram shows its own unread
  * mark, so an exchange that went there is not ours to flag.
+ *
+ * A field added here is added to `sessionsReadShell` too, which prints no other.
  */
 export interface SessionEntry {
   updatedAt?: number;
@@ -72,31 +74,36 @@ export function markQuietTasks(sessions: Record<string, SessionEntry>, quiet: Re
  * itself; from 2026.8 the records live in the agent's SQLite store
  * (`session_nodes.entry_json`, one row per key, the same entry shape), read
  * here with Node's own sqlite module, read-only. Prints {} when neither
- * exists, and nothing when the read failed. Found by the candidate gate on
- * 2026.9.6 (2026-09-24).
+ * exists; a read that failed prints nothing and exits with an error. Found by
+ * the candidate gate on 2026.9.6 (2026-09-24).
+ *
+ * Of each record only what is used is printed: the fields of SessionEntry, and
+ * `chatType` for the people roster. Whole, the records of an agent with enough
+ * conversations come to more than a command may print (8 MB, dockerClient.ts),
+ * and then none of them can be read (HB-2216).
  */
 export function sessionsReadShell(slug: string): string {
   const base = `/home/node/.openclaw/agents/${slug}`;
   const json = JSON.stringify(`${base}/sessions/sessions.json`);
   const db = JSON.stringify(`${base}/agent/openclaw-agent.sqlite`);
   const node = [
-    'const {DatabaseSync}=require("node:sqlite");',
-    `const db=new DatabaseSync(${db},{readOnly:true});`,
-    'if(!db.prepare("select 1 from sqlite_master where type=? and name=?").get("table","session_nodes"))process.exit(4);',
-    'const out={};',
-    'for(const r of db.prepare("select session_key,entry_json from session_nodes").all()){try{out[r.session_key]=JSON.parse(r.entry_json)}catch(e){}}',
+    'const fs=require("node:fs");const out={};let stored=false;',
+    'const keep=(key,e)=>{if(e&&typeof e==="object")out[key]={updatedAt:e.updatedAt,lastInteractionAt:e.lastInteractionAt,lastTo:e.lastTo,lastChannel:e.lastChannel,chatType:e.chatType,',
+    'origin:e.origin?{from:e.origin.from,provider:e.origin.provider}:undefined,delivery:e.delivery?{kind:e.delivery.kind,channel:e.delivery.channel}:undefined}};',
+    // The SQLite store first, as webChat.ts reads it: an agent upgraded from
+    // 2026.7 can keep a sessions.json frozen at the upgrade, and read first it
+    // hid every exchange since (review, 2026-10-22). A store with no session
+    // table is 2026.7's: then the file.
+    `if(fs.existsSync(${db})){const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(${db},{readOnly:true});`,
+    'stored=!!db.prepare("select 1 from sqlite_master where type=? and name=?").get("table","session_nodes");',
+    'if(stored)for(const r of db.prepare("select session_key,entry_json from session_nodes").all()){try{keep(r.session_key,JSON.parse(r.entry_json))}catch(e){}}}',
+    `if(!stored&&fs.existsSync(${json}))for(const [key,e] of Object.entries(JSON.parse(fs.readFileSync(${json},"utf8"))))keep(key,e);`,
     'process.stdout.write(JSON.stringify(out));',
   ].join('');
   // Single quotes inside the node script would end the shell quoting; there are none.
   // Neither file (an agent that has never talked) prints {}: "no sessions",
-  // told apart from a read that failed and printed nothing (#99).
-  // The SQLite store first, as webChat.ts reads it: an agent upgraded from
-  // 2026.7 can keep a sessions.json frozen at the upgrade, and read first it
-  // hid every exchange since (review, 2026-10-22). Exit 4 is a store with no
-  // session table (2026.7): then the file.
-  return `if [ -f ${db} ]; then out=$(node -e '${node}' 2>/dev/null); rc=$?; `
-    + `if [ $rc -eq 0 ]; then printf "%s" "$out"; elif [ $rc -eq 4 ] && [ -f ${json} ]; then cat ${json}; elif [ $rc -eq 4 ]; then printf "{}"; fi; `
-    + `elif [ -f ${json} ]; then cat ${json}; else printf "{}"; fi`;
+  // told apart from a read that failed (#99).
+  return `if [ -f ${db} ] || [ -f ${json} ]; then node -e '${node}' 2>/dev/null; else printf "{}"; fi`;
 }
 
 const WEB = new Set(['', 'webchat', 'web', 'internal', 'cli']);

@@ -72,6 +72,24 @@ describe('hatchabot doctor report', () => {
     }
   });
 
+  it('on a Mac, says no command of systemd, which is not there: launchd\'s, and the logs its jobs write (HB-2199)', () => {
+    const service = { manager: 'launchd' as const, active: true }, controlPlane = { url: 'http://localhost:8080', ok: false };
+    const says = (facts: Partial<DoctorFacts>, on = service as DoctorFacts['service']) => doctorReport({ ...healthy, service: on, ...facts }).map((l) => `${l.text} ${l.fix ?? ''}`).join('\n');
+    const cases: Array<Partial<DoctorFacts>> = [
+      { controlPlane }, { controlPlane: { ...controlPlane, status: 502 } }, { service: { ...service, active: false } }, { backups: { dir: '/b' } },
+      { backups: { dir: '/b', lastSet: '2026-09-01', ageDays: 9 } }, { backups: { dir: '/b', lastSet: '2026-09-13', ageDays: 0, complete: false, failed: 1 } },
+      { backups: { dir: '/b', lastSet: '2026-09-13', ageDays: 0, complete: false, replacing: 1 } }, { backups: { dir: '/b', lastSet: '2026-09-13', ageDays: 0, hasDb: false } },
+    ];
+    for (const facts of cases) expect(says(facts)).not.toMatch(/systemctl|journalctl/);
+    expect(says({ controlPlane })).toContain('tail -n 50 data/server.log');
+    expect(says({ backups: { dir: '/b' } })).toContain('launchctl start com.hatchabot.backup');
+    // The files and the job are the ones its launchd jobs have.
+    const plist = readFileSync('scripts/launchd-plist.sh', 'utf8');
+    for (const named of ['LOG=server.log', 'LOG=backup.log', 'LABEL=com.hatchabot.backup;', '$REPO/data/$LOG']) expect(plist).toContain(named);
+    // On Linux they are systemd's, as before.
+    expect(says({ backups: { dir: '/b', lastSet: '2026-09-01', ageDays: 9 } }, healthy.service)).toContain('journalctl --user -u hatchabot-backup -n 30');
+  });
+
   it('keeps a private pending-switch filename out of the doctor and the public problem report', async () => {
     const envPath = 'paper-moon-household';
     const filename = publicIntent.publicIntentPath(envPath);
@@ -381,6 +399,16 @@ function selfSigned(dir: string, name: string, san: string) {
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-keyout', key, '-out', cert, '-subj', '/CN=hatchabot-test', '-addext', `subjectAltName=${san}`], { stdio: 'ignore' });
   return { key: readFileSync(key), cert: readFileSync(cert), certPath: cert };
 }
+/** A certificate a made-up local authority signed, as mkcert makes one: its file holds it, not the authority. */
+function localCaSigned(dir: string, name: string, san: string) {
+  const at = (ext: string) => join(dir, `${name}.${ext}`);
+  const openssl = (...args: string[]) => execFileSync('openssl', args, { stdio: 'ignore' });
+  openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-keyout', at('ca.key'), '-out', at('ca.crt'), '-subj', '/CN=made-up local authority', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign');
+  openssl('req', '-newkey', 'rsa:2048', '-nodes', '-keyout', at('key'), '-out', at('csr'), '-subj', '/CN=hatchabot-test');
+  writeFileSync(at('ext'), `subjectAltName=${san}\nbasicConstraints=CA:FALSE\n`);
+  openssl('x509', '-req', '-in', at('csr'), '-CA', at('ca.crt'), '-CAkey', at('ca.key'), '-CAcreateserial', '-days', '1', '-out', at('crt'), '-extfile', at('ext'));
+  return { key: readFileSync(at('key')), cert: readFileSync(at('crt')), certPath: at('crt') };
+}
 const haveOpenssl = (() => { try { execFileSync('openssl', ['version'], { stdio: 'ignore' }); return true; } catch { return false; } })();
 
 describe.skipIf(!haveOpenssl)('hatchabot doctor probes a TLS install without turning certificate checks off', () => {
@@ -416,6 +444,18 @@ describe.skipIf(!haveOpenssl)('hatchabot doctor probes a TLS install without tur
     expect(await probeControlPlane(url, other.certPath)).toMatchObject({ url, ok: false, error: expect.stringMatching(/self.signed|certificate|unable to verify/i) });
     expect(await probeControlPlane(url, undefined)).toMatchObject({ url, ok: false });
     expect(await probeControlPlane(url, join(dir, 'missing.crt'))).toMatchObject({ url, ok: false });
+  });
+  // HB-1429: the CLI reached such an install, and doctor said it did not answer.
+  it('a certificate a local authority signed (mkcert) is trusted as its file names it, with the authority not in the file; another certificate there is not', async () => {
+    const local = localCaSigned(dir, 'local', 'DNS:made-up-box.example.org');
+    const server = createServer({ key: local.key, cert: local.cert }, (_req, res) => { res.end('<html><script>HATCHABOT_VERSION="9.9.9"</script></html>'); });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const at = `https://127.0.0.1:${(server.address() as { port: number }).port}`;
+    try {
+      expect(await probeControlPlane(at, local.certPath)).toEqual({ url: at, ok: true, version: '9.9.9' });
+      expect(await probeControlPlane(at, localCaSigned(dir, 'another', 'DNS:made-up-box.example.org').certPath)).toMatchObject({ url: at, ok: false });
+      expect(await probeControlPlane(at, undefined)).toMatchObject({ url: at, ok: false });
+    } finally { server.closeAllConnections(); server.close(); }
   });
   // HB-1982: a configured certificate doctor could not use was taken for none, and the
   // listener probed without it: a certificate error that named neither the file nor the setting.

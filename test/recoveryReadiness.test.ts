@@ -5,11 +5,11 @@
  * on disk (their backup-status.json records and drill records), and the
  * route's scoping, the drill route, its schedule and its operation.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { listBackups } from '../src/orchestrator/backups/backupFiles.js';
+import { listBackups, type BackupSet } from '../src/orchestrator/backups/backupFiles.js';
 import { drillDue, drillEvery, drillRunState, listDrills, resetDrillStateForTests, startDrill, type DrillRunState } from '../src/orchestrator/backups/drills.js';
 import { computeReadiness, usableFor, type ReadinessAgentIn } from '../src/orchestrator/backups/recoveryReadiness.js';
 import { newBootForTests, beginOperation } from '../src/orchestrator/coordination/operations.js';
@@ -43,7 +43,7 @@ function base() {
   const drill = (stamp: string, set: string, volumes: Array<Record<string, unknown>>, result = 'passed') => {
     mkdirSync(join(b, 'drills'), { recursive: true });
     writeFileSync(join(b, 'drills', `${stamp}.json`), JSON.stringify({
-      version: 1, set, setState: 'complete', startedAt: `${set}T05:10:00Z`, finishedAt: `${set}T05:20:00Z`, durationSec: 600,
+      version: 1, set, setState: 'complete', startedAt: new Date(`${set}T05:10:00`).toISOString(), finishedAt: new Date(`${set}T05:20:00`).toISOString(), durationSec: 600,
       trigger: 'scheduled', result, reason: '', database: 'ok', key: 'ok', volumes,
     }));
   };
@@ -76,6 +76,52 @@ describe('readiness from the sets on disk', () => {
     expect(two.line).toContain('left out of 2 of the last 3 backups: its files were being replaced (a restore, an import or a move): the next backup takes it (1); its archive failed (1).');
     // A record from before the list: no replacing, so read as before.
     expect(listBackups(w.b).find((s) => s.date === day(2))!.replacing).toBeUndefined();
+  });
+
+  it.each(['Australia/Sydney', 'America/Los_Angeles', 'UTC'])('in %s a drill is dated by the day there, as the backup it checked is (HB-2196)', (zone) => {
+    vi.stubEnv('TZ', zone);
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const w = base();
+    w.set(day(0), ['hatchabot-a1-vol'], { state: 'complete', captured: ['hatchabot-a1-vol'] });
+    const line = (result: 'passed' | 'failed') => {
+      w.drill('2026-01-05T05-10-00Z', day(0), [{ volume: 'hatchabot-a1-vol', readable: true, layout: true, restored: result === 'passed', note: '', result }], result);
+      const a = computeReadiness({ sets: listBackups(w.b), drills: listDrills(w.b), agents: [agent('a1')], host: hosts, now: Date.now() }).agents[0]!;
+      expect(a.drill!.day).toBe(day(0)); // what the page shows, wherever it is open
+      return a.line;
+    };
+    expect(line('passed')).toBe(`Recoverable from ${day(0)} · last drill ${day(0)} passed`);
+    expect(line('failed')).toContain(`the last drill (${day(0)}) failed`);
+  });
+
+  it('a copy with a damaged database in it is said to be that, and an older whole one is what a restore picks (HB-2134)', () => {
+    const w = base();
+    w.set(day(1), ['hatchabot-a1-vol'], { state: 'complete', captured: ['hatchabot-a1-vol'] });
+    w.set(day(0), ['hatchabot-a1-vol'], { state: 'incomplete', failedVolumes: ['hatchabot-a1-vol'], damaged: ['hatchabot-a1-vol'], captured: [] });
+    const [a1] = computeReadiness({ sets: listBackups(w.b), drills: [], agents: [agent('a1')], host: hosts, now: Date.now() }).agents;
+    expect(a1).toMatchObject({ latestUsable: { date: day(1) }, leftOut: { count: 1, damaged: 1, failed: 0 } });
+    expect(a1!.restorable.map((s) => s.date)).toEqual([day(1)]);
+    w.set(day(1), [], { state: 'incomplete', failedVolumes: ['hatchabot-a1-vol'], captured: [] });
+    rmSync(join(w.b, day(1), 'hatchabot-a1-vol.tgz'), { force: true });
+    expect(computeReadiness({ sets: listBackups(w.b), drills: [], agents: [agent('a1')], host: hosts, now: Date.now() }).agents[0]!.line)
+      .toBe('No backup holds it — left out of the last 2 backups: a database in its copy was damaged (1); its archive failed (1).');
+    // The drill says it of a set from before this was looked at.
+    w.set(day(1), ['hatchabot-a1-vol'], { state: 'complete', captured: ['hatchabot-a1-vol'] });
+    w.drill('2026-01-05T05-10-00Z', day(1), [{ volume: 'hatchabot-a1-vol', readable: true, layout: true, restored: false, note: 'database', result: 'failed' }], 'failed');
+    expect(computeReadiness({ sets: listBackups(w.b), drills: listDrills(w.b), agents: [agent('a1')], host: hosts, now: Date.now() }).agents[0]!.line).toContain('failed: a database in it is damaged');
+  });
+
+  it('a drill record with no time in it is told without a day (HB-2196)', () => {
+    const w = base();
+    w.set(day(0), ['hatchabot-a1-vol'], { state: 'complete', captured: ['hatchabot-a1-vol'] });
+    w.drill('2026-01-05T05-10-00Z', day(0), [{ volume: 'hatchabot-a1-vol', readable: true, layout: true, restored: true, note: '', result: 'passed' }]);
+    const told = (passed: boolean, at: string) => {
+      const drills = listDrills(w.b).map((d) => ({ ...d, startedAt: at, finishedAt: at, volumes: d.volumes.map((v) => ({ ...v, passed })) }));
+      return computeReadiness({ sets: listBackups(w.b), drills, agents: [agent('a1')], host: hosts, now: Date.now() }).agents[0]!;
+    };
+    for (const at of ['', 'soon']) {
+      expect(told(true, at)).toMatchObject({ line: `Recoverable from ${day(0)} · last drill passed`, drill: { day: '' } });
+      expect(told(false, at).line).toMatch(/ · the last drill failed: /);
+    }
   });
 
   it('ready, never drilled, drill failed; an incomplete set counts only for an agent captured whole', () => {
@@ -271,6 +317,19 @@ describe('readiness from the sets on disk', () => {
     // As the page picks (web/index.html, v2RecoveryToggle): ownLatest, being among the choices.
     expect(a1.restorable.some((s) => s.date === a1.ownLatest!.date)).toBe(true);
   });
+  it('every night this install kept is a choice, however many: a year and more of them; another install\'s only fill the list up to 14 (HB-2214)', () => {
+    const now = Date.now();
+    const night = (d: number, foreign = false): BackupSet => ({ date: day(d, now), sizeBytes: 9, hasDb: true, hasKey: false, complete: true, captured: ['hatchabot-a1-vol'],
+      volumes: [{ name: 'a1-vol', file: 'hatchabot-a1-vol.tgz', sizeBytes: 7 }], ...(foreign ? { foreign: true } : {}) });
+    const offered = (sets: BackupSet[]) => computeReadiness({ sets, drills: [], agents: [agent('a1')], host: hosts, now }).agents[0]!.restorable.map((s) => `${s.date}${s.otherKey ? ' other' : ''}`);
+    const nights = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => from + i);
+    // 400 own, with another install's newer and older ones around them: the own, newest first, and no other.
+    expect(offered([...nights(0, 3).map((d) => night(d, true)), ...nights(3, 403).map((d) => night(d)), ...nights(403, 410).map((d) => night(d, true))]))
+      .toEqual(nights(3, 403).map((d) => day(d, now)));
+    // Ten own and twenty newer of another install's: the own, and the four newest of the others.
+    expect(offered([...nights(0, 20).map((d) => night(d, true)), ...nights(20, 30).map((d) => night(d))]))
+      .toEqual([...nights(0, 4).map((d) => `${day(d, now)} other`), ...nights(20, 30).map((d) => day(d, now))]);
+  });
 });
 
 describe('the drill schedule', () => {
@@ -344,6 +403,25 @@ describe('GET /v1/backups/readiness and the drill routes', () => {
     expect(notTheirs.agents).toEqual([]);
   });
 
+  it('an agent\'s Restore… offers the nights Settings → Backups lists for it: forty, with 90 days kept (HB-2214)', async () => {
+    const w = await world();
+    const kept = tmp('hb-ready-nights-');
+    vi.stubEnv('HATCHABOT_BACKUP_DIR', kept);
+    vi.stubEnv('HATCHABOT_BACKUP_KEEP_DAYS', '90');
+    try {
+      for (let n = 0; n < 40; n++) {
+        mkdirSync(join(kept, day(n)));
+        writeFileSync(join(kept, day(n), 'hatchabot.sqlite'), 'db');
+        writeFileSync(join(kept, day(n), 'a1-vol.tgz'), 'archive');
+        writeFileSync(join(kept, day(n), 'backup-status.json'), JSON.stringify({ state: 'complete', startedAt: `${day(n)}T03:30:00`, finishedAt: `${day(n)}T03:40:00`, captured: ['a1-vol'] }));
+      }
+      const listed = (await w.f.inject({ method: 'GET', url: '/v1/backups', headers: as() })).json();
+      expect([listed.keepDays, listed.backups.length]).toEqual([90, 40]);
+      const one = (await w.f.inject({ method: 'GET', url: '/v1/backups/readiness?agentId=a1', headers: as() })).json();
+      expect(one.agents[0].restorable.map((s: { date: string }) => s.date)).toEqual(listed.backups.map((s: { date: string }) => s.date));
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('Run a drill now: machine owner only; recorded as an operation of this machine, with the record\'s verdict', async () => {
     const w = await world();
     expect((await w.f.inject({ method: 'POST', url: '/v1/backups/drill', headers: as('someone-else') })).statusCode).toBe(403);
@@ -366,7 +444,7 @@ echo "made-up drill passed"
     expect(w.store.getOperation(op.id)!.outcome).toBe(`Passed: 1 agent checked from the ${day(0)} backup, 1 restored into a throwaway volume.`);
     expect(listDrills(bdir)[0]).toMatchObject({ trigger: 'app', passed: true });
     const after = (await w.f.inject({ method: 'GET', url: '/v1/backups/readiness', headers: as() })).json();
-    expect(after.drill.last).toMatchObject({ passed: true, checked: 1, restored: 1, set: day(0) });
+    expect(after.drill.last).toMatchObject({ passed: true, checked: 1, restored: 1, set: day(0), day: day(0, Date.parse(after.drill.last.at)) });
     expect(JSON.stringify(after.drill.last)).not.toContain('a1-vol'); // counts, not volume names
     expect(after.agents.find((a: { agentId: string }) => a.agentId === 'a1')).toMatchObject({ status: 'ready', drill: { passed: true } });
     expect(after.agents.find((a: { agentId: string }) => a.agentId === 'a2')).toMatchObject({ status: 'never drilled' });
@@ -383,7 +461,7 @@ echo "made-up drill passed"
     expect((await w.f.inject({ method: 'PUT', url: '/v1/backups/drill-schedule', headers: as(), payload: { every: 'hourly' } })).statusCode).toBe(400);
     const sweep = w.routes!.services.backups.drills.drillSweep;
     const five = new Date(); five.setHours(5, 30, 0, 0);
-    expect(sweep(five)).toBe(false); // off
+    expect(await sweep(five)).toBe(false); // off
     const res = await w.f.inject({ method: 'PUT', url: '/v1/backups/drill-schedule', headers: as(), payload: { every: 'weekly' } });
     expect(res.json()).toEqual({ every: 'weekly' });
     expect(readFileSync(process.env.HATCHABOT_ENV_FILE, 'utf8')).toMatch(/^HATCHABOT_DRILL_EVERY=weekly$/m);
@@ -391,9 +469,9 @@ echo "made-up drill passed"
     writeFileSync(join(scripts, 'drill.sh'), '#!/bin/sh\necho "made-up drill"\n', { mode: 0o700 });
     process.env.HATCHABOT_DRILL_SCRIPT = join(scripts, 'drill.sh');
     const noon = new Date(five); noon.setHours(12);
-    expect(sweep(noon)).toBe(false); // not in the quiet hours
+    expect(await sweep(noon)).toBe(false); // not in the quiet hours
     if (day(0) === `${five.getFullYear()}-${String(five.getMonth() + 1).padStart(2, '0')}-${String(five.getDate()).padStart(2, '0')}`) {
-      expect(sweep(five)).toBe(true);
+      expect(await sweep(five)).toBe(true);
       const op = w.store.listMachineOperations(['h1']).find((o) => o.kind === 'restore-drill')!;
       expect(op.params).toMatchObject({ trigger: 'scheduled' });
       await vi.waitFor(() => expect(w.store.getOperation(op.id)!.status).not.toBe('running'));

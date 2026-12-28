@@ -16,7 +16,7 @@ import { dayKey, MACHINE, machineTz, monthKey, monthName, nextMonth, pauseDue } 
  * added wherever the agent's own calls count: its budget totals
  * (Store.costBetween, Store.unpricedBetween), its spike warnings and the usage
  * periods (Store.tokenDeltas), and its source's tokens, a Claude plan's among
- * them (Store.tokenIncreasesByAgent), and its Usage page adds it to the
+ * them (Store.tokenIncreases), and its Usage page adds it to the
  * agent's own reading and says how much was practice (practiceSummary,
  * foldPractice). So do the fleet's reading (GET /v1/usage), the cost badges,
  * the "At API prices" chart and its window pricing (practiceMixes), and the

@@ -931,6 +931,58 @@
         await refresh(true);
       }
     },
+    claimLinkWhereSomeoneIsSignedIn: async () => {
+      // HB-2153: the link's form is on the sign-in screen, which does not come up for someone signed in: the app opened as
+      // them, and the person the link was sent to was told nothing.
+      const url = location.href, config = { ...appConfig };
+      const LINK = 'GET /v1/local-accounts/claim';
+      const newPage = () => { // opened by the link: it does not know yet who is signed in, or whether anyone is
+        history.replaceState(null, '', '?claim=madeup-link');
+        pagePerson = null; pagePersonAway = pageSignedOut = false; setRequestOwner(null); claimLoaded = null; $('claimUser').value = '';
+      };
+      const openLink = async (link, answer = false) => {
+        newPage();
+        window.__answer = { 'GET /v1/config': [{ body: { ...config, authMode: 'accounts', localAccounts: true, signInRequired: false } }], [LINK]: [link], 'POST /v1/logout': [{ body: { ok: true } }] };
+        window.__confirmAnswer = answer; window.__confirms = []; window.__calls.length = 0; $('toastBox').textContent = '';
+        await startPageSession(); await sleep(50);
+        return [window.__confirms, calls('POST', '/v1/logout').length, location.search, loginDlg.open];
+      };
+      const asks = (what) => [`This link lets sam choose a ${what}. This browser is signed in already. Sign out here, and use the link?`];
+      try {
+        window.__noReload = true;
+        eq('No: still signed in, and the link is out of the address, so a reload does not ask again',
+          await openLink({ body: { username: 'sam', reset: true, owner: false } }), [asks('new password'), 0, '', false]);
+        eq('Yes: signed out, with the link kept for the page that loads next',
+          await openLink({ body: { username: 'sam', reset: false, owner: false } }, true), [asks('password'), 1, '?claim=madeup-link', false]);
+        eq('read once', calls('GET', /local-accounts\/claim/).length, 1);
+        eq('a link that was used: nothing asked', await openLink({ status: 404, body: { error: 'That link has been used already, or it has expired.' } }, true), [[], 0, '', false]);
+        eq('and why is said', $('toastBox').textContent, 'That link has been used already, or it has expired. You are still signed in here.');
+        eq('one that is only for the private address stays where it can be copied', (await openLink({ status: 403, body: { error: 'Only at the private address.' } }))[2], '?claim=madeup-link');
+
+        // Nobody signed in (the page that loads after a Yes), or a cookie whose session is over: the link's form at once, and no question.
+        for (const signInRequired of [true, false]) {
+          newPage();
+          const nobody = { status: 401, body: { error: 'auth required' } };
+          window.__answer = { 'GET /v1/config': [1, 2].map(() => ({ body: { ...config, authMode: 'accounts', localAccounts: true, signInRequired } })),
+            'GET /v1/account': [nobody], 'GET /v1/agents': [nobody], [LINK]: [{ body: { username: 'sam', reset: true, owner: false } }] };
+          window.__confirms = []; window.__calls.length = 0;
+          await startPageSession(); await until(() => loginDlg.open && $('claimUser').value === 'sam');
+          eq('the form is the link\'s', [$('acctClaim').style.display, $('acctLogin').style.display, $('claimLede').textContent], ['', 'none', 'Choose a new password for sam. Your old one stops working once you do.']);
+          eq('nobody was asked, and the link was read once', [window.__confirms, calls('GET', /local-accounts\/claim/).length], [[], 1]);
+          loginDlg.close();
+        }
+      } finally {
+        history.replaceState(null, '', url);
+        window.__noReload = false; window.__confirmAnswer = true;
+        claimLoaded = null; $('claimUser').value = '';
+        window.__answer = { 'GET /v1/config': [{ body: config }] };
+        await loadConfig();
+        if (loginDlg.open) loginDlg.close();
+        await loadMyAccount();
+        pageReloadWanted = false;
+        await refresh(true);
+      }
+    },
     shownTabReadsWhoIsSignedIn: async () => {
       // Review of HB-0491: a tab shown again reads who is signed in, so another tab's switch does not wait for the next meta refresh.
       const account = await (await fetch('/v1/account')).json();

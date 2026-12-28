@@ -182,13 +182,17 @@ export function createConversations(deps: ConversationsDeps): Conversations {
       return undefined;
     }), SESSIONS_FIRST_WAIT_MS);
   };
-  /** The newest session update in a session list. */
+  /**
+   * The newest session update in a session list. An agent is not trusted and
+   * writes these times itself: a value past the range of a JavaScript Date
+   * (> 8.64e15 ms) once made `new Date().toISOString()` throw here, so a single
+   * session record (`updatedAt: 9e15`) in one agent turned `GET /v1/agents`
+   * into a 500 and blanked the home screen for the whole household. Clamp each
+   * time as the Recent list does (`recentActivity`/`sessionTime`): out of range
+   * or not a time counts as no activity (HB-2222).
+   */
   const newestActivity = (sessions: Record<string, SessionEntry> | undefined): string | undefined => {
-    let newest = 0;
-    for (const s of Object.values(sessions ?? {})) {
-      if (!s || typeof s !== 'object') continue;
-      newest = Math.max(newest, Number(s.updatedAt) || 0, Number(s.lastInteractionAt) || 0);
-    }
+    const newest = recentActivity(sessions);
     return newest > 0 ? new Date(newest).toISOString() : undefined;
   };
   /** "Last active" = the newest session update in that file. */

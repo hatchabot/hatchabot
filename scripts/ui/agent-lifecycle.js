@@ -98,6 +98,15 @@
         ok('names the credential left out: ' + t, t.includes('MAIL_KEY') && t.includes('Extra credentials'));
       } finally { window.prompt = p; window.__answer = {}; }
     },
+    cloneOffersNameThatFits: async () => {
+      // The name offered for a copy is one the server takes, 64 characters: a long one is cut, never inside an emoji.
+      const p = window.prompt, offered = [];
+      window.prompt = (_, value) => { offered.push(value); return null; };
+      try {
+        for (const name of ['Garden', 'G'.repeat(60), `${'G'.repeat(56)}🌱 planner`]) await cloneAgent('a1', name);
+        eq('the name offered fits', offered, ['Garden (copy)', `${'G'.repeat(57)} (copy)`, `${'G'.repeat(56)} (copy)`]);
+      } finally { window.prompt = p; }
+    },
     importSaysVariablesLeftOut: async () => {
       // HB-1729: a full copy taken in without variables it carried (HB-1727) names them in its answer, as
       // envNotImported; the page said nothing of them, only the agent's activity did. Its toast names them now.
@@ -430,6 +439,10 @@
         const copied = await go(bot, 'STOPPED', { exportedAt: new Date().toISOString() });
         ok('a downloaded copy keeps the bot: ' + copied.said, copied.said.includes('NOT put back in the pool') && copied.said.includes(bot.botUsername));
         ok('and after: ' + copied.toast, copied.toast.includes('left to the downloaded copy') && !copied.toast.includes('its bot is back'));
+        // HB-2132: a shared bot that the copy does not have goes back, as with no copy.
+        const without = await go(bot, 'STOPPED', { exportedAt: new Date().toISOString(), botStayed: true });
+        ok('a bot the copy does not have goes back: ' + without.said, without.said.includes('goes back in the pool') && !without.said.includes('NOT put back'));
+        ok('and after: ' + without.toast, without.toast.includes('its bot is back in the pool'));
         // HB-0476: the toast says what the server did, not what it should have.
         const failed = await go(bot, 'RUNNING', {}, { ok: true, botReturn: { username: bot.botUsername, outcome: 'not-parked' } });
         ok('a bot the pool could not take is not "back in the pool": ' + failed.toast, failed.toast.includes('could not be put back in the pool') && failed.toast.includes(bot.botUsername) && !failed.toast.includes('is back in the pool'));
@@ -563,6 +576,73 @@
       } finally {
         window.__confirmAnswer = true; v2Collapsed.archived = wasCollapsed;
         delete window.__override['/v1/agents']; await refresh(false);
+      }
+    },
+    notAnswering: async () => {
+      // HB-2147: its container runs and OpenClaw in it hangs. The server's sweep knew; the tile said Ready, and nothing was under Alerts.
+      const list = await (await fetch('/v1/agents')).json();
+      const a = list.find((x) => v2Mine(x) && !x.ops && x.state === 'RUNNING' && x.hasGateway && !x.parentAgentId);
+      const since = new Date(Date.now() - 3 * 3600e3).toISOString(), view = v2View;
+      const row = (extra) => { window.__override['/v1/agents'] = list.map((x) => (x.id === a.id ? { ...x, ...extra } : x)); return refresh(false); };
+      const tile = () => document.querySelector('.v2agent[data-v2id="' + a.id + '"]');
+      const words = () => tile().getAttribute('aria-label');
+      try {
+        await row({ notAnsweringSince: since, rebuild: { level: 'recommended', reasons: ['a newer runtime image is available'] } });
+        ok('its tile says since when: ' + words(), words().includes('Not answering since ' + clock(since)));
+        ok('as one that is down', tile().classList.contains('v2st-blocked'));
+        v2SetView('attention');
+        const section = tile().closest('section.v2group').querySelector('.v2ghead h3').textContent;
+        ok('under Alerts with the failed, not with the ones to rebuild: ' + section, section.includes('Failed'));
+        v2Open(a.id);
+        await until(() => v2AgentDlg.open || consoleDlg.open);
+        ok('opened, it is its page, not a console that cannot answer', v2AgentDlg.open && !consoleDlg.open);
+        const page = v2AgentDlg.textContent;
+        ok('which says what to do, with the button there', page.includes('it has not answered since ' + clock(since)) && page.includes('Stop it, then Start it') && !!byText('#v2AgentDlg button', 'Stop'));
+        await row({});
+        ok('gone by itself once it answers: ' + words(), words().includes('Ready') && !v2AgentDlg.textContent.includes('it has not answered'));
+      } finally {
+        if (v2AgentDlg.open) v2Close();
+        delete window.__override['/v1/agents'];
+        v2SetView(view);
+        await refresh(false);
+      }
+    },
+    dockerNotRunning: async () => {
+      // HB-2148: Docker on this machine is not running. Every tile said Ready, and nothing was under Alerts.
+      const list = await (await fetch('/v1/agents')).json(), owner = myAccount.hostOwner, was = v2MachineInfo;
+      const down = { hostUnreachable: true, dockerDown: true, hostName: 'this machine', peersPending: true, rebuild: { level: 'required', reasons: ['made up: it needs a rebuild'] } };
+      const running = list.filter((a) => a.state === 'RUNNING' && !a.busy && !a.pendingAction && a.hostId && !a.stuck?.length);
+      const words = (a) => document.querySelector('.v2agent[data-v2id="' + a.id + '"]')?.getAttribute('aria-label') ?? '';
+      const asked = () => window.__calls.filter((c) => /\/health$/.test(c.path)).length;
+      const line = () => document.getElementById('v2Machine').textContent, toastText = () => $('toastBox').textContent;
+      myAccount.hostOwner = true;
+      try {
+        ok('several run here, the Hatchabot agent too', running.length > 2 && running.some((a) => a.ops));
+        await v2LoadMachine(true);
+        window.__override['/v1/agents'] = list.map((a) => (running.includes(a) ? { ...a, ...down } : a));
+        await refresh(false);
+        const said = running.map(words);
+        ok('every tile says so: ' + said.slice(0, 2).join(' | '), said.every((w) => w.includes("Docker on this machine isn't answering")));
+        const alerts = running.flatMap((a) => agentAttention(v2Find(a.id)).map((x) => x.why));
+        eq('one alert for the machine, not one for each agent', alerts.filter((w) => w.startsWith('Docker on this machine')).length, 1);
+        ok('on the Hatchabot agent: ' + tipText('Hatchabot'), tipText('Hatchabot').includes('Start Docker there'));
+        ok('and none that says to rebuild or retry: ' + alerts.join(' | '), !alerts.some((w) => /rebuild|retry/i.test(w)));
+        const before = asked();
+        await v2CheckAllAgents();
+        eq('a health check asks none of them', asked(), before);
+        ok('and says why: ' + toastText(), toastText().includes('can be reached'));
+        // No Hatchabot agent to carry it: the machine line does.
+        window.__override['/v1/agents'] = window.__override['/v1/agents'].filter((a) => !a.ops);
+        await refresh(false);
+        eq('on the machine line then, once', line().split("Docker on this machine isn't answering").length - 1, 1);
+        // Docker started: all of it goes by itself.
+        delete window.__override['/v1/agents'];
+        await refresh(false);
+        ok('gone by itself: ' + running.map(words)[0], !running.map(words).some((w) => w.includes('Docker')) && !v2MachineAlerts().some((x) => x.key.startsWith('docker-down')));
+      } finally {
+        myAccount.hostOwner = owner;
+        delete window.__override['/v1/agents'];
+        v2MachineInfo = was; await refresh(false); v2PaintMachine();
       }
     },
   });

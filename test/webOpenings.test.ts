@@ -317,13 +317,13 @@ it.each(['refresh', 'close'])('drops a pending spend chart after Usage %s', asyn
 describe('an agent left DELETING (HB-0265)', () => {
   it('still has Delete at the foot of its Overview, and says it finishes the delete', () => {
     const sheet = scripts.find(s => s.src === 'sheet.js')!.code;
-    const ctx = { registerActions() {}, registerPageHooks() {}, ...markup, $: () => element(), latest: pageLatest(), jsq: String, esc: String, onAction, v2PlaceInGroup: () => undefined, v2Status: () => ({ why: [] }), TEMPLATE_WHY: 'fixture', v2Mine: () => false,
+    const ctx = { registerActions() {}, registerPageHooks() {}, ...markup, $: () => element(), latest: pageLatest(), jsq: String, esc: String, onAction, v2PlaceInGroup: () => undefined, v2Status: () => ({ why: [] }), TEMPLATE_WHY: 'fixture', v2Mine: () => false, document: { addEventListener() {} },
       profiles: [], hosts: [], agents: [], agentNotices: () => '', gatewayHandoverNotice: () => '', v2OpGoing: () => false, v2ChannelKinds: () => [], V2_NEW_GROUP: 'new', v2Sort: { key: 'manual' } };
     // Its markup as text: renderV2Pane draws with html`…`, a String object (web/app/core.js).
     const drawn = vm.runInNewContext(sheet + '\nrenderV2Pane', ctx);
     const pane = (...args: unknown[]) => String(drawn(...args));
     const deleting = pane({ id: 'a1', name: 'Homework Helper', state: 'DELETING' }, 'overview');
-    expect(deleting).toContain('data-on-click="v2Close del" data-on-click-args="[[],["a1","Homework Helper"]]"');
+    expect(deleting).toContain('data-on-click="v2Leave del" data-on-click-args="[[],["a1","Homework Helper"]]"');
     expect(deleting).toContain('Delete… finishes it');
     expect(deleting).not.toContain('📥 Archive');
     const stopped = pane({ id: 'a1', name: 'Homework Helper', state: 'STOPPED' }, 'overview');
@@ -619,7 +619,7 @@ describe('the icon dialog (HB-0367)', () => {
 });
 
 describe('Settings → Backups: the restore drill line (HB-0353)', () => {
-  const LAST = { at: '2026-10-05T05:20:00Z', set: '2026-10-05', passed: true, checked: 3, restored: 3, failed: 0, database: 'ok', key: 'ok' };
+  const LAST = { at: '2026-10-05T05:20:00Z', day: '2026-10-05', set: '2026-10-05', passed: true, checked: 3, restored: 3, failed: 0, database: 'ok', key: 'ok' };
   const draw = (d: unknown) => {
     const { c, $ } = page(['renderDrillRun'], { bkDrillTimer: null });
     c.renderDrillRun(d);

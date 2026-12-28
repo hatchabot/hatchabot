@@ -57,7 +57,9 @@ Open your account menu (top right), then **Report a problem**:
    - a password after the bare word: `password hunter2` or `password 123456`, when
      it has a letter and a digit or is 4 digits or more. `password swordfish`
      can't be told from a sentence, so it stays. After a bare `token` or `api key`,
-     only with a letter and a digit (`max token 4096` stays);
+     and after `API key:`, `Secret key =` and the like (`access`, `private`, `client`,
+     `signing`, `encryption` or `master key`), only with a letter and a digit
+     (`max token 4096` and `API key: not set` stay);
    - credentials in the layouts the rules above read one way, by a last pass over what
      they give, which only adds masks and runs only as a draft leaves (the review panel,
      the link and the file), so a draft kept before is covered and a draft is kept as

@@ -201,6 +201,23 @@ describe('a skill file and practice', () => {
     expect((await w.skills.practice(w.store.getAgent('a1')!, SKILL, REVISION, w.caller)).ok).toBe(true);
   });
 
+  it('practice: an answer that this release or model has no practice, or that names no release, ran nothing, and starts no cooldown; a run that did not finish does (HB-1421, HB-1250)', async () => {
+    const answers = (status: 'unsupported' | 'timeout' | 'unavailable', reason?: 'release_unread') => vi.mocked(runSkillTrial).mockResolvedValueOnce({ status, ...(reason ? { reason } : {}), limits: SKILL_TRIAL_LIMITS, evidence: { skillRead: false, fixtureRead: false, toolCalls: 0, codeMode: null }, message: 'made up' });
+    for (const status of ['timeout', 'unavailable'] as const) {
+      const w = world();
+      const a = w.agent();
+      const practice = () => w.skills.practice(w.store.getAgent('a1')!, SKILL, REVISION, w.caller);
+      answers('unsupported');
+      expect(await w.skills.practice(a, SKILL, REVISION, w.caller)).toMatchObject({ ok: true, body: { status: 'unsupported' } });
+      answers('unavailable', 'release_unread');
+      expect(await practice()).toMatchObject({ ok: true, body: { reason: 'release_unread' } });
+      // Put right (an image with the release, another model, a quieter machine), it practises at once.
+      answers(status);
+      expect(await practice()).toMatchObject({ ok: true, body: { status } });
+      expect(await practice(), status).toMatchObject({ ok: false, status: 429 });
+    }
+  });
+
   it('practice against stale instructions costs nothing and starts no cooldown', async () => {
     const w = world();
     const a = w.agent();

@@ -76,11 +76,11 @@ describe('a zero reading between two real ones (2026-09-28)', () => {
     store.addTokenSample('a1', 'p1', '2026-09-28T14:00:00.000Z', 72891);  // 500 real
     const ids = new Set(['a1']);
     expect(store.tokenDeltas(ids, '2026-09-28T00:00:00.000Z').reduce((s, d) => s + d.delta, 0)).toBe(500);
-    expect(store.tokenIncreasesByAgent('p1', '2026-09-28T00:00:00.000Z', ids).get('a1') ?? 0).toBe(500);
+    expect(store.tokenIncreases(['2026-09-28T00:00:00.000Z'], ids)[0]!.get('p1')?.get('a1') ?? 0).toBe(500);
     // A new agent's real start from zero still counts.
     store.addTokenSample('b1', 'p1', '2026-09-28T10:00:00.000Z', 0);
     store.addTokenSample('b1', 'p1', '2026-09-28T11:00:00.000Z', 1200);
-    expect(store.tokenIncreasesByAgent('p1', '2026-09-28T00:00:00.000Z', new Set(['b1'])).get('b1')).toBe(1200);
+    expect(store.tokenIncreases(['2026-09-28T00:00:00.000Z'], new Set(['b1']))[0]!.get('p1')?.get('b1')).toBe(1200);
   });
 
   it('a new agent\'s zero just before the window is its baseline: its first spending counts (#177)', async () => {
@@ -92,7 +92,7 @@ describe('a zero reading between two real ones (2026-09-28)', () => {
     store.addTokenSample('c1', 'p1', '2026-09-28T10:15:00.000Z', 1500);
     const ids = new Set(['c1']);
     expect(store.tokenDeltas(ids, '2026-09-28T10:00:00.000Z').map((d) => [d.prevAt, d.delta])).toEqual([['2026-09-28T09:55:00.000Z', 1200], ['2026-09-28T10:05:00.000Z', 300]]);
-    expect(store.tokenIncreasesByAgent('p1', '2026-09-28T10:00:00.000Z', ids).get('c1')).toBe(1500);
+    expect(store.tokenIncreases(['2026-09-28T10:00:00.000Z'], ids)[0]!.get('p1')?.get('c1')).toBe(1500);
   });
 });
 
@@ -110,8 +110,8 @@ describe('real usage, backfilled (2026-09-28)', () => {
     provider.usage.set(runtimeRef, { models: { m: { calls: 3, input: 5_000_000, output: 0, cacheRead: 0, cacheWrite: 0, sessions: 1 } }, sessions: 1, first: 1, last: now - 60_000,
       slots: { '2026-09-28T10:05:00.000Z': 10_000, '2026-09-28T11:30:00.000Z': 20_000 } });
     await sampleAgentUsage({ store, providerFor: () => provider } as never, { id: 'a1', hostId: 'h1', aiProfileId: 'p1', runtimeRef, slug: 'k' } as never, now);
-    expect(store.tokenIncreasesByAgent('p1', '2026-09-28T09:00:00.000Z', new Set(['a1'])).get('a1')).toBe(30_000);
-    expect(store.tokenIncreasesByAgent('p1', '2026-09-28T11:00:00.000Z', new Set(['a1'])).get('a1')).toBe(20_000);
+    expect(store.tokenIncreases(['2026-09-28T09:00:00.000Z'], new Set(['a1']))[0]!.get('p1')?.get('a1')).toBe(30_000);
+    expect(store.tokenIncreases(['2026-09-28T11:00:00.000Z'], new Set(['a1']))[0]!.get('p1')?.get('a1')).toBe(20_000);
     // Each slot's rise is bounded by its own five minutes, so a chart that
     // spreads a rise between readings keeps it there (review, 2026-09-29).
     expect(store.tokenDeltas(new Set(['a1']), '2026-09-28T09:00:00.000Z').map((d) => [d.prevAt, d.at, d.delta])).toEqual([

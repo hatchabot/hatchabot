@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { ProviderError } from '../src/providers/provider.js';
+import { ChatCredentialError } from '../src/secrets/secretStore.js';
 import { as } from './support/world.js';
 import { addRunner, bareAgent, gate, holdDockerUpdate, MEMBER, OTHER, patchWorld, pick, runningAgent, tick, type PatchWorld } from './support/patchWorld.js';
 import { quietOperations } from './helpers/quietOperations.js';
@@ -20,7 +21,7 @@ import { quietOperations } from './helpers/quietOperations.js';
  *   nothing to update (400) → an operation on disk, for a browser, triggers
  *   or image change (409) → the manager's browser (400) → the shared memory
  *   search (400) → the memory cap (400/403) → the swap allowance (400/403) →
- *   runs here (409) → the image (403, then the pin, 400) → the folders (the
+ *   runs here on a bot whose token cannot be read (409) → the image (403, then the pin, 400) → the folders (the
  *   step-up, 403, the runner 400, each path's problem or absence 400, a name
  *   twice 400, a data source's place 409) → the source (400s) → the model
  *   (400s) → the runtime check (400) → an operation, for a switch (409) →
@@ -48,8 +49,14 @@ const NO_SEARCH_SERVICE = "The memory search service is not turned on. The machi
 const NO_MANAGER_BROWSER = 'The manager has no browser: its tools are Hatchabot\'s only.';
 const CAP_SHAPE = 'A memory cap looks like "4g" or "1536m", at least 512m.';
 const SWAP_SHAPE = 'A swap allowance looks like "2g" or "512m" (at least 256m), or "off".';
-const BOT_WENT = 'Its Telegram bot went with it to the other Hatchabot, so it cannot run here on that bot. Detach Telegram first (it keeps everything it knows), then give it another bot.';
+const BOT_UNREAD = 'Its Telegram bot\'s stored token could not be read here, so nothing was changed. "hatchabot doctor" says whether the key in .env is the one it was stored with.';
 const FOLDER_RUNNER_NOW = 'It runs on another machine now, which cannot see this machine\'s folders. Move it here first, or give it a git repo instead.';
+
+/** The credential is stored, under another key than the one here. */
+const unreadable = (w: PatchWorld, ref: string) => {
+  const get = w.secrets.get.bind(w.secrets);
+  w.secrets.get = async (r) => { if (r === ref) throw new ChatCredentialError('CHAT_READ_FAILED', 'Could not read a stored credential.'); return get(r); };
+};
 
 const worlds: PatchWorld[] = [];
 const busy: string[] = [];
@@ -267,12 +274,12 @@ describe('PATCH /v1/agents/:id refuses, each with its words', () => {
     expect(said(await w.patch('b1', { swapAllowance: '10g' }, MEMBER))).toEqual({ status: 403, error: 'Up to 8g per agent here; the machine\'s owner can go higher (HATCHABOT_AGENT_MEMORY_MAX).' });
   });
 
-  it('"runs here" when its Telegram bot\'s token went with it: 409', async () => {
+  it('"runs here" when its Telegram bot\'s token is here but cannot be read: 409 (one that went with it: test/runsHereAgain.test.ts)', async () => {
     const w = await world();
     const id = await runningAgent(w);
     w.store.setAgentMigratedTo(id, 'https://other.example.org');
-    await w.secrets.delete(`chan/${id}`);
-    expect(said(await w.patch(id, { runsHere: true }))).toEqual({ status: 409, error: BOT_WENT });
+    unreadable(w, `chan/${id}`);
+    expect(said(await w.patch(id, { runsHere: true }))).toEqual({ status: 409, error: BOT_UNREAD });
     expect(w.store.getAgent(id)!.migratedTo).toBe('https://other.example.org');
   });
 
@@ -573,8 +580,8 @@ describe('PATCH /v1/agents/:id: which refusal wins when two apply', () => {
     { what: 'the manager\'s browser before the memory search', agent: 'member-manager', who: MEMBER, body: () => ({ browser: true, embedMode: 'shared' }), want: { status: 400, error: NO_MANAGER_BROWSER } },
     { what: 'the memory search before the cap', agent: 'member', who: MEMBER, body: () => ({ embedMode: 'shared', memoryCap: 'lots' }), want: { status: 400, error: NO_SEARCH_SERVICE } },
     { what: 'the cap before the swap', body: () => ({ memoryCap: 'lots', swapAllowance: 'lots' }), want: { status: 400, error: CAP_SHAPE } },
-    { what: 'the swap before runs here', setup: async (w, id) => { await w.secrets.delete(`chan/${id}`); }, body: () => ({ swapAllowance: 'lots', runsHere: true }), want: { status: 400, error: SWAP_SHAPE } },
-    { what: 'runs here before the image', agent: 'member', who: MEMBER, setup: (w, id) => { w.store.insertChannel({ id: 'c-b1', agentId: id, kind: 'telegram', accountId: 'pantrybot', secretRef: 'chan/missing', deepLink: 'https://t.me/pantrybot', createdAt: 'now' }); }, body: () => ({ runsHere: true, image: 'hatchabot-runtime:trial' }), want: { status: 409, error: BOT_WENT } },
+    { what: 'the swap before runs here', setup: (w, id) => { w.store.setAgentMigratedTo(id, 'https://other.example.org'); unreadable(w, `chan/${id}`); }, body: () => ({ swapAllowance: 'lots', runsHere: true }), want: { status: 400, error: SWAP_SHAPE } },
+    { what: 'runs here before the image', agent: 'member', who: MEMBER, setup: (w, id) => { w.store.insertChannel({ id: 'c-b1', agentId: id, kind: 'telegram', accountId: 'pantrybot', secretRef: 'chan/other-key', deepLink: 'https://t.me/pantrybot', createdAt: 'now' }); w.store.setAgentMigratedTo(id, 'https://other.example.org'); unreadable(w, 'chan/other-key'); }, body: () => ({ runsHere: true, image: 'hatchabot-runtime:trial' }), want: { status: 409, error: BOT_UNREAD } },
     { what: 'the image\'s owner check before the folders', agent: 'member', who: MEMBER, body: () => ({ image: 'hatchabot-runtime:trial', sharedPaths: ['/'] }), want: { status: 403, error: MACHINE_OWNER_ONLY } },
     { what: 'the image pin before the folders', setup: (w, id) => { w.provider.infoOverride.set(w.store.getAgent(id)!.runtimeRef!, { openclawVersion: '2026.8.2' }); w.provider.tags.push({ tag: 'hatchabot-runtime:old', imageId: 'old-image', openclawVersion: '2026.7.1' }); }, body: () => ({ image: 'hatchabot-runtime:old', sharedPaths: ['/'] }), want: { status: 400, error: "This agent's data was migrated for OpenClaw 2026.8.2; hatchabot-runtime:old runs 2026.7.1, which cannot read it. To go back, restore the copy downloaded before the move." } },
     { what: 'the folders\' owner check before the runner', agent: 'member', who: MEMBER, setup: (w, id) => { addRunner(w); w.store.setAgentHost(id, 'h2'); }, body: () => ({ sharedPaths: ['/'] }), want: { status: 403, error: MACHINE_OWNER_ONLY } },

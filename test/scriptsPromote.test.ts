@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { pathEntry, scriptEnv } from './helpers/scriptEnv.js';
+import { pathEntry, pathFree, scriptEnv } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
 // self-hosted runner CI shares the machine with other work, and vitest's 5 s was not
@@ -321,7 +321,7 @@ describe('scripts/promote.sh asks for the live tests (docs/live-tests.md)', () =
     w.git(w.work, 'add', '.'); w.git(w.work, 'commit', '-q', '-m', 'live');
     w.git(w.work, 'push', '-q', 'origin', 'main');
     const PATH = `${pathEntry(join(w.work, '..', 'bin'))}:${dirname(process.execPath)}:/usr/bin:/bin`;
-    return { ...w, run: (extra: Record<string, string> = {}) => w.promote({ PATH, ...extra }, 'v1.1.0') };
+    return { ...w, run: (extra: Record<string, string> = {}, tag = 'v1.1.0') => w.promote({ PATH, ...extra }, tag) };
   };
   const passedAll = async () => {
     // @ts-expect-error — a plain .mjs script
@@ -358,6 +358,30 @@ describe('scripts/promote.sh asks for the live tests (docs/live-tests.md)', () =
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).toContain('✓ No live test is due for v1.1.0');
     expect(w.channels()).toContain('"stable": "v1.1.0"');
+  });
+
+  // `hbt upgrade` onto a release moves an install's agents to the OpenClaw it ships. The main machine's
+  // deploy does not: its live tests all passed, on the one before, and the release was promoted (HB-2121).
+  it('a release that ships a new OpenClaw: refused while its live tests ran on the old one, promoted once they ran on it or a newer, which is said', async () => {
+    // @ts-expect-error — a plain .mjs script
+    const tests = (await import('../scripts/live.mjs')).LIVE_TESTS as Array<{ name: string; agentOnInstall: boolean; onHold?: string }>;
+    const rows = (openclaw: string) => tests.map((t) => `| 2026-10-08 | ${t.name} | pass | v1.2.0 | 5 | ${t.name.startsWith('clean-install') ? '' : `OpenClaw ${openclaw}`} |\n`).join('');
+    const w = withLive(rows('2026.9.8'));
+    mkdirSync(join(w.work, 'docker'));
+    writeFileSync(join(w.work, 'docker', 'Dockerfile.runtime'), 'FROM made-up\nARG OPENCLAW_VERSION=2026.10.1\n');
+    w.git(w.work, 'add', '.'); w.git(w.work, 'commit', '-q', '-m', 'Release v1.2.0'); w.git(w.work, 'tag', 'v1.2.0');
+    w.git(w.work, 'push', '-q', 'origin', 'main', 'v1.2.0'); w.publish('v1.2.0');
+    const refused = w.run({}, 'v1.2.0');
+    expect(refused.status, refused.stdout + refused.stderr).toBe(1);
+    expect(w.channels()).toContain('"stable": "v1.0.0"');
+    const due = [...refused.stdout.matchAll(/^ {2}(\S+) +(?:.*; )?its pass on v1\.2\.0 ran on OpenClaw 2026\.9\.8, and v1\.2\.0 ships 2026\.10\.1$/gm)].map((m) => m[1]);
+    expect(due.sort(), refused.stdout).toEqual(tests.filter((t) => t.agentOnInstall && !t.onHold).map((t) => t.name).sort());
+    writeFileSync(join(w.work, 'docs', 'live-test-runs.md'), rows('2026.9.8') + rows('2026.10.2'));
+    w.git(w.work, 'commit', '-qam', 'Live test runs'); w.git(w.work, 'push', '-q', 'origin', 'main');
+    const promoted = w.run({}, 'v1.2.0');
+    expect(promoted.status, promoted.stdout + promoted.stderr).toBe(0);
+    expect(w.channels()).toContain('"stable": "v1.2.0"');
+    expect(promoted.stdout).toMatch(/^Passed on OpenClaw 2026\.10\.2 \(capabilities, .*regress-autonomous\), newer than this release's 2026\.10\.1: counted\.$/m);
   });
 
   it('records the live override even when the checker is missing', () => {
@@ -608,6 +632,8 @@ describe('scripts/promote.sh promotes only a release GitHub has published (audit
 
 // Each runs several promotes, each fetching both remotes: slow on a shared CI runner.
 describe('scripts/promote.sh and a release tagged before it (audit, 2026-10-20)', () => {
+  /** What the record says of the newest promote (docs/releasing.md: `git log -- channels.json`). */
+  const record = (w: ReturnType<typeof world>) => w.git(w.work, 'log', '-1', '--format=%B', '--', 'channels.json').trim();
   /** A release tagged on origin, not published yet, whose channels.json says stable → `says`. */
   const pending = (w: ReturnType<typeof world>, tag: string, says: string) => {
     writeFileSync(join(w.work, 'channels.json'), `{\n  "stable": "${says}",\n  "beta": "v1.0.0"\n}\n`);
@@ -626,6 +652,7 @@ describe('scripts/promote.sh and a release tagged before it (audit, 2026-10-20)'
     const forced = w.promote({ HATCHABOT_PROMOTE_IGNORE_PENDING: '1' }, 'v1.1.0');
     expect(forced.status, forced.stdout + forced.stderr).toBe(0);
     expect(forced.stdout).toContain('not checked (HATCHABOT_PROMOTE_IGNORE_PENDING=1)');
+    expect(record(w)).toBe('Promote v1.1.0 to stable\n\nNot checked: releases waiting for the publisher (HATCHABOT_PROMOTE_IGNORE_PENDING=1).');
   });
 
   it('goes on when it already names the release, or once it is published', () => {
@@ -798,9 +825,26 @@ describe('scripts/promote.sh and a release tagged before it (audit, 2026-10-20)'
     expect(w.git(w.work, 'rev-parse', 'origin/main').trim()).toBe(before);
     expect(w.channels()).toContain('"stable": "v1.1.0"');
     w.tick();   // tag names and dates go by the second
+    const waiting = w.fastLane().split(' ')[0]!;
     const forced = w.promote({ HATCHABOT_PROMOTE_IGNORE_WAITING: '1' }, 'v1.2.0');
     expect(forced.status, forced.stdout + forced.stderr).toBe(0);
     expect(w.fastLane().split('\n')).toHaveLength(2);
+    expect(record(w)).toBe(`Promote v1.2.0 to stable\n\nNot checked: the fast-lane tag ${waiting}, still waiting for the publisher (HATCHABOT_PROMOTE_IGNORE_WAITING=1).`);
+  });
+
+  it("every override that goes on past a check is in the promote commit's message, with why (HB-2126)", () => {
+    const w = world();
+    expect(w.promote({}, 'v1.1.0', 'beta').status).toBe(0);   // its fast-lane tag is still to come
+    expect(record(w)).toBe('Promote v1.1.0 to beta');         // nothing skipped, nothing said
+    const waiting = w.fastLane().split(' ')[0]!;
+    w.tick();
+    const overrides = [...new Set(readFileSync('scripts/promote.sh', 'utf8').match(/HATCHABOT_PROMOTE_IGNORE_\w+/g))].sort();
+    expect(overrides).toHaveLength(4);
+    const r = w.promote({ ...pathFree(Object.fromEntries(overrides.map((name) => [name, '1']))), HATCHABOT_PROMOTE_REASON: 'the runner is away' }, 'v1.1.0');
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect([...record(w).matchAll(/HATCHABOT_PROMOTE_IGNORE_\w+/g)].map((m) => m[0]).sort()).toEqual(overrides);
+    expect(record(w)).toBe('Promote v1.1.0 to stable\n\nNot checked: CI (HATCHABOT_PROMOTE_IGNORE_CI=1) and the live tests (HATCHABOT_PROMOTE_IGNORE_LIVE=1); '
+      + `releases waiting for the publisher (HATCHABOT_PROMOTE_IGNORE_PENDING=1); the fast-lane tag ${waiting}, still waiting for the publisher (HATCHABOT_PROMOTE_IGNORE_WAITING=1).\nWhy: the runner is away`);
   });
 
   it('a release that puts an older tag\'s file back: the published tags are done, and it asks again', () => {

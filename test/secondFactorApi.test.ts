@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { fullDisk } from './helpers/fullDisk.js';
 import { Jar, PUBLIC_HOST, PUBLIC_URL, publicApp, type PublicApp } from './helpers/publicApp.js';
 import { backupCodeHash, base32Decode, totp } from '../src/api/signIn/totp.js';
 import { SoftAuthenticator } from './helpers/softAuthenticator.js';
@@ -139,6 +140,38 @@ describe('second factors: at the public address', () => {
     expect((await h.pub('/v1/second-factor/verify', { jar: j3, body: { code: backupCodes[0] } })).status).toBe(401);
     expect((await h.pub('/v1/second-factor/verify', { jar: j3, body: { code: backupCodes[1] } })).status).toBe(200);
     expect(h.store.listSecurityLog().filter((e) => e.kind === 'public.second_factor').map((e) => e.detail.method)).toEqual(['backup', 'backup', 'totp']);
+  });
+
+  it('a factor that cannot be marked as used on a full disk is not accepted, and is good once there is room (HB-2167)', async () => {
+    h = await publicApp({ env: { HATCHABOT_PUBLIC_URL: `https://${PUBLIC_HOST}` } });
+    const o = await h.addAccount('owner', { owner: true, totp: false });
+    const call = await priv(h, 'owner', o.password);
+    const at = { origin: `https://${PUBLIC_HOST}`, host: PUBLIC_HOST };
+    const opts = (await call('POST', '/v1/second-factor/passkey/options', { current: o.password }, at)).json();
+    const key = new SoftAuthenticator('ES256');
+    const { backupCodes } = (await call('POST', '/v1/second-factor/passkey', key.create({ challenge: opts.challenge, origin: at.origin, rpId: PUBLIC_HOST }), at)).json();
+    const start = (await call('POST', '/v1/second-factor/totp', { current: o.password })).json();
+    const secret = base32Decode(start.secret);
+    expect((await call('POST', '/v1/second-factor/totp/confirm', { id: start.id, code: totp(secret) })).statusCode).toBe(200);
+    await h.sessions.publicAccess.evaluate();
+    const passkey = async (jar: Jar) => {
+      const { challenge } = (await h!.pub('/v1/second-factor/challenge', { jar, body: {} })).json;
+      return { passkey: key.get({ challenge, origin: PUBLIC_URL, rpId: PUBLIC_HOST }) };
+    };
+    const code = totp(secret, Date.now() + 30_000);
+    const factors = { passkey, 'an authenticator code': async () => ({ code }), 'a backup code': async () => ({ code: backupCodes[0] }) };
+    for (const [what, factor] of Object.entries(factors)) {
+      const freeDisk = fullDisk(h.store.rawDb());
+      const jar = new Jar();
+      expect((await h.pub('/v1/login', { body: { username: 'owner', password: o.password }, jar })).status, what).toBe(200);
+      expect((await h.pub('/v1/second-factor/verify', { jar, body: await factor(jar) })).status, what).toBe(500);
+      expect((await h.pub('/v1/agents', { jar })).status, what).toBe(401);
+      freeDisk();
+      expect((await h.pub('/v1/second-factor/verify', { jar, body: await factor(jar) })).status, what).toBe(200);
+      const roomAgain = fullDisk(h.store.rawDb());
+      expect((await h.pub('/v1/agents', { jar })).status, what).toBe(200); // someone who is in goes on
+      roomAgain();
+    }
   });
 
   it('a password reset does not get around the second factor', async () => {

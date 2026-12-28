@@ -56,6 +56,10 @@ export function createConsoles(deps: ConsolesDeps, sweep?: Pick<AgentBrowsers, '
     if (!localImages?.checkConsoleMounts) return;
     const refs = deps.store.listAllActiveAgents().filter(a => a.runtimeRef && deps.store.getHost(a.hostId)?.kind === 'local');
     await localImages.checkConsoleMounts(refs.map(a => a.runtimeRef!), database, cacheRoot);
+  }, async () => {
+    const machines = new Set([deps.store.localHostId(), ...deps.store.listAllActiveAgents().map(a => a.hostId)].filter(id => id !== undefined));
+    const inUse = await Promise.all([...machines].map(async id => deps.providerFor(id).imagesInUse()));
+    return inUse.flatMap(m => [...m.containers, ...m.tags].map(i => i.imageId));
   });
   return {
     gateway, browsers, panels, copies,

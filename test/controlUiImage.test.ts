@@ -4,10 +4,13 @@ import { lstat, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
-import { describe, expect, it, onTestFinished } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { createConsoles } from '../src/orchestrator/console/consoles.js';
 import { ControlUiCopies } from '../src/orchestrator/console/controlUiCopies.js';
 import { imageFixture } from './helpers/controlUiImage.js';
+import { until } from './helpers/until.js';
 
+type Fixture = Awaited<ReturnType<typeof imageFixture>>;
 const files = { 'index.html': '<html lang="en">Image fixture</html>', 'assets/app.js': '/* fixture */', 'assets/base.css': '/* style */' };
 
 describe('the verified console copy', () => {
@@ -111,6 +114,71 @@ describe('the verified console copy', () => {
     await mkdir(join(f.cache, '.copy-2147483647-ABC123'));
     await new ControlUiCopies(f.cache, f.digests).get(f.imageId, f);
     expect((await readdir(f.cache)).sort()).toEqual([live, f.imageId.slice(7)].sort());
+  });
+  it('goes once no machine has its image, by name or on a container, and comes back when it is wanted again', async () => {
+    const images = await Promise.all(['one', 'two', 'three', 'four', 'five'].map(n => imageFixture({ ...files, 'index.html': n })));
+    const [first, onContainer, named, newest, last] = images as [Fixture, Fixture, Fixture, Fixture, Fixture];
+    const { cache, digests } = first;
+    const ids = (some: Fixture[]) => some.map(i => i.imageId.slice(7, 19)); // as Docker prints them
+    let answer = async () => ids(images);
+    const held = vi.fn(() => answer());
+    const copies = new ControlUiCopies(cache, digests, undefined, held);
+    const copied = async (image: Fixture, asked: number) => {
+      const copy = await copies.get(image.imageId, image);
+      await until('the machines to be asked', () => held.mock.calls.length === asked);
+      return copy;
+    };
+    const left = async (...some: Fixture[]) => {
+      const names = [...some.map(i => i.imageId.slice(7)), 'kept by hand'].sort().join();
+      await until('only these to be left', async () => (await readdir(cache)).sort().join() === names);
+    };
+    await mkdir(join(cache, 'kept by hand'), { recursive: true });
+    const page = await copied(first, 0); // the only one yet
+    await copied(onContainer, 1);
+    await copied(named, 2);
+    // A machine that does not say what it has: nothing goes.
+    answer = async () => { throw new Error('Docker did not answer.'); };
+    await copied(newest, 3);
+    await left(first, onContainer, named, newest);
+    // The newest is on neither answer: it was copied just now.
+    answer = async () => ids([onContainer, named]);
+    await copied(last, 4);
+    await left(onContainer, named, last);
+    await expect(page.read('index.html')).rejects.toThrow();
+    // Its image is back, for a rollback say.
+    expect(await (await copies.get(first.imageId, first)).read('index.html')).toEqual(Buffer.from('one'));
+    expect(first.copyControlUi).toHaveBeenCalledTimes(2);
+  });
+  it('asks this machine and every one with an agent which images they have', async () => {
+    const [here, there, asleep, gone, last] = await Promise.all(['one', 'two', 'three', 'four', 'five'].map(n => imageFixture({ ...files, 'index.html': n }))) as [Fixture, Fixture, Fixture, Fixture, Fixture];
+    const db = new Database(':memory:');
+    onTestFinished(() => { db.close(); });
+    const store = new Store(db);
+    const machines = { h1: [here], h2: [there], h3: [asleep], h4: [gone] } as Record<string, Fixture[]>;
+    for (const id of Object.keys(machines)) store.insertHost({ id, ownerId: 'user-owner', kind: id === 'h1' ? 'local' : 'remote', provider: 'mock', name: id, settings: {}, createdAt: 'now' } as never);
+    store.insertAIProfile({ id: 'p1', ownerId: 'user-owner', name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
+    for (const hostId of ['h2', 'h3']) store.insertAgent({ id: `on-${hostId}`, ownerId: 'user-owner', name: hostId, slug: hostId, state: 'STOPPED', aiProfileId: 'p1', hostId, runtimeRef: `mock://${hostId}`, persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
+    let up = false;
+    const imagesInUse = vi.fn(async (id: string) => {
+      if (id === 'h3' && !up) throw new Error('This machine does not answer.');
+      return { containers: machines[id]!.map(i => ({ name: 'x', imageId: i.imageId.slice(7, 19), state: 'exited' })), tags: [] };
+    });
+    const { copies, stop } = createConsoles({
+      store, consoleImageCacheRoot: here.cache, providerFor: id => ({ imagesInUse: () => imagesInUse(id) }) as never,
+      trace: () => () => {}, warn: () => {}, ensureAwake: async a => a, cookieSignIn: () => true, signedInAs: () => undefined,
+      publicGate: () => undefined, sessionOf: () => undefined, browserSweepEveryMs: 0,
+    });
+    onTestFinished(stop);
+    const folders = async () => (await readdir(here.cache)).sort();
+    const of = (...some: Fixture[]) => some.map(i => i.imageId.slice(7)).sort();
+    for (const i of [here, there, asleep, gone]) await copies.get(i.imageId, i);
+    await until('every machine to be asked', () => imagesInUse.mock.calls.length >= 9);
+    expect(await folders()).toEqual(of(here, there, asleep, gone)); // one machine did not say
+    up = true;
+    await copies.get(last.imageId, last);
+    await until('the copy of an image no machine with an agent has to go', async () => (await folders()).length === 4);
+    expect(await folders()).toEqual(of(here, there, asleep, last));
+    expect(new Set(imagesInUse.mock.calls.map(([id]) => id))).toEqual(new Set(['h1', 'h2', 'h3']));
   });
   it('retries the same image after a failed copy without a published partial result', async () => {
     const f = await imageFixture(files);

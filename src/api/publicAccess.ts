@@ -705,7 +705,7 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
     const at = new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
     const base = probes.appUrl();
     const mine = `New sign-in to Hatchabot as ${who}: ${label}, from about ${source}, ${at}, through the public address. If this was not you: change your password and choose "Sign out on every device"${base ? ` at ${base}` : ''}.`;
-    const theirs = `New sign-in to Hatchabot as ${who}: ${label}, from about ${source}, ${at}, through the public address. If they do not recognise it: Settings → Reach it from anywhere → sign ${who} out everywhere${base ? ` (${base})` : ''}.`;
+    const theirs = `New sign-in to Hatchabot as ${who}: ${label}, from about ${source}, ${at}, through the public address. If they do not recognise it: Settings → You → Reach it from anywhere → sign ${who} out everywhere${base ? ` (${base})` : ''}.`;
     const tell = (to: string, said: string): void => {
       const limit = noticeAllowed(to, ownerId);
       if (!limit.send) { app.log.warn({ to, about: ownerId, suppressed: limit.suppressed }, 'public.notice_suppressed'); return; }

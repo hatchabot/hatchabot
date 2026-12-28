@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { claudePlanAllowed, CLAUDE_PLAN_HOSTED } from '../../config/claudePlan.js';
+import { localModelUrl } from '../../domain/sourceRules.js';
 import { claudeAuthDir } from '../../orchestrator/provisioning/runtimeSpec.js';
 import { checkLocalServer, CURATED_ANTHROPIC_MODELS, isPrivateModelUrl, emptySwitchTally, SOURCE_MODELS_MAX, usesSource, type KeptLine, type SwitchTally } from '../../orchestrator/sources/aiSources.js';
 import { SourceListFull } from '../../orchestrator/sources/sourceChanges.js';
@@ -25,6 +26,7 @@ const LocalProfile = z.object({
     .string()
     .url()
     .refine(isPrivateModelUrl, 'Must be an http:// address on this machine or a private network')
+    .transform(localModelUrl)
     .default('http://172.17.0.1:11434/v1'),
 });
 
@@ -198,7 +200,7 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
         return reply.code(400).send({
           error:
             "This machine's Claude login belongs to the account that set the server up — " +
-            'they can share their AI source with everyone here (Settings → AI sources → ' +
+            'they can share their AI source with everyone here (Settings → AI → ' +
             'Shared). Or run `claude setup-token` under your own Claude account and paste ' +
             'that token here — or use an API key or a local model.',
         });
