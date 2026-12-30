@@ -64,6 +64,11 @@ export function busyDone(agentId: string, signal?: AbortSignal): Promise<void> {
   return whenFree(agentId, signal);
 }
 
+/** Settles once nothing holds the agent, however often another job takes it first (busyDone says only that one let it go), or `signal` aborts. */
+export async function untilFree(agentId: string, signal: AbortSignal): Promise<void> {
+  while (isBusy(agentId) && !signal.aborted) await busyDone(agentId, signal);
+}
+
 /**
  * How often, and how long each time, a job owed to an agent (its model, its
  * AGENTS.md sections, its template tasks) waits out a busy flag it was

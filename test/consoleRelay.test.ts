@@ -2,7 +2,7 @@ import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib';
 import { EventEmitter } from 'node:events';
 import { request, type ClientRequest, type IncomingMessage } from 'node:http';
 import Fastify, { type FastifyReply } from 'fastify';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { consoleRedirect, consoleRelayType, consoleRelayBody, decodeConsoleSettings, readConsoleGateway, readConsoleSettings, setConsoleRelayHeaders } from '../src/api/console/consoleRelay.js';
 import { redactConsoleJsonText } from '../src/domain/consoleIdentityShape.js';
 import { cpuMs } from './helpers/cpuTime.js';
@@ -373,14 +373,18 @@ describe('gateway redirects stay at this console', () => {
 });
 
 describe('bounds console text while receiving it', () => {
-  function receive(statusCode: number, headers: IncomingMessage['headers']) {
+  const replies: EventEmitter[] = [];
+  afterEach(() => { for (const raw of replies.splice(0)) raw.emit('close'); });
+  function receive(statusCode: number, headers: IncomingMessage['headers'], port = 0) {
     const incoming = Object.assign(new EventEmitter(), { statusCode, headers });
     const outgoing = Object.assign(new EventEmitter(), { end: vi.fn(), destroy: vi.fn() });
     vi.mocked(request).mockReturnValueOnce(outgoing as unknown as ClientRequest);
-    const pending = readConsoleGateway({ raw: new EventEmitter() } as FastifyReply, { host: 'unused.invalid', port: 0 }, '/', 'GET', {});
+    const raw = new EventEmitter();
+    const pending = readConsoleGateway({ raw } as FastifyReply, { host: 'unused.invalid', port }, '/', 'GET', {});
     const respond = vi.mocked(request).mock.lastCall![1] as unknown as (res: IncomingMessage) => void;
     respond(incoming as unknown as IncomingMessage);
-    return { pending, incoming, outgoing };
+    replies.push(raw);
+    return { pending, incoming, outgoing, raw };
   }
 
   it.each(['partial', 'length', 'chunked'])('stops the upstream before end for %s text', async scenario => {
@@ -399,8 +403,8 @@ describe('bounds console text while receiving it', () => {
     outgoing.emit('close');
   });
 
-  it('coalesces tiny text chunks into bounded blocks before concatenating them', async () => {
-    const { pending, incoming, outgoing } = receive(200, { 'content-type': 'text/plain' });
+  it.each(['text/plain', 'image/png'])('coalesces tiny chunks of %s into bounded blocks before concatenating them (HB-2094)', async type => {
+    const { pending, incoming, outgoing } = receive(200, { 'content-type': type });
     const count = 192 * 1024 + 1;
     const byte = Buffer.from('x');
     for (let i = 0; i < count; i++) incoming.emit('data', byte);
@@ -446,6 +450,53 @@ describe('bounds console text while receiving it', () => {
     expect(safe.body.length).toBe(size);
     expect(safe.body.subarray(0, -1).every(value => value === 0xa5)).toBe(true);
     expect(safe.body.at(-1)).toBe(0xff);
+  });
+
+  // One reused piece: the test never sends the whole stream from memory of its own.
+  const piece = Buffer.alloc(1024 * 1024, 0xa5);
+  it.each([['named', { 'content-type': 'image/png' }], ['told by its first bytes', {}]])('stops a file, %s, that never ends instead of holding it in memory (HB-2094)', async (_how, headers) => {
+    const { pending, incoming, outgoing } = receive(200, headers);
+    incoming.emit('data', Buffer.from('89504e470d0a1a0a', 'hex'));
+    for (let i = 0; i < 300 && !outgoing.destroy.mock.calls.length; i++) incoming.emit('data', piece);
+    expect(outgoing.destroy).toHaveBeenCalledOnce();
+    const result = await pending;
+    expect(result.status).toBe(502); // an error, not a note saved under the file's name
+    expect(result.body.toString()).toContain('256 MiB');
+    outgoing.emit('close');
+  });
+
+  it('refuses a file whose declared length is over the cap before reading it (HB-2094)', async () => {
+    const { pending, outgoing } = receive(200, { 'content-type': 'image/png', 'content-length': String(256 * 1024 * 1024 + 1) });
+    expect(outgoing.destroy).toHaveBeenCalledOnce();
+    expect(await pending).toMatchObject({ status: 502 });
+    outgoing.emit('close');
+  });
+
+  it('counts all that is held for one agent together, until each has been sent on, and no other agent\'s (HB-2094)', async () => {
+    const send = (r: ReturnType<typeof receive>, pieces: number) => { for (let i = 0; i < pieces && !r.outgoing.destroy.mock.calls.length; i++) r.incoming.emit('data', piece); };
+    const image = { 'content-type': 'image/png' };
+    const sent = receive(200, image, 1), open = receive(200, image, 1), other = receive(200, image, 2);
+    send(sent, 100);
+    sent.incoming.emit('end');
+    expect((await sent.pending).body.length).toBe(100 * piece.length);
+    send(open, 100);
+    send(other, 100);
+    const third = receive(200, image, 1);
+    send(third, 100);
+    expect(await third.pending).toMatchObject({ status: 502 });
+    expect(open.outgoing.destroy).not.toHaveBeenCalled();
+    expect(other.outgoing.destroy).not.toHaveBeenCalled();
+    sent.raw.emit('close');
+    const after = receive(200, image, 1);
+    send(after, 100);
+    expect(after.outgoing.destroy).not.toHaveBeenCalled();
+    // One that breaks off lets go of what it held.
+    for (const r of [open, other, after]) { r.outgoing.emit('close'); await expect(r.pending).rejects.toThrow('closed its response'); }
+    const last = receive(200, image, 1);
+    send(last, 250);
+    expect(last.outgoing.destroy).not.toHaveBeenCalled();
+    last.outgoing.emit('close');
+    await expect(last.pending).rejects.toThrow();
   });
 });
 

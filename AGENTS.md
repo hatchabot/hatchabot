@@ -42,6 +42,33 @@ there before reading code:
 Most problems are a setting or the machine (a runner asleep, a full disk, a
 key that expired), not a bug. Say which it is.
 
+## Gate
+
+```sh
+npm run -s typecheck
+npm run -s check:web
+npm run -s test:ui
+npm test
+```
+
+A change is not done until all four pass. Chain them (`&&`), so one failure
+stops the rest, after `set -o pipefail` when the output goes through a pipe,
+which hides a failure otherwise. In a fresh clone, `npm ci` first.
+
+`test:ui` runs the broad click-through with its stubbed API and four Chrome
+flows against an isolated server with the mock provider. To run just those
+four, use `npm run -s test:ui -- --server-only`. A UI change
+gets a scenario in a file of `scripts/ui/`, run in the order
+`scripts/ui-clickthrough.mjs` lists them (`UI_FILES`).
+`npm run -s test:ui -- --only <name>` runs that scenario alone (several:
+commas or `--only` again; `name*` is every name that starts so), and
+`-- --check` only checks the files, with no Chrome.
+Add `--shuffle` to shuffle each window's suite. Replay the printed
+`--shuffle=<seed>` with the same selection. The PR gate uses the listed order.
+The page's scripts share one global scope: each `web/app/` file opens
+with `/* offers: … */`, the names other files may use of it, and
+`check:web` fails a use of another file's name it does not offer.
+
 ## Changing the code
 
 - **Where things are:** `origin` is the private dev repo; the public repo
@@ -50,38 +77,27 @@ key that expired), not a bug. Say which it is.
   reaches the public repo"). Real data — the live install in
   `~/hatchabot-prod` and `~/hatchabot-data`, `.env` files — is looked at in
   a session started there, never from a coding session.
-- **The backlog:** `backlog.md` holds the open bugs and tasks (HB-NNNN). It
-  is in the dev repo only, never published (`publish.toml` `exclude`), and
-  is held to the privacy check like every other file. A report that comes
-  in as a file is copied there first, item by item; a fix sets the item's
-  Status. Finished items move, word for word, to `backlog-archive.md`
-  (private and checked the same way; an id is in one file or the other):
-  `node scripts/docs-archive.mjs backlog`, at the latest when
-  `test/docsArchive.test.ts` counts more than 50 left. A fixed item with
-  work left says so in its Status ("Left: …", "Still open: …", "fixed in
-  part"), or names the items that carry it ("Left: HB-NNNN"), and stays
-  until then; one archived whose Status comes to say so moves back.
+- **House standards:** `house.toml` says which release of the maintainer's
+  shared rules this repo follows, and which rules it does not meet yet, each
+  with its backlog entry. `house doctor` compares the two, on every pull
+  request too (`.github/workflows/house.yml`); keep it at PASS.
+- **The backlog:** `backlog.md` holds the open bugs, tasks and questions, in
+  the house standards' form: `## HB-NNNN: Title`, then `Status:` with
+  `open`, `needs owner: <question>`, `fixed in <release or #pull request>`
+  or `dropped: <why>`, then a `- Kind:` line (kind; priority; area) and the
+  rest. It is in the dev repo only, never published (`publish.toml`
+  `exclude`), and is held to the privacy check like every other file. A
+  report that comes in as a file is copied there first, item by item. The
+  change that fixes an entry closes it: set its Status, naming the pull
+  request by the number it will get, and run
+  `node scripts/docs-archive.mjs backlog`, which moves it to
+  `backlog-archive.md` (private and checked the same way; an id is in one
+  file or the other). One with work left stays `open` and says what was
+  done. `test/docsArchive.test.ts` holds both files to this.
 - **Changes reach `main` only through a pull request** whose checks pass:
-  `scripts/land.sh` opens it, waits for the checks and merges it.
-- **The gates, chained so one failure stops the rest:**
-
-  ```sh
-  set -o pipefail && npm run -s typecheck && npm run -s check:web && npm run -s test:ui && npm test
-  ```
-
-  `test:ui` runs the broad click-through with its stubbed API and four Chrome
-  flows against an isolated server with the mock provider. To run just those
-  four, use `npm run -s test:ui -- --server-only`. A UI change
-  gets a scenario in a file of `scripts/ui/`, run in the order
-  `scripts/ui-clickthrough.mjs` lists them (`UI_FILES`).
-  `npm run -s test:ui -- --only <name>` runs that scenario alone (several:
-  commas or `--only` again; `name*` is every name that starts so), and
-  `-- --check` only checks the files, with no Chrome.
-  Add `--shuffle` to shuffle each window's suite. Replay the printed
-  `--shuffle=<seed>` with the same selection. The PR gate uses the listed order.
-  The page's scripts share one global scope: each `web/app/` file opens
-  with `/* offers: … */`, the names other files may use of it, and
-  `check:web` fails a use of another file's name it does not offer.
+  `house land` (the maintainer's shared command) opens it, waits for the
+  checks and merges it. Before it pushes, it runs `scripts/land-hook.sh`:
+  CI's gitleaks scans and the privacy check.
 - **The kit checks** run on every pull request (`kit-checks` job): known
   vulnerable pins in `package-lock.json` and unsafe code patterns. Locally,
   `python3 -I scripts/kit_checks.py`. Fix a hit rather than except it
@@ -128,7 +144,8 @@ key that expired), not a bug. Say which it is.
   each proves and needs: `docs/live-tests.md`.
 - **Releasing:** `docs/releasing.md`. `scripts/release.sh X.Y.Z` tags the
   version commit in the dev repo; once the release is published,
-  `scripts/promote.sh` moves a channel.
+  `scripts/promote.sh` moves a channel. Not `house release` or `house
+  promote`: they lack checks these two make, and refuse here (`house.toml`).
   - The CHANGELOG headings are `## [x.y.z] — YYYY-MM-DD`. It keeps the
     newest two series of 50 minor versions; older ones are in
     `docs/changelog/` (`node scripts/docs-archive.mjs changelog`, which

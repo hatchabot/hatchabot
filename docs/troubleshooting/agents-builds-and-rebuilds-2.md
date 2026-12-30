@@ -372,7 +372,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the dialog and the message after were fixed words. A bot is left to a downloaded copy, which may be talking on it, instead of being parked.
 - **Fix:** nothing to repair: the bot was not lost, it is the copy's. To use it here anyway, **Add to pool** with its token (Settings → Messaging → Telegram). Upgrade for words that say which happened.
 - **Fixed in:** `v2.173.0`
-- **Code:** `web/app/templates.js` — `archiveBotWords`, `confirmArchive`; `src/orchestrator/lifecycle/archive.ts` — `copyElsewhere`, `leaveBotToCopy`
+- **Code:** `web/app/templates.js` — `archiveBotWords`, `confirmArchive`; `src/orchestrator/lifecycle/archive.ts` — `copyElsewhere`; `src/channels/leaveBot.ts` — `leaveBotToCopy`
 
 ### Report a problem about one agent stops Hatchabot for everyone
 
@@ -670,7 +670,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** Delete answers "Couldn't remove the agent's runtime — try Delete again in a moment." and the agent shows FAILED, "Delete could not remove the runtime — tap Delete again."
 - **Check:** the log line "destroy failed during delete" says `docker could not remove` and names the browser container or a saved-logins volume (or says the volume is in use).
 - **Cause:** Docker refused to remove the agent's browser or its saved logins. Before v2.191.0 that was ignored and the agent was reported deleted, leaving them behind.
-- **Fix:** tap Delete again; if it keeps failing, `docker rm -f <the agent's browser container>` on that machine, then Delete.
+- **Fix:** tap Delete again; if it keeps failing, `docker rm -f <the agent's browser container>` on that machine, then Delete. If that machine does not answer at all, see `runners.md`, "An agent on a machine that is gone for good cannot be deleted".
 - **Fixed in:** `v2.191.0` (HB-1078).
 - **Code:** `src/providers/localDockerProvider.ts` — `destroy`, `#removeBrowserProfile`
 

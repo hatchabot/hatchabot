@@ -354,3 +354,29 @@ tests that run on their own.
 | 2026-12-17 | clean-install-debian-12 | pass | v2.206.0 | 8 |  |
 | 2026-12-18 | clean-install-ubuntu-2204 | pass | v2.206.0 | 8 | rerun: the first run's VM stopped by itself at load 2 |
 | 2026-12-18 | core-features | fail | v2.206.0 | 1 | OpenClaw 2026.9.8; rerun: C1 DuckDuckGo turned the machine away again, C2 the home router's DNS answers NXDOMAIN for example.com (HB-1864); C3–C5 pass |
+| 2026-12-30 | upgrade-check | pass | v2.212.0 | 1 |  |
+| 2026-12-30 | capabilities | pass | v2.212.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-12-30 | privacy | pass | v2.212.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-12-30 | runner-scenarios | pass | v2.212.0 | 18 | copy check from a classic store to a containerd store, ids not the same (not asserted); Install image of hatchabot-runtime:latest (the same build, by its labels) copied from a classic store to a containerd store, ids not the same (not asserted); OpenClaw 2026.9.8 |
+| 2026-12-30 | transfer | pass | v2.212.0 | 11 | OpenClaw 2026.9.8 |
+| 2026-12-30 | apps | fail | v2.212.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-12-30 | console | pass | v2.212.0 | 3 | OpenClaw 2026.9.8 |
+| 2026-12-30 | browser | pass | v2.212.0 | 8 | OpenClaw 2026.9.8 |
+| 2026-12-30 | google-plain-request | pass | v2.212.0 | 3 | OpenClaw 2026.9.8 |
+| 2026-12-30 | skills | pass | v2.212.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-12-30 | core-features | fail | v2.212.0 | 3 | C1 failed; OpenClaw 2026.9.8 |
+| 2026-12-30 | telegram | skip | v2.212.0 | 3 | OpenClaw 2026.9.8 |
+| 2026-12-30 | candidate-gate | pass | v2.212.0 | 4 | OpenClaw 2026.9.8 |
+| 2026-12-30 | regress-autonomous | pass | v2.212.0 | 7 | OpenClaw 2026.9.8 |
+| 2026-12-30 | restore-drill | pass | v2.212.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-12-30 | smoke-adopt | pass | v2.212.0 | 3 | OpenClaw 2026.9.8 |
+| 2026-12-30 | clean-install | fail | v2.212.0 | 3 |  |
+| 2026-12-30 | clean-install-ubuntu-2204 | fail | v2.212.0 | 9 |  |
+| 2026-12-30 | clean-install-debian-12 | fail | v2.212.0 | 9 |  |
+| 2026-12-30 | apps | fail | v2.212.0 | 5 | OpenClaw 2026.9.8; rerun: the first run's six parts passed, its last request (deleting its agent) lost its connection |
+| 2026-12-30 | clean-install | pass | v2.212.0 | 10 | fresh v2.212.0 on ubuntu:24.04, stable to v2.212.0 on ubuntu:24.04; OpenClaw 2026.9.8; rerun in a shell with the lxd group: without it the script garbled its backup check |
+| 2026-12-30 | clean-install-ubuntu-2204 | fail | v2.212.0 | 5 | OpenClaw 2026.9.8; rerun in a shell with the lxd group: without it the script garbled its backup check; ended on an unknown version, not v2.212.0 |
+| 2026-12-30 | clean-install-debian-12 | pass | v2.212.0 | 8 | fresh v2.212.0 on hb-debian-12; OpenClaw 2026.9.8; rerun in a shell with the lxd group: without it the script garbled its backup check |
+| 2026-12-30 | apps | pass | v2.212.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-12-30 | core-features | pass | v2.212.0 | 2 | C1 skipped: duckduckgo refused the search: automated-traffic refusal (HTTP 202 to the agent, asked beside it); OpenClaw 2026.9.8 |
+| 2026-12-30 | clean-install-ubuntu-2204 | pass | v2.212.0 | 9 | fresh v2.212.0 on ubuntu:22.04; rerun: the VM of the run before stopped by itself |

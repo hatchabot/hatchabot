@@ -8,13 +8,18 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { dropAppPending } from '../apps/appPending.js';
-import { archiveAgent, ArchiveError, leaveBotToCopy } from './archive.js';
-import { botMayAnswerElsewhere, botStayed, copyElsewhere } from '../coordination/dockerHold.js';
+import { archiveAgent, ArchiveError } from './archive.js';
+import { leaveBotToCopy } from '../../channels/leaveBot.js';
+import { botMayAnswerElsewhere, botStayed, copyElsewhere, isThisMachine } from '../coordination/dockerHold.js';
+import { envSettings } from '../../config/envCatalog.js';
+import { containerOf } from '../console/browser.js';
+import { dockerNames } from '../../domain/dockerNames.js';
+import { boundedOperationOutcome } from '../../domain/consoleIdentityShape.js';
 import { AgentBusyError, markBusy } from '../coordination/busy.js';
-import { agentWorkRefusal } from '../coordination/agentWork.js';
+import { agentWorkRefusal, operationRefusalFor } from '../coordination/agentWork.js';
 import { sameParkedApp, removeParkedApp, parkDiscordBot } from '../channels/discordPool.js';
 import { eventLabel, IN_PROGRESS } from '../health/eventLabels.js';
-import { beginOperation, forgetFilesReplacing, handleFor, holdDeleteEnds, type OperationRecorder } from '../coordination/operations.js';
+import { beginOperation, buildCutOff, forgetFilesReplacing, handleFor, holdDeleteEnds, type OperationRecorder } from '../coordination/operations.js';
 import { checkpointMemory } from '../memory/checkpoint.js';
 import { createAgentRecord, SKIP_POOL } from '../provisioning/setup.js';
 import { newNameRefusal } from '../coordination/agentName.js';
@@ -35,7 +40,15 @@ export interface NewAgent {
 }
 
 /** Why not, with the status the route answers and its words. */
-export type RecordRefusal = { ok: false; status: number; error: string };
+export type RecordRefusal = { ok: false; status: number; error: string; operation?: string };
+
+/**
+ * A Delete refused because the agent's machine does not answer, nothing
+ * changed: the machine's name, which `machineGone` gives back to go on
+ * without it, and what stays on it then (HB-2097).
+ */
+export type MachineAwayRefusal = RecordRefusal & { code: typeof MACHINE_AWAY; machine: string; leftBehind: string };
+export const MACHINE_AWAY = 'machine_away';
 
 /**
  * An agent's record and what makes, keeps or ends it (HB-0808 step 11, part 2):
@@ -83,9 +96,20 @@ export interface AgentRecords {
   /**
    * Delete it, from waiting out its setup or rebuild to the tombstone. The
    * route checked who asks and `refuseAgentWork`. `answer` is made from the tombstone
-   * as it is written.
+   * as it is written, with what stayed on a machine that is gone.
+   *
+   * An agent on another machine that does not answer is refused before
+   * anything is changed (`MachineAwayRefusal`): asleep, its container would
+   * come back and answer on its bot. `machineGone`: its owner's word that this
+   * machine, by name, is gone for good, as a held move takes theirs
+   * (`copy-removed`, HB-0481). The agent then goes without its container, and
+   * its bots are left to it as to a downloaded copy: never to another agent
+   * here. Taken only while the machine does not answer, asked afresh each
+   * time; one that does is asked to remove the container, as ever, and one
+   * that is on while its Docker does not answer is neither: refused, as its
+   * container may be running now.
    */
-  remove<T>(agent: Agent, opts: { recycleBot?: string }, answer: (tombstone: Agent) => T): Promise<{ ok: true; value: T } | RecordRefusal>;
+  remove<T>(agent: Agent, opts: { recycleBot?: string; machineGone?: string }, answer: (tombstone: Agent, leftBehind?: string) => T): Promise<{ ok: true; value: T } | RecordRefusal | MachineAwayRefusal>;
 }
 
 export interface AgentRecordsDeps {
@@ -375,7 +399,86 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
     }
   };
 
+  /**
+   * The other machine an agent has a container on: its name, its provider and
+   * how it is now: `answers`; `away`, nothing there takes a connection; or
+   * `on`, it does and its Docker does not answer (`why`). Undefined on this machine.
+   */
+  const otherMachineOf = (agent: Agent) => {
+    if (!agent.runtimeRef) return undefined;
+    const host = store.getHost(agent.hostId);
+    if (host && (host.kind === 'local' || isThisMachine(host))) return undefined;
+    // Its machine was removed under it (before v2.171.0, HB-0275): known by its id alone, and never answers.
+    const provider = host ? providerFor(host.id) : undefined;
+    // Undefined: nothing here can tell (it is reached through another machine). Counted as on, its agent could never go.
+    const connects = async () => !!provider && (!provider.runner || await provider.runner.takesConnections().catch(() => false));
+    const ask = async (): Promise<{ is: 'answers' | 'away'; untested?: string } | { is: 'on'; why: string }> => {
+      if (!provider || (await connects()) === false) return { is: 'away' };
+      try { await provider.daemonId(); return { is: 'answers' }; } catch (err) {
+        // Gone in the middle of the question, or on all along.
+        const takes = await connects();
+        if (takes === false) return { is: 'away' };
+        const said = String(err instanceof Error ? err.message : err).replace(/^docker info failed on .*?: /, '').trim().split('\n').at(-1)!;
+        const why = boundedOperationOutcome(said, 200).replace(/[.\s]+$/, '') || 'it said nothing';
+        return takes ? { is: 'on', why } : { is: 'away', untested: why };
+      }
+    };
+    return { name: host?.name.trim() || agent.hostId, provider, ask };
+  };
+
+  /** Archived, or moved to another Hatchabot: its container was seen stopped then, before its bots went elsewhere, and does not start by itself. */
+  const seenStopped = (agent: Agent) => agent.state === 'ARCHIVED' || !!agent.migratedTo;
+
+  /** What a delete without its machine leaves there, and what that may still do: read before it is confirmed, and after. */
+  const leftBehindOn = (machine: { name: string; provider?: RuntimeProvider }, agent: Agent): string => {
+    const ref = agent.runtimeRef!;
+    const container = containerOf(ref, machine.provider) ?? ref;
+    const volume = machine.provider?.volumeName(ref) ?? dockerNames(ref, envSettings.prefix.read()).volume;
+    const google = store.listAgentConnections(agent.id).flatMap((c) => { const at = store.getConnection(c.connectionId); return at ? [at.email] : []; });
+    const signedIn = [
+      ...(google.length ? [`So does its access to the Google account${google.length === 1 ? '' : 's'} ${google.join(' and ')}: if somebody else has that machine now, remove Hatchabot's app at myaccount.google.com/permissions, then connect the account again here.`] : []),
+      ...(agent.browserLogins ? ["So do its browser's saved logins: sign out of those sites everywhere."] : []),
+    ];
+    const stays = [`Its container (${container}) and volume (${volume}) stay on "${machine.name}", with its memory and the keys it was given.`, ...signedIn,
+      "The copies in this machine's nightly backups may be the last of its memory you can reach: they are removed as they age out (14 days)."].join(' ');
+    const cleanUp = `If "${machine.name}" ever comes back, remove them there: docker rm -f ${container}, then docker volume rm ${volume} (and any ${container}-browser).`;
+    const bots = seenStopped(agent) ? [] : store.listChannelsForAgent(agent.id)
+      .map((c) => (c.kind === 'telegram' ? `@${c.accountId}` : c.kind === 'slack' ? 'its Slack app' : 'its Discord bot'));
+    if (!bots.length) return `${stays} ${cleanUp}`;
+    const which = bots.join(' and ');
+    return `${stays} ${cleanUp} Until then it may start by itself and answer on ${which}, so Hatchabot gives ${which} to no other agent and forgets the token. `
+      + `To use ${which} again, make a new token first (for Telegram, /revoke in @BotFather): the old one, which that container has, then stops working.`;
+  };
+
   const remove: AgentRecords['remove'] = async (agent, query, answer) => {
+    const machine = otherMachineOf(agent);
+    const gone = query.machineGone !== undefined;
+    // A build a restart cut off goes on by itself, unless its machine is away (HB-2097).
+    const goesOn = (): RecordRefusal | undefined => {
+      const op = buildCutOff(store.activeOperationFor(agent.id));
+      const why = op && operationRefusalFor(op, true);
+      return why && { ok: false, status: 409, error: why.message, ...(why.operation ? { operation: why.operation } : {}) };
+    };
+    /** Why this Delete cannot go on with the machine as it is now; undefined: it is away, and named as gone, or it answers. */
+    const refusedBy = (now: Awaited<ReturnType<NonNullable<typeof machine>['ask']>> | undefined): RecordRefusal | MachineAwayRefusal | undefined => {
+      if (!machine || !now || now.is === 'answers') return goesOn();
+      if (now.is === 'on') {
+        return { ok: false, status: 409, error: `"${machine.name}" is on, but its Docker did not answer (${now.why}), so nothing was deleted. The agent may be running there now. Settings → Hosts → Check says what to put right; then delete it.` };
+      }
+      if (gone) return undefined;
+      return { ok: false, status: 409, code: MACHINE_AWAY, machine: machine.name, leftBehind: leftBehindOn(machine, agent),
+        error: machine.provider
+          ? now.untested ? `"${machine.name}", the machine it is on, did not answer (${now.untested}), so nothing was deleted. Whether it is on cannot be tested from here, because of how it is reached: the agent may be running there now. If that machine is only asleep or offline, or its Docker is not running, delete the agent once that is put right. If it is gone for good, the agent can be deleted without it.`
+          : `"${machine.name}", the machine it is on, does not answer, so nothing was deleted. If that machine is asleep or offline, delete the agent once it is back. If it is gone for good, the agent can be deleted without it.`
+          : `The machine it is on ("${machine.name}") is no longer one of Hatchabot's, so its container there cannot be removed and nothing was deleted. The agent can be deleted without it.` };
+    };
+    if (gone) {
+      if (!machine) return { ok: false, status: 400, error: 'It has no container on another machine: delete it without naming one as gone. Nothing was deleted.' };
+      if (query.machineGone !== machine.name) return { ok: false, status: 400, error: `It is on "${machine.name}", so that is the machine to name. Nothing was deleted.` };
+      if (query.recycleBot === '1') return { ok: false, status: 400, error: `Its bot can't be kept for another agent: its container on "${machine.name}" may still answer on it. Nothing was deleted.` };
+    }
+    // Before anything is called off, waited for or marked: asleep, it goes on as it was once its machine is back.
+    { const no = refusedBy(await machine?.ask()); if (no) return no; }
     // Wait for any in-flight provision/rebuild: deleting underneath one would
     // let it re-create the container AFTER the purge, leaving an orphan that
     // still holds the bot token and keeps polling Telegram.
@@ -383,7 +486,12 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
     deps.callOff(agent.id);
     const running = inFlight(agent.id);
     if (running) await running.catch(() => {});
-    // Re-check busy AFTER that wait: a migrate/adopt could have grabbed the
+    // Asked now, after the waits: a machine that is back removes its container itself.
+    const now = gone ? await machine?.ask() : undefined;
+    if (now) { const no = refusedBy(now); if (no) return no; }
+    const leftBehind = machine && now?.is === 'away' ? leftBehindOn(machine, agent) : undefined;
+    const mayComeBack = leftBehind !== undefined && !seenStopped(agent);
+    // Re-check busy AFTER those waits: a migrate/adopt could have grabbed the
     // flag the instant the rebuild released it, and purging the volume under
     // an in-progress export is loss.
     if (agentWorkRefusal(agent.id)) {
@@ -392,7 +500,7 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
     if (agent.state !== 'DELETING') store.setAgentState(agent.id, 'DELETING');
     // A pasted token held for its setup goes with it, from memory and disk.
     deps.channel.discardPending?.(agent.id);
-    if (agent.runtimeRef) {
+    if (agent.runtimeRef && leftBehind === undefined) {
       try {
         await providerFor(agent.hostId).destroy(agent.runtimeRef, { purge: true });
       } catch (err) {
@@ -408,9 +516,11 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
     // went with the volume (HB-0980). Only once the runtime is gone: a delete
     // that could not remove it leaves the hold, and Start still waits.
     { const held = holdDeleteEnds(store.activeOperationFor(agent.id)); if (held) handleFor(deps.operations, held.id).fail('The agent was deleted while this waited for your choice; its half-copied files went with it.'); }
+    // And a build that waited for a machine that is gone.
+    { const cut = leftBehind !== undefined ? buildCutOff(store.activeOperationFor(agent.id)) : undefined; if (cut) handleFor(deps.operations, cut.id).fail('The agent was deleted while this waited for its machine, which is gone.'); }
     // A management agent takes its jail with it: the doorman and the network.
-    if (agent.ops) await providerFor(agent.hostId).opsJails?.removeOpsJail(agent.id).catch(() => {});
-    // The runtime is gone; everything below is idempotent, so a retry after an
+    if (agent.ops && leftBehind === undefined) await providerFor(agent.hostId).opsJails?.removeOpsJail(agent.id).catch(() => {});
+    // The runtime is gone (or its machine is); everything below is idempotent, so a retry after an
     // interrupted delete safely finishes the teardown.
     const channel = store.getChannelForAgent(agent.id);
     if (channel) {
@@ -437,8 +547,10 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
         // agents (HB-1733 review 1 #5): its container may still run on the
         // Docker that has its volume, polling the bot.
         const heldElsewhere = botMayAnswerElsewhere(store, agent.id);
-        if ((copyElsewhere(agent) && !stayed || heldElsewhere) && query.recycleBot !== '1') {
-          trace(agent.id)('bot.not_parked', heldElsewhere ? { why: 'held' } : { why: 'a copy was downloaded', exportedAt: agent.exportedAt });
+        // Nor while its container is on a machine said to be gone: should it
+        // come back, that container starts and polls the bot (HB-2097).
+        if ((copyElsewhere(agent) && !stayed || heldElsewhere || mayComeBack) && query.recycleBot !== '1') {
+          trace(agent.id)('bot.not_parked', mayComeBack ? { why: 'machine gone' } : heldElsewhere ? { why: 'held' } : { why: 'a copy was downloaded', exportedAt: agent.exportedAt });
           leftToCopy = true;
           await leaveBotToCopy(deps.channel, channel.accountId, agent.id, (e, d) => trace(agent.id)(e, d), channel.secretRef);
         } else {
@@ -474,15 +586,15 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
     // goes back to it, as a Telegram pool bot does through release(), and a
     // house bot to the house (HB-1419 review: it was thrown away). One leased
     // before the pool marked it (fromPool) is taken for one the owner gave.
-    // Nor parked, as its Telegram bot is not, while a downloaded copy or its
-    // other Docker may answer on it, unless asked (?recycleBot=1): parked,
-    // the next agent answered on it beside the copy (HB-1766). Its token here
+    // Nor parked, as its Telegram bot is not, while a downloaded copy, its
+    // other Docker or its container on a machine said to be gone may answer
+    // on it, unless asked (?recycleBot=1, not for the last): parked, the next agent answered on it beside the copy (HB-1766). Its token here
     // goes; nobody is told it no longer answers, as it may.
-    const elsewhere = (copyElsewhere(agent) || botMayAnswerElsewhere(store, agent.id)) && query.recycleBot !== '1';
+    const elsewhere = (copyElsewhere(agent) || botMayAnswerElsewhere(store, agent.id) || mayComeBack) && query.recycleBot !== '1';
     for (const other of store.listChannelsForAgent(agent.id)) {
       const st = (other.settings ?? {}) as Record<string, unknown>;
       if (elsewhere) {
-        trace(agent.id)('bot.not_parked', { kind: other.kind, why: copyElsewhere(agent) ? 'a copy was downloaded' : 'held' });
+        trace(agent.id)('bot.not_parked', { kind: other.kind, why: mayComeBack ? 'machine gone' : copyElsewhere(agent) ? 'a copy was downloaded' : 'held' });
         try { store.reserveExistingSpare(other.accountId, other.kind, agent.id); }
         catch {
           store.setAgentState(agent.id, 'FAILED', 'Delete could not reserve its chat app — tap Delete again.');
@@ -551,7 +663,9 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
     forgetFilesReplacing(agent.id);
     deps.forgetSettings(agent.id);
     deps.forgetConversations(agent.id);
-    return { ok: true, value: answer(store.setAgentState(agent.id, 'DELETED')) };
+    // Its timeline went with it: the log keeps what is still on that machine.
+    if (leftBehind !== undefined) trace()('agent.left_behind', { agentId: agent.id, machine: machine!.name, leftThere: leftBehind });
+    return { ok: true, value: answer(store.setAgentState(agent.id, 'DELETED'), leftBehind) };
   };
 
   return {

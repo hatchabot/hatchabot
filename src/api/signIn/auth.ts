@@ -9,7 +9,7 @@ import { registerSigninLink, SIGNIN_LINK_PATH, type LinkSignIn, type SigninLinkD
 import { clearSessionCookies, readSessionCookie, sessionValue, setSessionCookie, SIGN_OUT_NOT_SAVED, upgradeSessionCookie } from './sessionCookie.js';
 import { safeEqual } from '../../util/safeEqual.js';
 import { underWay } from '../../util/queues.js';
-import { registerOriginCheck } from '../requestOrigin.js';
+import { registerHostCheck, registerOriginCheck } from '../requestOrigin.js';
 import { addressBucket, forwardedBucket, isPublic, proxiedClientAddress, publicClientAddress } from '../trust.js';
 import type { PublicAccessApi, PublicFailureBurst } from '../publicAccess.js';
 import { publicConfig, SIGNIN_COUNTS_KEPT } from '../safeguards.js';
@@ -51,8 +51,8 @@ const isAgentMessageRoute = (req: FastifyRequest): boolean => req.method === 'PO
  */
 const failLimit = () => Number(process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW ?? 10); // read per call (tests tune it)
 const FAIL_WINDOW_MS = Number(process.env.HATCHABOT_LOGIN_WINDOW_MS ?? 15 * 60_000);
-/** A bucket's misses in its window. `typed`: its last miss was a name typed at a sign-in (noteFailure). */
-type Count = { n: number; until: number; typed?: boolean };
+/** A bucket's misses in its window. `typed`: its last miss was a name typed at a sign-in (noteFailure). `pw`: which password its name had then (passwordOf). */
+type Count = { n: number; until: number; typed?: boolean; pw?: string };
 const failures = new Map<string, Count>();
 /**
  * The misses and the lockouts (`failures`, `strikes`) are kept in the store
@@ -75,8 +75,8 @@ const FAIL_BUCKET = 'signin:fail:';
 const NAME_LOCK_BUCKET = 'signin:name-lock:';
 const STRIKE_BUCKET = 'signin:strike:';
 /** The store's copy of one count; a write that fails leaves this process's, and is said. */
-function saveCount(prefix: string, k: string, v: { n: number; until: number } | undefined, req?: FastifyRequest): void {
-  try { throttleStore?.setRateCount(prefix + k, v?.n ?? 0, v?.until ?? 0); }
+function saveCount(prefix: string, k: string, v: { n: number; until: number } | undefined, req?: FastifyRequest, store = throttleStore): void {
+  try { store?.setRateCount(prefix + k, v?.n ?? 0, v?.until ?? 0); }
   catch (err) { req?.log.warn({ err: String(err) }, 'signin.throttle_not_saved'); }
 }
 /** The store the counts are kept in, and what it holds read back at startup. */
@@ -89,7 +89,7 @@ function keepThrottleIn(store: Store | undefined, log: FastifyInstance['log']): 
     for (const r of store.rateCounts(FAIL_BUCKET, now)) {
       const key = r.bucket.slice(FAIL_BUCKET.length);
       // A persisted sign-in name had reached its limit. Keep the lock to its original expiry.
-      failures.set(key, { n: isLoginName(key) ? limitFor(key) : r.n, until: r.until });
+      failures.set(key, { n: isLoginName(key) ? limitFor(key) : r.n, until: r.until, pw: passwordOf(key) });
     }
     for (const r of store.rateCounts(NAME_LOCK_BUCKET, now)) {
       const key = r.bucket.slice(NAME_LOCK_BUCKET.length);
@@ -97,7 +97,7 @@ function keepThrottleIn(store: Store | undefined, log: FastifyInstance['log']): 
       const existing = failures.get(key);
       // A name can become an account while its compact lock is still live.
       if (existing && existing.n >= limit && existing.until >= r.until) continue;
-      failures.set(key, { n: limit, until: r.until, typed: true });
+      failures.set(key, { n: limit, until: r.until, typed: true, pw: '' });
     }
     for (const r of store.rateCounts(STRIKE_BUCKET, now)) strikes.set(r.bucket.slice(STRIKE_BUCKET.length), { n: r.n, until: r.until });
     bound(failures, now);
@@ -200,9 +200,23 @@ function isLoginName(key: string): boolean {
   return (key.startsWith('user:') || key.startsWith('pub:user:')) && !SHARED_KEY.test(key);
 }
 
-/** Once the cache has evicted live counts, consult both durable formats for a missing name. */
+/**
+ * Which password a name's account has now, by its salt (each password set has its own): '' for none yet, and for
+ * nobody's name. Undefined for a bucket that is no name's, or when the store cannot say.
+ */
+function passwordOf(key: string): string | undefined {
+  if (!throttleStore || !isLoginName(key)) return undefined;
+  try { return throttleStore.localAccountByUsername(NAME_KEY.exec(key)![1]!)?.pwSalt ?? ''; } catch { return undefined; }
+}
+/**
+ * A bucket's misses. A name's hold only while the password they were made at is the account's: guesses at the old one
+ * refused the new for up to a day (HB-2179). Asked here, as `hatchabot accounts reset-password` is a process of its own
+ * and cannot reach these counts. Once the cache has evicted live counts, a missing name's are asked of both durable
+ * formats.
+ */
 function failureCount(key: string, now: number): Count | undefined {
-  const cached = failures.get(key);
+  let cached = failures.get(key);
+  if (cached?.pw !== undefined && (passwordOf(key) || cached.pw) !== cached.pw) { forget(key); cached = undefined; }
   if (cached || !trimmedFailures || !throttleStore || !isLoginName(key)) return cached;
   const until = throttleStore.accounts.nameLockUntil(FAIL_BUCKET + key, NAME_LOCK_BUCKET + key, now);
   return until === null ? undefined : { n: limitFor(key), until };
@@ -252,6 +266,7 @@ export function noteFailure(req: FastifyRequest, who?: string | SharedBucket, sc
     const f = failureCount(k, now);
     const cur: Count = !f || now > f.until ? { n: 1, until: now + FAIL_WINDOW_MS } : { n: f.n + 1, until: f.until };
     if (opts.typed === true) cur.typed = true;
+    cur.pw = passwordOf(k);
     failures.set(k, cur);
     // A public bucket that just filled: lock it for its backed-off time, and put it on the record.
     // Only a count at the public address: a forged forwarded-for address holding `pub:` had
@@ -350,6 +365,12 @@ function bound(m: Map<string, Count>, now: number): void {
     for (const { k } of order.slice(0, m.size - 8_000)) m.delete(k);
   }
 }
+/** A bucket's misses and strikes end, here and in the store. */
+function forget(k: string, store = throttleStore): void {
+  failures.delete(k);
+  strikes.delete(k);
+  for (const bucket of [FAIL_BUCKET, NAME_LOCK_BUCKET, STRIKE_BUCKET]) saveCount(bucket, k, undefined, undefined, store);
+}
 /**
  * A recovered account starts clean: the lock-out someone ran up on it ends,
  * at both addresses and for its second factor (counted against
@@ -358,18 +379,16 @@ function bound(m: Map<string, Count>, now: number): void {
  * link's misses name no account: there is none of its own to clear. The
  * addresses' counts and the public ceiling stay as they were: cleared, they
  * would be a reset button for those limits that anyone with an account
- * could press.
+ * could press. Without `ownerId` (a password reset, HB-2179) the second
+ * factor's stay too: nothing about it was proved, and "Forgot password?"
+ * would be such a button. `store`: the command line's, whose process keeps no
+ * counts: a running Hatchabot drops its own (failureCount), and the next start
+ * would read these back.
  */
-export function clearFailures(who: string, ownerId?: string): void {
+export function clearFailures(who: string, ownerId?: string, store = throttleStore): void {
   const keys = [`user:${accountKey(who)}`, `pub:user:${accountKey(who)}`];
   if (ownerId) keys.push(`2fa:user:${accountKey(`2fa:${ownerId}`)}`, `2fa:pub:user:${accountKey(`2fa:${ownerId}`)}`);
-  for (const k of keys) {
-    failures.delete(k);
-    saveCount(FAIL_BUCKET, k, undefined);
-    saveCount(NAME_LOCK_BUCKET, k, undefined);
-    strikes.delete(k);
-    saveCount(STRIKE_BUCKET, k, undefined);
-  }
+  for (const k of keys) forget(k, store);
 }
 /** Password mode has one password, so one bucket for it: forged forwarded-for addresses each got a fresh client bucket and unlimited guesses (night review). */
 const PASSWORD_BUCKET: SharedBucket = { shared: 'shared-password' };
@@ -464,6 +483,10 @@ export function authModeFromEnv(env = process.env): AuthMode {
 export function authIsEnabled(mode: AuthMode, password: string | undefined): boolean {
   return mode !== 'password' || !!password;
 }
+
+/** What the sessions say of an install where every request is the owner's (requestOrigin.ts `strangersHost`). */
+export const openDoor = (mode: AuthMode | undefined, password: string | undefined): { nobodySignsIn?: true } =>
+  authIsEnabled(mode ?? 'password', password) ? {} : { nobodySignsIn: true };
 
 /**
  * Why this process must not start, or undefined. With no sign-in every request
@@ -581,6 +604,7 @@ export async function registerAuth(app: FastifyInstance, supplied: AuthDeps, cha
     app.log.warn(
       'HATCHABOT_PASSWORD is not set — the API is open to anyone who can reach this port.',
     );
+    registerHostCheck(app);
   }
 
   /**

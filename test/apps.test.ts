@@ -794,6 +794,7 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
     expect(provider.calls.some((c) => c.what.startsWith('["cron","rm"'))).toBe(true);
   });
 
+  const RUNS_WHICH = { kind: 'sh', what: expect.stringMatching(/^if \[ -L (\S+)\/current' \]; then readlink [^;]+; elif [^;]+; then echo "it is not a link" >&2; exit 1; fi$/) };
   it('keeps the expanded App guidance on its row until dismissed, through updates and rollbacks (HB-0269)', async () => {
     const { f, store, provider } = await app();
     const notes = 'Owner notes: keep the garden journal in date order.';
@@ -853,12 +854,12 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
     const same = await post('/update');
     expect(same).toMatchObject({ unchanged: true, app: { guidance: { reason: 'current', text: second } } });
     expect(store.getAgentApp('a1')).toEqual({ ...before, guidanceNotice: 'current' });
-    expect(provider.calls.slice(at)).toEqual([]);
+    expect(provider.calls.slice(at)).toEqual([RUNS_WHICH]); // it only asks which release runs
 
     await dismiss(same.app.sha);
     const calls = provider.calls.length;
     expect(await post('/update', { values: {} })).toMatchObject({ unchanged: true, app: { guidance: { reason: 'current', text: second } } });
-    expect(provider.calls.slice(calls)).toEqual([]);
+    expect(provider.calls.slice(calls)).toEqual([RUNS_WHICH]); // it only asks which release runs
 
     commit(dir, { ...manifest, chat: '' });
     const empty = await post('/update');

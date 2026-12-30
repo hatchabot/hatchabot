@@ -137,6 +137,41 @@
         await refresh(false);
       }
     },
+    // HB-2200: a bot that a downloaded copy may be answering on is left to the copy, by Detach and by Change bot. Said before
+    // and after. One the copy went without goes back to its pool, as ever.
+    aCopysBotIsLeftToIt: async () => {
+      const list = await (await fetch('/v1/agents')).json();
+      const left = '@kitchenbot was left to the downloaded copy, which may be answering on it: it was not put back in its pool, and nobody on it was told.';
+      const show = async (patch) => {
+        window.__override['/v1/agents'] = list.map((a) => a.id === 'a1' ? { ...a, state: 'STOPPED', botUsername: 'kitchenbot', exportedAt: new Date().toISOString(), ...patch } : a);
+        await refresh(false);
+        openV2Agent('a1', 'messaging');
+        window.__confirms = [];
+      };
+      const asked = () => String(window.__confirms[0]?.text ?? window.__confirms[0]);
+      const said = () => $('toastBox').textContent;
+      window.__confirmAnswer = true;
+      try {
+        await show({});
+        window.__answer = { 'DELETE /v1/agents/a1/telegram': [{ status: 202, body: { released: 'kitchenbot', botLeft: left, atNextStart: true } }] };
+        await v2RemoveTelegram('a1', 'Kitchen', 'kitchenbot');
+        ok('Detach asks with where the bot stays: ' + asked(), /@kitchenbot is NOT put back in its pool: it is left to the copy/.test(asked()) && /expires every outstanding invite/.test(asked()) && !/goes back to its own pool|Goodbye/.test(asked()));
+        ok('and says so after: ' + said(), said().includes('Telegram detached. ' + left) && !/could not be saved|back in its pool\./.test(said()));
+        await show({});
+        window.__answer = { 'POST /v1/agents/a1/channel/swap': [{ status: 200, body: { swapped: true, from: 'kitchenbot', to: 'gardenbot', told: 0, botLeft: left, atNextStart: true } }] };
+        await chanSwap('a1', 'telegram');
+        ok('Change bot asks the same: ' + asked(), /@kitchenbot is NOT put back in its pool/.test(asked()) && !/goes back to the pool/.test(asked()));
+        ok('and says both bots after: ' + said(), said().includes('Moved to @gardenbot. ' + left));
+        await show({ botStayed: true });
+        window.__answer = { 'DELETE /v1/agents/a1/telegram': [{ status: 202, body: { released: 'kitchenbot', parked: true, atNextStart: true } }] };
+        await v2RemoveTelegram('a1', 'Kitchen', 'kitchenbot');
+        ok('one the copy does not have goes back: ' + asked(), /goes back to its own pool/.test(asked()) && !/NOT put back/.test(asked()) && said().includes('@kitchenbot is back in its pool.'));
+      } finally {
+        window.__confirms = []; window.__answer = {};
+        v2Close();
+        delete window.__override['/v1/agents']; await refresh(false);
+      }
+    },
     groupChatChoiceIsUnsaved: async () => {
       // Ninth review: Group chats and the room picker only show or hide fields, and Save is its own press: a change there
       // is unsaved, so the messaging tab is not drawn over under it when the agent's state changes. Only a control whose

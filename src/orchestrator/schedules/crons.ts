@@ -157,6 +157,9 @@ function cronState(j: Record<string, any>): Partial<Cron> {
   };
 }
 
+/** OpenClaw 2026.9 has no such task, and no run of it either (2026.6 answers an empty list). Runs of a task that is gone are answered by both. */
+export class CronTaskUnknownError extends Error {}
+
 /**
  * A task's recent runs, newest first — the only record of what it actually
  * did. Throws when they could not be read: an empty history then read as
@@ -169,7 +172,10 @@ export async function listCronRuns(
   limit = 10,
 ): Promise<CronRun[]> {
   const res = await provider.exec(runtimeRef, ['cron', 'runs', '--id', jobId, '--limit', String(Math.min(Math.max(limit, 1), 50))]);
-  if (res.code !== 0) throw new Error(`cron runs failed (${res.code}): ${(res.stderr || res.stdout).slice(0, 200)}`);
+  if (res.code !== 0) {
+    const said = `cron runs failed (${res.code}): ${(res.stderr || res.stdout).slice(0, 200)}`;
+    throw /automation not found/i.test(`${res.stderr}\n${res.stdout}`) ? new CronTaskUnknownError(said) : new Error(said);
+  }
   let entries: unknown;
   try {
     entries = JSON.parse(res.stdout.slice(res.stdout.indexOf('{'))).entries;

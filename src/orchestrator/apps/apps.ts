@@ -691,7 +691,7 @@ export async function releaseManifestState(d: InstallDeps, dir: string): Promise
 }
 
 /** The live release's manifest: its file on the volume, else the app record's when it is that release. */
-async function liveManifest(d: InstallDeps, app: string, short: string): Promise<AppManifest | undefined> {
+export async function liveManifest(d: InstallDeps, app: string, short: string): Promise<AppManifest | undefined> {
   const onVolume = await releaseManifest(d, `${appPaths(app).releases}/${short}`);
   if (onVolume?.app === app) return onVolume;
   const r = d.recorded;

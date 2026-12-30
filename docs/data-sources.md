@@ -65,6 +65,15 @@ non-versioned data you're comfortable the agent editing.
 - `buildRuntimeSpec` turns folder sources into bind mounts (`:ro` unless `rw`);
   a git source is cloned onto the volume at provision time. Changes apply on the
   next **Rebuild**, like every other config.
+- A folder that is not there when the container is made (renamed, moved, on a
+  drive that is not plugged in) is left out of that build: Docker would make it,
+  empty and owned by root (HB-2118). Its row, the agent's Alerts and its AGENTS.md
+  say so (`atBuild: "gone"`), and the next Rebuild after it is back mounts it
+  again. Start, or a wake, of an agent whose folder went since its container was
+  made is a rebuild (under the `manual` rebuild policy, on the image it runs). Nothing on the machine is ever deleted. A folder that is
+  there but empty and owned by root is mounted and said (`atBuild: "empty"`):
+  Docker's own, the mount point of a drive that is out, and one made with `sudo`
+  look the same.
 
 ## API
 
@@ -84,7 +93,7 @@ non-versioned data you're comfortable the agent editing.
   credential to push with) — remove it and add it with a deploy key.
 - `POST /v1/agents/:id/data-sources/:dsId/check` — the **Test** button
   (v2.165.0). A folder: it exists, the service can read it (and write it, for
-  `rw`), and the agent is on this machine. A repo: `git ls-remote` from this
+  `rw`), it is not an empty one owned by root (`empty-root`), and the agent is on this machine. A repo: `git ls-remote` from this
   machine with the source's own deploy key (or none, for a public clone),
   answering `{ ok, refs, message }` or `{ ok: false, reason, message }` with
   `reason` one of `key-not-added`, `not-found`, `host-key`, `unreachable`,
@@ -92,6 +101,8 @@ non-versioned data you're comfortable the agent editing.
   the one command and removed after it. Nothing is changed by a check.
 - `DELETE /v1/agents/:id/data-sources/:dsId` — remove. A repo goes from the agent
   completely: its key and clone (`removedRepo`, `removedKey` in the answer).
+  Restoring a backup from before then does not bring them back (HB-2104),
+  unless the repo was removed before the upgrade to that release.
 - Folders are bind mounts of **this** machine's disk: adding one to an agent
   on a runner is refused (400), and moving an agent that has folders to a
   runner is refused (409, `folders_stay_here`). An export carries repos with

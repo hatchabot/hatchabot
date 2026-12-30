@@ -448,20 +448,6 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.164.0`
 - **Code:** `scripts/release.sh` — `HATCHABOT_PUBLIC_REMOTE`; `scripts/promote.sh` — `HATCHABOT_PUBLIC_REMOTE`
 
-### `scripts/land.sh` waits until its timeout though the pull request's checks passed
-- **Check:** `gh pr checks <number> --repo cksci/hatchabot-dev` says "Resource not accessible by personal access token"; `gh auth status` shows a `github_pat_` token.
-- **Cause:** `gh pr checks` reads the check-runs API, which needs a permission ("Checks") that fine-grained personal tokens cannot have; the machine's everyday token is one (publish kit D8). Before this fix, `land.sh` saw no checks and kept waiting.
-- **Fix:** upgrade the checkout: `land.sh` reads the jobs of the commit's Actions runs on its branch, and the commit's statuses (the token's Actions and Commit statuses read access). To land a pull request already waiting: `gh pr merge <url> --rebase --delete-branch` once its CI run passed, then `git pull --rebase`.
-- **Fixed in:** `v2.164.2`
-- **Code:** `scripts/land.sh` — `checks`
-
-### `scripts/land.sh` said a failed pull request "is closed and its branch deleted", but it is still open (and may merge)
-- **Check:** `gh pr list --repo cksci/hatchabot-dev --state open` still lists the `land/…` pull request, with auto-merge on; `git ls-remote --heads origin 'land/*'` still has its branch.
-- **Cause:** on a failed check land.sh turned auto-merge off and closed the pull request, ignoring whether either request worked, and then said it was closed. When GitHub refused both (an outage, a token without the right), the pull request stayed open with auto-merge on, and a failed check that is not a required one does not stop GitHub merging it.
-- **Fix:** close it: `gh pr close <url> --repo cksci/hatchabot-dev --delete-branch`. From v2.168.0 land.sh asks GitHub afterwards: closed is said only when GitHub says so; otherwise it names the pull request, says whether auto-merge is still on, gives the command to close it, and exits 3 (promote.sh then says the promote's pull request is still open).
-- **Fixed in:** `v2.168.0`
-- **Code:** `scripts/land.sh` — `fail`
-
 ### After `scripts/promote.sh`, the channel moved but the runtime image's `:stable` (or `:beta`) did not (before v2.164.0: "Moving the image :stable failed")
 - **Check:** the public repo's Actions → Promote images: a run for the `Update channels` push failed, or none ran yet because the publisher has not copied `channels.json` (the public `channels.json` still names the old release).
 - **Cause:** the image alias moves on the public repo, when the publisher's fast lane pushes `channels.json`; a release made before `release-manifest.json` has no image to move by digest. A move fails on a registry error, a missing attestation, or a `:vX.Y.Z` that names another digest (the run says which).

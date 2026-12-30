@@ -1421,7 +1421,7 @@
         window.__answer['DELETE /v1/connections/c1'] = [{ status: 200, body: { removed: true, pendingOn: 2 } }];
         await removeConnection('c1', 'mara@example.org');
         const gone = document.getElementById('toastBox').textContent;
-        ok('a removal says who loses it later: ' + gone, gone.includes('mara@example.org removed and revoked.') && gone.includes('2 agents not running now lose it at the next start'));
+        ok('a removal says who loses it later: ' + gone, gone.includes('mara@example.org removed and revoked.') && gone.includes('2 agents could not lose it just now: it goes when a build there is over, or at the next start.'));
         ok('and it is gone from the list', !document.getElementById('connVault').textContent.includes('mara@example.org'));
       } finally {
         if (window.__answer) delete window.__answer['DELETE /v1/connections/c1'];
@@ -1518,7 +1518,7 @@
         await disconnectAccount('mara@example.org');
         const sent = window.__calls.slice(mark).filter((c) => c.method !== 'GET').map((c) => c.method + ' ' + c.path);
         eq('one request: the server decides', sent, [key]);
-        ok('a deferred removal is said: ' + document.getElementById('toastBox').textContent, document.getElementById('toastBox').textContent.includes('retried at its next start'));
+        ok('a deferred removal is said: ' + document.getElementById('toastBox').textContent, document.getElementById('toastBox').textContent.includes('tried again as soon as the agent is free, or at its next start'));
       } finally {
         v2Close();
         if (window.__answer) delete window.__answer[key];

@@ -2,7 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: closeConsole, closeConsoleTab, consoleAgentId, consoleTabs, nextConsoleOpening, openGateway, openGuestConsole */
+/* offers: closeConsole, closeConsoleSwitcher, closeConsoleTab, consoleAgentId, consoleTabs, nextConsoleOpening, openGateway, openGuestConsole */
 
 // ---- Console tabs and the quick switcher (Chris, 2026-10-07) ------------------
 // One frame per open agent, so switching is instant and keeps its place. At

@@ -45,7 +45,16 @@ async function agentSearch(agent) {
   return { configured: setting.code === 0 ? setting.out.trim() : undefined, braveKey: key.code === 0 && key.out.trim() === 'yes' };
 }
 
-export async function coreWebScenarios(agent, expected, readFleet = () => fleetSearchProvider(api), readAgent = agentSearch, gateway = gatewayTool) {
+/** Whether DuckDuckGo answers this agent with its page for automated traffic: HTTP 202, as Hatchabot's own check of it reads. */
+async function ddgTurnedAway(agent) {
+  const r = await inAgent(agent, ['node', '-e', `
+    fetch('https://html.duckduckgo.com/html/?q=weather%20forecast', { headers: { 'user-agent': 'Mozilla/5.0 (Hatchabot)' }, signal: AbortSignal.timeout(15000) })
+      .then((r) => process.stdout.write('ddg ' + r.status), () => process.stdout.write('ddg none'));
+  `], 60_000);
+  return r.code === 0 && /^ddg 202$/m.test(r.out);
+}
+
+export async function coreWebScenarios(agent, expected, readFleet = () => fleetSearchProvider(api), readAgent = agentSearch, gateway = gatewayTool, turnedAway = ddgTurnedAway) {
   let braveKey;
   await scenario('C1 its web search uses the fleet provider', async () => {
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -53,7 +62,7 @@ export async function coreWebScenarios(agent, expected, readFleet = () => fleetS
       braveKey = settings.braveKey;
       const configured = expected === 'brave' ? settings.configured === '' && braveKey : settings.configured === 'duckduckgo';
       const checks = configured
-        ? coreSearchChecks(await gateway(agent, 'web_search', { query: 'weather forecast', count: 3 }), expected)
+        ? await coreSearchChecks(await gateway(agent, 'web_search', { query: 'weather forecast', count: 3 }), expected, () => turnedAway(agent))
         : [[`its config selects ${expected}`, false, 'the agent has a different or unreadable search setting']];
       const current = await readFleet();
       if (current === expected) return checks;

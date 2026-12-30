@@ -192,7 +192,8 @@ describe('the drill writes a record of every run', () => {
     for (const v of made) expect(w.dockerLog()).toContain(`volume rm -f ${v}`);
   });
 
-  it('an archive that reads whole with a damaged database in it fails, and names it; one whose databases are whole passes (HB-2134)', () => {
+  /** Two agents' copies with a database each; four pages of the notes agent's were never written (HB-2134). */
+  const damagedWorld = () => {
     const w = drillWorld();
     const talks = (vol: string) => {
       const file = join(w.root, 'trees', vol, '.openclaw/agents/main/agent/openclaw-agent.sqlite');
@@ -206,6 +207,12 @@ describe('the drill writes a record of every run', () => {
     talks('hatchabot-kitchen-1-vol');
     const file = talks('hatchabot-notes-2-vol');
     writeFileSync(file, readFileSync(file).fill(0, 5 * 4096, 9 * 4096)); // four of its pages never written
+    return w;
+  };
+  const VOLS = { 'hatchabot-kitchen-1-vol': LAYOUT, 'hatchabot-notes-2-vol': LAYOUT };
+
+  it('an archive that reads whole with a damaged database in it fails, and names it; one whose databases are whole passes (HB-2134)', () => {
+    const w = damagedWorld();
     w.set('2026-10-08', { 'hatchabot-kitchen-1-vol': LAYOUT, 'hatchabot-notes-2-vol': LAYOUT }, { state: 'complete' });
     const r = w.run();
     expect(r.status, r.stdout + r.stderr).toBe(1);
@@ -215,18 +222,23 @@ describe('the drill writes a record of every run', () => {
       { volume: 'hatchabot-kitchen-1-vol', readable: true, layout: true, restored: true, note: '', result: 'passed' },
       { volume: 'hatchabot-notes-2-vol', readable: true, layout: true, restored: false, note: 'database', result: 'failed' },
     ]);
+  });
+
+  it('a database that went into the set as a snapshot and is damaged is the agent\'s own: said, and the drill passes (HB-2134)', () => {
+    const w = damagedWorld();
     // Of a set whose record says how each database went in: this one as a snapshot, so it is the agent's own file that is damaged.
-    const VOLS = { 'hatchabot-kitchen-1-vol': LAYOUT, 'hatchabot-notes-2-vol': LAYOUT };
     w.set('2026-10-09', VOLS, { state: 'complete', databases: { liveDatabases: ['hatchabot-kitchen-1-vol'], damaged: [] } });
     const own = w.run();
     expect(own.status, own.stdout + own.stderr).toBe(0);
     expect(own.stdout).toMatch(/✓ hatchabot-notes-2-vol restores: .*\n {4}⚠ a database in it is damaged, as it is in the agent itself: \S+openclaw-agent\.sqlite: /);
-    // Copied as it was, or said to be damaged in the copy: the copy's.
-    for (const [day, databases] of [['2026-10-10', { liveDatabases: ['hatchabot-kitchen-1-vol', 'hatchabot-notes-2-vol'], damaged: [] }], ['2026-10-11', { liveDatabases: [], damaged: ['hatchabot-notes-2-vol'] }]] as const) {
-      w.set(day, VOLS, { state: 'complete', databases });
-      expect(w.run().status).toBe(1);
-      expect(w.lastRecord().volumes[1]).toMatchObject({ volume: 'hatchabot-notes-2-vol', note: 'database' });
-    }
+  });
+
+  // Copied as it was, or said to be damaged in the copy: the copy's.
+  it.each([['2026-10-10', { liveDatabases: ['hatchabot-kitchen-1-vol', 'hatchabot-notes-2-vol'], damaged: [] }], ['2026-10-11', { liveDatabases: [], damaged: ['hatchabot-notes-2-vol'] }]] as const)('a damaged database copied as it was, or damaged in the copy, fails the drill (HB-2134): set of %s', (day, databases) => {
+    const w = damagedWorld();
+    w.set(day, VOLS, { state: 'complete', databases });
+    expect(w.run().status).toBe(1);
+    expect(w.lastRecord().volumes[1]).toMatchObject({ volume: 'hatchabot-notes-2-vol', note: 'database' });
   });
 
   it('a drill stopped by a signal (the app\'s time limit, a restart) is recorded failed, not passed (HB-0368)', async () => {

@@ -749,6 +749,8 @@ export function dataSourcesSection(
     hostPath?: string;
     mountAtHostPath?: boolean;
     repoUrl?: string;
+    /** A folder its container was made without (coordination/foldersAtBuild.ts). */
+    atBuild?: string;
   }>,
 ): string {
   if (!sources.length) {
@@ -756,6 +758,8 @@ export function dataSourcesSection(
 - None. You can only see your own workspace.`;
   }
   const lines = sources.map((d) => {
+    if (d.atBuild === 'gone') return `- \`${dataSourcePath(d)}\` — folder, NOT available: it was not on the machine when you were last built. Say so if you are asked about it`;
+    if (d.atBuild === 'runner') return `- \`${dataSourcePath(d)}\` — folder, NOT available: it is on another machine than the one you run on`;
     const what = d.kind === 'git' ? `git repo${d.repoUrl ? ` ${d.repoUrl}` : ''}` : 'folder';
     // For git, "writable" describes the checkout: the agent may edit and commit
     // locally either way — whether a push is accepted is the deploy key's

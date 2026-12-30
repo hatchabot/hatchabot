@@ -7,7 +7,7 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 import type { AgentState } from '../src/domain/types.js';
 import { DOCKER_HOLD, botMayAnswerElsewhere } from '../src/orchestrator/coordination/dockerHold.js';
-import { leaveBotToCopy } from '../src/orchestrator/lifecycle/archive.js';
+import { leaveBotToCopy } from '../src/channels/leaveBot.js';
 import { AGENT_CLEANUP, TOMBSTONE, forgetAgentRows, pruneAgentRows, type AgentCleanup } from '../src/store/agentCleanup.js';
 import { Store } from '../src/store/store.js';
 import { SCHEMA_STEPS } from '../src/store/schemaVersion.js';

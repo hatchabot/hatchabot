@@ -656,6 +656,13 @@
   .v2costbar .su-period { font-size:12px; padding:2px 9px }
   .v2viewbar button.on { background:color-mix(in srgb, var(--accent) 17%, var(--panel)); border-color:color-mix(in srgb, var(--accent) 45%, var(--line)); color:var(--text) }
   .v2binsort { display:flex; gap:4px; align-items:center; flex:none; margin-left:auto }
+  /* Find a conversation (web/app/find.js): one button per agent, the lines that match under its name. */
+  .findlist { display:grid; gap:8px; max-height:min(56vh,520px); overflow:auto } .findlist:not(:empty) { margin-top:12px }
+  .findrow { display:grid; gap:4px; width:100%; min-width:0; text-align:left; font-weight:400; padding:9px 12px; border:1px solid var(--line); border-radius:10px; background:transparent; color:var(--text); cursor:pointer; white-space:normal }
+  .findrow:hover { border-color:color-mix(in srgb, var(--accent) 45%, var(--line)) }
+  .findhead { display:flex; flex-wrap:wrap; gap:2px 8px; align-items:baseline }
+  .findline { font-size:13px; overflow-wrap:anywhere }
+  .findline mark { background:color-mix(in srgb, var(--accent) 30%, transparent); color:inherit; border-radius:3px }
   /* On a phone the sort buttons wrap too: five of them (Cost, Age, Name, Activity,
      My order) ran past the edge of a 390 px screen and the last were unreachable (Chris, 2026-10-23). */
   @media (max-width: 620px) { .v2viewbar { flex-wrap:wrap } .v2binsort { margin-left:0; flex-wrap:wrap; min-width:0 } }
@@ -1318,6 +1325,7 @@
   <div id="consoleSwitcher" class="cswitch" hidden>
     <input id="cswInput" type="text" placeholder="Open an agent — type part of its name" autocomplete="off" aria-label="Agent to open">
     <div id="cswList" role="listbox"></div>
+    <button type="button" id="cswFind" class="v2more" style="margin:6px 9px 2px;text-align:left" data-on-click="findFromSwitcher">Forgot which one? Search what was said…</button>
   </div>
   <div id="consoleFrames" class="cframes"><iframe id="consoleFrame" title="Agent console" src="about:blank"></iframe></div>
   <div class="cgrip" data-edge="l"></div><div class="cgrip" data-edge="r"></div><div class="cgrip" data-edge="b"></div>
@@ -1536,7 +1544,7 @@
     <button id="appReadBtn" data-on-click="appRead" style="flex:none">Read it</button></div>
   <div class="sub">A folder on this machine, or a git address it can fetch with its own login.</div>
   <div id="appInfo"></div>
-  <div id="appForm"></div>
+  <div id="appForm" data-on-input="appTouched" data-on-input-args="[{&quot;$&quot;:&quot;event&quot;}]"></div>
   <div class="err" id="appErr"></div>
   <pre id="appOut" data-untrusted hidden class="sub" style="white-space:pre-wrap;max-height:240px;overflow:auto"></pre>
   <div class="actions">
@@ -2945,6 +2953,20 @@
   </div>
 </dialog>
 
+<dialog id="findDlg" style="width:min(640px,96vw)" aria-labelledby="findTitle">
+  <h3 id="findTitle" style="margin:0 0 4px">Find a conversation</h3>
+  <div class="sub" style="margin-bottom:10px">Which agent was it? Type words you or the agent used: every agent is searched, asleep and archived ones too. All the words must be in one message; put "quotes" around an exact phrase.</div>
+  <div style="display:flex;gap:8px;align-items:center">
+    <input type="search" id="findInput" maxlength="100" placeholder="e.g. real estate" aria-label="Words to look for" autocomplete="off" data-on-keydown="runFind" data-on-keydown-mods="key=Enter prevent" style="flex:1;min-width:0">
+    <button class="primary" data-on-click="runFind">Find</button>
+  </div>
+  <div id="findList" class="findlist"></div>
+  <div class="sub" id="findStatus" role="status" style="margin-top:10px"></div>
+  <div class="actions" style="justify-content:flex-end;margin-top:12px">
+    <button data-on-click="closeDialog" data-on-click-args="[&quot;findDlg&quot;]">Close</button>
+  </div>
+</dialog>
+
 <dialog id="tryDlg" style="width:min(640px,96vw)">
   <h3 style="margin:0 0 4px">Try <span id="tryTag"></span> on…</h3>
   <div class="sub" style="margin-bottom:10px"><code id="tryTagFull"></code> — pick the agents to pin to this image. Running ones rebuild now (memory kept); stopped and sleeping ones stay that way and move onto it when they next start. Each stays on it until you discard the trial; every other agent keeps the fleet default.</div>
@@ -3154,6 +3176,7 @@
 <script src="app/cards.js"></script>
 <script src="app/actions.js"></script>
 <script src="app/home.js"></script>
+<script src="app/find.js"></script>
 <script src="app/sheet.js"></script>
 <script src="app/channels.js"></script>
 <script src="app/release-notes.js"></script>

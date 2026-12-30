@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { serviceWorld, loader } from './helpers/serviceWorld.js';
 
@@ -167,4 +167,77 @@ it.each(['/bin/bash', '-c'])('treats a plist argument containing %s followed by 
   const w = world('Darwin');
   writeFileSync(w.unit, w.old.replace(`<string>${value}</string>`, `<string>${value}\n</string>`));
   expect(w.step('--check').stdout).toContain('unknown or custom launcher');
+});
+
+describe.each(['Linux', 'Darwin'] as const)('the nightly backup of an install made while it ran at 03:30 moves to 04:05 (HB-2197), on %s', (os) => {
+  function backup() {
+    const w = world(os);
+    const job = os === 'Linux' ? join(dirname(w.unit), 'hatchabot-backup.timer') : join(dirname(w.unit), 'com.hatchabot.backup.plist');
+    if (os === 'Darwin') writeFileSync(job, w.run('./scripts/launchd-plist.sh', ['backup', w.repo, '/usr/bin']).stdout);
+    const now = read(job);
+    const was = os === 'Linux' ? now.replace(/^# Not 03:30.*\n/m, '').replaceAll('04:05', '03:30')
+      : now.replace('<integer>4</integer>', '<integer>3</integer>').replace('<integer>5</integer>', '<integer>30</integer>');
+    writeFileSync(job, was); chmodSync(job, 0o640);
+    const hour = () => os === 'Linux' ? /^OnCalendar=.* (\d\d:\d\d):00$/m.exec(read(job))![1]
+      : w.run('python3', ['-I', '-c', "import plistlib,sys; d=plistlib.load(open(sys.argv[1],'rb'))['StartCalendarInterval']; print('%02d:%02d' % (d['Hour'], d['Minute']))", job]).stdout.trim();
+    return { ...w, job, now, was, hour };
+  }
+  const job = (w: ReturnType<typeof backup>) => w.calls().filter(c => /backup/.test(c));
+  const moved = (w: ReturnType<typeof backup>) => os === 'Linux'
+    ? ['systemctl --user is-active hatchabot-backup.timer', 'systemctl --user stop hatchabot-backup.timer', 'systemctl --user start hatchabot-backup.timer']
+    : [`launchctl print ${domain}/com.hatchabot.backup`, `launchctl bootout ${domain} ${w.job}`, `launchctl bootstrap ${domain} ${w.job}`];
+
+  it('by the upgrade, once, and without a second backup that day; the doctor says it before', () => {
+    const w = backup();
+    expect(w.step('--check').stdout).toContain(`${w.job} still backs up at 03:30`);
+    expect(w.hour()).toBe('03:30');
+    w.clear();
+    const stamp = join(w.home, '.local/share/systemd/timers/stamp-hatchabot-backup.timer');
+    mkdirSync(dirname(stamp), { recursive: true }); writeFileSync(stamp, ''); utimesSync(stamp, 1, 1);
+    const r = w.step();
+    expect({ status: r.status, err: r.stderr, hour: w.hour() }).toEqual({ status: 0, err: '', hour: '04:05' });
+    expect(job(w)).toEqual(moved(w));
+    if (os === 'Linux') {
+      expect(w.calls().indexOf(reload)).toBe(w.calls().indexOf('systemctl --user stop hatchabot-backup.timer') + 1);
+      expect(statSync(stamp).mtimeMs).toBeGreaterThan(1_000_000); // systemd takes its last run from here
+    }
+    expect(statSync(w.job).mode & 0o777).toBe(0o640);
+    expect(readdirSync(dirname(w.job)).filter(f => /backup\.(?:timer|plist)\./.test(f))).toEqual([]);
+    w.clear();
+    expect(w.step().stderr).toBe('');
+    expect(w.step('--check').stdout).toBe('');
+    expect(job(w)).toEqual([]);
+  });
+
+  it('one turned off by its owner is not turned on', () => {
+    const w = backup();
+    expect(w.run('./scripts/upgrade-step.sh', [], { NO_TIMER: '1', FAIL_PRINT: '1' }).status).toBe(0);
+    expect(w.hour()).toBe('04:05');
+    expect(job(w)).toEqual(moved(w).slice(0, 1));
+  });
+
+  it('not an hour its owner chose, a linked file, or another install\'s', () => {
+    for (const change of ['hour', 'link', 'other'] as const) {
+      const w = backup();
+      if (change === 'hour') writeFileSync(w.job, os === 'Linux' ? w.was.replace('03:30:00', '02:15:00') : w.was.replace('<integer>30<', '<integer>31<'));
+      if (change === 'link') { renameSync(w.job, w.job + '-mine'); symlinkSync(w.job + '-mine', w.job); }
+      if (change === 'other') {
+        const file = os === 'Linux' ? w.job.replace('.timer', '.service') : w.job;
+        writeFileSync(file, os === 'Linux' ? read(file).replace(/^WorkingDirectory=.*/m, 'WorkingDirectory=/srv/another') : w.was.replace(/<string>hatchabot<\/string><string>.*?<\/string>/, '<string>hatchabot</string><string>/srv/another</string>'));
+      }
+      const before = read(w.job);
+      expect(w.step().status).toBe(0);
+      expect(w.step('--check').stdout, change).toBe('');
+      expect(read(w.job), change).toBe(before);
+      expect(job(w), change).toEqual([]);
+    }
+  });
+
+  it.runIf(os === 'Darwin')('not while it runs, which would cut it off', () => {
+    const w = backup();
+    expect(w.run('./scripts/upgrade-step.sh', [], { JOB_STATE: 'running' }).status).toBe(0);
+    expect(w.hour()).toBe('03:30');
+    expect(existsSync(w.job)).toBe(true);
+    expect(job(w)).toHaveLength(1);
+  });
 });

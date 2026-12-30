@@ -224,7 +224,8 @@ describe('a copy to run elsewhere leaves a shared house bot here', () => {
     expect(copy.headers['x-hatchabot-dropped']).toBe('telegram');
     const manifest = JSON.parse(gunzipSync(copy.rawPayload).toString());
     expect(manifest.channel).toBeUndefined();
-    expect(manifest.omitted).toEqual(['The shared Telegram bot and its token stayed on the source machine.']);
+    expect(manifest.omitted).toEqual(['The shared Telegram bot and its token stayed on the source machine.',
+      'Not in this copy: its OpenClaw settings (its MCP servers, the keys of its skills), which stay here with the shared Telegram bot.']);
     // What the page and the CLI go by.
     expect(await w.view()).toMatchObject({ exportedAt: expect.any(String), botStayed: true, botUsername: HOUSE_BOT });
 
@@ -232,6 +233,16 @@ describe('a copy to run elsewhere leaves a shared house bot here', () => {
     expect(done.statusCode, done.body).toBeLessThan(300);
     if (action === 'archive') expect(done.json().botReturn).toEqual({ username: HOUSE_BOT, outcome: 'pool' });
     await until('the ' + action, () => ['ARCHIVED', 'DELETED'].includes(w.store.getAgent(w.id)!.state));
+    expect(await w.houseHas()).toEqual(HOUSE_HAS_IT);
+    expect(w.pool.availableCount(MEMBER)).toBe(1);
+  });
+
+  it('and so does Detach Telegram, which leaves a bot to the copy that has it (HB-2200)', async () => {
+    const w = await household();
+    expect((await w.ask('GET', `/v1/agents/${w.id}/backup?purpose=run-elsewhere`)).statusCode).toBe(200);
+    const done = await w.ask('DELETE', `/v1/agents/${w.id}/telegram`);
+    expect(done.json()).toMatchObject({ released: HOUSE_BOT, parked: true });
+    expect(done.json()).not.toHaveProperty('botLeft');
     expect(await w.houseHas()).toEqual(HOUSE_HAS_IT);
     expect(w.pool.availableCount(MEMBER)).toBe(1);
   });

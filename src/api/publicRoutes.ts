@@ -196,7 +196,7 @@ export const PUBLIC_RULES: readonly PublicRule[] = [
   // "Rebuild here, empty" (HB-1733) makes a volume where there is none, as a Retry or a Rebuild may: signed-in as they are, named here as the choice it is.
   r(['POST'], /^\/v1\/agents\/:id\/rebuild-empty$/, 'signed-in', 'Your agents: list, create, settings, files, schedules, members, start and stop'),
   r('*', /^\/v1\/agents(\/.*)?$/, 'signed-in', 'Your agents: list, create, settings, files, schedules, members, start and stop'),
-  r(READ, /^\/v1\/(recent|costs)$/, 'signed-in', 'Your agents: list, create, settings, files, schedules, members, start and stop'),
+  r(READ, /^\/v1\/(recent|costs|conversations\/search)$/, 'signed-in', 'Your agents: list, create, settings, files, schedules, members, start and stop'),
   r(READ, /^\/v1\/operations(\/:id)?$/, 'signed-in', 'Your agents: list, create, settings, files, schedules, members, start and stop'),
   r('*', /^\/v1\/(agent-classes|agent-todos|agent-peers|groups|inbox|proposals|pending|events|resources|usage|operator-profile|recommendations)(\/.*)?$/, 'signed-in', 'Your agents: list, create, settings, files, schedules, members, start and stop'),
   r(READ, /^\/v1\/release-notes$/, 'signed-in', 'Reading the installed release notes (GET /v1/release-notes)'),

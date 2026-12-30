@@ -46,6 +46,25 @@ it('registers a create receipt before provisioning can fail', async () => {
   } finally { vi.unstubAllGlobals(); vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); }
 });
 
+it('a clean-up whose connection is lost asks again, and says what lost it when it stays lost (HB-2253)', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'hb-cleanup-again-'));
+  vi.stubEnv('HOME', home);
+  try {
+    // @ts-expect-error plain JS harness
+    const { cleanupAgents } = await import('../scripts/live-lib.mjs');
+    const lost = () => Object.assign(new TypeError('fetch failed'), { cause: { code: 'UND_ERR_SOCKET' } });
+    const pause = vi.fn(async () => {});
+    const ids = new Set(['a1']);
+    const ask = vi.fn().mockRejectedValueOnce(lost()).mockResolvedValueOnce({ status: 404, json: {} });
+    await cleanupAgents(ids, ask, pause);
+    expect(ask.mock.calls).toEqual([['/v1/agents/a1', { method: 'DELETE' }], ['/v1/agents/a1', { method: 'DELETE' }]]);
+    expect(ids.size).toBe(0);
+    const down = vi.fn().mockRejectedValue(lost());
+    await expect(cleanupAgents(new Set(['a2']), down, pause)).rejects.toThrow('Could not delete test agents: a2: fetch failed: UND_ERR_SOCKET');
+    expect(down).toHaveBeenCalledTimes(5);
+  } finally { vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); }
+});
+
 it.each(['success', 'corrupt', 'partial create', 'partial import', 'legacy', 'wrong length',
   'cancel download', 'cancel import', 'transient read', 'resumed', 'still running', 'unpublished', 'low volume', 'low stage', 'low download', 'disk changed'])('handles a large transfer with %s', async mode => {
   const home = mkdtempSync(join(tmpdir(), 'hb-large-transfer-'));

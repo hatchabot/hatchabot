@@ -63,7 +63,7 @@ export function requestIsHttps(req: RequestLike, env: NodeJS.ProcessEnv = proces
   if (!host) return false;
   // …and the address written for links since the start, which is the
   // setting from the next restart on (HB-1314; only for the process's own env).
-  for (const pub of [env.HATCHABOT_PUBLIC_URL?.trim(), env === process.env ? publicUrlWritten() : undefined]) {
+  for (const pub of [env.HATCHABOT_PUBLIC_URL?.trim(), publicUrlWritten(env)]) {
     if (!pub) continue;
     try {
       const u = new URL(pub);

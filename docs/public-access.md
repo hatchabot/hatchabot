@@ -89,7 +89,12 @@ the way a family shares its Wi-Fi password:
 - **Outsiders are not trusted:** anyone who reaches the public address, people
   who message an agent's bot or knock on its chat (until the owner lets them
   in, and once they are removed), and whoever wrote the web pages, mail and
-  files an agent reads.
+  files an agent reads. So is a web page someone opens in their own browser: it
+  can make its name answer `127.0.0.1` and send requests that the browser calls
+  same-origin (DNS rebinding). With sign-in on it has no session. Where a
+  request needs none, the name it was sent to is looked at
+  (`src/api/requestOrigin.ts`): with sign-in off, a name that somebody outside
+  could own is refused, for reads too, unless `HATCHABOT_PUBLIC_URL` names it.
 - **Agents are not trusted.** An agent runs code its AI writes and reads what
   outsiders send it, so it stays in its container: no Docker socket, no host
   network, a network of its own, and only the credentials it was given. Those
@@ -116,7 +121,7 @@ What is different for a public request, everywhere in the code:
 
 | Place | Private (unchanged) | Public |
 |---|---|---|
-| "On this machine" (`onThisMachine`, the first-run set-up code) | loopback with no proxy headers, not through the listener for `tailscale serve`, and only once Docker has said its containers are not loopback peers (the Docker every later docker call goes to: the start pins the docker client's current context) | never |
+| "On this machine" (`onThisMachine`, the first-run set-up code) | loopback, sent to `localhost` or the machine's own name, with no proxy headers, not through the listener for `tailscale serve`, and only once Docker has said its containers are not loopback peers (the Docker every later docker call goes to: the start pins the docker client's current context) | never |
 | Creating the first account; the owner's first claim | allowed on the machine, or with the set-up code | refused |
 | In-process calls of the management agent (`internalPrincipal`) | accepted from loopback with the process secret | refused |
 | `x-hatchabot-owner` (test switch `HATCHABOT_ALLOW_OWNER_HEADER`) | read when the switch is on | never read; and the switch being on fails safeguard d |

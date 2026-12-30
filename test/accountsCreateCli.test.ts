@@ -4,6 +4,7 @@ import Database from 'better-sqlite3';
 import { cpSync, existsSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { registerInstallSignIn } from '../src/api/routes.js';
+import { _resetLoginThrottle } from '../src/api/signIn/auth.js';
 import { Store } from '../src/store/store.js';
 import { fixtureBin, fixtureLauncher, readerHome, scriptEnv, systemTool } from './helpers/scriptEnv.js';
 
@@ -150,6 +151,36 @@ describe('accounts CLI', () => {
     expect(claimed.statusCode).toBe(200);
     expect(claimed.json().recoveryCode).toBeUndefined();
   }, 60_000);
+
+  it('a password reset here signs its person in at once, on a running Hatchabot and on one started later (HB-2179)', async () => {
+    _resetLoginThrottle();
+    const store = new Store(connection);
+    for (const username of ['robin', 'kim', 'avery']) {
+      store.insertLocalAccount({ id: `acct-${username}`, username, pwHash: '00'.repeat(32), pwSalt: 'forgotten', hostOwner: username === 'robin', createdAt: new Date().toISOString() } as never);
+    }
+    const start = (f: FastifyInstance) => registerInstallSignIn(f, { secret: Buffer.alloc(32, 9), mode: 'accounts', store: new Store(connection) });
+    const login = async (f: FastifyInstance, username: string, password: string, from: string) =>
+      (await f.inject({ method: 'POST', url: '/v1/login', remoteAddress: from, payload: { username, password } })).statusCode;
+    await start(app);
+    const later = Fastify();
+    try {
+      for (const username of ['robin', 'kim']) {
+        for (let i = 0; i < 10; i++) expect(await login(app, username, `guess ${i}`, `192.0.2.${username.length}`)).toBe(401);
+        expect(await login(app, username, 'guess', '192.0.2.40')).toBe(429);
+        expect(cli('reset-password', username, 'a new long password').code).toBe(0);
+      }
+      for (let i = 0; i < 10; i++) expect(await login(app, 'avery', `guess ${i}`, '192.0.2.50')).toBe(401);
+      expect(await login(app, 'robin', 'a new long password', '192.0.2.41')).toBe(200); // was 429 for up to a day
+      await app.close();
+      _resetLoginThrottle();
+      await start(later);
+      expect(await login(later, 'kim', 'a new long password', '192.0.2.41')).toBe(200);
+      // A lock it read back at its start ends with a reset made while it runs, too.
+      expect(await login(later, 'avery', 'guess', '192.0.2.51')).toBe(429);
+      expect(cli('reset-password', 'avery', 'a new long password').code).toBe(0);
+      expect(await login(later, 'avery', 'a new long password', '192.0.2.41')).toBe(200);
+    } finally { await later.close(); _resetLoginThrottle(); }
+  }, 90_000);
 
   it('revokes the account\'s CLI tokens (not rehost ones), so a token from a stolen session dies with the reset', () => {
     const store = new Store(connection);

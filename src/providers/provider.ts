@@ -312,6 +312,8 @@ export interface PortableStateInspection {
   bytes: number;
   omittedEnv: string[];
   telegramEnv?: boolean;
+  /** Of the agent's own, though no chat app's token: variables in its settings and key files, and key files left out whole (HB-2133). */
+  leftOut?: { names: string[]; files: string[]; apps?: string[] };
   image?: string;
 }
 
@@ -326,6 +328,8 @@ export interface PortableCopyConfig {
   telegramDigest?: string;
   selector?: string;
   allowedEnv?: string[];
+  /** SHA-256 of the tokens of its chat apps that are not in the copy: the line of a key file that holds one stays too. */
+  appDigests?: string[];
   /** Image successfully used by the read-only preflight. */
   image?: string;
 }
@@ -670,6 +674,14 @@ export interface ImageBuilds {
    * True when it is there afterwards.
    */
   ensureBaseImage(tag: string): Promise<boolean>;
+  /**
+   * Pull the image an agent is to run (the default, or the named one) when
+   * this daemon does not have it; `onPull` is told just before. `problem`:
+   * it is not there, and the pull failed; `unanswered`: as its daemon stopped
+   * answering meanwhile. A daemon that did not answer at first, and an image
+   * already there, pull nothing.
+   */
+  pullIfMissing(image?: string, onPull?: (image: string) => void): Promise<{ image: string; pulled: boolean; problem?: string; unanswered?: boolean }>;
   /** Build `tag` from a Dockerfile on THIS host's daemon (a runner's, over its connection). */
   buildImage(tag: string, dockerfile: string, labels: Record<string, string>): Promise<{ ok: boolean; error?: string }>;
   /** What an image runs as and its layers, by any name (a build's check, HB-1032). Throws when Docker cannot say. */
@@ -736,9 +748,16 @@ export interface AgentBrowsers {
 export interface RunnerMachine {
   /**
    * Whether it answers a quick connect now (cached for a few seconds). Calls
-   * to a machine that does not answer fail at once.
+   * to a machine that does not answer fail at once. `fresh`: asked now,
+   * whatever is remembered, for a decision that cannot be taken back.
    */
-  reachable(): Promise<boolean>;
+  reachable(opts?: { fresh?: boolean }): Promise<boolean>;
+  /**
+   * Whether something at its address takes a connection, asked now; undefined
+   * when that cannot be told from here (reached through another machine, or an
+   * address that is not read), which `reachable` counts as yes.
+   */
+  takesConnections(): Promise<boolean | undefined>;
   /** Its host is removed: let go of what it holds for the process (its console tunnels). */
   dispose(): void;
   /** Its copy of the memory search key files, after they changed here. */

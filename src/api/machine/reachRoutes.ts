@@ -13,7 +13,7 @@ import type { PublicAccessApi } from '../publicAccess.js';
 import { internalPrincipal } from '../principal.js';
 import { isPublic, viaProxy } from '../trust.js';
 import { autoUpgradeStatus } from '../../ops/autoUpgrade.js';
-import { besideNow, funnelOff, funnelOn, funnelPreflight, funnelStatus, handlerLine, handlerOffCommand, probeListener, publishedAt, stillPublicWords, TAILSCALE_PLACES, type FunnelEntry, type FunnelHandlerRef, type FunnelOffOptions, type HeldAddress, type ListenerBinding, type ListenerProbe, mayReachPrivateListener, targetsPort, unsetEnvVar, writeEnvVar } from '../../ops/tailnet.js';
+import { besideNow, funnelOff, funnelOn, funnelPreflight, funnelStatus, funnelStatusForStart, handlerLine, handlerOffCommand, probeListener, publishedAt, stillPublicWords, TAILSCALE_PLACES, type FunnelEntry, type FunnelHandlerRef, type FunnelOffOptions, type HeldAddress, type ListenerBinding, type ListenerProbe, mayReachPrivateListener, targetsPort, unsetEnvVar, writeEnvVar } from '../../ops/tailnet.js';
 import { clearPublicIntent, keepCleanupRecord, readCleanupRecord, readPublicIntent, releaseCleanupRecord, writePublicIntent, switchErrorCode, switchTargets, type CleanupTarget, type PublicIntent, type SwitchTarget } from '../../ops/publicIntent.js';
 import type { PublicCleanupStore } from '../../store/publicCleanupStore.js';
 import { forwardsReaching, forwardsToServe, holdProxy, proxyListenerState, proxyPort, releaseProxy, serveCommand } from '../proxyListener.js';
@@ -571,7 +571,9 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
         const listeners = privateBindings(bindings);
         // Its dedicated listener stays closed during an inconclusive listing. Preserve the saved forward.
         const publicPort = !markIssue || !resumePublic() || intent || record ? api.config().port : undefined;
-        const status = await funnelStatus();
+        const stopped = new AbortController();
+        const heard = shutdown?.onStop('held-Off start', () => stopped.abort());
+        const status = await funnelStatusForStart(stopped.signal).finally(() => heard?.());
         if (!status.readable) throw new Error('Cannot read Tailscale Funnel status.');
         const published = [...new Set(listeners.filter(b => status.entries.some(e =>
           targetsPort(e, b.port) && mayReachPrivateListener(e, [b]))).map(b => b.port))];

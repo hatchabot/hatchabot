@@ -264,6 +264,18 @@ describe('sign-in limits at the public address', () => {
     } finally { Date.now = realNow; }
   }, 60_000);
 
+  it('a password reset by link leaves the second factor locked out: it is no button for more guesses at the code (HB-2179)', async () => {
+    const { h } = await ready({ env: { HATCHABOT_LOGIN_FAILS_PER_WINDOW: '2' } });
+    const member = await h.addAccount('member', { totp: true });
+    const jar = new Jar();
+    expect((await h.pub('/v1/login', { body: { username: 'member', password: member.password }, jar, from: '198.51.100.70' })).status).toBe(200);
+    for (const from of ['198.51.100.70', '198.51.100.71']) expect((await h.pub('/v1/second-factor/verify', { body: { code: '000000' }, jar, from })).status).toBe(401);
+    h.store.setLocalAccountClaim(member.id, 'reset-link-from-the-owner', new Date(Date.now() + 3_600_000).toISOString());
+    const back = new Jar();
+    expect((await h.pub('/v1/local-accounts/claim', { jar: back, body: { code: 'reset-link-from-the-owner', password: 'the-member-chose-this' }, from: '198.51.100.76' })).status).toBe(200);
+    expect((await h.pub('/v1/second-factor/verify', { body: { code: totp(member.totpSecret!, Date.now() + 30_000) }, jar: back, from: '198.51.100.77' })).status).toBe(429);
+  }, 60_000);
+
   it('a recovery leaves the address\'s own count as it was: a reset button for the address limit is no one\'s (HB-0836)', async () => {
     const { h } = await ready({ env: { HATCHABOT_LOGIN_FAILS_PER_WINDOW: '2' } });
     const member = await h.addAccount('member', { totp: true });
@@ -311,6 +323,24 @@ describe('sign-in limits at the public address', () => {
       expect((await h.app.inject({ url: '/v1/config' })).statusCode).toBe(200);
     } finally { vi.useRealTimers(); }
   });
+
+  it('what one address is refused is not counted for everyone: its flood shuts out nobody else (HB-2180)', async () => {
+    const { h, owner } = await ready({ env: { HATCHABOT_PUBLIC_REQS_PER_MIN_PER_ADDRESS: '5', HATCHABOT_PUBLIC_REQS_PER_MIN: '12' } });
+    const jar = await h.signIn('owner', owner.password, { totpSecret: owner.totpSecret, from: '203.0.113.7' });
+    vi.useFakeTimers({ toFake: ['Date'], now: (Math.floor(Date.now() / 60_000) + 1) * 60_000 + 1_000 });
+    try {
+      const from = async (address: string, count: number) => {
+        const codes: number[] = [];
+        for (let i = 0; i < count; i++) codes.push((await h.pub('/v1/config', { from: address })).status);
+        return codes;
+      };
+      expect((await from('198.51.100.66', 20)).filter((c) => c !== 429)).toHaveLength(5);
+      expect((await h.pub('/v1/agents', { jar, from: '203.0.113.7' })).status).toBe(200); // was 429 for the rest of the minute
+      // What is let through counts for all, as before: 5 + 1 so far, of 12.
+      expect((await from('198.51.100.67', 5)).filter((c) => c !== 429)).toHaveLength(5);
+      expect(await from('198.51.100.68', 2)).toEqual([200, 429]);
+    } finally { vi.useRealTimers(); }
+  }, 30_000);
 
   it('second-factor guesses are limited per person', async () => {
     const { h, owner } = await ready({ env: { HATCHABOT_LOGIN_FAILS_PER_WINDOW: '3' } });

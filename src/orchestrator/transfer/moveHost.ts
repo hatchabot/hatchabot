@@ -7,6 +7,9 @@ import { isDiskFull, type RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { AgentBusyError, whileBusy } from '../coordination/busy.js';
 import { beginOperation, handleFor, rethrowIfCrash, stepReached, type OpHandle } from '../coordination/operations.js';
+import { moveCrossesDown } from '../../openclaw/configWriter.js';
+import { imageVersionForMove, runningVersionForMove } from '../machines/buildInputs.js';
+import { BuildImageMissing, imageToBuildOn } from '../provisioning/buildImage.js';
 import { buildRuntimeSpec, forgetEmbedDecision, recordApplied } from '../provisioning/runtimeSpec.js';
 import { reindexMemoryIfSwitched } from '../provisioning/memoryIndex.js';
 import { runOwedRebuildHook, waitForHealthy, waitForSkillsSettled } from '../provisioning/readiness.js';
@@ -150,28 +153,53 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
   if (deps.rebuildWaiting?.()) throw new TransferError('A rebuild of this agent is not over yet. Move it once that is done.');
 
   const oldRef = agent.runtimeRef;
-  const wasRunning = agent.state === 'RUNNING';
   // The memory search key as it stands: the target's build mints keys for
   // the target, and the source's door forgets the agent. A rollback restarts
   // the source container with its OLD key, which must open the source's door
   // again — it got 401 for every recall until the next rebuild (2026-10-09).
   // Hashes only, so it may sit in the operation's params for a restart.
-  const keyBefore = store.embedTokenRow(agentId) ?? null;
-  const p: MoveParams = {
+  const paramsOf = (a: Agent): MoveParams => ({
     from: sourceHost.id, to: targetHost.id, fromName: sourceHost.name, toName: targetHost.name,
-    wasRunning, oldRef, keyBefore,
+    wasRunning: a.state === 'RUNNING', oldRef, keyBefore: store.embedTokenRow(agentId) ?? null,
     appliedBefore: {
-      profileId: agent.appliedProfileId, model: agent.appliedModel, prevId: agent.appliedProfilePrevId,
-      at: agent.appliedProfileAt, embedMode: agent.appliedEmbedMode, rebuildOnStart: agent.rebuildOnStart,
-      curatedSkills: agent.appliedCuratedSkills,
+      profileId: a.appliedProfileId, model: a.appliedModel, prevId: a.appliedProfilePrevId,
+      at: a.appliedProfileAt, embedMode: a.appliedEmbedMode, rebuildOnStart: a.rebuildOnStart,
+      curatedSkills: a.appliedCuratedSkills,
     },
-    ...(deps.dropPin && agent.image ? { droppedImage: agent.image } : {}),
-  };
+    ...(deps.dropPin && a.image ? { droppedImage: a.image } : {}),
+  });
+  let p = paramsOf(agent);
   // On disk from here: a restart in the middle is finished or undone on
   // purpose (resumeMoveHost), never left for reconcile to guess at.
   const op = beginOperation(deps.operations, 'move-host', agentId, { ...p }, { hostId: targetHost.id, requestedBy: deps.requestedBy });
   deps.onOperation?.(op.id);
-  op.step('checked');
+  // The image it will run there, pulled while it still runs here: the target's
+  // build used to pull it with the agent stopped, its settings already
+  // written for an OpenClaw nobody had read (HB-2226). No step is recorded
+  // yet, so a restart in the middle finds that nothing was changed.
+  try {
+    const { info, pulled } = await imageToBuildOn(target, targetHost, (deps.dropPin ? undefined : agent.image) ?? undefined, (d) => log('image.pulling', { agentId, ...d }));
+    // The route could not read the version of an image that was not there yet (moves.ts crossesDown).
+    const running = pulled ? await runningVersionForMove(source, oldRef) : undefined;
+    const there = imageVersionForMove(info);
+    if (pulled && moveCrossesDown(running, there)) {
+      throw new TransferError(`This agent runs OpenClaw ${running}; ${targetHost.name} would run ${there}, which cannot read its data. It stays on ${sourceHost.name}, as it was. Copy this machine's image there first (Settings → Hosts → Check, then Install image).`);
+    }
+    // Perhaps minutes later: judged again, and what an undo puts back read again.
+    const changed = deps.preflightRefusal?.();
+    if (changed) throw new TransferError(changed);
+    if (deps.rebuildWaiting?.()) throw new TransferError('A rebuild of this agent is not over yet. Move it once that is done.');
+    const now = store.getAgent(agentId);
+    if (now?.state !== 'RUNNING' && now?.state !== 'STOPPED') throw new TransferError(`Can't move while the agent is ${now?.state ?? 'gone'}.`);
+    p = paramsOf(now);
+  } catch (err) {
+    rethrowIfCrash(err);
+    const e = err instanceof BuildImageMissing ? new TransferError(`${err.userMessage} The agent stays on ${sourceHost.name}, as it was.`) : err;
+    op.fail(e);
+    throw e;
+  }
+  const { wasRunning } = p;
+  op.step('checked', { ...p });
   // The pin goes with the move, on its record: undone — by a restart too —
   // it comes back. Dropped by the route before the move began, a reboot's
   // rollback left the agent unpinned on its source, and its next rebuild

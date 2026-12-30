@@ -33,9 +33,9 @@ describe('the register', () => {
 
   it('every live test says whether it runs an agent on the install, which holds its passes to the OpenClaw a release ships (HB-2121)', () => {
     for (const t of tests) expect(typeof t.agentOnInstall, `${t.name}: agentOnInstall, true or false`).toBe('boolean');
-    // The ones that do not: no agent at all, one in a VM on the release's own image, or one on a
-    // throwaway control plane. Said here by name, so that a new one is a decision and not a slip.
-    expect(tests.filter((t) => !t.agentOnInstall).map((t) => t.name)).toEqual(['privacy', 'restore-drill', 'upgrade-check', 'smoke-adopt',
+    // The ones that do not: no agent at all, or one in a VM on the release's own image. Said here
+    // by name, so that a new one is a decision and not a slip.
+    expect(tests.filter((t) => !t.agentOnInstall).map((t) => t.name)).toEqual(['privacy', 'restore-drill', 'upgrade-check',
       'clean-install', 'clean-install-ubuntu-2204', 'clean-install-debian-12', 'shared-host']);
     // And the one it ships is found: with none, every pass would count again.
     expect(shippedOpenclaw('HEAD')).toMatch(/^\d{4}\.\d+\.\d+/);
@@ -390,6 +390,40 @@ describe('when a live test is due', () => {
       expect(live(OLD, 'run', 'privacy').said).toEqual([]);
       // What docs/live-tests.md is pointed at for is there.
       expect(readFileSync('docs/live-tests.md', 'utf8')).toMatch(/^#+ A release that ships a new OpenClaw$/m);
+    });
+    it('smoke-adopt is held by the image its agent is built on, whatever the install builds its own on', () => {
+      const dir = shipping(), bin = fixtureBin(dir, dirs);
+      symlinkSync(process.execPath, join(bin, 'node'));
+      writeFileSync(join(bin, 'docker'), `#!/bin/sh\nfor a; do last=$a; done\ncase "$last" in hatchabot-runtime:latest) echo ${OLD} ;; made-up:new) echo ${NEW} ;; made-up:plain) echo '<no value>' ;; *) exit 1 ;; esac\n`, { mode: 0o755 });
+      const env = scriptEnv(dir, fixtureToolPath(bin, ['git', 'bash']), { NODE_OPTIONS: `--require=${join(dir, 'diagnostics.cjs')}`, TMPDIR: dir });
+      for (const f of ['scripts/live.mjs', 'src/openclaw/releaseLabel.mjs']) { mkdirSync(join(dir, dirname(f)), { recursive: true }); writeFileSync(join(dir, f), readFileSync(f)); }
+      writeFileSync(join(bin, 'npm'), '#!/bin/sh\nexit 0\n', { mode: 0o755 }); writeFileSync(join(dir, 'scripts/smoke.sh'), 'echo ran\n'); mkdirSync(join(dir, 'docs')); mkdirSync(join(dir, 'node_modules'));
+      writeFileSync(join(dir, 'package.json'), '{"version":"1.2.0"}\n'); writeFileSync(join(dir, '.gitignore'), 'node_modules\n.bin\n');
+      writeFileSync(join(dir, 'diagnostics.cjs'), `global.fetch = async () => ({ json: async () => (${JSON.stringify({ version: 'v1.2.0', openclaw: NEW })}) });`);
+      for (const a of [['add', 'scripts', 'src', 'package.json', '.gitignore'], ['commit', '-qm', 'release'], ['tag', 'v1.2.0']]) {
+        const g = spawnSync('git', a, { cwd: dir, env: { ...env, NODE_OPTIONS: '', GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' }, encoding: 'utf8' });
+        expect(g.status, g.stderr).toBe(0);
+      }
+      const run = (image: string | undefined, ...args: string[]) => {
+        const r = spawnSync(process.execPath, ['scripts/live.mjs', 'run', 'smoke-adopt', ...args], { cwd: dir, env: { ...env, ...(image ? { HATCHABOT_IMAGE: image } : {}) }, encoding: 'utf8' });
+        expect(r.status, r.stdout + r.stderr).toBe(0);
+        return { said: r.stderr.split('\n').filter((l) => l.startsWith('⚠')).join(), last: readRuns(readFileSync(join(dir, 'docs/live-test-runs.md'), 'utf8')).at(-1)! };
+      };
+      const held = agent.map((t) => ({ ...t, name: 'smoke-adopt' }));
+      // The install is on the new one; the image named by nobody is not.
+      for (const args of [[], ['--tag', 'v1.2.0']]) {
+        const old = run(undefined, ...args);
+        expect(old.said).toContain(`and hatchabot-runtime:latest, which this test builds its agent on, holds ${OLD}: a pass here will not count for v1.2.0.`);
+        expect(old.last.note).toBe(`OpenClaw ${OLD}`);
+        expect(why([old.last], 'v1.2.0', held, dir)).toEqual([`its pass on v1.2.0 ran on OpenClaw ${OLD}, and v1.2.0 ships ${NEW}`]);
+      }
+      const now = run('made-up:new', '--tag', 'v1.2.0');
+      expect(now).toEqual({ said: '', last: expect.objectContaining({ result: 'pass', note: `OpenClaw ${NEW}` }) });
+      expect(why([now.last], 'v1.2.0', held, dir)).toEqual([]);
+      for (const image of ['made-up:plain', 'made-up:gone']) {
+        const r = run(image);
+        expect(r.said).toContain('is not here or does not say which one it holds'); expect(r.last.note).toBe('');
+      }
     });
     it('one that runs no agent there is not held to it, nor is a release whose Dockerfile names none', () => {
       const dir = shipping();

@@ -28,6 +28,8 @@ import { volumeFoundGone } from '../coordination/dockerHold.js';
 import { allowlistScrubScript, DROP_CHAT_ACCOUNTS_SCRIPT, inChannelConfigTurn, keepOnlyTelegramAccountScript, RESTORED_ACCESS_SCRIPT, revokedScrubTargets } from '../members/members.js';
 import { beginOperation, handleFor, rethrowIfCrash, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import { noSendOnRestoredVolume, queueRemovalsSince, removeQueuedOnVolume } from '../google/googleConnections.js';
+import { markReposSharedSince } from '../apps/gitDataSources.js';
+import { followRestoredApp } from '../apps/restoredApp.js';
 import { processAlive } from '../../domain/processAlive.js';
 
 // A dated backup directory is exactly `YYYY-MM-DD`, matching what the script
@@ -841,6 +843,8 @@ export interface RestoreDeps {
   operations: OperationRecorder;
   /** Put this installation's current settings (bot, members, model) back over the restored config, as Import and Move do. */
   reapply?: (runtimeRef: string) => Promise<void>;
+  /** Take each repo removed since the copy was made off the volume again (gitDataSources.ts `removeReposAgain`, HB-2104). */
+  removeReposAgain?: (runtimeRef: string, copiedAt: number) => Promise<string[]>;
   /**
    * A rebuild of the agent pending, in flight here or kept queued in its
    * record (the rebuild queue's rebuildPending): the restore does not begin
@@ -1020,6 +1024,7 @@ async function restoreSteps(
    * stopped and FAILED, the copy is kept on disk for recovery, and both
    * failures are named.
    */
+  const began = Date.now();
   const rollBack = async (what: string, cause: unknown, leftAsItWas: string): Promise<never> => {
     let rollbackErr: unknown;
     store.setAgentCuratedSkillsApplied(agentId, undefined);
@@ -1036,6 +1041,8 @@ async function restoreSteps(
       store.setAgentCuratedSkillsApplied(agentId, appliedCuratedSkillsBefore);
       // It was put on that night's copy, and recorded: this volume may never have had it (HB-2116).
       await noSendOnRestoredVolume({ store, provider, log }, { id: agentId, runtimeRef, image: store.getAgent(agentId)?.image });
+      // So was a repo's removal that was still owed: done on that night's copy, not on this one (HB-2104).
+      await deps.removeReposAgain?.(runtimeRef, began);
     } catch (e) {
       rethrowIfCrash(e);
       rollbackErr = e;
@@ -1214,6 +1221,9 @@ async function applyCurrentSettingsOver(deps: RestoreDeps, agentId: string, runt
   await removeQueuedOnVolume({ store, provider, log }, { id: agentId, runtimeRef, image: store.getAgent(agentId)?.image });
   // "No send" is the copy's too, or it has none (HB-2116).
   await noSendOnRestoredVolume({ store, provider, log }, { id: agentId, runtimeRef, image: store.getAgent(agentId)?.image });
+  for (const name of await deps.removeReposAgain?.(runtimeRef, Number.isFinite(copiedAt) ? copiedAt : 0) ?? []) {
+    undone.push(`${name}, a repo removed from it since that copy was made, could not be taken off again yet, so the agent may still have its files and its deploy key: that is tried again at each start. Delete that key at the git host.`);
+  }
   // The tasks Hatchabot made on it (the weekly review) are the copy's now:
   // its next build makes one again that the copy cannot hold (HB-1123), and
   // looks first by its id for one recorded after the copy (HB-1317).
@@ -1265,6 +1275,10 @@ async function applyCurrentSettingsOver(deps: RestoreDeps, agentId: string, runt
     if (res.code !== 0) throw new Error(`removing people again failed: ${redactConsoleIdentities(res.stderr).slice(-200)}`);
   }
   if (!await currentGatewayOnVolume(deps, agentId, runtimeRef)) throw new Error('The restored gateway settings do not match the current credential.');
+  // Last: a failure above puts its volume back as it was, repos, App and all.
+  const newer = markReposSharedSince(store, agentId, Number.isFinite(copiedAt) ? copiedAt : 0);
+  if (newer.length) undone.push(`${newer.join(', ')} ${newer.length === 1 ? 'was' : 'were'} shared with it after that copy was made: a rebuild puts ${newer.length === 1 ? 'it' : 'them'} on the agent again.`);
+  undone.push(...await followRestoredApp({ store, provider, log }, agentId, runtimeRef, Number.isFinite(copiedAt) ? copiedAt : 0));
   return undone;
 }
 

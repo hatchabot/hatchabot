@@ -230,7 +230,13 @@ async function importAgentFile(file) {
       const askedNote = asked.length
         ? ` Its copy asked for ${asked.length === 1 ? 'a folder' : `${asked.length} folders`} of this machine${which}, given to it only once you add ${asked.length === 1 ? 'it' : 'them'}: its Data tab lists ${asked.length === 1 ? 'it' : 'them'}.`
         : '';
-      toast(`${data.name} restored — booting${envLeft || askedNote ? '.' : ''}${envLeft}${askedNote}`, envLeft || askedNote ? 45000 : undefined);
+      // And the Google accounts it came with that are not attached to it here (HB-2135).
+      const google = data.googleToAttach || [], oneAccount = google.length === 1;
+      const googleNote = google.length
+        ? ` Its Google account${oneAccount ? '' : 's'} ${google.join(', ')} ${oneAccount ? 'is' : 'are'} not attached to it here: connect ${oneAccount ? 'it' : 'each'} under Settings → Connections if it is not yet, then attach it on the agent’s Data tab (Connections).`
+        : '';
+      const notes = `${envLeft}${googleNote}${askedNote}`;
+      toast(`${data.name} restored — booting${notes ? '.' : ''}${notes}`, notes ? 45000 : undefined);
     }
     await refresh(true);
   } catch (e) { if (session.ok()) toast(e.message, 30000); }
@@ -522,8 +528,11 @@ async function downloadAgent(id, name) {
     document.body.append(link); link.click(); link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
     const dropped = (res.headers.get('x-hatchabot-dropped') || '').split(',').map(k => V2_CHAN_LABEL[k.trim()]).filter(Boolean);
-    const omissions = dropped.length ? ` Left out of this file: ${dropped.join(', ')}.` : '';
-    toast(`Saved ${file}.${omissions} "${name}" is stopped here.${purpose === 'run-elsewhere' ? ' Keep it stopped here while the copy runs elsewhere.' : ''}`, 8000);
+    // Its settings, variables and key files that stay here, in the server's words (HB-2133).
+    const own = decodeURIComponent(res.headers.get('x-hatchabot-left-out') || '');
+    const left = [dropped.join(', '), own].filter(Boolean).join('; ');
+    const omissions = left ? ` Left out of this file: ${left}.` : '';
+    toast(`Saved ${file}.${omissions} "${name}" is stopped here.${purpose === 'run-elsewhere' ? ' Keep it stopped here while the copy runs elsewhere.' : ''}`, own ? 30000 : 8000);
   }, {
     question: async signal => {
       const agent = v2Find(id);

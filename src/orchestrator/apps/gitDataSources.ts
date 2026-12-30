@@ -6,7 +6,7 @@
  * lifecycle/provision.ts.)
  */
 import { createHash } from 'node:crypto';
-import { buildGitRemovalScript, buildGitSyncScript, buildPublicGitSyncScript, gitSyncReason, isPublicGitUrl } from './gitSource.js';
+import { GIT_SYNC_TIMEOUT_MS, buildEndDownloadScript, buildGitRemovalScript, buildGitSyncScript, buildPublicGitSyncScript, gitSyncReason, isPublicGitUrl } from './gitSource.js';
 import { keyedLock } from '../../util/queues.js';
 import type { Store } from '../../store/store.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
@@ -64,7 +64,7 @@ export async function syncGitDataSources(
         const now = store.getDataSource(agentId, d.id);
         if (!now || now.secretRef !== d.secretRef || now.repoUrl !== d.repoUrl) return undefined;
         // A deploy key rides in the script: over stdin, off every command line (2026-09-30).
-        return provider.execShell(runtimeRef, script, publicRepo ? undefined : { secret: true });
+        return provider.execShell(runtimeRef, script, { timeoutMs: GIT_SYNC_TIMEOUT_MS, ...(publicRepo ? {} : { secret: true }) });
       });
       if (!res) {
         log('datasource.git_sync_skipped', { agentId, mountName: d.mountName, why: 'removed' });
@@ -87,6 +87,15 @@ export async function syncGitDataSources(
 }
 
 /**
+ * Ends the download of a repo that is being removed, if one is under way: it
+ * holds the agent's turn for as long as it takes, and the scrub waits for that
+ * turn (HB-2103). Where it cannot be ended, the scrub waits.
+ */
+export async function endRepoDownload(provider: RuntimeProvider, runtimeRef: string, mountName: string): Promise<void> {
+  try { await provider.execShell(runtimeRef, buildEndDownloadScript(mountName)); } catch { /* the scrub waits */ }
+}
+
+/**
  * Scrub what removed repo sources left behind (store.addDataSourceRemoval):
  * the deploy key's private half in the secret store, and on the volume the
  * key file and the clone's ssh config, which let the agent keep pulling and
@@ -106,6 +115,39 @@ export async function scrubRemovedDataSources(
   opts: { settle?: boolean } = {},
 ): Promise<boolean> {
   return inGitAccessTurn(agentId, () => scrubRemovedNow(deps, agentId, runtimeRef, running, log, opts.settle !== false));
+}
+
+/**
+ * A volume put back as a copy made at `since` (a backup restored) holds the
+ * deploy key and the clone of each repo it had then (HB-2104). Those taken off
+ * this agent since come off again, here, before it can start; one that does
+ * not stays recorded, and its next start tries again: their names, for the
+ * owner to be told, as the agent may start with the key.
+ */
+export async function removeReposAgain(
+  deps: Parameters<typeof scrubRemovedDataSources>[0],
+  agentId: string,
+  runtimeRef: string,
+  since: number,
+  log: (event: string, detail: Record<string, unknown>) => void = () => {},
+): Promise<string[]> {
+  const { store } = deps;
+  const owed = new Map(store.dataSourceRemovals(agentId).map((r) => [r.id, r.secretRef]));
+  for (const r of store.dataSourcesRemovedSince(agentId, new Date(since).toISOString())) {
+    store.addDataSourceRemoval({ ...r, agentId, secretRef: owed.get(r.id) });
+  }
+  if (store.dataSourceRemovals(agentId).length) await scrubRemovedDataSources(deps, agentId, runtimeRef, false, log);
+  return store.dataSourceRemovals(agentId).flatMap((r) => r.mountName ?? []);
+}
+
+/** On the card of a repo its agent's restored copy is too old to have (HB-2104). */
+export const SHARED_SINCE_THE_COPY = 'It was shared after the backup this agent was restored from was made. A rebuild puts it on the agent.';
+
+/** The other way round: the repos that came onto the agent since the copy was made (added before it, perhaps, their key at the host later) are not on it, and their cards say so until a sync. Their names. */
+export function markReposSharedSince(store: Pick<Store, 'listDataSources' | 'setDataSourceSync'>, agentId: string, since: number): string[] {
+  const missing = store.listDataSources(agentId).filter((d) => d.kind === 'git' && Date.parse(d.onAgentSince ?? d.createdAt) >= since);
+  for (const d of missing) store.setDataSourceSync(agentId, d.id, SHARED_SINCE_THE_COPY, true);
+  return missing.map((d) => d.mountName);
 }
 
 /**

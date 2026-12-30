@@ -37,6 +37,24 @@
         tailnet = null; setupOpen = false; renderSetup();
       }
     },
+    // HB-1388: where sign-in links wait for a restart, "Use this address for links" says so; elsewhere it does not.
+    useForLinksSaysWhenARestartFinishesIt: async () => {
+      const url = 'https://box.example-tailnet.ts.net', was = appConfig, saw = tailnet;
+      const toast = () => document.getElementById('toastBox').textContent;
+      try {
+        for (const restartNeeded of [false, true]) {
+          appConfig = { ...was, appUrl: '' };
+          tailnet = { installed: true, up: true, dns: 'box.example-tailnet.ts.net', serving: true, reachable: true, url, port: 8080, proxyPort: 8094 };
+          setupOpen = true; renderSetup(); // the guide itself: the step is done, and its button is there
+          ok('done: ' + document.getElementById('setup').textContent.slice(0, 200), document.getElementById('setup').textContent.includes('Reachable at box.example-tailnet.ts.net'));
+          window.__answer = { 'POST /v1/tailscale/use-for-links': [{ body: { written: '/srv/fixture/settings', url, restartNeeded } }] };
+          document.getElementById('toastBox').textContent = '';
+          document.getElementById('tsRememberBtn').click();
+          await until(() => toast().includes('Links now use box.example-tailnet.ts.net.'));
+          eq('says a restart finishes it: ' + restartNeeded, toast().includes('Restart Hatchabot to finish: until then, sign-in links to any address it had before work too.'), restartNeeded);
+        }
+      } finally { window.__answer = {}; appConfig = was; tailnet = saw; setupOpen = false; renderSetup(); }
+    },
     // HB-1239, the owner's call (2026-11-24): serve is never moved or turned on onto a listener that did not open.
     // The guide says so, with why and what to do, and offers neither the button nor the command; a refusal for
     // that reason (the listener closed since the guide looked) offers no command either.

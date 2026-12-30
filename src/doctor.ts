@@ -414,7 +414,7 @@ export function doctorReport(f: DoctorFacts): DoctorLine[] {
     : cp.other ? { level: 'fail', text: `Something other than Hatchabot answers at ${cp.url}: its page does not name a Hatchabot version`, fix: otherFix }
     : { level: 'fail', text: `Control plane not answering at ${cp.url}${cp.error ? ` (${cp.error})` : ''}`, fix: logsFix });
   if (f.diskFreeGb !== undefined) out.push(f.diskFreeGb < 10 ? { level: f.diskFreeGb < 3 ? 'fail' : 'warn', text: `Only ${f.diskFreeGb.toFixed(1)} GB free — each agent volume grows; the image is ~2 GB`, fix: 'docker image prune; docker builder prune (never a system prune: it removes the container of every stopped or sleeping agent too); delete runtime images nothing uses (Settings → Advanced → Runtime images) and old backup sets (Settings → Backups); move backups to a NAS (HATCHABOT_BACKUP_DIR)' } : { level: 'ok', text: `${f.diskFreeGb.toFixed(0)} GB free` });
-  if (!f.backups.lastSet) out.push({ level: 'warn', text: `No backup set in ${f.backups.dir} yet`, fix: `${mac ? 'launchctl start com.hatchabot.backup' : 'systemctl --user start hatchabot-backup'} (or wait for 03:30); scripts/restore-drill.sh proves a set restores` });
+  if (!f.backups.lastSet) out.push({ level: 'warn', text: `No backup set in ${f.backups.dir} yet`, fix: `${mac ? 'launchctl start com.hatchabot.backup' : 'systemctl --user start hatchabot-backup'} (or wait for the nightly one, at about 4 in the morning); scripts/restore-drill.sh proves a set restores` });
   else if ((f.backups.ageDays ?? 0) > 2) out.push({ level: 'warn', text: `Last backup set is ${f.backups.ageDays} days old (${f.backups.lastSet})`, fix: backupLog });
   // A set can exist and still be partial: judged by its run's own record,
   // not the directory (review, 2026-09-29).

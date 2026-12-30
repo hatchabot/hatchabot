@@ -127,6 +127,31 @@ function filterPairingDatabase(file, carried) {
   } finally { db.close(); }
 }
 
+// A key file OpenClaw reads beside its settings (dotenv), less the lines that
+// stay behind. Null when line by line nothing can say what it holds: it is not
+// UTF-8 text (UTF-16, say), or a value is not on the line of its name, or runs on.
+function keyLines(bytes, stays) {
+  if (bytes.includes(0)) return null;
+  try { new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return null; }
+  const kept = [];
+  let bare = false;
+  for (const line of bytes.toString('latin1').split(/(?<=\r\n|\n|\r(?!\n))/)) {
+    if (bare && /^\s*['"`]/.test(line)) return null;
+    const [, name, value = ''] = /^\s*(?:export\s+)?([\w.-]+)(?:\s*=|:(?=\s))[ \t]*([^\r\n]*)/.exec(line) ?? [];
+    if (/^['"`]/.test(value) && !/^(['"`])(?:\\\1|(?!\1).)*\1\s*(?:#.*)?$/.test(value)) return null;
+    if (line.trim()) bare = !!name && !value.trim();
+    if (!stays(line, name, /^(['"`]?)(.*)\1\s*(?:#.*)?$/.exec(value)?.[2].trim())) kept.push(line);
+  }
+  return kept.join('');
+}
+
+// The apps OpenClaw talks through, as its variables begin. What one of them
+// keeps its token in stays behind with it.
+const CHAT_APPS = ['telegram', 'discord', 'slack', 'matrix', 'mattermost', 'msteams', 'googlechat', 'signal', 'whatsapp', 'irc', 'line', 'feishu', 'zalo', 'twitch', 'nostr', 'nextcloud_talk', 'synology_chat', 'tlon', 'bluebubbles'];
+const appOf = name => /(?:TOKEN|SECRET|PASSWORD|PRIVATE_KEY)$/.test(name) ? CHAT_APPS.find(app => name.startsWith(app.toUpperCase() + '_')) : undefined;
+// A bot's token by its look, whoever's: Telegram's, Slack's, Discord's.
+const BOT_TOKEN = /\d{6,}:[\w-]{30,}|\bx(?:ox[a-z]|app)-[\w-]{10,}|\b[\w-]{23,28}\.[\w-]{6,7}\.[\w-]{27,}\b/;
+
 function stagingFull(err) {
   // SQLite reports SQLITE_FULL (13), including during backup or VACUUM.
   return err.code === 'ENOSPC' || err.code === 'EDQUOT' || (err.errcode & 255) === 13;
@@ -151,7 +176,7 @@ async function archive() {
     throw Error('Its image chooses its own OpenClaw settings file (OPENCLAW_CONFIG_PATH), which a copy cannot carry. Take OPENCLAW_CONFIG_PATH out of its image and keep its settings in openclaw.json, then Rebuild it and try again.');
   }
   const [root, operation, settings, ...excludes] = process.argv.slice(1);
-  const { slug, purpose, stateRoot, workspace, registrationOnly, telegram, telegramDigest, selector, standardEnv, allowedEnv } = JSON.parse(settings);
+  const { slug, purpose, stateRoot, workspace, registrationOnly, telegram, telegramDigest, selector, standardEnv, allowedEnv, appDigests = [] } = JSON.parse(settings);
   const volume = fs.realpathSync(root);
   const temp = require('node:os').tmpdir();
   let stage, staged = false;
@@ -275,6 +300,16 @@ async function archive() {
     if (allowedEnv?.some(name => omitted.has(name))) throw Error('Channel environment references changed. Download a new copy.');
     const token = active?.env?.vars?.TELEGRAM_BOT_TOKEN ?? active?.env?.TELEGRAM_BOT_TOKEN;
     const telegramEnv = telegram && typeof token === 'string' && require('node:crypto').createHash('sha256').update(token).digest('hex') === telegramDigest;
+    // What a chat app's variable is called, or holds its token, stays behind
+    // (HB-1782). One of another value, for a script of the agent's own say,
+    // stays with them, and is named for its owner (HB-2133).
+    const staying = new Set([...standardEnv, ...omitted, 'OPENCLAW_CONFIG_PATH']);
+    const isAppToken = value => typeof value === 'string' && [...appDigests, telegramDigest].includes(require('node:crypto').createHash('sha256').update(value).digest('hex'));
+    // In a longer text too: https://api.telegram.org/bot<token>/sendMessage, or a comment that ends with it.
+    const holdsToken = text => typeof text === 'string' && (BOT_TOKEN.test(text) ||
+      text.split(/[^\w.:-]+/).some(word => [word, word.replace(/^bot/, '')].some(w => isAppToken(w) || isAppToken(w.replace(/^[.:-]+|[.:-]+$/g, '')))));
+    const staysBehind = name => { const app = appOf(name); return staying.has(name) || (!!app && !carried.has(app.replaceAll('_', '-'))); };
+    const left = { names: new Set(), files: [], apps: new Set() };
     const files = [];
     const destinations = [legacy, modern].filter(name => configs.has(name));
     if (!primary && selected) destinations.push(fs.existsSync(path.join(volume, '.openclaw')) ? modern : legacy);
@@ -285,7 +320,10 @@ async function archive() {
         config = { agents: config.agents?.entries ? { entries: { [slug]: entry } } : { list: [{ id: slug, ...entry }] } };
       } else {
         for (const kind of Object.keys(config.channels ?? {})) {
-          if (!carried.has(kind.toLowerCase())) delete config.channels[kind];
+          if (carried.has(kind.toLowerCase())) continue;
+          delete config.channels[kind];
+          // Hatchabot's own three are said to stay where they are listed.
+          if (!['telegram', 'slack', 'discord', 'defaults'].includes(kind.toLowerCase())) left.apps.add(kind);
         }
         if (carried.has('telegram') && config.channels?.telegram) {
           // Restore recreates the sole account. Carry its effective settings as
@@ -304,7 +342,12 @@ async function archive() {
           return !kind || (carried.has(kind) && (kind !== 'telegram' || !b.match.accountId || b.match.accountId === telegram));
         });
         for (const env of [config.env, config.env?.vars]) {
-          for (const key of [...standardEnv, ...omitted, 'OPENCLAW_CONFIG_PATH']) delete env?.[key];
+          for (const key of Object.keys(env ?? {})) {
+            if (!staysBehind(key) && !holdsToken(env[key])) continue;
+            // Its settings file is the one in the copy, wherever it was.
+            if (key !== 'OPENCLAW_CONFIG_PATH' && !isAppToken(env[key])) left.names.add(key);
+            delete env[key];
+          }
         }
       }
       const file = path.join(stage, name);
@@ -313,7 +356,25 @@ async function archive() {
       fs.utimesSync(file, 0, 0);
       files.push(name);
     }
-    const args = ['cz', ...excludes, '--exclude=./.env', '--exclude=./.openclaw/.env'];
+    const keyFiles = ['.env', '.openclaw/.env', '.config/openclaw/gateway.env'];
+    for (const name of keyFiles) {
+      const stat = fs.lstatSync(path.join(volume, name), { throwIfNoEntry: false });
+      if (!stat) continue;
+      const named = new Set();
+      const kept = !stat.isFile() || stat.size > 2 ** 20 ? null : keyLines(fs.readFileSync(path.join(volume, name)), (line, variable, value) => {
+        if (!holdsToken(line) && !(variable && staysBehind(variable)) && !line.split(/[^\w.:-]+/).some(word => staying.has(word))) return false;
+        if (variable && !isAppToken(value)) named.add(variable);
+        return true;
+      });
+      if (kept === null) { left.files.push((stateRoot === '/home/node' ? '~/.openclaw/' : '~/') + name); continue; }
+      for (const variable of named) left.names.add(variable);
+      const file = path.join(stage, name);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, kept, { encoding: 'latin1', mode: 0o600 });
+      fs.utimesSync(file, 0, 0);
+      files.push(name);
+    }
+    const args = ['cz', ...excludes, ...keyFiles.map(name => '--exclude=./' + name)];
     const measuring = operation !== 'write';
     try { await stagePairing(volume, stage, stateRoot, carried, approvalStems, args, files, measuring); }
     catch (err) {
@@ -321,8 +382,9 @@ async function archive() {
       throw Error('The channel pairing data could not be read for the portable copy.');
     }
     staged = true;
+    const report = bytes => fs.writeFileSync(1, JSON.stringify({ bytes, omittedEnv: [...omitted], telegramEnv: !!telegramEnv, leftOut: { names: [...left.names], files: left.files, apps: [...left.apps] } }));
     if (operation === 'inspect') {
-      fs.writeFileSync(1, JSON.stringify({ bytes: 0, omittedEnv: [...omitted], telegramEnv: !!telegramEnv }));
+      report(0);
       return;
     }
     for (const name of hidden) {
@@ -336,9 +398,10 @@ async function archive() {
     if (measuring) tar.stdout.on('data', chunk => { bytes += chunk.length; });
     await new Promise((resolve, reject) => {
       tar.once('error', reject);
-      tar.once('close', code => code === 0 ? resolve() : reject(Error('Could not read the complete volume archive.')));
+      // Measured while the agent works, 1 says a file changed as it was read: the size is an estimate then anyway (HB-2136).
+      tar.once('close', code => code === 0 || (measuring && code === 1) ? resolve() : reject(Error('Could not read the complete volume archive.')));
     });
-    if (measuring) fs.writeFileSync(1, JSON.stringify({ bytes, omittedEnv: [...omitted], telegramEnv: !!telegramEnv }));
+    if (measuring) report(bytes);
   } catch (err) {
     if (!staged && stagingFull(err)) {
       throw Error(`The archive helper's temporary disk (${temp}) is full. It needs space to stage the portable copy.`);

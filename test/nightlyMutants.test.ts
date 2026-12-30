@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 // @ts-expect-error — a plain .mjs script, no types
-import { keyOf, refused, shuffled, sites } from '../scripts/nightly-mutants.mjs';
+import { copyCheckout, keyOf, refused, shuffled, sites } from '../scripts/nightly-mutants.mjs';
 
 /**
  * scripts/nightly-mutants.mjs: which changes it makes, and which files it leaves
@@ -44,5 +46,18 @@ describe('the nightly mutation check', () => {
     expect(shuffled(list, '2026-12-24')).not.toEqual(shuffled(list, '2026-12-25'));
     const at = (source: string) => keyOf('a.ts', (sites(source) as Site[])[0]);
     expect(at('const a = x < 3;')).toBe(at('\n\nconst a = x < 3;'));
+  });
+
+  it('tests a whole copy of the checkout: a test that reads docker/ or install.sh does not fail there', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hb-nightly-copy-'));
+    const tracked = (cwd: string) => execFileSync('git', ['ls-files', '-z'], { cwd, encoding: 'utf8' }).split('\0').filter(Boolean);
+    try {
+      copyCheckout(dir);
+      const there = new Set(tracked(dir));
+      expect(tracked(REPO).filter((f) => existsSync(join(REPO, f)) && !there.has(f))).toEqual([]);
+      for (const f of ['docker/Dockerfile.runtime', 'install.sh', 'README.md', '.gitignore']) expect(there.has(f), f).toBe(true);
+      expect([...there].filter((f) => f.startsWith('node_modules'))).toEqual([]);
+      expect(existsSync(join(dir, 'node_modules', 'vitest'))).toBe(true);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

@@ -627,6 +627,11 @@ export function noteCopy(store: Pick<Store, 'agentHold' | 'getAgent' | 'setAgent
 }
 const withoutBot = (store: Pick<Store, 'agentHold'>, agentId: string, at: string): boolean => (store.agentHold(agentId, 'copy-without-bot') ?? '').split(' ').includes(at);
 
+/** Its bot was left to its copies as it was taken off the agent (HB-2200): the next one it is given is with none of them. */
+export function noteBotLeft(store: Pick<Store, 'setAgentHold'>, agent: { id: string; exportedAt?: string }): void {
+  if (agent.exportedAt) store.setAgentHold(agent.id, 'copy-without-bot', agent.exportedAt);
+}
+
 /** No copy made since it last ran, nor the move it left by, took its Telegram bot (`noteCopy`): the bot is still this machine's to give to another agent. */
 export const botStayed = (store: Pick<Store, 'agentHold'>, agent: { id: string; exportedAt?: string }): boolean => !!agent.exportedAt && withoutBot(store, agent.id, agent.exportedAt);
 
@@ -634,7 +639,7 @@ export const botStayed = (store: Pick<Store, 'agentHold'>, agent: { id: string; 
  * Its bot may still be answering from the other Docker: an agent held there,
  * whose container on the Docker that has its volume comes back at that
  * Docker's start and polls its bot. Archive and Delete do not give such a
- * bot to the pool, as for a downloaded copy (archive.ts `leaveBotToCopy`),
+ * bot to the pool, as for a downloaded copy (channels/leaveBot.ts `leaveBotToCopy`),
  * or the next agent here would poll it too (review 1 #5). Not once its owner
  * chose "Rebuild here, empty" (HB-1741): that choice was asked with the
  * words to stop its container on the other Docker first, and its rebuild
@@ -645,6 +650,15 @@ export function botMayAnswerElsewhere(store: Pick<Store, 'agentHold'>, agentId: 
   const hold = dockerHoldOf(store, agentId);
   return !!hold && !hold.here;
 }
+
+/**
+ * What may be answering on the agent's Telegram bot elsewhere, so that the
+ * bot is not given to the next agent here as it leaves this one: its
+ * container on its other Docker, or a downloaded copy that took the bot.
+ * Asked before the agent is stopped for it: one that runs here has it.
+ */
+export const botElsewhere = (store: Pick<Store, 'agentHold'>, agent: { id: string; exportedAt?: string; state: string }): OthersElsewhere =>
+  botMayAnswerElsewhere(store, agent.id) ? 'held' : copyElsewhere(agent) && !botStayed(store, agent) ? 'a copy was downloaded' : false;
 
 /** The error a setup or a rebuild refused by the hold throws, with its words. */
 export class DockerHeldError extends Error {

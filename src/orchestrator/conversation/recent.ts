@@ -59,25 +59,13 @@ export interface RecentRecord {
 // ---------------------------------------------------------------------------
 
 /**
- * Reads the last message of each named conversation (KEYS_B64: a base64 JSON
- * list of session keys), in the agent's container. 2026.9 keeps transcripts
- * in the agent's SQLite (`transcript_events` by `session_nodes.current_session_id`,
- * newest by the (session_id, seq) primary key); 2026.7 in `sessions/<id>.jsonl`
- * (only its tail is read). The inbound context OpenClaw puts above a channel
- * message (`Conversation info ⟦openclaw:ctx⟧` and friends) is taken off here,
- * keeping the sender's id and name from it; everything else about the text is
- * cleaned by `cleanPreview` on this side. Prints `{"v":1,"s":{key:{…}},"f":[keys it could not read]}`.
+ * What a transcript message says, for the scripts that run in the agent's
+ * container (RECENT_SCRIPT here, SEARCH_SCRIPT in search.ts): `usable(m)`, its
+ * text when a person or the agent said it (null for OpenClaw's own entries),
+ * and `unwrap(t)`, that text without the inbound context OpenClaw puts above a
+ * channel message, with the sender it names.
  */
-export const RECENT_SCRIPT = String.raw`
-// hatchabot-recent
-const fs = require("fs"), path = require("path");
-let zlib = null; try { zlib = require("zlib"); } catch {}
-const env = process.env;
-const root = (env.AGENTS_DIR || "/home/node/.openclaw/agents") + "/" + env.SLUG; // AGENTS_DIR: tests only
-let keys = []; try { keys = JSON.parse(Buffer.from(env.KEYS_B64 || "", "base64").toString("utf8")); } catch {}
-if (!Array.isArray(keys)) keys = [];
-keys = keys.filter((k) => typeof k === "string" && k.length < 300).slice(0, 40);
-const NL = String.fromCharCode(10);
+export const MESSAGE_TEXT_SCRIPT = String.raw`const NL = String.fromCharCode(10);
 const MARK = "⟦openclaw:ctx⟧";
 const textOf = (c) => typeof c === "string" ? c : Array.isArray(c)
   ? c.map((p) => !p ? "" : p.type === "text" ? p.text : /image/.test(p.type || "") ? "[image]" : "").filter(Boolean).join(NL) : "";
@@ -126,7 +114,28 @@ const usable = (m) => {
   // finished background task) is nobody's line; a web-app line is a person's.
   if (m.role === "user" && m.provenance && !/^\s*\[[^\]\n]{1,60} via the web app(?:; message [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\]/.test(raw)) return null;
   return raw;
-};
+};`;
+
+/**
+ * Reads the last message of each named conversation (KEYS_B64: a base64 JSON
+ * list of session keys), in the agent's container. 2026.9 keeps transcripts
+ * in the agent's SQLite (`transcript_events` by `session_nodes.current_session_id`,
+ * newest by the (session_id, seq) primary key); 2026.7 in `sessions/<id>.jsonl`
+ * (only its tail is read). The inbound context OpenClaw puts above a channel
+ * message (`Conversation info ⟦openclaw:ctx⟧` and friends) is taken off here,
+ * keeping the sender's id and name from it; everything else about the text is
+ * cleaned by `cleanPreview` on this side. Prints `{"v":1,"s":{key:{…}},"f":[keys it could not read]}`.
+ */
+export const RECENT_SCRIPT = String.raw`
+// hatchabot-recent
+const fs = require("fs"), path = require("path");
+let zlib = null; try { zlib = require("zlib"); } catch {}
+const env = process.env;
+const root = (env.AGENTS_DIR || "/home/node/.openclaw/agents") + "/" + env.SLUG; // AGENTS_DIR: tests only
+let keys = []; try { keys = JSON.parse(Buffer.from(env.KEYS_B64 || "", "base64").toString("utf8")); } catch {}
+if (!Array.isArray(keys)) keys = [];
+keys = keys.filter((k) => typeof k === "string" && k.length < 300).slice(0, 40);
+${MESSAGE_TEXT_SCRIPT}
 let sqlite = null; try { sqlite = require("node:sqlite"); } catch {}
 const dbf = path.join(root, "agent", "openclaw-agent.sqlite");
 const jsonf = path.join(root, "sessions", "sessions.json");
@@ -274,7 +283,7 @@ export function parseRecentRead(stdout: string): Record<string, { role: 'user' |
 
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F​-‏‪-‮⁦-⁩﻿]/g;
-const oneLine = (s: string) => s.replace(CONTROL, '').replace(/\s+/g, ' ').trim();
+export const oneLine = (s: string) => s.replace(CONTROL, '').replace(/\s+/g, ' ').trim();
 
 /**
  * A message as one plain line: no Hatchabot web-app marker, no OpenClaw
@@ -430,6 +439,26 @@ function readable(record: RecentRecord, viewer: RecentViewer): Array<[string, Re
   return all.filter(([key]) => viewer.keys.includes(key));
 }
 
+/** Who said a line of conversation `key`, for this viewer; undefined when nobody can say. */
+export function speakerOf(
+  key: string,
+  line: Pick<RecentLine, 'role' | 'senderId' | 'senderName'>,
+  viewer: RecentViewer,
+  people: RecentPeople,
+): { by: 'you' | 'person' | 'agent'; name?: string } | undefined {
+  if (line.role === 'assistant') return { by: 'agent' };
+  // A person's line: whose?
+  const own = people.byKey.get(key);
+  if (own) return own.userId === viewer.userId ? { by: 'you' } : { by: 'person', name: own.name || 'Someone' };
+  if (isPersonalKey(key)) return undefined; // someone's own conversation we cannot place: say nothing
+  if (line.senderId) {
+    const who = people.byChannelId.get(line.senderId);
+    return who?.userId === viewer.userId ? { by: 'you' } : { by: 'person', name: who?.name || line.senderName || 'Someone' };
+  }
+  // Typed at the console (no channel envelope): only the owner reaches these conversations.
+  return viewer.kind === 'owner' ? { by: 'you' } : undefined;
+}
+
 /**
  * The line this viewer is shown for an agent, or undefined. Only from a
  * conversation they could read in its console; a speaker nobody can name is
@@ -440,18 +469,8 @@ export function previewFor(record: RecentRecord | undefined, viewer: RecentViewe
   const [key, line] = readable(record, viewer)[0] ?? [];
   if (!key || !line) return undefined;
   if (line.task) return { at: line.at, by: 'task', task: line.task, text: line.role === 'assistant' ? line.text : '' };
-  if (line.role === 'assistant') return { at: line.at, by: 'agent', text: line.text };
-  // A person's line: whose?
-  const own = people.byKey.get(key);
-  if (own) return own.userId === viewer.userId ? { at: line.at, by: 'you', text: line.text } : { at: line.at, by: 'person', name: own.name || 'Someone', text: line.text };
-  if (isPersonalKey(key)) return undefined; // someone's own conversation we cannot place: say nothing
-  if (line.senderId) {
-    const who = people.byChannelId.get(line.senderId);
-    if (who?.userId === viewer.userId) return { at: line.at, by: 'you', text: line.text };
-    return { at: line.at, by: 'person', name: who?.name || line.senderName || 'Someone', text: line.text };
-  }
-  // Typed at the console (no channel envelope): only the owner reaches these conversations.
-  return viewer.kind === 'owner' ? { at: line.at, by: 'you', text: line.text } : undefined;
+  const who = speakerOf(key, line, viewer, people);
+  return who && { at: line.at, ...who, text: line.text };
 }
 
 /** The one dim line under a row: a Alerts state first, else who said what, else the task that ran. */

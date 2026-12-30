@@ -486,6 +486,12 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   // When an attachment's "no send" was put in place in the agent itself (HB-2116). NULL on every row from before: no release
   // before this one did, whatever gmail_no_send said. An older release after a rollback leaves it (noSendInPlace, connectionStore.ts).
   { n: 162, additive: true, sql: `ALTER TABLE agent_connections ADD COLUMN no_send_at TEXT` },
+  // Since when a repo has been whole on its agent (HB-2104): a backup from before then does not hold it. One from before this step: since it was added.
+  { n: 163, additive: true, sql: `ALTER TABLE data_sources ADD COLUMN on_agent_since TEXT`, backfill: `UPDATE data_sources SET on_agent_since = created_at` },
+  // A task told on the phone when it runs that runs once, by its name, as OpenClaw deletes it then (HB-2120); and since when it
+  // is gone with its run history not read yet. An older release ignores both, and forgets such a task as it always did.
+  { n: 164, additive: true, sql: `ALTER TABLE cron_notes ADD COLUMN once_name TEXT` },
+  { n: 165, additive: true, sql: `ALTER TABLE cron_notes ADD COLUMN gone_at_ms INTEGER` },
   // ↑ Append the next step above this line, with the next number. Then run
   //   test/schemaVersion.test.ts: it prints the fingerprint line to record.
 ];
@@ -501,6 +507,7 @@ export const TABLE_FIRST_STEP: Readonly<Record<string, number>> = {
   console_image_digests: 125, public_cleanup: 125,
   adoption_recovery: 135, move_cancellations: 135, move_offers: 135, move_request_leases: 135,
   adopt_task_routes: 155, member_access_intents: 155, member_unlink_epochs: 155,
+  data_source_removed: 163,
 };
 
 /** Where a database stands against a step list. */

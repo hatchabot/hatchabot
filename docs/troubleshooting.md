@@ -84,7 +84,7 @@ Covers: talking to an agent by voice in the browser, and Telegram voice notes.
 
 Covers: the runtime images agents run on: OpenClaw versions, pins and candidates, base and derived images, and images with extra packages.
 
-## [Moves, copies and adopts](troubleshooting/moves-copies-and-adopts.md)
+## [Moves, copies and adopts (part 1 of 2)](troubleshooting/moves-copies-and-adopts.md)
 
 Covers: moving an agent to another machine or Hatchabot, exports and imports, clones and new children, templates, and adopting an agent from OpenClaw.
 
@@ -115,3 +115,5 @@ Covers: the web app itself: the home screen, Alerts, dialogs and settings, icons
 ## [Releases, CI and live tests](troubleshooting/releases-ci-and-live-tests.md)
 
 Covers: for whoever works on Hatchabot: releasing, CI and the gates, and the live tests.
+
+## [Moves, copies and adopts (part 2 of 2)](troubleshooting/moves-copies-and-adopts-2.md)

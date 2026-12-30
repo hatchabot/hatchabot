@@ -27,7 +27,9 @@ mkdir -p "$CACHE"
 
 # No input: with an open stdin the lxc client can sit forever (it did here,
 # and in clean-install-test.sh, 2026-10-08).
-L() { if id -nG | grep -qw lxd; then lxc "$@" </dev/null; else sg lxd -c "lxc $(printf '%q ' "$@")" </dev/null; fi; }
+# Quoted for any sh: sg gives its command to /bin/sh, which reads bash's own $'…'
+# (what printf %q makes of a word of several lines) as something else (HB-2252).
+L() { if id -nG | grep -qw lxd; then lxc "$@" </dev/null; else local w c=lxc q="'"; for w; do c+=" '${w//$q/$q\\$q$q}'"; done; sg lxd -c "$c" </dev/null; fi; }
 WORK="$(mktemp -d)"
 cleanup() { L delete "$VM" --force >/dev/null 2>&1 || true; L image delete "$ALIAS-base" >/dev/null 2>&1 || true; rm -rf "$WORK"; }
 trap cleanup EXIT

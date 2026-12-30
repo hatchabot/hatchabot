@@ -1,3 +1,4 @@
+import { isLiveEnv } from '../../config/liveSettings.js';
 import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import { tailnetInfo, type HeldAddress, type TailnetInfo } from '../../ops/tailnet.js';
 
@@ -75,7 +76,8 @@ export interface AppAddressDeps {
  * whose `stop` clears it.
  */
 let writtenInThisProcess: string | undefined;
-export const publicUrlWritten = (): string | undefined => writtenInThisProcess;
+/** `env`: whose settings the reader judges by; one that is not this process's own (a test's) has none written. */
+export const publicUrlWritten = (env?: NodeJS.ProcessEnv): string | undefined => !env || isLiveEnv(env) ? writtenInThisProcess : undefined;
 
 export function createAppAddress(deps: AppAddressDeps): AppAddress {
   writtenInThisProcess = undefined;

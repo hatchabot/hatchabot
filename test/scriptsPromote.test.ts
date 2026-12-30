@@ -21,6 +21,11 @@ vi.setConfig({ testTimeout: 30_000 });
 const dirs: string[] = [];
 /** A made-up project's publish.toml, as the publish kit writes it. */
 const PUBLISH_TOML = (exclude = '"publish.toml"') => `name = "example"\npublic = "example-owner/example"\nprivate = "example-owner/example-dev"\nmode = "squash"\nexclude = [${exclude}]\n`;
+/** A stand-in for `house land`, which CI's runners do not have: it lands at once, on a remote with no rules. */
+const HOUSE = `#!/usr/bin/env bash
+[ "$*" = land ] || { echo "house: only land is expected here, not $*" >&2; exit 2; }
+git push -q origin main || { echo "house land: Could not push the branch." >&2; exit 1; }
+`;
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
 function world() {
@@ -54,6 +59,7 @@ case "$1 $2" in
   *) exit 1 ;;
 esac
 `, { mode: 0o755 });
+  writeFileSync(join(bin, 'house'), HOUSE, { mode: 0o755 });
   // The world's clock (HB-1631): git's dates and the fast lane's tag names
   // (`date -u +%Y%m%dT%H%M%SZ`) come from it, and only tick() moves it, a
   // second at a time. Both go by the second: two tags made in one second of
@@ -92,8 +98,6 @@ exec ${realDate} "$@"
   writeFileSync(join(work, 'scripts', 'promote.sh'), readFileSync('scripts/promote.sh'), { mode: 0o755 });
   // Most cases exercise other gates. The live-gate cases replace this fixture.
   writeFileSync(join(work, 'scripts', 'live.mjs'), "if (process.argv[2] !== 'gate') process.exit(1);\n");
-  // promote.sh lands through land.sh; this throwaway remote has no pull-request rule.
-  writeFileSync(join(work, 'scripts', 'land.sh'), readFileSync('scripts/land.sh'), { mode: 0o755 });
   // Its check of publish.toml against the last release tag's (HB-1492).
   writeFileSync(join(work, 'scripts', 'publisher-copy.sh'), readFileSync('scripts/publisher-copy.sh'));
   writeFileSync(join(work, 'channels.json'), '{\n  "stable": "v1.0.0",\n  "beta": "v1.0.0"\n}\n');
@@ -109,7 +113,7 @@ exec ${realDate} "$@"
   git(work, 'push', '-q', pub, 'main');
   publish('v1.1.0');
   const promote = (extra: Record<string, string> = {}, ...args: string[]) =>
-    spawnSync('bash', [join(work, 'scripts', 'promote.sh'), ...args], { cwd: work, env: { ...env, ...dates(), HATCHABOT_LAND_DIRECT: '1', HATCHABOT_DISPATCH_POLL: '0', ...extra }, encoding: 'utf8' });
+    spawnSync('bash', [join(work, 'scripts', 'promote.sh'), ...args], { cwd: work, env: { ...env, ...dates(), HATCHABOT_DISPATCH_POLL: '0', ...extra }, encoding: 'utf8' });
   const channels = () => readFileSync(join(work, 'channels.json'), 'utf8');
   /** The fast-lane tags on origin: "name commit subject". */
   const fastLane = () => git(origin, 'for-each-ref', '--format=%(refname:short) %(*objectname) %(contents:subject)', 'refs/tags/channels-*').trim();
@@ -257,7 +261,7 @@ describe('scripts/promote.sh asks CI first (it was red for eight days unseen, 20
     // Built from scratch, as every script test's environment is (review, 2026-10-09).
     const r = spawnSync('bash', [join(w.work, 'scripts', 'promote.sh'), 'v0.9.0'], {
       cwd: w.work, encoding: 'utf8', input: 'y\n',
-      env: scriptEnv(join(w.work, '..', 'home'), `${pathEntry(join(w.work, '..', 'bin'))}:/usr/bin:/bin`, { ...w.dates(), HB_CI: 'failure', HATCHABOT_LAND_DIRECT: '1', HATCHABOT_PROMOTE_REASON: 'v1.0.0 loses replies' }),
+      env: scriptEnv(join(w.work, '..', 'home'), `${pathEntry(join(w.work, '..', 'bin'))}:/usr/bin:/bin`, { ...w.dates(), HB_CI: 'failure', HATCHABOT_PROMOTE_REASON: 'v1.0.0 loses replies' }),
     });
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(w.channels()).toContain('"stable": "v0.9.0"');
@@ -272,7 +276,7 @@ describe('scripts/promote.sh asks CI first (it was red for eight days unseen, 20
     for (const reason of [undefined, '  \n ']) {
       const r = spawnSync('bash', [join(w.work, 'scripts', 'promote.sh'), 'v0.9.0'], {
         cwd: w.work, encoding: 'utf8', input: 'y\n',
-        env: scriptEnv(join(w.work, '..', 'home'), `${pathEntry(join(w.work, '..', 'bin'))}:/usr/bin:/bin`, { ...w.dates(), HATCHABOT_LAND_DIRECT: '1', HATCHABOT_PROMOTE_BACK: '1', ...(reason === undefined ? {} : { HATCHABOT_PROMOTE_REASON: reason }) }),
+        env: scriptEnv(join(w.work, '..', 'home'), `${pathEntry(join(w.work, '..', 'bin'))}:/usr/bin:/bin`, { ...w.dates(), HATCHABOT_PROMOTE_BACK: '1', ...(reason === undefined ? {} : { HATCHABOT_PROMOTE_REASON: reason }) }),
       });
       expect(r.status).toBe(1);
       expect(r.stderr).toContain('Nothing changed: promoting v0.9.0 to stable this way does not check CI and the live tests (a move back from v1.0.0). Say why in HATCHABOT_PROMOTE_REASON');
@@ -285,7 +289,7 @@ describe('scripts/promote.sh asks CI first (it was red for eight days unseen, 20
 describe('scripts/promote.sh moving a channel back with no terminal (HB-0071)', () => {
   const back = (w: ReturnType<typeof world>, input: string, extra: Record<string, string> = {}) => spawnSync('bash', [join(w.work, 'scripts', 'promote.sh'), 'v0.9.0'], {
     cwd: w.work, encoding: 'utf8', input, timeout: 20_000,
-    env: scriptEnv(join(w.work, '..', 'home'), `${pathEntry(join(w.work, '..', 'bin'))}:/usr/bin:/bin`, { ...w.dates(), HATCHABOT_LAND_DIRECT: '1', HATCHABOT_PROMOTE_REASON: 'v1.0.0 loses replies', ...extra }),
+    env: scriptEnv(join(w.work, '..', 'home'), `${pathEntry(join(w.work, '..', 'bin'))}:/usr/bin:/bin`, { ...w.dates(), HATCHABOT_PROMOTE_REASON: 'v1.0.0 loses replies', ...extra }),
   });
 
   it('nothing on stdin: refuses, saying why and how to say yes, and changes nothing', () => {
@@ -381,7 +385,7 @@ describe('scripts/promote.sh asks for the live tests (docs/live-tests.md)', () =
     const promoted = w.run({}, 'v1.2.0');
     expect(promoted.status, promoted.stdout + promoted.stderr).toBe(0);
     expect(w.channels()).toContain('"stable": "v1.2.0"');
-    expect(promoted.stdout).toMatch(/^Passed on OpenClaw 2026\.10\.2 \(capabilities, .*regress-autonomous\), newer than this release's 2026\.10\.1: counted\.$/m);
+    expect(promoted.stdout).toMatch(/^Passed on OpenClaw 2026\.10\.2 \(capabilities, .*regress-autonomous, smoke-adopt\), newer than this release's 2026\.10\.1: counted\.$/m);
   });
 
   it('records the live override even when the checker is missing', () => {
@@ -873,7 +877,7 @@ describe('scripts/promote.sh and a release tagged before it (audit, 2026-10-20)'
   };
   const back = (w: ReturnType<typeof world>, tag: string, ch = 'stable') => spawnSync('bash', [join(w.work, 'scripts', 'promote.sh'), tag, ch], {
     cwd: w.work, encoding: 'utf8', input: 'y\n',
-    env: scriptEnv(join(w.work, '..', 'home'), `${pathEntry(join(w.work, '..', 'bin'))}:/usr/bin:/bin`, { ...w.dates(), HATCHABOT_LAND_DIRECT: '1', HATCHABOT_PROMOTE_REASON: 'a made-up reason' }),
+    env: scriptEnv(join(w.work, '..', 'home'), `${pathEntry(join(w.work, '..', 'bin'))}:/usr/bin:/bin`, { ...w.dates(), HATCHABOT_PROMOTE_REASON: 'a made-up reason' }),
   });
 
   it('a tag asked again after a release put the old file back waits, so a rollback after it is held', () => {
@@ -950,7 +954,7 @@ describe('scripts/promote.sh and a release tagged before it (audit, 2026-10-20)'
     w.git(w.work, 'tag', 'v0.9.0'); w.publish('v0.9.0');
     const r = spawnSync('bash', [join(w.work, 'scripts', 'promote.sh'), 'v0.9.0'], {
       cwd: w.work, encoding: 'utf8', input: 'y\n',
-      env: scriptEnv(join(w.work, '..', 'home'), `${pathEntry(join(w.work, '..', 'bin'))}:/usr/bin:/bin`, { ...w.dates(), HATCHABOT_LAND_DIRECT: '1', HATCHABOT_PROMOTE_REASON: 'a made-up reason' }),
+      env: scriptEnv(join(w.work, '..', 'home'), `${pathEntry(join(w.work, '..', 'bin'))}:/usr/bin:/bin`, { ...w.dates(), HATCHABOT_PROMOTE_REASON: 'a made-up reason' }),
     });
     expect(r.status, r.stdout + r.stderr).toBe(0);
     const msg = w.git(w.origin, 'for-each-ref', '--format=%(contents)', 'refs/tags/channels-*');
@@ -962,7 +966,7 @@ describe('scripts/promote.sh and a release tagged before it (audit, 2026-10-20)'
     const w = world();
     const back = (ch: string) => spawnSync('bash', [join(w.work, 'scripts', 'promote.sh'), 'v1.0.0', ch], {
       cwd: w.work, encoding: 'utf8', input: 'y\n',
-      env: scriptEnv(join(w.work, '..', 'home'), `${pathEntry(join(w.work, '..', 'bin'))}:/usr/bin:/bin`, { ...w.dates(), HATCHABOT_LAND_DIRECT: '1', HATCHABOT_PROMOTE_REASON: 'a made-up reason' }),
+      env: scriptEnv(join(w.work, '..', 'home'), `${pathEntry(join(w.work, '..', 'bin'))}:/usr/bin:/bin`, { ...w.dates(), HATCHABOT_PROMOTE_REASON: 'a made-up reason' }),
     });
     const copy = () => w.publishFastLane();   // the publisher copies the fast lane
     w.git(w.work, 'tag', 'v1.0.0'); w.publish('v1.0.0');
@@ -993,24 +997,92 @@ describe('scripts/promote.sh and a release tagged before it (audit, 2026-10-20)'
   });
 });
 
-describe('scripts/promote.sh when land.sh stops waiting (audit, 2026-10-20)', () => {
-  it('exit 3: does not claim nothing changed; once the pull request merges, a re-run asks for the fast lane', () => {
+describe('scripts/promote.sh when house land does not end with the promote on main and here', () => {
+  const house = (w: ReturnType<typeof world>, body: string) => writeFileSync(join(w.bin, 'house'), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+  /** Local main as it was, with channels.json and the index clean. */
+  const takenBack = (w: ReturnType<typeof world>, start: string) => {
+    expect(w.git(w.work, 'rev-parse', 'HEAD').trim()).toBe(start);
+    expect(w.channels()).toContain('"stable": "v1.0.0"');
+    expect(w.git(w.work, 'status', '--porcelain').trim()).toBe('');
+    expect(w.fastLane()).toBe('');
+  };
+  /** The promote is on GitHub's main: once pulled, the same command asks the publisher. */
+  const goesOn = (w: ReturnType<typeof world>) => {
+    w.git(w.work, 'pull', '-q', '--ff-only', 'origin', 'main');
+    house(w, 'echo "nothing is left to land" >&2; exit 2');
+    const again = w.promote({}, 'v1.1.0');
+    expect(again.status, again.stdout + again.stderr).toBe(0);
+    expect(again.stdout).toContain('stable already points at v1.1.0 on main.');
+    expect(w.fastLane()).toMatch(/hatchabot channels: stable → v1\.1\.0$/);
+  };
+
+  it('exit 3, still waiting: does not claim nothing changed; once the pull request merges, a re-run asks for the fast lane (audit, 2026-10-20)', () => {
     const w = world();
-    // land.sh's timeout: the pull request merges later (here: at once), and it exits 3.
-    writeFileSync(join(w.work, 'scripts', 'land.sh'), '#!/usr/bin/env bash\ngit push -q origin HEAD:refs/heads/main\necho "✗ Still waiting after 45 min: https://example.invalid/pull/1 merges by itself when its checks pass." >&2\nexit 3\n', { mode: 0o755 });
+    // It stops waiting; the pull request (a branch on origin) is merged later.
+    house(w, 'git push -q origin HEAD:refs/heads/land/x\necho "house land: Still waiting after 60 minute(s)." >&2\nexit 3');
     const start = w.git(w.work, 'rev-parse', 'HEAD').trim();
     const r = w.promote({}, 'v1.1.0');
     expect(r.status).toBe(3);
     expect(r.stderr).toContain('pull request is still open');
     expect(r.stderr).toContain('run scripts/promote.sh v1.1.0 stable again');
     expect(r.stderr).not.toContain('nothing changed');
-    expect(w.git(w.work, 'rev-parse', 'HEAD').trim()).toBe(start);
-    expect(w.fastLane()).toBe('');
-    w.git(w.work, 'pull', '-q', '--ff-only', 'origin', 'main');
-    writeFileSync(join(w.work, 'scripts', 'land.sh'), readFileSync('scripts/land.sh'), { mode: 0o755 });
-    const again = w.promote({}, 'v1.1.0');
-    expect(again.status, again.stdout + again.stderr).toBe(0);
-    expect(again.stdout).toContain('stable already points at v1.1.0 on main.');
-    expect(w.fastLane()).toMatch(/hatchabot channels: stable → v1\.1\.0$/);
+    takenBack(w, start);
+    w.git(w.origin, 'update-ref', 'refs/heads/main', 'refs/heads/land/x');
+    goesOn(w);
+  });
+
+  it('exit 1 with the promote merged (local main could not follow): says it landed, exit 3, and a re-run asks for the fast lane', () => {
+    const w = world();
+    house(w, 'git push -q origin HEAD:refs/heads/main\necho "house land: The pull request is merged, but local main could not be brought to what landed." >&2\nexit 1');
+    const start = w.git(w.work, 'rev-parse', 'HEAD').trim();
+    const r = w.promote({}, 'v1.1.0');
+    expect(r.status).toBe(3);
+    expect(r.stderr).toContain("The promote landed (stable → v1.1.0 is on the dev repo's main), but this clone could not follow");
+    expect(r.stderr).not.toContain('did not land');
+    takenBack(w, start);
+    goesOn(w);
+  });
+
+  it('a clone house left somewhere else (a rebase half done) is not touched, and that is said', () => {
+    const w = world();
+    house(w, 'git push -q origin HEAD:refs/heads/main\ngit checkout -q --detach\nexit 1');
+    const r = w.promote({}, 'v1.1.0');
+    expect(r.status).toBe(3);
+    expect(r.stderr).toContain('This clone is not where the promote left it, so it was left as it is');
+    expect(spawnSync('git', ['symbolic-ref', '-q', 'HEAD'], { cwd: w.work }).status).toBe(1);
+    expect(w.git(w.work, 'rev-parse', 'main')).toBe(w.git(w.origin, 'rev-parse', 'main'));
+  });
+
+  it.each([[1, 'house land: Failed: CI / test.'], [2, 'house land: The land hook failed.']])('exit %i with nothing merged: taken back, exit 1, and no tag asks for it', (code, said) => {
+    const w = world();
+    house(w, `echo "${said}" >&2; exit ${code}`);
+    const start = w.git(w.work, 'rev-parse', 'HEAD').trim();
+    const r = w.promote({}, 'v1.1.0');
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(said);
+    expect(r.stderr).toContain('The promote did not land, and is taken back here.');
+    takenBack(w, start);
+  });
+
+  it("GitHub's main not readable after a failure: does not say either way, exit 1", () => {
+    const w = world();
+    house(w, `mv ${JSON.stringify(w.origin)} ${JSON.stringify(`${w.origin}.away`)}; exit 1`);
+    const r = w.promote({}, 'v1.1.0');
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("GitHub's main could not be read");
+    expect(w.channels()).toContain('"stable": "v1.0.0"');
+  });
+
+  it('no house command: refused before the CI wait and the commit, and nothing changes', () => {
+    const w = world();
+    rmSync(join(w.bin, 'house'));
+    // This machine has a real one, in a folder the test's PATH does not name.
+    expect(spawnSync('/bin/sh', ['-c', 'command -v house'], { env: { PATH: '/usr/bin:/bin' } }).status).not.toBe(0);
+    const start = w.git(w.work, 'rev-parse', 'HEAD').trim();
+    const r = w.promote({}, 'v1.1.0');
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('No house command, which lands the promote');
+    expect(readFileSync(join(w.root, 'gh.log'), 'utf8')).not.toContain('run list');
+    takenBack(w, start);
   });
 });

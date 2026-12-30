@@ -2,6 +2,7 @@ import { createPublicKey, verify as verifySig, type KeyObject } from 'node:crypt
 import { statSync, readFileSync } from 'node:fs';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { envSettings } from '../../config/envCatalog.js';
+import { publicUrlWritten } from '../../orchestrator/reach/appAddress.js';
 import type { Security } from '../../orchestrator/accounts/security.js';
 
 /**
@@ -63,7 +64,7 @@ export function originOf(url: string | undefined): string | undefined {
 export function verifySigninToken(
   token: string,
   key: KeyObject,
-  audience: string,
+  audience: string | readonly string[],
   nowMs = Date.now(),
 ): { ok: true; claims: SigninClaims } | { ok: false; reason: SigninRefusal } {
   if (typeof token !== 'string' || token.length > MAX_TOKEN_CHARS) return { ok: false, reason: 'malformed' };
@@ -91,8 +92,9 @@ export function verifySigninToken(
     || typeof c.nonce !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(c.nonce)) {
     return { ok: false, reason: 'malformed' };
   }
-  const mine = originOf(audience);
-  if (!mine || originOf(c.aud) !== mine) return { ok: false, reason: 'audience' };
+  const mine = [audience].flat().map(originOf).filter(Boolean);
+  const named = originOf(c.aud);
+  if (!named || !mine.includes(named)) return { ok: false, reason: 'audience' };
   if (c.exp <= c.iat || c.exp - c.iat > SIGNIN_LINK_MAX_TTL_S) return { ok: false, reason: 'lifetime' };
   const now = Math.floor(nowMs / 1000);
   if (c.iat > now + SIGNIN_LINK_SKEW_S) return { ok: false, reason: 'not-yet' };
@@ -163,8 +165,8 @@ function page(title: string, html: string): string {
  * What sign-in links are checked against, while they are on (a key file is
  * set; undefined: they are off): the origin of HATCHABOT_PUBLIC_URL as the
  * process has it, none when that is unset or no URL (they answer 503 then).
- * An address written for links since the start counts only from the next
- * restart (Use for links says so: tailscaleSetup.ts, HB-1314).
+ * An address written for links since the start counts beside it until the next
+ * restart, which drops this one (Use for links says so: tailscaleSetup.ts, HB-1388).
  */
 export function signinLinkAudience(env: NodeJS.ProcessEnv = process.env): { origin: string | undefined } | undefined {
   return env.HATCHABOT_SIGNIN_KEY_FILE?.trim() ? { origin: originOf(env.HATCHABOT_PUBLIC_URL) } : undefined;
@@ -198,8 +200,8 @@ export function registerSigninLink(app: FastifyInstance, deps: SigninLinkDeps): 
   {
     const r = readSigninKey(keyFile);
     if ('problem' in r) app.log.error({ problem: r.problem }, 'signin_link.key_unusable');
-    else if (!originOf(env.HATCHABOT_PUBLIC_URL)) app.log.error('signin_link.no_public_url: sign-in links name the address they are for; set HATCHABOT_PUBLIC_URL');
-    else app.log.info({ audience: originOf(env.HATCHABOT_PUBLIC_URL) }, 'signin_link.enabled');
+    else if (!signinLinkAudience(env)?.origin) app.log.error('signin_link.no_public_url: sign-in links name the address they are for; set HATCHABOT_PUBLIC_URL');
+    else app.log.info({ audience: signinLinkAudience(env)?.origin }, 'signin_link.enabled');
   }
 
   const send = (reply: FastifyReply, status: number, title: string, html: string) =>
@@ -234,8 +236,9 @@ export function registerSigninLink(app: FastifyInstance, deps: SigninLinkDeps): 
         return status === 400 ? spentOrExpired(reply) : send(reply, status, 'Sign-in links are not working here right now', `<p>This Hatchabot can't check sign-in links at the moment.</p>${getAnother()}`);
       };
       const key = currentKey();
-      const audience = originOf(env.HATCHABOT_PUBLIC_URL);
-      if (!key || !audience) return refuse(!key ? 'key-unusable' : 'no-public-url', 503);
+      // The address written for links since the start counts beside the one it started with, until the restart that drops the old one (HB-1388).
+      const audience = [signinLinkAudience(env)?.origin, originOf(publicUrlWritten(env))].filter((o) => o !== undefined);
+      if (!key || !audience.length) return refuse(!key ? 'key-unusable' : 'no-public-url', 503);
       const token = typeof req.query.t === 'string' ? req.query.t : '';
       const v = verifySigninToken(token, key, audience, now());
       if (!v.ok) return refuse(v.reason);

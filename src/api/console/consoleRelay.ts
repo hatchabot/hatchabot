@@ -92,7 +92,14 @@ const inflateBody = promisify(inflate);
 type GatewayResponse = { status: number; headers: IncomingHttpHeaders; body: Buffer };
 
 const TEXT_LIMIT = 32 * 1024 * 1024;
+// Binary media (images, audio, a download) is not masked and may be larger than
+// scanned text, but is held whole in memory before the reply too. So one file,
+// and all that is held for one agent at a time, takes this cap (HB-2094).
+const BINARY_LIMIT = 256 * 1024 * 1024;
 const tooLarge = 'The console text exceeds the 32 MiB size limit.';
+const tooLargeBinary = `This file, or all that is being opened from this agent at once, exceeds the ${BINARY_LIMIT / 1024 / 1024} MiB size limit.`;
+/** What is held of each gateway's answers, in bytes, until they have been sent on: many files at once count together. */
+const heldFor = new Map<string, number>();
 const undecodable = 'Hatchabot could not decode the console text.';
 
 function refusedRange(): GatewayResponse {
@@ -295,26 +302,38 @@ export function readConsoleGateway(
   return new Promise((resolve, reject) => {
     const timeout = Number(process.env.HATCHABOT_CONSOLE_TIMEOUT_MS) || 60_000;
     let ended = false;
+    const key = `${addr.host}:${addr.port}`;
+    let held = 0;
+    const hold = (bytes: number) => {
+      held += bytes;
+      const all = (heldFor.get(key) ?? 0) + bytes;
+      if (all > 0) heldFor.set(key, all); else heldFor.delete(key);
+      return all;
+    };
+    const letGo = () => { if (held) hold(-held); };
+    const fail = (err: Error) => { ended = true; letGo(); reject(err); };
     const rejectEarlyClose = () => {
-      if (!ended) reject(new Error('the gateway closed its response'));
+      if (!ended) fail(new Error('the gateway closed its response'));
     };
     const r = request({
       ...addr, path, method, headers, joinDuplicateHeaders: true,
       timeout,
     }, res => {
-      res.on('error', reject);
+      res.on('error', fail);
       const status = res.statusCode ?? 502;
       // Settings have their own smaller limit and error handling. For the
       // normal relay, decide from headers before retaining the first chunk.
       const rep = Number.isFinite(limit) ? undefined : representation(status, res.headers);
       const stop = (response: GatewayResponse) => {
         ended = true;
+        letGo();
         resolve(response);
         r.destroy();
       };
       if ([301, 302, 303, 304, 307, 308].includes(status)) return stop({ status, headers: res.headers, body: Buffer.alloc(0) });
       if (rep?.refused) return stop(refusedRange());
-      let blocks = rep?.text || Number.isFinite(limit) ? new ConsoleTextBlocks() : undefined;
+      // A file too: one Buffer kept for each piece received is some 200 bytes for a piece of one.
+      const blocks = new ConsoleTextBlocks();
       // For an untyped download, hold at most eight bytes until its signature
       // is known. An identified binary file keeps the ordinary binary limit.
       let prefix = rep?.text && method !== 'HEAD' && status < 400 && !res.headers['content-type']
@@ -322,48 +341,52 @@ export function readConsoleGateway(
         ? Buffer.alloc(8) : undefined;
       let prefixSize = 0;
       const declared = Math.max(Number(res.headers['content-length']) || 0, rep?.completeSize ?? 0);
-      const oversizedText = () => stop(status === 206 ? refusedRange() : explanation(status, tooLarge));
-      if (rep?.text) {
-        limit = TEXT_LIMIT;
-        if (!prefix && declared > limit) return oversizedText();
+      // A file is refused as an error: with its own status, a download saved the note under the file's name.
+      const refuseFile = () => stop(explanation(502, tooLargeBinary));
+      const oversized = () => limit > TEXT_LIMIT ? refuseFile() : stop(status === 206 ? refusedRange() : explanation(status, tooLarge));
+      // Not streamed through at the browser's pace: whether the caller may still
+      // see it is asked once more after the read, before the first byte.
+      if (rep) {
+        limit = rep.text ? TEXT_LIMIT : BINARY_LIMIT;
+        if (!prefix && declared > limit) return oversized();
       }
-      const chunks: Buffer[] = [];
       let size = 0;
       res.on('data', (chunk: Buffer) => {
         if (ended) return;
         size += chunk.length;
+        if (rep && hold(chunk.length) > BINARY_LIMIT) return refuseFile();
         if (prefix) {
           const copied = chunk.copy(prefix, prefixSize);
           prefixSize += copied;
           if (prefixSize < prefix.length) return;
           if (isConsoleBinary(prefix)) {
-            blocks = undefined;
-            limit = Infinity;
-          } else if (declared > limit) return oversizedText();
-          if (blocks) blocks.append(prefix);
-          else chunks.push(prefix);
+            limit = BINARY_LIMIT;
+          }
+          if (declared > limit) return oversized();
+          blocks.append(prefix);
           prefix = undefined;
           chunk = chunk.subarray(copied);
         }
         if (size > limit) {
-          if (rep?.text) return oversizedText();
+          if (rep) return oversized();
           const error = new Error('Console response exceeds its size limit.');
-          reject(error);
+          fail(error);
           r.destroy(error);
-        } else if (blocks) blocks.append(chunk);
-        else chunks.push(chunk);
+        } else blocks.append(chunk);
       });
       res.once('close', rejectEarlyClose);
       res.once('end', () => {
         if (ended) return;
         ended = true;
-        if (prefix) blocks!.append(prefix.subarray(0, prefixSize));
-        resolve({ status, headers: res.headers, body: blocks ? blocks.finish() : Buffer.concat(chunks) });
+        if (prefix) blocks.append(prefix.subarray(0, prefixSize));
+        // Held until the browser has it, or has gone.
+        if (reply.raw.destroyed) letGo(); else reply.raw.once('close', letGo);
+        resolve({ status, headers: res.headers, body: blocks.finish() });
       });
     });
     r.once('upgrade', (_res, socket) => {
       socket.destroy();
-      reject(new Error('unexpected protocol upgrade on a console HTTP request'));
+      fail(new Error('unexpected protocol upgrade on a console HTTP request'));
     });
     const cancel = () => r.destroy(new Error('the console request was cancelled'));
     reply.raw.once('close', cancel);
@@ -375,7 +398,7 @@ export function readConsoleGateway(
       reply.raw.off('close', cancel);
       rejectEarlyClose();
     });
-    r.on('error', reject);
+    r.on('error', fail);
     r.on('timeout', () => r.destroy(new Error('the gateway did not answer in time')));
     r.end(body);
   });

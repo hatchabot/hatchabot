@@ -15,7 +15,7 @@ import { registerCompression, registerHttpPolicy } from './httpPolicy.js';
 import { createOpsListener, type OpsDoor, type OpsListener } from '../ops/opsServer.js';
 import { hashPassword, newRecoveryCode, normalizeRecoveryCode } from './signIn/accountsAuth.js';
 import { loadHeldTokens, serviceIntervals, serviceRestart, startRouteBackgroundWork } from './bootSchedules.js';
-import { localAccountsForMode, loopbackIsRemote, registerAuth, registerSignInPrelude, createSignInThrottle, throttled, noteFailure, type AuthOptions } from './signIn/auth.js';
+import { localAccountsForMode, loopbackIsRemote, registerAuth, registerSignInPrelude, createSignInThrottle, throttled, noteFailure, openDoor, type AuthOptions } from './signIn/auth.js';
 import { proxyListenerState, proxyPort } from './proxyListener.js';
 import { APP_VERSION } from '../domain/appVersion.js';
 import { registerReleaseNotesRoutes } from './machine/releaseNotesRoutes.js';
@@ -455,7 +455,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
   });
 
   const power = createPower({
-    store, providerFor, trace, kickRebuild: (id, start) => queue.kickRebuild(id, { acceptStart: start.acceptStart, atTurn: start.atTurn, pause: start.pause }), isInFlight, rebuildNeedOf, isArchiving, peersNotInstalled,
+    store, providerFor, trace, kickRebuild: (id, start) => queue.kickRebuild(id, { acceptStart: start.acceptStart, atTurn: start.atTurn, pause: start.pause, keepImage: start.keepImage }), isInFlight, rebuildNeedOf, isArchiving, peersNotInstalled,
     inLimitsTurn: (id, fn) => limits.inLimitsTurn(id, fn), applyCurrentLimits: (id) => limits.applyCurrentLimits(id),
     tellMemoryBudget: (id) => limits.tellMemoryBudget(id), clearPinsWhenUp: (a) => afterStart.clearPinsWhenUp(a),
     disownPauseOnStop, hibernateDeps: () => later.hibernation.deps,
@@ -779,7 +779,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     settle: (id) => memory.history.settle(id),
     afterUp: (a) => clearPinsWhenUp(a),
     tellMemoryBudget, inLimitsTurn, applyCurrentLimits: (agentId) => applyCurrentLimits(agentId),
-    kickRebuild: (agentId) => kickRebuild(agentId), inFlight, rebuildNeedOf,
+    kickRebuild: (agentId, opts) => queue.kickRebuild(agentId, opts), inFlight, rebuildNeedOf,
     readSessions, newestActivity,
     fetchImpl: deps.oauthFetch,
     warn: (detail, msg) => { app.log.warn(detail, msg); },
@@ -956,7 +956,7 @@ export async function registerInstallSignIn(app: FastifyInstance, { env, ...opts
     const principalFromCookieHeader = await registerAuth(app, {
       ...opts, verifier, guard, publicGate: publicAccess, closePublicConsoles: consoleEvents.factorChanged,
     }, changes);
-    const sessions = { principalFromCookieHeader, publicAccess };
+    const sessions = { principalFromCookieHeader, publicAccess, ...openDoor(opts.mode, opts.password) };
     return { verifier, security: changes?.security, sessions };
   });
 }

@@ -3,7 +3,7 @@ import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { importsTook, noSendTook } from '../src/providers/mockProvider.js';
 import type { ExecResult, RuntimeProvider } from '../src/providers/provider.js';
-import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
+import { busyWaiters, clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { GOOGLE_CLIENT_REF, withConnectionLock } from '../src/orchestrator/google/googleConnections.js';
 import { createConnectionsAndAccess, type ConnectionsAndAccess } from '../src/orchestrator/google/connectionsAndAccess.js';
 import type { Agent } from '../src/domain/types.js';
@@ -1118,6 +1118,94 @@ describe('the installation\'s OAuth client', () => {
     const [c] = w.store.listConnections(OWNER);
     expect(c).toMatchObject({ email: SAM, services: ['gmail'], clientId: CLIENT_A.clientId });
     expect(await w.secrets.get(`connection/${c!.id}`)).toBe(refresh);
+  });
+});
+
+describe('a change made while something has the agent (HB-2117)', () => {
+  const removals = (w: World) => w.calls.filter((c) => c.script.includes('gog auth remove'));
+  const settled = async () => { for (let i = 0; i < 20; i++) await new Promise<void>((r) => setImmediate(r)); };
+  /** An agent held for a build that is not over, with `emails` attached and in it. */
+  const held = (w: World, emails: string[]) => {
+    const a = w.agent('a1', { state: 'REBUILDING' });
+    for (const [i, email] of emails.entries()) {
+      w.connection(`c${i}`, { email });
+      w.store.attachConnection('a1', `c${i}`, false);
+      w.store.markConnectionMaterialized('a1', `c${i}`, '2026-01-01T00:00:00.000Z');
+    }
+    return { a, release: markBusy('a1') };
+  };
+
+  it('is brought in once it is free, whoever takes it next included, and several by one sync', async () => {
+    const w = world();
+    const { a, release } = held(w, [SAM, 'kim@example.com']);
+    expect(await w.google.vault.detach(a, OWNER, 'c0')).toEqual({ detached: true, removed: false });
+    expect(await w.google.vault.disconnect(a, 'kim@example.com')).toEqual({ removed: false, detached: true });
+    w.store.setAgentState('a1', 'RUNNING');
+    release();
+    const next = markBusy('a1'); // the next in line, before anyone waiting has run
+    await settled();
+    expect(w.calls).toEqual([]);
+    next();
+    await settled();
+    expect(removals(w).map((c) => /-- "([^"]+)"/.exec(c.script)![1]).sort()).toEqual(['kim@example.com', SAM]);
+    expect(w.store.connectionRemovals('a1')).toEqual([]);
+    expect(w.calls.filter((c) => c.script.startsWith('gog auth list'))).toHaveLength(1);
+    expect(w.warned).toEqual([]);
+  });
+
+  it('stays recorded for its next start when it does not run then, and when the service stops while it waits', async () => {
+    const w = world();
+    const { a, release } = held(w, [SAM]);
+    await w.google.vault.detach(a, OWNER, 'c0');
+    w.store.setAgentState('a1', 'FAILED', 'made up');
+    release();
+    await settled();
+    const again = markBusy('a1');
+    w.connection('c9', { email: 'kim@example.com' });
+    expect(await w.google.vault.attach(a, OWNER, 'c9', true)).toEqual({ attached: true, live: false });
+    expect(busyWaiters('a1')).toBe(1);
+    w.google.stop();
+    expect(busyWaiters('a1')).toBe(0);
+    w.store.setAgentState('a1', 'REBUILDING');
+    w.store.setAgentState('a1', 'RUNNING');
+    again();
+    await settled();
+    expect(w.calls).toEqual([]);
+    expect(w.store.connectionRemovals('a1')).toEqual([SAM]);
+  });
+
+  it.each(['removed', 'attached'])('one that a running agent did not take while something had it is %s once it is free; an agent moved away is left alone', async (change) => {
+    for (const moved of [false, true]) {
+      const w = world();
+      const a = w.agent('a1', { state: 'RUNNING' });
+      w.connection('c0');
+      if (change === 'removed') w.store.attachConnection('a1', 'c0', false);
+      await w.secrets.put(GOOGLE_CLIENT_REF, JSON.stringify(CLIENT_A));
+      const release = markBusy('a1');
+      w.answer = () => ({ code: 1, stdout: '', stderr: 'made-up: the container does not answer' });
+      if (change === 'removed') expect(await w.google.vault.detach(a, OWNER, 'c0')).toEqual({ detached: true, removed: false });
+      else expect(await w.google.vault.attach(a, OWNER, 'c0', false)).toMatchObject({ attached: true, live: false });
+      if (moved) w.store.setAgentMigratedTo('a1', 'made-up machine');
+      const asked = w.calls.length;
+      w.answer = (script) => ok(script.includes('auth import') ? importsTook(script) : '');
+      release();
+      await settled();
+      if (moved) expect(w.calls).toHaveLength(asked);
+      else if (change === 'removed') expect(w.store.connectionRemovals('a1')).toEqual([]);
+      else expect(w.store.listAgentConnections('a1')[0]!.materializedAt).toBeTruthy();
+    }
+  });
+
+  it('one that failed on a free running agent is not asked again at once', async () => {
+    const w = world();
+    const a = w.agent('a1', { state: 'RUNNING' });
+    w.connection('c0');
+    w.store.attachConnection('a1', 'c0', false);
+    w.answer = () => ({ code: 1, stdout: '', stderr: 'made-up refusal' });
+    expect(await w.google.vault.detach(a, OWNER, 'c0')).toEqual({ detached: true, removed: false });
+    await settled();
+    expect(removals(w)).toHaveLength(1);
+    expect(w.store.connectionRemovals('a1')).toEqual([SAM]);
   });
 });
 

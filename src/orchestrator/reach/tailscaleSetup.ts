@@ -175,8 +175,8 @@ export function createTailscaleSetup(deps: TailscaleSetupDeps): TailscaleSetup {
       if (!out.ok) return { ok: false, refusal: { error: out.error ?? 'Could not write .env' } };
       address.use(url);   // in force now; the file is for the next restart
       trace()('app.public_url_written', { url, envPath, replaced: (out as { replaced?: boolean }).replaced === true });
-      // Everything reads it now but sign-in links, which check the address
-      // the process started with until a restart, or none (HB-1314).
+      // Everything reads it now. Sign-in links to the address the process
+      // started with go on working too, until a restart (HB-1388).
       const links = deps.signinLinkAudience?.();
       let origin: string | undefined;
       try { origin = new URL(url).origin; } catch { /* the probe's own address: always a URL */ }

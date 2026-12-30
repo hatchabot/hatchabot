@@ -77,7 +77,7 @@ Claims (all required; unknown extra fields are ignored):
 | claim   | value |
 |---------|-------|
 | `v`     | `1` |
-| `aud`   | The Hatchabot's address. Compared as an origin with `HATCHABOT_PUBLIC_URL` (scheme, host, port; case and a default port do not matter; any path is ignored), so a link minted for one tenant is refused by every other. |
+| `aud`   | The Hatchabot's address. Compared as an origin with `HATCHABOT_PUBLIC_URL` (scheme, host, port; case and a default port do not matter; any path is ignored), so a link minted for one tenant is refused by every other. After **Use for links** wrote another address, both the new one and the one Hatchabot started with are taken until the next restart, which drops the old one. |
 | `sub`   | `"owner"` — the person who owns this Hatchabot — or `"user:<name>"`: an account by its username (accounts mode; the provisioner makes the owner with their email as username) or, in identity (Google) mode, by the verified email its last Google sign-in recorded. |
 | `iat`   | Issued at, Unix seconds. |
 | `exp`   | Expires at, Unix seconds. `exp − iat` must be 1–600 (ten minutes at most). |

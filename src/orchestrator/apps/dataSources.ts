@@ -9,8 +9,9 @@ import { whileBusy } from '../coordination/busy.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { MAX_DATA_SOURCES, MAX_MOUNT_NAME, RESERVED_GIT_MOUNT_NAMES } from './dataSourceLimits.js';
 import { generateDeployKey, isPublicGitUrl, normalizeGitUrl, probeGitSource, PUBLIC_REPO_READ_ONLY } from './gitSource.js';
+import { folderNow } from '../coordination/foldersAtBuild.js';
 import { folderShare, sourceNamesTaken } from './folderShare.js';
-import { scrubRemovedDataSources, syncGitDataSources } from './gitDataSources.js';
+import { endRepoDownload, scrubRemovedDataSources, syncGitDataSources } from './gitDataSources.js';
 import { syncDataSourceDocs } from '../files/agentsMd.js';
 import { underWay } from '../../util/queues.js';
 
@@ -198,7 +199,11 @@ export function createDataSources(deps: DataSourcesDeps): DataSources {
         id, agentId: agent.id, kind: 'git', access: 'ro', mountName: git.repoName,
         repoUrl: git.httpsUrl, createdAt: new Date().toISOString(),
       });
-      if (agent.state === 'RUNNING' && agent.runtimeRef && !agentWorkRefusal(agent.id)) {
+      const up = agent.state === 'RUNNING' && !!agent.runtimeRef;
+      // On its card until it is there. While another repo's download has the agent, this one is
+      // left for a Rebuild, and nothing said so; nor after a power cut in the middle of it (HB-2103).
+      store.setDataSourceSync(agent.id, id, 'Not downloaded yet. If this stays, press Rebuild.');
+      if (up && !agentWorkRefusal(agent.id)) {
         const d = { store, secrets, provider: providerFor(agent.hostId), channel: deps.channel, log: trace(agent.id) };
         // Held busy throughout, like every other change to its files: the docs
         // sync reads AGENTS.md, works out its sections, then writes the whole
@@ -250,10 +255,16 @@ export function createDataSources(deps: DataSourcesDeps): DataSources {
   const check = async (agent: Agent, src: DataSource): Promise<SourceCheck | SourceRefusal> => {
     if (src.kind === 'folder') {
       const p = src.hostPath ?? '';
-      if (!p || !existsSync(p)) return { ok: false, reason: 'missing', message: `No such folder on this machine: ${p}` };
+      if (!p || !existsSync(p)) return { ok: false, reason: 'missing', message: `No such folder on this machine: ${p}. Put it back where it was (or plug in the drive it is on), then Rebuild: until it is there, a build leaves it out.` };
       let st; try { st = statSync(p); } catch { return { ok: false, reason: 'unreadable', message: `${p} cannot be read by the Hatchabot service.` }; }
       if (!st.isDirectory()) return { ok: false, reason: 'not-a-folder', message: `${p} is a file, not a folder.` };
       try { accessSync(p, fsConstants.R_OK | fsConstants.X_OK); } catch { return { ok: false, reason: 'unreadable', message: `${p} is there, but the Hatchabot service cannot read it. Check its permissions.` }; }
+      // What Docker left in place of a folder that was gone (before HB-2118), or a drive's mount point with the drive out:
+      // it cannot be told from an empty folder made with sudo, so it is said, and never called fine.
+      const now = folderNow(p);
+      if (now === 'empty-root') {
+        return { ok: false, reason: 'empty-root', message: `There is a folder at ${p}, but it is empty and owned by root. Docker makes one like it where a shared folder is missing, and a drive that is not plugged in leaves one too. If your files should be there: plug the drive in, or remove the empty folder (sudo rmdir "${p}") and put yours back, then Rebuild. If you made it yourself and it is meant to be empty, nothing is wrong.` };
+      }
       if (src.access === 'rw') {
         try { accessSync(p, fsConstants.W_OK); } catch { return { ok: false, reason: 'not-writable', message: `${p} can be read, but not written by the Hatchabot service, so the agent could not write there either.` }; }
       }
@@ -261,7 +272,7 @@ export function createDataSources(deps: DataSourcesDeps): DataSources {
         return { ok: false, reason: 'remote', message: `The folder is there, but "${agent.name}" runs on another machine, which cannot see this machine's folders: it is not mounted there. Move the agent here, or remove this folder.` };
       }
       const where = src.mountAtHostPath ? p : `/data/${src.mountName}`;
-      return { ok: true, message: `The folder is there and ${src.access === 'rw' ? 'readable and writable' : 'readable'}. The agent sees it at ${where} after its next Rebuild.` };
+      return { ok: true, message: `The folder is there and ${src.access === 'rw' ? 'readable and writable' : 'readable'}. The agent sees it at ${where} after its next Rebuild.${now === 'empty' ? ' It is empty now: if it is on a drive, check that the drive is plugged in.' : ''}` };
     }
     const checking = dataSourceChecks.tryEnter(src.id);
     if (!checking) return conflict('This repo is being checked already.');
@@ -291,6 +302,8 @@ export function createDataSources(deps: DataSourcesDeps): DataSources {
     store.deleteDataSource(agent.id, src.id);
     const provider = providerFor(agent.hostId);
     const running = agent.state === 'RUNNING';
+    // Whatever its state: a Rebuild downloads too.
+    if (git && agent.runtimeRef) await endRepoDownload(provider, agent.runtimeRef, src.mountName);
     const done = git
       ? await scrubRemovedDataSources({ store, secrets, provider }, agent.id, agent.runtimeRef, running, trace(agent.id))
       : true;

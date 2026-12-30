@@ -124,9 +124,9 @@ export { lastOkFrom, tokenRise, type PracticeUsageRow, type TokenIncidentRow } f
  *    agents, its state then, as JSON (coordination/dockerHold.ts, HB-1733);
  *  - `setup-purged`: its own failed first setup purged its volume, until a
  *    provision makes it or a sweep finds it (dockerHold.ts `SETUP_PURGED`);
- *  - `judged-image`: what a source switch's check judged its rebuild on, as JSON (coordination/judgedImage.ts, HB-1772); `pending-image`: the tag an import or move brings it onto, before its container, with that operation's id, as JSON (machines/tagPublish.ts, design S91); `copy-without-bot`: the times of the copies that left its Telegram bot here (coordination/dockerHold.ts `noteCopy`, HB-2132); `not-answering`: since when its gateway has not answered the sweep, and how often in a row, as JSON (lifecycle/reconcile.ts, HB-2147).
+ *  - `judged-image`: what a source switch's check judged its rebuild on, as JSON (coordination/judgedImage.ts, HB-1772); `pending-image`: the tag an import or move brings it onto, before its container, with that operation's id, as JSON (machines/tagPublish.ts, design S91); `copy-without-bot`: the times of the copies that left its Telegram bot here (coordination/dockerHold.ts `noteCopy`, HB-2132); `not-answering`: since when its gateway has not answered the sweep, and how often in a row, as JSON (lifecycle/reconcile.ts, HB-2147); `google-to-attach`: the Google accounts its copy came with that its owner has not attached here, as JSON (google/carriedAccounts.ts, HB-2135); `folders-at-build`: the shared folders its container was made without, or found empty, as JSON (coordination/foldersAtBuild.ts, HB-2118).
  */
-export type AgentHoldKind = 'app-stop' | 'class-detach' | 'class-limits' | 'model-waits-image' | 'model-apply' | 'embed-reindex' | 'skip-pool' | 'pending-joins' | 'budget-pause' | 'docs-sync' | 'first-contact' | 'download-stop' | 'knock-door' | 'ops-tools-restart' | 'ops-tools-listed' | 'bot-handover' | 'owner-start' | 'docker-elsewhere' | 'setup-purged' | 'judged-image' | 'capability-alerts' | 'owed-hook-attempt' | 'instruction-alert' | 'pending-image' | 'copy-without-bot' | 'not-answering';
+export type AgentHoldKind = 'app-stop' | 'class-detach' | 'class-limits' | 'model-waits-image' | 'model-apply' | 'embed-reindex' | 'skip-pool' | 'pending-joins' | 'budget-pause' | 'docs-sync' | 'first-contact' | 'download-stop' | 'knock-door' | 'ops-tools-restart' | 'ops-tools-listed' | 'bot-handover' | 'owner-start' | 'docker-elsewhere' | 'setup-purged' | 'judged-image' | 'capability-alerts' | 'owed-hook-attempt' | 'instruction-alert' | 'pending-image' | 'copy-without-bot' | 'not-answering' | 'google-to-attach' | 'folders-at-build';
 
 /** How a group section sorts itself: A→Z by name, or newest first. */
 export type SectionSort = 'name' | 'time' | 'activity';
@@ -744,6 +744,11 @@ export class Store {
       CREATE TABLE IF NOT EXISTS data_source_removals (
         id TEXT PRIMARY KEY, agent_id TEXT NOT NULL,
         mount_name TEXT, secret_ref TEXT, created_at TEXT NOT NULL
+      );
+      -- A repo taken off an agent, its key and clone verified gone, and when:
+      -- a backup from before then puts both back (HB-2104, as connection_removed).
+      CREATE TABLE IF NOT EXISTS data_source_removed (
+        id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, mount_name TEXT NOT NULL, repo_url TEXT, removed_at TEXT NOT NULL
       );
       -- What a restart may not lose for an agent (HB-0809; AgentHoldKind): a
       -- step one process has still to take, or a fact only it knew, kept
@@ -3629,7 +3634,7 @@ export class Store {
       secretRef: r.secret_ref ?? undefined,
       pubKey: r.pub_key ?? undefined,
       syncError: r.sync_error ?? undefined,
-      syncedAt: r.synced_at ?? undefined,
+      syncedAt: r.synced_at ?? undefined, onAgentSince: r.on_agent_since ?? undefined,
       createdAt: r.created_at,
     }));
   }
@@ -3655,15 +3660,15 @@ export class Store {
       });
   }
 
-  /** Record the outcome of a git clone/refresh. `error` undefined = success,
-   *  which also clears any previous failure. */
-  setDataSourceSync(agentId: string, id: string, error?: string): void {
+  /** Record the outcome of a git clone/refresh. `error` undefined = success, which also clears any
+   *  previous failure. `gone`: it is not on the agent (a restored copy is too old to have it, HB-2104). */
+  setDataSourceSync(agentId: string, id: string, error?: string, gone = false): void {
     // It stopped syncing, or syncs again: a Clear that names it is over; one of other repos alone stands (HB-0473).
     const was = this.getDataSource(agentId, id), cleared = this.getAgent(agentId)?.attentionAck?.split('\n') ?? [];
     if (was && !was.syncError !== !error) this.dropAttentionAckKeys(agentId, cleared.filter((k) => k.startsWith('unsynced:') && k.slice('unsynced:'.length).split(',').includes(was.mountName)));
     this.db
-      .prepare(`UPDATE data_sources SET sync_error = ?, synced_at = ? WHERE agent_id = ? AND id = ?`)
-      .run(error ?? null, new Date().toISOString(), agentId, id);
+      .prepare(`UPDATE data_sources SET sync_error = @error, synced_at = @now, on_agent_since = CASE WHEN @gone THEN NULL WHEN @error IS NULL THEN COALESCE(on_agent_since, @now) ELSE on_agent_since END WHERE agent_id = @agentId AND id = @id`)
+      .run({ error: error ?? null, now: new Date().toISOString(), gone: gone ? 1 : 0, agentId, id });
   }
 
   /** Flip a source between read-only and writable. Applies on the next rebuild
@@ -3689,9 +3694,18 @@ export class Store {
       .map((r) => ({ id: r.id, mountName: r.mount_name ?? null, secretRef: r.secret_ref ?? null, repoUrl: r.repo_url ?? null, since: r.created_at }));
   }
 
-  /** One half confirmed gone; the record goes when both are. */
+  /** The repos taken off an agent at or after `since` (an ISO time): a copy of its volume made then may hold them again (HB-2104). */
+  dataSourcesRemovedSince(agentId: string, since: string): Array<{ id: string; mountName: string; repoUrl: string | null }> {
+    return this.db.prepare(`SELECT id, mount_name AS mountName, repo_url AS repoUrl FROM data_source_removed WHERE agent_id = ? AND removed_at >= ? ORDER BY removed_at`).all(agentId, since) as Array<{ id: string; mountName: string; repoUrl: string | null }>;
+  }
+
+  /** One half confirmed gone; the record goes when both are. Off the volume, its time is kept (`data_source_removed`). */
   settleDataSourceRemoval(id: string, done: { volume?: boolean; secret?: boolean }): void {
-    if (done.volume) this.db.prepare(`UPDATE data_source_removals SET mount_name = NULL WHERE id = ?`).run(id);
+    if (done.volume) {
+      this.db.prepare(`INSERT OR REPLACE INTO data_source_removed (id, agent_id, mount_name, repo_url, removed_at)
+        SELECT id, agent_id, mount_name, repo_url, ? FROM data_source_removals WHERE id = ? AND mount_name IS NOT NULL`).run(new Date().toISOString(), id);
+      this.db.prepare(`UPDATE data_source_removals SET mount_name = NULL WHERE id = ?`).run(id);
+    }
     if (done.secret) this.db.prepare(`UPDATE data_source_removals SET secret_ref = NULL WHERE id = ?`).run(id);
     this.db.prepare(`DELETE FROM data_source_removals WHERE id = ? AND mount_name IS NULL AND secret_ref IS NULL`).run(id);
   }

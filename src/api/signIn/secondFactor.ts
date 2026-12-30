@@ -8,6 +8,7 @@ import type { Security } from '../../orchestrator/accounts/security.js';
 import { internalPrincipal } from '../principal.js';
 import { isPublic, publicClientAddress } from '../trust.js';
 import { verifyPassword } from './accountsAuth.js';
+import { asText } from './signInGuards.js';
 import type { PublicAccessApi } from '../publicAccess.js';
 import { PASSWORD_NEEDS_FACTOR } from '../publicRoutes.js';
 import { backupCodeHash, base32Encode, newBackupCode, newTotpSecret, normalizeBackupCode, otpauthUri, totpVerify } from './totp.js';
@@ -226,7 +227,7 @@ export function registerSecondFactorRoutes(app: FastifyInstance, deps: SecondFac
         try {
           const key = JSON.parse(row.data) as StoredPublicKey;
           const r = verifyAssertion(
-            { clientDataJSON: String(body.passkey.clientDataJSON ?? ''), authenticatorData: String(body.passkey.authenticatorData ?? ''), signature: String(body.passkey.signature ?? '') },
+            { clientDataJSON: asText(body.passkey.clientDataJSON), authenticatorData: asText(body.passkey.authenticatorData), signature: asText(body.passkey.signature) },
             { publicKey: key, signCount: row.signCount },
             { challenge, origins: api.origins(), rpId, requireUserVerification: uvFor(ownerId) === 'required' },
           );
@@ -282,7 +283,7 @@ export function registerSecondFactorRoutes(app: FastifyInstance, deps: SecondFac
     if (api.throttle.throttled(req, bucket, '2fa')) return reply.code(429).send({ error: 'Too many failed attempts — try again later.' });
     const row = store.listSecondFactors(ownerId, { kind: 'totp', unconfirmed: true }).find((f) => f.id === req.body?.id && !f.confirmedAt);
     const key = row ? unseal(secret, row.data) : undefined;
-    const step = key ? totpVerify(key, String(req.body?.code ?? '')) : undefined;
+    const step = key ? totpVerify(key, asText(req.body?.code)) : undefined;
     // Gone: a factor removed or reset (or another app started) since it was
     // shown cancels it. Said, not "the code is not right" (HB-0297).
     if (!row) {
@@ -336,12 +337,12 @@ export function registerSecondFactorRoutes(app: FastifyInstance, deps: SecondFac
     if (!challenge || !rpId) return reply.code(409).send({ error: 'That took too long. Start adding the passkey again.' });
     try {
       const cred = verifyRegistration(
-        { clientDataJSON: String(req.body?.clientDataJSON ?? ''), attestationObject: String(req.body?.attestationObject ?? '') },
+        { clientDataJSON: asText(req.body?.clientDataJSON), attestationObject: asText(req.body?.attestationObject) },
         { challenge, origins: api.origins(), rpId, requireUserVerification: uvFor(ownerId) === 'required' },
       );
       if (store.secondFactorByCredential(cred.credentialId)) return reply.code(409).send({ error: 'That passkey is already added.' });
       const first = real(ownerId).length === 0;
-      const label = String(req.body?.label ?? '').trim().slice(0, 60) || 'Passkey';
+      const label = asText(req.body?.label).trim().slice(0, 60) || 'Passkey';
       factors.addPasskey({ ownerId, label, credentialId: cred.credentialId, rpId, data: JSON.stringify(cred.publicKey), signCount: cred.signCount });
       app.log.warn({ ownerId, rpId, backedUp: cred.backedUp }, 'second_factor.passkey_added');
       recordChange(req, 'second_factor.added', ownerId, 'passkey');

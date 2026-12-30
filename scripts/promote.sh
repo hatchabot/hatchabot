@@ -13,7 +13,7 @@
 # when you run this. That is what lets you release several times a day
 # without a stranger's first install landing on whatever you tagged an hour
 # ago. It lands channels.json on the dev repo's main (origin, through
-# scripts/land.sh) and asks the publisher for the fast lane with a tag
+# `house land`) and asks the publisher for the fast lane with a tag
 # channels-YYYYMMDDTHHMMSSZ (UTC) on that commit: the publisher copies that
 # one file to the public repo on its next run (gated, no wait), and the
 # public repo's promote-images.yml then moves the runtime image's
@@ -34,8 +34,10 @@
 # channel is on main already (a promote landed before, or a publish.toml
 # change landed meanwhile) and only the fast-lane tag is held.
 #
-# Exit: 0 done; 1 refused; 3 the promote's pull request is still open; 4
-# publish.toml changed since the last release tag.
+# Exit: 0 done; 1 refused, or the promote did not land; 3 the promote's pull
+# request is still open, or it landed and this clone could not follow (then
+# `git pull --rebase` and the same command again); 4 publish.toml changed since
+# the last release tag.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 die() { echo "✗ $*" >&2; exit 1; }
@@ -234,6 +236,7 @@ rollback $ch $from → $to"; fi
 }
 pending_gate
 if [ "$CURRENT" = "$TAG" ]; then echo "$CH already points at $TAG on main."; fast_lane; exit 0; fi
+command -v house >/dev/null 2>&1 || die "No house command, which lands the promote (docs/releasing.md, \"Branches\"). Nothing changed."
 # The fast-lane tag goes on the promote commit, whose publish.toml is main's:
 # asked before anything lands (fast_lane asks again before it tags).
 copy_check "$(git rev-parse origin/main)" "Nothing landed: channels.json on main still says $CH → ${CURRENT:-nothing}."
@@ -403,24 +406,40 @@ git commit -q --only -m "$MSG" -- channels.json || { undo; die "Could not commit
 CHANGED="$(git diff --name-only "$START" HEAD)"
 [ "$CHANGED" = channels.json ] \
   || { undo; die "The promote commit would change more than channels.json ($(echo "$CHANGED" | tr '\n' ' ')) — nothing pushed, nothing changed."; }
-# A refused push (main moved on meanwhile) used to leave the promote commit
-# here, and a re-run then said "already points at" with GitHub unchanged
-# (review, 2026-10-09). Take it back off, as if it had not been made.
-# main takes changes only through a pull request with passing checks
-# (scripts/land.sh); it opens one for this commit and waits for it to merge.
+# main takes changes only through a pull request with passing checks: `house
+# land` opens one for this commit, waits for its checks and merges it. Every
+# exit but 0 leaves the promote commit here, and a re-run then said "already
+# points at" with GitHub unchanged (review, 2026-10-09): it is taken back off,
+# as if it had not been made.
+MADE="$(git rev-parse HEAD)"
 LANDED=0
-"$(dirname "$0")/land.sh" --footer "Promotion by scripts/promote.sh: changes channels.json only." || LANDED=$?
-# 3: land.sh stopped waiting, but the pull request is still open and merges
-# later (by itself with auto-merge). That is not "nothing changed": once it
-# merges, only the fast-lane tag is missing, and a re-run makes it (audit,
-# 2026-10-20). Local main goes back to origin's, so the pull brings it in.
-if [ "$LANDED" = 3 ]; then
-  undo
-  echo "✗ The promote's pull request is still open (above): once it has merged, git pull --rebase and run scripts/promote.sh $TAG $CH again — that asks the publisher for the fast lane. Until then the public repo is unchanged." >&2
-  exit 3
-elif [ "$LANDED" != 0 ]; then
-  undo
-  die "The promote did not land — nothing changed here. See the message above; run it again once it is fixed."
+house land || LANDED=$?
+# take_back: main here as it was before the promote. Not where house left
+# something else (a rebase half done, main moved to what landed): said instead.
+take_back() {
+  if [ "$(git symbolic-ref -q HEAD || true)" = refs/heads/main ] && [ "$(git rev-parse HEAD)" = "$MADE" ]; then undo
+  else echo "• This clone is not where the promote left it, so it was left as it is: git status says where it stands." >&2; fi
+}
+if [ "$LANDED" != 0 ]; then
+  # What GitHub's main says is what counts, not the exit code: house's 1 is
+  # also a promote that merged and local main could not follow.
+  if git fetch -q origin +refs/heads/main:refs/remotes/origin/main; then
+    THERE="$(git show origin/main:channels.json | chan "$CH")" || THERE=unknown
+  else THERE=unknown; fi
+  take_back
+  if [ "$THERE" = "$TAG" ]; then
+    echo "✗ The promote landed ($CH → $TAG is on the dev repo's main), but this clone could not follow (above): git pull --rebase, then run scripts/promote.sh $TAG $CH again, which asks the publisher for the fast lane. Until then the public repo is unchanged." >&2
+    exit 3
+  # 3: house stopped waiting, but the pull request is still open and can
+  # merge later. That is not "nothing changed": once it is merged, only the
+  # fast-lane tag is missing, and a re-run makes it (audit, 2026-10-20).
+  elif [ "$LANDED" = 3 ]; then
+    echo "✗ The promote's pull request is still open (above): once it has merged, git pull --rebase and run scripts/promote.sh $TAG $CH again — that asks the publisher for the fast lane. Until then the public repo is unchanged." >&2
+    exit 3
+  elif [ "$THERE" = unknown ]; then
+    die "The promote did not land as far as this can tell: GitHub's main could not be read. See the message above, look at channels.json on GitHub's main, then run this again."
+  fi
+  die "The promote did not land, and is taken back here. See the message above (a pull request it names as still open: close it first), then run this again."
 fi
 echo "✓ $CH → $TAG on the dev repo's main (was ${CURRENT:-unset})."
 fast_lane

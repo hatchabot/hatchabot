@@ -58,6 +58,8 @@ src/orchestrator/members/roster.ts
 
 # The console test opens the gateway chat. No scenario checks conversation activity, unread badges or the recent list.
 src/api/chat/conversationRoutes.ts
+# Find reads made-up transcripts in test/conversationSearch.test.ts. No scenario looks for words in a real agent's.
+src/orchestrator/conversation/search.ts
 
 # No scenario changes agent classes, definitions or setup values.
 src/api/agents/classRoutes.ts
@@ -77,6 +79,7 @@ src/orchestrator/memory/tokenSteward.ts
 # The restore drill reads nightly archives directly. No live scenario drives the backup, drill-management or manual file snapshot APIs.
 src/api/data/backupRoutes.ts
 src/orchestrator/backups/agentSnapshots.ts
+src/orchestrator/apps/restoredApp.ts
 src/orchestrator/backups/backupSets.ts
 
 # The Google scenario installs a stand-in mailbox tool. There is no live OAuth account, consent or credential delivery.

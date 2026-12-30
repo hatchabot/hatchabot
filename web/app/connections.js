@@ -95,6 +95,8 @@ function agentNotices(a, opts = {}) {
           <span class="grow">⚠ <b>${d.mountName}</b> didn't sync — ${opts.texts ? html`<span class="sub" ${opts.texts.slot(d.syncError)}></span>` : html`<span class="sub">${d.syncError}</span>`}</span>
           ${d.pubKey ? html`<button ${onAction('click', 'openEdit showDeployKey', [[`${a.id}`, `${a.name ?? ''}`, "data"], [`${d.id ?? ''}`]])} title="Show the deploy key to add to this repo">🔑 Deploy key</button>` : ''}
         </div>`)}
+      ${foldersNotThere(a).length ? html`<div class="pair">⚠ <span class="grow">${folderGoneWords(a)}</span>
+        <button class="primary" ${onAction('click', 'rebuild', [`${a.id}`, { $: 'el' }])}>Rebuild</button></div>` : ''}
       ${pending && !opts.skipTokenForm ? tokenForm(a) : ''}
       ${pairs.map(p => {
         const kind = p.kind || 'telegram', tg = kind === 'telegram';
@@ -615,7 +617,7 @@ async function attachConnection() {
       method: 'POST', body: { connectionId: id, gmailNoSend: $('connNoSend').checked },
     });
     f.say((r.live ? 'Attached — the agent can use it now.'
-      : r.error ? `Attached, but not live yet: ${r.error}` : 'Attached — lands on the next rebuild/start.'), 8000);
+      : r.error ? `Attached, but not live yet: ${r.error}` : 'Attached — the agent gets it when its build is over, or at its next start.'), 8000);
     await f.draw(renderConnections);
   } catch (e) { f.fail(e, 10000); }
   finally { f.done(); } // on again with an account left to attach (SHEET_BUTTONS)
@@ -797,7 +799,7 @@ async function removeConnection(id, email) {
   if (!await askConfirm(`Remove ${email} from this server?\n\nEvery agent it's attached to loses access, and the token is revoked at Google.`, { yes: 'Remove', danger: true })) return;
   try {
     const r = await api(`/v1/connections/${id}`, { method: 'DELETE' });
-    const later = r?.pendingOn ? ` ${r.pendingOn} agent${r.pendingOn === 1 ? '' : 's'} not running now lose${r.pendingOn === 1 ? 's' : ''} it at the next start.` : '';
+    const later = r?.pendingOn ? ` ${r.pendingOn} agent${r.pendingOn === 1 ? '' : 's'} could not lose it just now: it goes when a build there is over, or at the next start.` : '';
     // Connected again while this ran (HB-1202): the newer consent stays, listed, and off its agents.
     toast(r?.connectedAgain
       ? `${email} was connected again while it was being removed, so the new connection stays (listed below). It is off the agents it was attached to: attach it again where it is wanted.${later}`
@@ -820,7 +822,7 @@ async function disconnectAccount(email) {
     // sent a platform account down the raw remove.
     const r = await f.request(`/v1/agents/${f.id}/connections/${encodeURIComponent(email)}`, { method: 'DELETE' });
     f.say(r.detached && r.removed === false
-      ? `${email} detached. It could not be taken off the agent just now; that is retried at its next start.`
+      ? `${email} detached. It could not be taken off the agent just now: that is tried again as soon as the agent is free, or at its next start.`
       : `${email} disconnected.`, r.removed === false ? 10000 : undefined);
     await f.draw(renderConnections);
   } catch (e) { f.fail(e, 10000); }
@@ -1155,7 +1157,10 @@ function renderDataList(sources, asked) {
     ? `→ ~/.openclaw/${d.mountName} · public, read-only`
     : d.kind === 'git'
     ? html`→ ~/.openclaw/${d.mountName} · ${badge(d)}`
-    : html`→ ${d.mountAtHostPath ? d.hostPath + ' (same path)' : '/data/' + d.mountName} · ${badge(d)}`;
+    // What its last build found of it (HB-2118): one that was not there is not mounted.
+    : d.atBuild === 'gone' ? html`<span style="color:var(--warn)">⚠ not there when it was last built, so the agent does not have it. Put it back (or plug in its drive), then Rebuild</span> · ${badge(d)}`
+    : d.atBuild === 'runner' ? html`<span style="color:var(--warn)">⚠ not mounted: the agent runs on another machine</span> · ${badge(d)}`
+    : html`→ ${d.mountAtHostPath ? d.hostPath + ' (same path)' : '/data/' + d.mountName} · ${badge(d)}${d.atBuild === 'empty' ? ' · it was empty and owned by root when the agent was last built: press Test' : ''}`;
   // Legacy shared folders have no data-source row to update — they're managed
   // through sharedPaths, so they get no toggle. The button says what it DOES
   // ("Make writable"), not a state: "→ writable" read as already writable (Chris, 2026-10-23).
@@ -1211,7 +1216,7 @@ async function addGitSource() {
     });
     // Said the same whether its forms are on screen or not, with when it is cloned.
     f.say(isPublic
-      ? (updated.state === 'RUNNING' ? 'Public repo added — cloning it now; no key needed.' : 'Public repo added — it is cloned on the next Rebuild.')
+      ? (updated.state === 'RUNNING' ? 'Public repo added — no key needed. Its card shows a warning until it is downloaded.' : 'Public repo added — it is cloned on the next Rebuild.')
       : 'Repo added — add its deploy key (on its Data tab) to the repo, then Rebuild: it is cloned then.', 9000);
     await refresh(false);
   } catch (e) { f.fail(e); }

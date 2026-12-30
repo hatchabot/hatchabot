@@ -31,17 +31,36 @@ Rollback and interrupted repair run the restored release’s step when it exists
   read only (push `DISABLED`): it changes only through the publisher.
 - `main` is the stable trunk: every commit on it is tested (CI runs typecheck,
   unit tests and the e2e suite) and deployable.
-- Every change lands by pull request (`scripts/land.sh`), so CI has run
-  before it reaches `main`: it waits for every check (test, ui, secrets,
-  upgrade, kit-checks) and merges with a rebase. The dev repo has no branch
-  rules, so `land.sh` is the gate; nothing else pushes to `main`.
-- **Decided (2026-12-04): no branch rule on the dev repo's `main`.**
-  `scripts/land.sh` stays the way in. The dev repo is private, with one
-  maintainer, and what reaches users is gated after `main`, not by it: a
-  release is tagged by `release.sh`, which asks CI on the commit's push to
-  `main` first and tags nothing it did not pass (below, "How CI gates a
-  release"). A commit pushed past `land.sh` can sit on `main`, but
-  `release.sh` does not tag it unless CI passed on it there.
+- Every change lands by pull request (`house land`), so CI has run
+  before it reaches `main`: it waits for every check, among them those
+  `house.toml` names (test, ui, secrets, upgrade, kit-checks, doctor), and merges
+  with a rebase. GitHub refuses any other way in: the ruleset
+  `kit-dev-main` on the dev repo's `main` (the publish kit's `kit protect`,
+  since 2026-12-29) takes pull requests only, merged by rebase, with the
+  first five of those passed (`house land` waits for doctor too), and
+  nobody may bypass it. A job renamed in a workflow is renamed in that
+  rule and in `house.toml` too. `house` is the
+  maintainer's command for all their repositories, installed on their
+  machine and not part of Hatchabot: `house.toml` is what it reads here, and
+  `house land --help` has its options.
+- **A change to the checks themselves** (a workflow, `house.toml`, the land
+  hook, the kit checks or gitleaks' settings) is judged by its own version of
+  them. `scripts/land-hook.sh` names those files when it lands one, and does
+  not refuse it (decided 2026-12-29).
+- What reaches users is gated after `main` too: `release.sh` asks CI on the
+  commit's push to `main` and tags nothing it did not pass (below, "How CI
+  gates a release").
+
+## The house check (`house doctor`)
+
+`house.toml` names the release of the maintainer's house standards this repo
+follows, and `house doctor` compares the two. It runs on every pull request
+as the `doctor` job (`.github/workflows/house.yml`, dev repo only: the
+published copy never runs, as the action it uses is private). The gate itself
+stays in `ci.yml`'s jobs, so this is `house doctor` and not `house check`.
+To follow a newer release, change `standard` in `house.toml` and the commit
+and release of the action in `house.yml` together
+(`test/scriptsLandHook.test.ts` holds the release names to each other).
 
 ## The kit checks (known vulnerable pins, unsafe code patterns)
 
@@ -109,7 +128,7 @@ release the next patch version. A moved dev tag cancels its release.
 
 Never published (`publish.toml` `exclude`): `publish.toml`,
 `.github/dependabot.yml` (Dependabot runs in the dev repo), `backlog.md`
-(the open bugs and tasks) and `backlog-archive.md` (its finished items,
+(the open bugs and tasks) and `backlog-archive.md` (its closed entries,
 moved there by `scripts/docs-archive.mjs`), `docs/architecture-spec.md`
 (the architecture review; its specification is public in
 `docs/architecture.md`) and the provider `scripts/private-values`.
@@ -255,18 +274,20 @@ workflow (older than v2.159.0) has no manifest: its image tags are left as
 they are. A failed move can be made by hand: Actions → Promote images → Run
 workflow.
 
-`land.sh` requires immediate merges. Merge queues are unsupported. The dev repo has no queue.
-It checks the latest run of each workflow for this PR and head SHA. Once
-all five jobs pass, it checks that the PR still targets `main` and requests
-an immediate rebase merge for that SHA. It reports a landing after verifying
-that the PR's merge commit is on `origin/main`, even at the waiting deadline.
-If approval is pending or the head changes, check the PR before retrying.
-`--no-wait` leaves the PR open (exit 3) with a SHA-matched merge command
-to use once the jobs pass. On a repo with required checks it inspects them
-once. A failed check on the current head closes the PR (exit 1). Cleanup
-deletes the branch only while it points at the checked SHA. If
-GitHub cannot confirm closure, the script reports the PR state (exit 3).
-A promote waiting on that pull request also exits 3. Once it has merged,
+`house land` merges a pull request itself, by rebase, once every check of
+the commit it pushed has passed, the five in `house.toml` among them. One of
+those that was skipped, or that its workflow ended without, is a failure.
+When a check fails, or `main` moves on meanwhile, it closes the pull request
+and deletes its branch: the commits stay on local `main`, to fix and land
+again. It exits 0 when landed, 1 when that failed, 2 when it refused before
+pushing anything and 3 when it stopped waiting (60 minutes, or `--timeout`);
+the pull request is still open then. `--no-wait` opens the pull request and
+exits 0, and nothing merges it by itself.
+
+A promote waiting on that pull request exits 3 too, as does one that landed
+while this clone could not follow. `promote.sh` goes by what `channels.json`
+on GitHub's `main` says then, not by the exit code, and takes its own commit
+back off local `main`. Once the pull request has merged,
 `git pull --rebase` and run the same `promote.sh` again: it finds the
 channel already on `main` and asks for the fast lane. Run again after a
 channel came back on the public repo (a release that carried an older
@@ -442,6 +463,12 @@ among them. Anything else is "could not check".
 
 ## Cutting a release
 
+With `scripts/release.sh`, and a promote with `scripts/promote.sh`. The
+`house release` and `house promote` commands are not used here yet: the
+first cannot tag an earlier commit of `main` (`--commit`), and the second
+does not ask the publisher again for a channel the public repo has lost.
+Their hooks in `house.toml` refuse, and name the script.
+
 1. `npm test && npm run typecheck && npm run test:ui` green on `main` (the last one drives the real page in headless Chrome, in docker: scripts/ui-clickthrough.mjs), and
    **`./scripts/upgrade-check.sh`** — it builds a database with each of a few
    past releases' own code and opens it with this build, which is the only way
@@ -490,18 +517,20 @@ among them. Anything else is "could not check".
 3. Commit and land the version commit:
    ```sh
    git commit -am "Release vX.Y.Z"
-   scripts/land.sh                        # a pull request; merges when its checks pass
+   house land                             # a pull request; merges when its checks pass
    ```
-   `scripts/land.sh` opens the pull request in the dev repo, waits for its
-   CI jobs (test, ui, secrets, upgrade) and the separate kit-checks job to
-   succeed on its head commit, merges it with a rebase, and brings
-   local `main` to what landed. Before it pushes, it runs the `secrets`
-   job's two gitleaks scans when gitleaks is installed (the new commits with
-   `origin/main`'s `.gitleaks.toml`, then the tree with the default rules),
-   and a hit refuses, naming the file and line; without gitleaks it says the
-   scan was skipped. A gitleaks other than the version the job pins (the
-   `V=` of its step in `.github/workflows/ci.yml`) is said, not refused: the
-   default rules change between versions.
+   `house land` opens the pull request in the dev repo, waits for its checks
+   (above, "Branches"), merges it with a rebase, and brings local `main` to
+   what landed. Before it pushes, it runs `scripts/land-hook.sh`, and pushes
+   nothing when that refuses:
+   - the `secrets` job's two gitleaks scans, when gitleaks is installed (the
+     new commits with `main`'s `.gitleaks.toml`, then the tree with the
+     default rules). A hit names the file and line; without gitleaks it says
+     the scan was skipped. A gitleaks other than the version the job pins
+     (the `V=` of its step in `.github/workflows/ci.yml`) is said, not
+     refused: the default rules change between versions;
+   - the privacy check (below) on the commits and the branch's name, whether
+     or not this clone has the pre-push hook.
 4. Tag it — the publisher publishes it, and GitHub builds the release;
    nothing is built or uploaded from this machine:
    ```sh
@@ -685,7 +714,7 @@ The public repo `hatchabot/hatchabot`:
   privacy watch).
 
 `kit doctor hatchabot` (in the publish kit) checks all of these. The dev
-repo `cksci/hatchabot-dev` is private, with no branch rules (`land.sh`
+repo `cksci/hatchabot-dev` is private, with one rule, on `main` (`house land`
 lands every change), and its own CI runners on the main machine: every
 job runs there, `ui` too, with rootless podman for its Chrome container
 (the publish kit's `runner/containers.sh`), so dev CI spends no Actions
@@ -924,8 +953,8 @@ oversight. On 2026-10-27 the maintainer extended it to commit `9673997`
 #188, #229; `ACCEPTED_HISTORY` and `ACCEPTED_PULL_HEADS` in
 `scripts/privacy-check.mjs`): their files name agents split across two lines,
 which the check could not see before v2.164.3. On 2026-12-28 the maintainer
-extended it to commit `9a8682c` (v2.211.1) and the branch of pull request #197,
-whose older files hold a value the check did not know before v2.212.0. `--public`
+extended it to commit `9a8682c` (v2.211.1) and the branches of pull requests #196
+and #197, whose older files hold a value the check did not know before v2.212.0. `--public`
 checks main's files as they are now and everything after that commit, and
 reports the commits before it separately ("N accepted historical commits not
 checked (retained by decision, docs/releasing.md)") instead of calling the

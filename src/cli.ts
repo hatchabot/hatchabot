@@ -166,7 +166,7 @@ Commands:
   tasks <agent> runs <task> [--limit <n>]
                                What its recent runs produced.
   tasks <agent> pause|resume|rm <task>
-  delete <agent> [--yes] [--no-recycle]
+  delete <agent> [--yes] [--no-recycle] [--machine-gone <machine>]
                                Delete an agent and its memory (copies in this
                                machine's nightly backups age out in 14 days;
                                retypes the name unless --yes). A bot you gave
@@ -175,7 +175,11 @@ Commands:
                                leased from the pool goes back there anyway).
                                A Discord or Slack bot kept for it while it
                                was archived goes back to your spare bots even
-                               with --no-recycle: remove it there
+                               with --no-recycle: remove it there.
+                               --machine-gone: the machine it is on, by name, is
+                               gone for good and does not answer: delete it
+                               without that machine. Its container and volume
+                               stay there, and its bot goes to no other agent
   archive <agent> [--yes]      Park an agent and hand its Telegram bot back for
                                another agent to use. Keeps memory, members and
                                settings; members are told in the chat.
@@ -908,7 +912,7 @@ export function pairingTargets<T extends { state?: string; role?: string; botUse
 }
 
 const BOOL_FLAGS = new Set(['private', 'no-wait', 'yes', 'help', 'none', 'no-engine', 'overwrite', 'reuse-bot', 'rw', 'candidate', 'check', 'all', 'include-memory', 'drop-pin', 'build-image', 'host-owner', 'cli-token', 'outdated', 'required', 'dry-run', 'now', 'no-checkpoint', 'recover', 'public', 'no-telegram', 'print-id', 'rebuild', 'json', 'wait', 'quiet', 'draft-only', 'invited-only', 'other-key', 'no-recycle', 'run-elsewhere', 'publisher-copy-matches']);
-const VALUE_FLAGS = new Set(['repair-image', 'ref', 'kind', 'at-once', 'max-age', 'agents', 'base', 'email', 'from', 'host', 'label', 'lines', 'name', 'new-password', 'out', 'password', 'persona', 'profile', 'to', 'token', 'url', 'values', 'version', 'timeout', 'every', 'cron', 'tz', 'message', 'limit', 'token-days', 'sort']);
+const VALUE_FLAGS = new Set(['repair-image', 'ref', 'kind', 'at-once', 'max-age', 'agents', 'base', 'email', 'from', 'host', 'label', 'lines', 'name', 'new-password', 'out', 'password', 'persona', 'profile', 'to', 'token', 'url', 'values', 'version', 'timeout', 'every', 'cron', 'tz', 'message', 'limit', 'token-days', 'sort', 'machine-gone']);
 
 export function parseArgs(argv: string[]) {
   const flags = new Map<string, string>();
@@ -1426,6 +1430,14 @@ function envTokenNote(): void {
   console.error('note: HATCHABOT_TOKEN is set in your environment, and it is used before this sign-in — unset it.');
 }
 
+/** And of the Google accounts it came with that are not attached to it here (HB-2135). */
+export function googleToAttachLines(a: { googleToAttach?: string[] } | undefined): string[] {
+  const waiting = a?.googleToAttach ?? [];
+  if (!waiting.length) return [];
+  const one = waiting.length === 1;
+  return [`its Google account${one ? '' : 's'} ${waiting.join(', ')} ${one ? 'is' : 'are'} not attached to it here: in the web app, connect ${one ? 'it' : 'each'} under Settings → Connections if it is not yet, then attach it on the agent's Data tab (Connections)`];
+}
+
 /**
  * What `restore` and `import` say of the folders of this machine a full copy
  * asked for (the agent's `foldersAsked`, HB-1999): an import gives it none,
@@ -1500,7 +1512,7 @@ export async function runFolders(
     const up: any = await (await io.jsonPost(`/v1/agents/${a.id}/data-sources`, { kind: 'git', access, repoUrl: url, ...(isPublic ? { public: true } : {}) })).json();
     const src = (up.dataSources ?? []).filter((d: any) => d.kind === 'git').slice(-1)[0];
     io.log(`added ${isPublic ? 'public read-only' : access} git repo  →  /data/${src?.mountName ?? '?'} for "${a.name}".`);
-    if (isPublic) io.log(up.state === 'RUNNING' ? 'No deploy key needed — cloning it now.' : 'No deploy key needed — it is cloned on the next rebuild.');
+    if (isPublic) io.log(up.state === 'RUNNING' ? 'No deploy key needed. Its page shows a warning until it is downloaded.' : 'No deploy key needed — it is cloned on the next rebuild.');
     if (src?.pubKey) {
       io.log(`\nAdd this deploy key to the repo${access === 'rw' ? ' (tick "Allow write access")' : ''}, then rebuild:`);
       io.log(src.pubKey);
@@ -1537,7 +1549,7 @@ export async function runFolders(
     const where = d.kind === 'git' ? d.repoUrl : d.hostPath;
     const tag = `${d.access} ${d.kind}`.padEnd(11);
     const mount = where ? `${String(d.mountName).padEnd(16)} ${where}` : d.mountName;
-    io.log(`  ${tag} ${mount}${d.legacy ? '   (legacy)' : ''}`);
+    io.log(`  ${tag} ${mount}${d.legacy ? '   (legacy)' : ''}${d.atBuild === 'gone' ? '   (not there when it was last built: put it back, then rebuild)' : d.atBuild === 'runner' ? '   (not mounted: it runs on another machine)' : d.atBuild === 'empty' ? '   (empty and owned by root when it was last built)' : ''}`);
   }
 }
 
@@ -1815,6 +1827,8 @@ export async function main(argv = process.argv.slice(2)) {
       if (problem) { console.error(problem); process.exitCode = 1; return; }
       const { hash, salt } = await hashPassword(newPassword);
       store.setLocalAccountPassword(account.id, hash, salt);
+      // Guesses at the old password do not refuse the new one (HB-2179).
+      (await import('./api/signIn/auth.js')).clearFailures(account.username, undefined, store);
       // Its CLI tokens go too: a token minted from a stolen session outlived
       // every password reset (night review, 2026-09-28). Rehost tokens (a peer
       // machine's standing permission) and agents' own call tokens stay.
@@ -2389,12 +2403,13 @@ export async function main(argv = process.argv.slice(2)) {
       return;
     }
     case 'delete': {
-      const a = await resolveAgent(ctx, rest[0] ?? fail('usage: hatchabot delete <agent> [--yes] [--no-recycle]'));
+      const a = await resolveAgent(ctx, rest[0] ?? fail('usage: hatchabot delete <agent> [--yes] [--no-recycle] [--machine-gone <machine>]'));
       // What becomes of its Telegram bot, as the agent list says: its token is
       // never asked for here (HB-1419 review: every delete revealed it, and
       // the server logged a reveal, to print a note that was not true).
       const bot = typeof a.botUsername === 'string' && a.botUsername ? a.botUsername : undefined;
-      if (bot) {
+      // Its machine named as gone (HB-2097): what becomes of the bot is in the server's answer, below.
+      if (bot && !flags.has('machine-gone')) {
         // Moved to another Hatchabot: the server leaves its bot to the peer that has it now.
         if (typeof a.migratedTo === 'string' && a.migratedTo && !a.botStayed) console.log(`note: bot @${bot} is left to "${a.name}" on ${a.migratedTo}, where it was moved: it is not parked for another agent here.`);
         // Held while Hatchabot's Docker had none of this machine's agents (HB-1733 review 2): the server leaves its bot out of the pool.
@@ -2416,8 +2431,16 @@ export async function main(argv = process.argv.slice(2)) {
       // --no-recycle: its bots are forgotten, not parked in the Bot pool, as
       // the API's ?recycleBot=0. A parked bot is refused to an adopt, and the
       // CLI has no way to take one out of the pool (HB-1419).
-      await api(ctx, `/v1/agents/${a.id}${flags.has('no-recycle') ? '?recycleBot=0' : ''}`, { method: 'DELETE' });
+      const machineGone = flags.get('machine-gone');
+      const query = [...(flags.has('no-recycle') ? ['recycleBot=0'] : []), ...(machineGone !== undefined ? [`machineGone=${encodeURIComponent(machineGone)}`] : [])].join('&');
+      const res = await api(ctx, `/v1/agents/${a.id}${query ? `?${query}` : ''}`, { method: 'DELETE' }).catch((err: any) => {
+        // Its machine does not answer (HB-2097): what stays on it, and how to go on without it.
+        if (err?.data?.code !== 'machine_away') throw err;
+        return fail(`${err.message}\n${err.data.leftBehind}\nTo delete it without that machine: hatchabot delete ${a.id} --machine-gone ${shellQuote(String(err.data.machine))}`);
+      });
+      const { leftBehind } = await res.json().catch(() => ({})) as { leftBehind?: string };
       console.log(`"${a.name}" deleted.`);
+      if (leftBehind) console.log(`note: ${leftBehind}`);
       return;
     }
     case 'retry': {
@@ -3267,7 +3290,7 @@ export async function main(argv = process.argv.slice(2)) {
         const b = (await (await api(ctx, '/v1/backups')).json()) as any;
         const sets: any[] = b.backups ?? [];
         if (flags.has('json')) return console.log(JSON.stringify(b, null, 2));
-        if (!sets.length) return console.log('no backups yet — the nightly job runs at 03:30');
+        if (!sets.length) return console.log('no backups yet — the nightly job runs at about 4 in the morning');
         for (const s of sets) console.log(`${s.date}  ${String((s.volumes ?? []).length).padStart(3)} agents  ${((s.sizeBytes ?? 0) / 1e9).toFixed(2)} GB${s.complete === false ? '  (incomplete)' : ''}${s.foreign ? '  (made by another install, or under an earlier key)' : ''}`);
         return;
       }
@@ -3537,16 +3560,18 @@ export async function main(argv = process.argv.slice(2)) {
       const out = userPath(flags.get('out') ?? `${a.slug}.hatchabot`);
       const save = await saveTarget(out, 'nothing was stopped');
       const elsewhere = flags.has('run-elsewhere');
-      let confirmed: boolean, droppedHeader: string | null;
+      let confirmed: boolean, droppedHeader: string | null, leftOut: string;
       try {
         const res = await api(ctx, `/v1/agents/${a.id}/backup${elsewhere ? '?purpose=run-elsewhere' : ''}`);
         confirmed = res.headers.get('x-hatchabot-copy-purpose') === (elsewhere ? 'run-elsewhere' : 'keep');
         droppedHeader = res.headers.get('x-hatchabot-dropped');
+        leftOut = decodeURIComponent(res.headers.get('x-hatchabot-left-out') ?? '');
         await save.receive(res);
       } finally { await save.close(); }
       save.status(`backed up to ${out}`);
       if (!confirmed) save.status('note: the server did not confirm the copy purpose. This file may contain the original bot.');
       if (droppedHeader) save.status(`note: channels left out of this file: ${droppedHeader.split(',').join(', ')}.`);
+      if (leftOut) save.status(`note: also left out of this file: ${leftOut}.`);
       if (budgetSwitchNote(a)) save.status(budgetSwitchNote(a));
       save.status('note: the file contains private settings and memory. Treat it like a password.');
       save.status(`note: "${a.name}" is now STOPPED here.${elsewhere || !confirmed ? ' Once the copy runs elsewhere, keep it stopped here.' : ''}`);
@@ -3567,11 +3592,11 @@ export async function main(argv = process.argv.slice(2)) {
         if (op.status !== 'succeeded') return;
         const now = op.agentId ? (await (await api(ctx, `/v1/agents/${op.agentId}`)).json()) as any : agent.agent;
         console.log(`restored "${now?.name ?? 'the agent'}" (${now?.state ?? 'RUNNING'})`);
-        for (const line of foldersAskedLines(now)) console.log(line);
+        for (const line of [...foldersAskedLines(now), ...googleToAttachLines(now)]) console.log(line);
         return;
       }
       console.log(`restored "${agent.name}" (${agent.state})`);
-      for (const line of foldersAskedLines(agent)) console.log(line);
+      for (const line of [...foldersAskedLines(agent), ...googleToAttachLines(agent)]) console.log(line);
       return;
     }
     case 'share':
@@ -3649,11 +3674,11 @@ export async function main(argv = process.argv.slice(2)) {
           if (op.status !== 'succeeded') return;
           const now = op.agentId ? (await (await api(ctx, `/v1/agents/${op.agentId}`)).json()) as any : j.agent;
           console.log(`restored "${now?.name ?? 'the agent'}" (${now?.state ?? 'RUNNING'})`);
-          for (const line of foldersAskedLines(now)) console.log(line);
+          for (const line of [...foldersAskedLines(now), ...googleToAttachLines(now)]) console.log(line);
           return;
         }
         console.log(`restored "${j.name}" (${j.state})`);
-        for (const line of foldersAskedLines(j)) console.log(line);
+        for (const line of [...foldersAskedLines(j), ...googleToAttachLines(j)]) console.log(line);
         return;
       }
       console.log(`imported "${j.name}" (${j.state})${flags.has('no-telegram') ? ' — no Telegram: talk to it in the web app.' : ' — connect its Telegram bot to finish.'}`);
@@ -3775,7 +3800,10 @@ export async function main(argv = process.argv.slice(2)) {
       const a = await resolveAgent(ctx, rest[1] ?? fail('usage: hatchabot telegram remove <agent> [--yes]'));
       if (!a.botUsername) fail(`"${a.name}" has no Telegram bot.`);
       if (!flags.has('yes')) {
-        const typed = await askLine(`Detach @${a.botUsername} from "${a.name}"?\nPeople lose Telegram access. Hatchabot tries to send a goodbye and save the bot in its pool. All outstanding invites expire, including web-chat invites.\nType y to confirm: `);
+        // The server leaves the bot to whatever may be answering on it elsewhere, as for a delete (HB-2200).
+        const left = a.dockerHold && !a.dockerHold.emptyHere ? 'Its container may still answer on the bot from the other Docker, so it is not saved in its pool: stop that container there first (docker --context <it> stop <its container>).'
+          : a.exportedAt && !a.botStayed && a.state !== 'RUNNING' ? `A copy of it was downloaded, which may answer on the bot: it is left to that copy, not saved in its pool, and nobody is told. If no copy runs, start the agent here first: then its bot is saved.` : '';
+        const typed = await askLine(`Detach @${a.botUsername} from "${a.name}"?\n${left || 'People lose Telegram access. Hatchabot tries to send a goodbye and save the bot in its pool.'} All outstanding invites expire, including web-chat invites.\nType y to confirm: `);
         if (!/^y(es)?$/i.test(typed.trim())) fail('not confirmed — nothing changed');
       }
       const r: any = await (await api(ctx, `/v1/agents/${a.id}/telegram`, { method: 'DELETE' })).json();

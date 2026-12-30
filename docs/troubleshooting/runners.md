@@ -13,6 +13,21 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.123.0`
 - **Code:** `src/providers/localDockerProvider.ts` — `isn't answering`; `src/api/console/consoleRoutes.ts` — `No debug gateway`
 
+### An agent on a machine that is gone for good cannot be deleted, nor the machine removed
+- **Symptom:** a laptop used as a runner died or was sold. Deleting its agent answered "Couldn't remove the agent's runtime — try Delete again in a moment." for ever, and Settings → Hosts → Remove answered "1 agent still run on this host — move or delete them first." Now Delete answers that the machine does not answer, and nothing was deleted.
+- **Check:** Settings → Hosts → Check on that machine fails, and it will not come back. If it is only asleep or off the network, wake it and delete as usual.
+- **Cause:** Delete removes the agent's container on its machine first, and a machine that is gone can never do that. There was no way to say so.
+- **Fix:** upgrade, then Delete the agent: the page says what stays on that machine, and goes on once you confirm that it, by its name, is gone for good. The CLI: `hatchabot delete <agent> --machine-gone "<machine>"`. Once its agents are gone, or moved, remove the machine in Settings → Hosts. It is taken only while that machine does not answer, asked afresh each time; one that does removes the container itself.
+  - **"… is on, but its Docker did not answer (…)":** something at that address takes connections, so the agent may be running there now, and Delete does not go on without it. Put right what the words in brackets say (start Docker there; `Permission denied`: its ssh key; a changed host key), then Delete. If the machine is gone and another one has its address now, take that one off the network for the minute the Delete takes.
+  - **"Whether it is on cannot be tested from here":** that machine is reached through another one (ssh's `ProxyJump` or `ProxyCommand`), or by an address Hatchabot cannot test. Delete lets you go on without it, so look first whether it is only asleep, or its Docker not running: its agent would go on there.
+  - **"… was interrupted by a restart and is being put right":** a rebuild or setup that was under way there waits for its machine. Once it does not answer, Delete goes on as above and ends that too.
+  - **What stays there:** the agent's container and volume, named in the answer (and in the service's log, `agent.left_behind`), with its memory and the keys it was given. If somebody else has the machine now, change those keys: its AI source's, and any on its Data tab. The answer names the Google accounts it could use: their sign-in is on that volume too, so remove Hatchabot's app at https://myaccount.google.com/permissions for each (every agent that uses the account loses it), then connect the account again here. If its browser kept logins, sign out of those sites everywhere.
+  - **Its memory:** the newest nightly backup may be the last copy you can reach. While the agent exists that one is kept however old it is; once it is deleted, it goes when it is 14 days old. Copy it elsewhere first if you want it.
+  - **Its bot:** if the machine comes back, that container may start by itself and answer on the bot again. So the bot goes to no other agent here, and its token is forgotten. To use the bot again, make a new token in @BotFather (`/revoke`) and add that one: the old container's then stops working.
+  - **If the machine comes back:** remove the container and volume there, with the `docker` commands the answer gave.
+- **Fixed in:** `v2.213.0` (HB-2097).
+- **Code:** `src/orchestrator/lifecycle/agentRecords.ts` — `remove`, `otherMachineOf`, `MACHINE_AWAY`; `src/orchestrator/coordination/operations.ts` — `buildCutOff`; `src/api/agents/lifecycleRoutes.ts` — `deleteAgent`; `src/providers/localDockerProvider.ts` — `reachable`; `web/app/panels.js` — `del`; `test/deleteGoneMachine.test.ts`
+
 ### The runner works from your terminal but the app says it is unreachable
 - **Check:** `env -i HOME=$HOME docker -H ssh://<user>@<runner> version` on the Hatchabot machine.
 - **Cause:** your shell has an ssh-agent (or a PATH) the service does not; on a Mac the runner's non-interactive PATH often lacks Docker.
@@ -219,7 +234,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### An agent made while its runner was being removed points at a machine Hatchabot no longer knows
 - **Check:** the agent's tile names no machine or says it cannot be reached, Start fails with "No such host", and Settings → Hosts no longer lists the runner it was made on; it was made (or imported, or moved there) while that runner was being removed.
 - **Cause:** removing a runner checked it was empty, then waited on the runner (does it answer, what does it run) before deleting it; an agent placed there during that wait was left on a host that was gone.
-- **Fix:** delete the stranded agent and make it again on a machine that exists. Since the fix a runner being removed takes no new agent ("That host is being removed."), a move to it checks it is still there before it starts, and the removal looks again before it touches the runner and just before it deletes it, and stops if an agent arrived.
+- **Fix:** delete the stranded agent and make it again on a machine that exists. Up to v2.212.0 that Delete was refused ("Couldn't remove the agent's runtime"): upgrade, and it asks whether to go on without the machine (HB-2097). Since the fix a runner being removed takes no new agent ("That host is being removed."), a move to it checks it is still there before it starts, and the removal looks again before it touches the runner and just before it deletes it, and stops if an agent arrived.
 - **Fixed in:** `v2.171.0`
 - **Code:** `src/api/machine/machineRoutes.ts` — the `'/v1/hosts/:id'` delete route; `src/orchestrator/machines/hosts.ts` — `remove`, `beginRemoval`; `src/orchestrator/machines/hostProviders.ts` — `removingHosts`; `src/orchestrator/transfer/transfer.ts` — `importAgent`; `src/orchestrator/transfer/moveHost.ts` — `moveAgentToHost`
 

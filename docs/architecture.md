@@ -547,7 +547,8 @@ before.
 | `triggerApplies` | `triggers.ts` | lock | Nothing: one write of the permission at a time. A permission not written leaves a rebuild owed on the record, made before the write. |
 
 The tasks themselves are in each agent's gateway, on its volume; which are
-told on the owner's phone, and the run last told, are in the store
+told on the owner's phone, the run last told, and which of them run once (OpenClaw
+deletes those when they have run) are in the store
 (`cron_notes`), and the tasks made quiet until the owner can be reached are
 too (`cron_quieted`), both the mark store's (`src/store/cronMarkStore.ts`).
 A run is marked told before its note goes, by one statement that marks it
@@ -893,6 +894,7 @@ tables below.
 | `warmCache` | `sources/warmModels.ts` | cache | Nothing: each model server is asked again (a `cachedReads`, 15 seconds from each answer: one question at a time per server, HB-1102). |
 | `sweeping`, `buildFailed`, `sizes` | `console/browser.ts` | lock, cache, cache | A failed browser image build is tried once more, sooner. The sweep under way on each machine (`sweeping`, a `coalescer`) ends with the process. |
 | `#verifiedCopies` | `console/controlUiCopies.ts` | cache | The next reader verifies the on-disk console copy for that image ID again. |
+| `heldFor` | `api/console/consoleRelay.ts` | lock | Nothing: the bytes held of each agent's console answers, which end with the process. |
 | `#state`, `#ready`, `#named`, `#roomMade` | `console/consoleAccess.ts` | cache | Nothing: each gateway is asked again. |
 | `#inflight`, `#sockets`, `#held` | `console/consoleAccess.ts` | lock | The open guest consoles. `#inflight` is a `coalescer` about the list of names each run is for. |
 | `#inFlight` | `conversation/recent.ts` | lock | Nothing: the Recent reads under way, by agent (an `underWay`). |

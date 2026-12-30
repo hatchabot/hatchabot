@@ -4,15 +4,15 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  BACKLOG_POINTER, PLAYBOOK_MAX_BYTES, PLAYBOOK_PART_BYTES, archiveBacklog, archiveChangelog, areaBody, areaCovers, changelogCut,
-  changelogFile, changelogVersionsTwice, duplicateIds, entryTitles, indexAreas, joinPlaybook, parseBacklog, playbookBlocks,
-  isFinished, refreshPlaybook, regroupPlaybook, splitPlaybook, statusNow, statusOf, workLeft,
+  PLAYBOOK_MAX_BYTES, PLAYBOOK_PART_BYTES, archiveBacklog, archiveChangelog, areaBody, areaCovers, backlogProblems, changelogCut,
+  changelogFile, changelogVersionsTwice, entryTitles, indexAreas, joinPlaybook, parseBacklog, playbookBlocks,
+  isClosed, refreshPlaybook, regroupPlaybook, splitPlaybook, statusOf,
   MAP_INDEX_NOTE, mapIndexAreas, refreshMap, splitMap,
 } from '../scripts/docs-archive.mjs';
 import { scriptEnv } from './helpers/scriptEnv.js';
 
 /**
- * scripts/docs-archive.mjs (HB-1632): backlog.md's finished items, the
+ * scripts/docs-archive.mjs (HB-1632): backlog.md's closed entries, the
  * CHANGELOG's older versions and the playbook's entries move into files of
  * their own, word for word, and a run again moves only what is newly due.
  * Then the repository's own files, held to the same rules.
@@ -23,124 +23,101 @@ const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'hb-docs-archive-')); t
 const ends = (s: string) => s.replace(/\s+$/, '');
 
 describe('the backlog', () => {
-  const item = (id: string, status: string, more = '- Code: `src/garden/sprinkler.ts`') => `#### ${id} [BUG] The sprinkler ${id} runs at noon\n- Status: ${status}\n${more}\n\n`;
-  const BACKLOG = `# garden backlog\n\nThe open bugs.\n\n**Rules:** each item has a permanent id.\n\n## Items\n\n`
-    + `### From the kettle audit\n\nSource: the kettle notes.\n\n${item('HB-0001', 'fixed in v1.2.0 (PR #4)')}${item('HB-0002', 'open (P2)')}${item('HB-0003', 'closed: not a bug')}`
-    + `### From the owner, 2026-11-01\n\nTwo asks.\n\n${item('HB-0004', 'done in v1.3.0')}${item('HB-0005', "won't fix (decided 2026-11-02)")}`
-    + `### From the lamp review\n\n${item('HB-0006', 'partly fixed in v1.3.0; the rest open')}${item('HB-0007', 'open (P4).', '- Status note: fixed in the lamp, not here\n- Code: `src/lamp.ts`')}`.replace(/\n+$/, '\n');
+  const item = (id: string, status: string, more = '- Code: `src/garden/sprinkler.ts`') => `## ${id}: The sprinkler ${id} runs at noon\n\nStatus: ${status}\n\n- Kind: BUG; P3\n${more}\n\n`;
+  const BACKLOG = `# garden backlog\n\nThe open bugs.\n\n# Ingested reports\n\n| Date | Source |\n| --- | --- |\n\n`
+    + `# From the kettle audit\n\nSource: the kettle notes.\n\n${item('HB-0001', 'fixed in v1.2.0')}${item('HB-0002', 'open')}${item('HB-0003', 'dropped: not a bug')}`
+    + `# From the owner, 2026-11-01\n\nTwo asks.\n\n${item('HB-0004', 'fixed in #12')}${item('HB-0005', 'dropped: decided against, 2026-11-02')}`
+    + `# From the lamp review\n\n${item('HB-0006', 'open', '- Where it stands: partly fixed in v1.3.0; the rest open')}${item('HB-0007', 'needs owner: which lamp?', '- Status: fixed in the lamp, not here\n- Code: `src/lamp.ts`')}`.replace(/\n+$/, '\n');
+  const ids = (items: string[]) => items.map((i) => i.slice(3, 10));
 
-  it('says which Status is finished: how it begins, and nothing in it, before its history, says work remains', () => {
-    const finished = ['fixed in v2.167.0 (PR #42)', 'fixed 2026-11-24 in v2.191.0. Was: open (P2)', 'fixed by v2.194.0 (verified)', 'already fixed in v2.60.0',
-      'done in v2.168.0 (PR #43)', 'done 2026-12-04 in v2.201.0', 'closed 2026-11-03 by the owner. Before that: open', 'closed: not a bug',
-      'closed as designed 2026-11-24', 'closed, wontfix (owner)', "won't fix (decided 2026-10-30)", 'wontfix: dropped by the owner', 'duplicate of HB-0001',
-      'not a bug as described', 'by design (2026-11-26)', 'not reachable (2026-11-26)', 'decided and done 2026-10-30 in v2.171.0: a setting for tests',
-      'implemented for v2.187.0.', 'implemented in v2.188.1 (completed 2026-11-15).',
-      'decided 2026-11-02 by the owner: it stays refused. Done in v2.172.0 (tagged 2026-11-03; not promoted): the refusal names the way in.',
-      // What is left has items of its own, or there is none.
-      'fixed 2026-11-23 in v2.191.0. Tests: test/kettle.test.ts. Left: HB-1431.', 'fixed in v2.193.0. Left: HB-1319 to HB-1333.',
-      'fixed in v2.193.0. Left open: HB-1151 to HB-1153.', 'fixed in v2.174.0. Live check still to do: HB-0514.', 'fixed in v2.170.0. Nothing left open.',
-      'fixed in v2.174.0 (the page reloads). What it left: HB-0521.',
-      // Words that describe the fix, not what is owed.
-      'fixed in v2.169.0: the lamp reads /v1/pending six at a time', 'fixed 2026-11-08 for v2.178.0 (races across awaits)',
-      'fixed in v2.200.0: a failed sweep on one machine no longer stops the remaining machines', 'fixed in v2.191.0: one that joins too late to be checked is held',
-      'fixed in v2.191.0: decided on the lamp as it was left: back on what the class sets', 'fixed in v2.191.0: a list read only in part offers nothing',
-      'fixed in v2.172.0: the password half was not done: see HB-0453', 'fixed in v2.193.0. Was: open (P4; partly fixed, the rest left open)'];
-    const staying = ['open (P3).', 'open for one live check; the rest fixed', 'partly fixed in v2.169.0', 'mostly fixed 2026-12-04', 'partially implemented for v2.187.0',
-      'partly done 2026-11-08', 'on hold by the owner\'s choice', 'decided 2026-10-30: keep the refusal', 'decided 2026-11-23 (the owner agreed): not now.',
-      'implemented for v2.187.0; real-model live acceptance remains pending', 'implemented for v2.187.0: seven curated entries.', 'built on main (2026-11-30)',
-      'landed in website commit 9817c26; release pending', 'fix in v2.172.1 (PR #66). Not yet seen: an exit', '',
-      // Finished words, with work left in them.
-      'fixed in v2.197.0 (2026-11-30), first step; the rest listed under Left open.', 'fixed in v2.198.0 (2026-11-30; to be confirmed on the lamp found, at its next rebuild).',
-      'fixed 2026-11-07 for v2.175.0, to be checked by the kit\'s doctor once v2.175.0 is published.', 'fixed in part 2026-11-26 in v2.193.0: (1) the timer',
-      'fixed 2026-10-27 in v2.170.0 in part: the field is always written', 'fixed in v2.199.0. Tests: test/kettle.test.ts. Left: a kettle with no timer reads as off.',
-      'fixed in v2.177.0: link only. Left open: the agent cannot turn it on for you.', 'fixed in v2.172.0. Parts 1 and 2 fixed. Still open: a kill leaves a lock.',
-      'fixed in v2.193.0. Left (nit): the retry works.', 'fixed in v2.193.0. Left: edges 3–5, HB-1512.', 'fixed in v2.172.0. Left as they are: the stop reads "try again".',
-      'fixed in v2.172.0. Not done: live.mjs does not pass --upgrade-to.', 'fixed in v2.170.0: the pass is to be seen on the next release.',
-      'fixed in v2.170.0; the two cloud holes stay on hold with the cloud', 'closed 2026-11-24. Open for an owner\'s decision: the restore refusal.'];
-    expect(finished.filter((s) => !isFinished(s))).toEqual([]);
-    expect(staying.filter((s) => isFinished(s))).toEqual([]);
-    expect(statusNow('fixed in v2.193.0. Was: open (P4). Earlier: open (P2)')).toBe('fixed in v2.193.0.');
-    expect(workLeft('fixed in v2.199.0. Left: a kettle with no timer reads as off.')).toBe('Left:');
-    expect(statusOf('#### HB-0009 x\n- Status note: fixed\n- Status: open (P2)\n')).toBe('open (P2)');
+  it('an entry is closed by "fixed in …" and "dropped: …", said on the first line under its heading', () => {
+    expect(['fixed in v2.167.0', 'fixed in #540', 'dropped: a duplicate of HB-0001'].filter((s) => !isClosed(s))).toEqual([]);
+    expect(['open', 'needs owner: is it fixed in v1.2.0?', 'fixed in ', 'dropped:', 'fixed 2026-11-24 in v2.191.0', 'closed', ''].filter((s) => isClosed(s))).toEqual([]);
+    expect(statusOf('## HB-0009: x\n\nStatus: open\n\n- Status: fixed in v1.0.0\n')).toBe('open');
+    expect(statusOf('## HB-0009: x\n\n- Kind: BUG\n\nStatus: open\n')).toBe('');
   });
 
-  it('moves finished items word for word under their heading, a section left empty whole, and says where they went', () => {
+  it('moves closed entries word for word under their heading, a section left empty whole', () => {
     const r = archiveBacklog(BACKLOG, undefined);
     expect(r.moved).toEqual(['HB-0001', 'HB-0003', 'HB-0004', 'HB-0005']);
     const kept = parseBacklog(r.backlog);
-    expect(kept.sections.map((s) => [s.heading, s.items.map((i) => i.slice(5, 12))])).toEqual([
-      ['### From the kettle audit', ['HB-0002']],
-      ['### From the lamp review', ['HB-0006', 'HB-0007']],
+    expect(kept.sections.map((s) => [s.heading, ids(s.items)])).toEqual([
+      ['# garden backlog', []],
+      ['# Ingested reports', []],
+      ['# From the kettle audit', ['HB-0002']],
+      ['# From the lamp review', ['HB-0006', 'HB-0007']],
     ]);
-    // What stays is byte for byte what it was, and the head says where the rest went, once.
-    expect(r.backlog).toContain(`### From the kettle audit\n\nSource: the kettle notes.\n\n${item('HB-0002', 'open (P2)')}### From the lamp review`);
-    expect(r.backlog).toContain(`**Rules:** each item has a permanent id.\n\n${BACKLOG_POINTER}\n\n## Items`);
+    // What stays is byte for byte what it was.
+    expect(r.backlog).toContain(`# From the kettle audit\n\nSource: the kettle notes.\n\n${item('HB-0002', 'open')}# From the lamp review`);
+    expect(r.backlog.startsWith(BACKLOG.slice(0, BACKLOG.indexOf('# From the kettle audit')))).toBe(true);
     const archived = parseBacklog(r.archive!);
-    expect(archived.sections.map((s) => [ends(s.top), s.items.map((i) => ends(i))])).toEqual([
-      ['### From the kettle audit', [ends(item('HB-0001', 'fixed in v1.2.0 (PR #4)')), ends(item('HB-0003', 'closed: not a bug'))]],
-      ['### From the owner, 2026-11-01\n\nTwo asks.', [ends(item('HB-0004', 'done in v1.3.0')), ends(item('HB-0005', "won't fix (decided 2026-11-02)"))]],
+    expect(archived.sections.slice(1).map((s) => [ends(s.top), s.items.map((i) => ends(i))])).toEqual([
+      ['# From the kettle audit', [ends(item('HB-0001', 'fixed in v1.2.0')), ends(item('HB-0003', 'dropped: not a bug'))]],
+      ['# From the owner, 2026-11-01\n\nTwo asks.', [ends(item('HB-0004', 'fixed in #12')), ends(item('HB-0005', 'dropped: decided against, 2026-11-02'))]],
     ]);
-    expect(duplicateIds({ 'backlog.md': r.backlog, 'backlog-archive.md': r.archive! })).toEqual([]);
+    expect(backlogProblems(r.backlog, r.archive!)).toEqual([]);
     expect(r.backlog.endsWith('\n') && !r.backlog.endsWith('\n\n')).toBe(true);
   });
 
-  it('a run again moves only what is newly finished; the introduction follows the last item out', () => {
+  it('a run again moves only what is newly closed; the introduction follows the last entry out', () => {
     const first = archiveBacklog(BACKLOG, undefined);
     expect(archiveBacklog(first.backlog, first.archive)).toEqual({ backlog: first.backlog, archive: first.archive, moved: [], back: [] });
-    const fixedLater = first.backlog.replace('- Status: open (P2)', '- Status: fixed in v1.4.0');
-    const second = archiveBacklog(fixedLater, first.archive);
+    const second = archiveBacklog(first.backlog.replace(item('HB-0002', 'open'), item('HB-0002', 'fixed in v1.4.0')), first.archive);
     expect(second.moved).toEqual(['HB-0002']);
     expect(second.backlog).not.toContain('kettle');
-    expect(second.backlog.match(new RegExp(BACKLOG_POINTER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'))).toHaveLength(1);
-    const kettle = parseBacklog(second.archive!).sections[0]!;
-    expect(ends(kettle.top)).toBe('### From the kettle audit\n\nSource: the kettle notes.');
-    expect(kettle.items.map((i) => i.slice(5, 12))).toEqual(['HB-0001', 'HB-0003', 'HB-0002']);
+    const kettle = parseBacklog(second.archive!).sections[1]!;
+    expect(ends(kettle.top)).toBe('# From the kettle audit\n\nSource: the kettle notes.');
+    expect(ids(kettle.items)).toEqual(['HB-0001', 'HB-0003', 'HB-0002']);
   });
 
-  it('an archived item whose Status says work remains goes back, under its heading, in its place by id; its section with it when backlog.md has none', () => {
+  it('an archived entry opened again goes back, under its heading, in its place by id; its section with it when backlog.md has none', () => {
     const first = archiveBacklog(BACKLOG, undefined);
-    // The rule, or a Status, changed: HB-0003 and HB-0004, archived, now have work left.
-    const archive = first.archive!.replace('- Status: closed: not a bug', '- Status: closed: not a bug. Left: the dial still sticks')
-      .replace('- Status: done in v1.3.0', '- Status: done in v1.3.0, first step');
+    const reopen = (text: string, ...closed: string[]) => closed.reduce((t, s) => { expect(t).toContain(`Status: ${s}\n`); return t.replace(`Status: ${s}\n`, 'Status: open\n'); }, text);
+    const archive = reopen(first.archive!, 'dropped: not a bug', 'fixed in #12');
     const r = archiveBacklog(first.backlog, archive);
     expect(r).toMatchObject({ moved: [], back: ['HB-0003', 'HB-0004'] });
-    const kept = parseBacklog(r.backlog);
-    expect(kept.sections.map((s) => [ends(s.top), s.items.map((i) => i.slice(5, 12))])).toEqual([
-      ['### From the kettle audit\n\nSource: the kettle notes.', ['HB-0002', 'HB-0003']],
-      ['### From the owner, 2026-11-01\n\nTwo asks.', ['HB-0004']],
-      ['### From the lamp review', ['HB-0006', 'HB-0007']],
+    expect(parseBacklog(r.backlog).sections.slice(2).map((s) => [ends(s.top), ids(s.items)])).toEqual([
+      ['# From the kettle audit\n\nSource: the kettle notes.', ['HB-0002', 'HB-0003']],
+      ['# From the owner, 2026-11-01\n\nTwo asks.', ['HB-0004']],
+      ['# From the lamp review', ['HB-0006', 'HB-0007']],
     ]);
-    expect(r.backlog).toContain(ends(item('HB-0003', 'closed: not a bug. Left: the dial still sticks')));
-    const archived = parseBacklog(r.archive!);
-    expect(archived.sections.map((s) => [ends(s.top), s.items.map((i) => i.slice(5, 12))])).toEqual([
-      ['### From the kettle audit', ['HB-0001']],
-      ['### From the owner, 2026-11-01', ['HB-0005']],
+    expect(parseBacklog(r.archive!).sections.slice(1).map((s) => [ends(s.top), ids(s.items)])).toEqual([
+      ['# From the kettle audit', ['HB-0001']],
+      ['# From the owner, 2026-11-01', ['HB-0005']],
     ]);
-    expect(duplicateIds({ 'backlog.md': r.backlog, 'backlog-archive.md': r.archive! })).toEqual([]);
+    expect(backlogProblems(r.backlog, r.archive!)).toEqual([]);
     expect(archiveBacklog(r.backlog, r.archive)).toMatchObject({ moved: [], back: [] });
-    // Every item of a section back: the section leaves the archive.
-    const all = archiveBacklog(first.backlog, archive.replace("won't fix (decided 2026-11-02)", "won't fix (decided 2026-11-02); still to come"));
+    // Every entry of a section back: the section leaves the archive.
+    const all = archiveBacklog(first.backlog, reopen(archive, 'dropped: decided against, 2026-11-02'));
     expect(all.back).toEqual(['HB-0003', 'HB-0004', 'HB-0005']);
-    expect(parseBacklog(all.backlog).sections.map((s) => s.items.length)).toEqual([2, 2, 2]);
     expect(all.archive).not.toContain('From the owner');
-    // Back as it went: the same files as a first run on a backlog whose Status lines said so all along.
-    const fresh = archiveBacklog(BACKLOG.replace('- Status: closed: not a bug', '- Status: closed: not a bug. Left: the dial still sticks')
-      .replace('- Status: done in v1.3.0', '- Status: done in v1.3.0, first step'), undefined);
+    // Back as it went: the same files as a first run on a backlog where they had been open all along.
+    const fresh = archiveBacklog(reopen(BACKLOG, 'dropped: not a bug', 'fixed in #12'), undefined);
     expect(r.backlog).toBe(fresh.backlog);
     expect(r.archive).toBe(fresh.archive);
   });
 
-  it('a changed rule rewrites the pointer line in place', () => {
-    const first = archiveBacklog(BACKLOG, undefined);
-    const old = first.backlog.replace(BACKLOG_POINTER, '**Finished items** (an older wording) are moved.');
-    const r = archiveBacklog(old.replace('- Status: open (P2)', '- Status: fixed in v1.4.0'), first.archive);
-    expect(r.backlog).toContain(`**Rules:** each item has a permanent id.\n\n${BACKLOG_POINTER}\n\n## Items`);
-    expect(r.backlog).not.toContain('an older wording');
+  it('a heading or a comment in a code fence starts nothing', () => {
+    const quoted = item('HB-0001', 'open', '- Repro:\n```sh\n# From a shell\n## HB-0002: quoted\n### deeper\necho hi\n```');
+    const text = `# garden backlog\n\n${quoted}${item('HB-0003', 'open')}`;
+    const p = parseBacklog(text);
+    expect(p.sections.map((s) => [s.heading, ids(s.items)])).toEqual([['# garden backlog', ['HB-0001', 'HB-0003']]]);
+    expect(p.head + p.sections.map((s) => s.top + s.items.join('')).join('')).toBe(text);
+    expect(p.sections[0]!.items[0]).toBe(quoted);
   });
 
-  it('finds an id that is in both files', () => {
-    expect(duplicateIds({ 'backlog.md': item('HB-0001', 'open'), 'backlog-archive.md': item('HB-0001', 'fixed') + item('HB-0002', 'fixed') }))
-      .toEqual(['HB-0001: backlog.md, backlog-archive.md']);
+  it('says what is not in the standard\'s form', () => {
+    const file = (...items: string[]) => `# garden backlog\n\n${items.join('')}`;
+    expect(backlogProblems(BACKLOG, file())).toEqual(['HB-0001', 'HB-0003', 'HB-0004', 'HB-0005'].map((id) => `backlog.md: ${id} is closed: run node scripts/docs-archive.mjs backlog`));
+    const wrong = (backlog: string, archive = '') => backlogProblems(file(backlog), file(archive)).map((p: string) => p.split(' is not "Status')[0]!);
+    expect(wrong(item('HB-0001', 'open'), item('HB-0001', 'dropped: x'))).toEqual(['backlog-archive.md: HB-0001 is in backlog.md too']);
+    expect(wrong(item('HB-0001', 'open') + item('HB-0001', 'open'))).toEqual(['backlog.md: HB-0001 is in backlog.md too']);
+    expect(wrong('', item('HB-0001', 'open'))).toEqual(['backlog-archive.md: HB-0001 is open: run node scripts/docs-archive.mjs backlog']);
+    for (const status of ['open (P3)', 'fixed 2026-11-24', 'wontfix: x', 'needs owner:', ''])
+      expect(wrong(item('HB-0001', status)), status).toEqual(['backlog.md: HB-0001: the line under its heading']);
+    expect(wrong('## HB-0001 [BUG] x\n\nStatus: open\n')).toEqual(['backlog.md: a heading that is not "## HB-NNNN: Title": ## HB-0001 [BUG] x']);
+    expect(wrong('## From a report\n\n')).toEqual(['backlog.md: a heading that is not "## HB-NNNN: Title": ## From a report']);
+    expect(wrong('#### HB-0001 [BUG] x\n- Status: open\n')).toEqual(['backlog.md: a heading that is not "## HB-NNNN: Title": #### HB-0001 [BUG] x']);
   });
 });
 
@@ -618,8 +595,6 @@ describe('the architecture map', () => {
 describe("the repository's record files", () => {
   const read = (p: string) => readFileSync(p, 'utf8');
   const listed = (dir: string) => (existsSync(dir) ? readdirSync(dir).filter((n) => n.endsWith('.md')) : []);
-  /** Finished items backlog.md may hold before they are moved (`node scripts/docs-archive.mjs backlog`). */
-  const BACKLOG_FINISHED_AT_MOST = 50;
   const PLAYBOOK_AREAS_NOTE = 'An entry still in a file named after a release or an audit has no area in scripts/playbook-areas.json, or the regroup would not put it there: give its title its area there';
 
   // The public repository has neither backlog file nor publish.toml (they are its exclusions).
@@ -629,49 +604,11 @@ describe("the repository's record files", () => {
     expect(names).toEqual(expect.arrayContaining(['backlog.md', 'backlog-archive.md']));
   });
 
-  it.skipIf(!existsSync('backlog.md'))('backlog.md and its archive: each id once, the archive finished items only, backlog.md few', () => {
-    const backlog = read('backlog.md');
-    const archive = existsSync('backlog-archive.md') ? read('backlog-archive.md') : '';
-    expect(duplicateIds({ 'backlog.md': backlog, 'backlog-archive.md': archive })).toEqual([]);
-    const notFinished = parseBacklog(archive).sections.flatMap((s) => s.items).filter((i) => !isFinished(statusOf(i))).map((i) => i.slice(5, 12));
-    expect(notFinished, 'An item in backlog-archive.md whose Status says work remains goes back: run node scripts/docs-archive.mjs backlog').toEqual([]);
-    if (archive) {
-      const due = archiveBacklog(backlog, archive).moved;
-      expect(due.length, `backlog.md holds ${due.length} finished items: run node scripts/docs-archive.mjs backlog`).toBeLessThanOrEqual(BACKLOG_FINISHED_AT_MOST);
-    }
-  });
-
-  /**
-   * The rule on the backlog's own Status lines (HB-1632's review): items it
-   * once moved with work left, and finished ones whose words look like work
-   * left. Each is checked while its Status still has the words it is here
-   * for; a Status rewritten since drops out, and most must still be there.
-   */
-  it.skipIf(!existsSync('backlog-archive.md'))('the real Status lines: fixed with work left stays in backlog.md, finished in other words moves', () => {
-    const where = new Map<string, { file: string; status: string }>();
-    for (const file of ['backlog.md', 'backlog-archive.md']) {
-      for (const s of parseBacklog(read(file)).sections) for (const it of s.items) where.set(it.slice(5, 12), { file, status: statusOf(it) });
-    }
-    const stays: Array<[string, string]> = [
-      ['HB-1599', 'first step'], ['HB-0374', 'Left:'], ['HB-0473', 'fixed in part'], ['HB-1547', 'fixed in part'], ['HB-0537', 'Left open:'],
-      ['HB-2057', 'Left:'], ['HB-2110', 'Left:'], ['HB-1481', 'Left:'], ['HB-2165', 'Left:'], ['HB-1611', 'Left:'], ['HB-1620', 'Left:'],
-      ['HB-0531', 'to be checked'], ['HB-2198', 'Left:'], ['HB-1448', 'fixed in part'], ['HB-1367', 'Left:'], ['HB-0043', 'stay on hold'],
-      ['HB-0007', 'fixed in part'],
-    ];
-    const moves: Array<[string, string]> = [
-      ['HB-0370', 'decided and done'], ['HB-0742', 'implemented for v2.187.0.'], ['HB-0743', 'implemented for v2.187.0.'], ['HB-0753', 'implemented in v2.188.1'],
-      ['HB-0799', 'implemented for v2.189.0.'], ['HB-0387', 'Done in v2.172.0'], ['HB-0388', 'Fixed in v2.172.0'], ['HB-0637', 'Left: HB-1431'],
-      ['HB-1052', 'Left open: HB-1151'], ['HB-0397', 'still to do: HB-0514'], ['HB-0375', 'Nothing left open'], ['HB-0504', 'What it left: HB-0527'],
-      ['HB-0820', 'as they were left:'], ['HB-1129', 'only in part'], ['HB-0399', 'not done: see HB-0453'], ['HB-0058', 'pending'], ['HB-0463', 'awaits'],
-      ['HB-1342', 'too late to be checked'], ['HB-1474', 'remaining machines'],
-    ];
-    const check = (list: Array<[string, string]>, file: string, finished: boolean) => {
-      const still = list.filter(([id, words]) => statusNow(where.get(id)?.status ?? '').includes(words));
-      expect(still.length, `fewer than two thirds of ${list.length} Status lines still read as they did: choose others`).toBeGreaterThanOrEqual(Math.ceil(list.length * 2 / 3));
-      expect(still.filter(([id]) => isFinished(where.get(id)!.status) !== finished || where.get(id)!.file !== file).map(([id]) => id)).toEqual([]);
-    };
-    check(stays, 'backlog.md', false);
-    check(moves, 'backlog-archive.md', true);
+  it.skipIf(!existsSync('backlog.md'))("backlog.md and its archive are in the house standards' form: open entries in one, closed ones in the other, each id once", () => {
+    const [backlog, archive] = [read('backlog.md'), read('backlog-archive.md')];
+    expect(backlogProblems(backlog, archive)).toEqual([]);
+    // Both files are read whole: an entry the parts do not see would pass every check above.
+    expect(parseBacklog(archive).sections.flatMap((s) => s.items).length).toBeGreaterThan(1800);
   });
 
   it('CHANGELOG.md and docs/changelog/: each version in one file, in its series, and nothing older than the cut left', () => {

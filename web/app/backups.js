@@ -28,7 +28,7 @@ async function loadBackups() {
     const unreadable = r.unreadable?.length
       ? html`<div class="sub" style="color:var(--warn)">Could not read backup folders: ${r.unreadable.join(', ')}. Check their permissions.</div>` : '';
     if (!r.backups.length) {
-      el.innerHTML = html`${unreadable || html`<div class="sub">No backups yet. The nightly job runs at 03:30, or use <b>Back up now</b>.</div>`}`;
+      el.innerHTML = html`${unreadable || html`<div class="sub">No backups yet. The nightly job runs at about 4 in the morning, or use <b>Back up now</b>.</div>`}`;
       return;
     }
     // Agents the newest set does not hold (one on a runner is never in it), and

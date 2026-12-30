@@ -1,6 +1,8 @@
 /** A successful detach can still lose the spare. Older servers omit parked. */
 export function telegramDetachOutcome(result: unknown, fallback?: string): string {
-  const answer = result as { released?: string; parked?: boolean } | null;
+  const answer = result as { released?: string; parked?: boolean; botLeft?: string } | null;
+  // Left to a downloaded copy, or to its container on the other Docker, in the server's words (HB-2200).
+  if (typeof answer?.botLeft === 'string') return `Telegram detached. ${answer.botLeft}`;
   const handle = answer?.released ?? fallback;
   const bot = handle ? `@${handle}` : 'Telegram';
   if (answer?.parked === true) return `${bot} is back in its pool.`;

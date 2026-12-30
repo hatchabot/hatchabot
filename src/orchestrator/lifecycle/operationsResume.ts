@@ -9,6 +9,7 @@ import type { SecretStore } from '../../secrets/secretStore.js';
 import type { AgentHoldKind, BudgetPauseRow, Store } from '../../store/store.js';
 import type { InstallDeps } from '../apps/apps.js';
 import { recoverAppOperation, resumeAppOperation } from '../apps/appOperations.js';
+import { removeReposAgain } from '../apps/gitDataSources.js';
 import { resumeArchive, type ArchiveDeps } from './archive.js';
 import { recoverBackupRestore, resumeBackupRestore } from '../backups/backupFiles.js';
 import { AgentBusyError, whileBusy, type Reservation } from '../coordination/busy.js';
@@ -118,7 +119,7 @@ export interface OperationsResumeDeps extends Pick<ResumeContext, 'store' | 'ope
   /** A line to the log AND to the agent's timeline. */
   trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
   /** A rebuild through the queue (the setup and rebuild queue's kickRebuild). */
-  kickRebuild: (agentId: string, opts: { checkpoint?: boolean; recoverOn?: string; judgedImage?: JudgedImage; resume?: { opId: string; was: Agent } }) => boolean;
+  kickRebuild: (agentId: string, opts: { checkpoint?: boolean; recoverOn?: string; judgedImage?: JudgedImage; keepImage?: boolean; resume?: { opId: string; was: Agent } }) => boolean;
   /** The recovery a source switch chains after its rebuild (the memory service's history.afterRebuild). */
   afterRebuild: (agentId: string, done?: Promise<unknown>, opId?: string) => void;
   /** How to reach a running agent's apps (the apps service's appDeps). */
@@ -137,10 +138,10 @@ export function createOperationsResume(deps: OperationsResumeDeps): OperationsRe
     logFor: (agentId) => trace(agentId ?? undefined),
     // A rebuild queued before the restart takes its place in the queue again.
     requeueRebuild: (op) => {
-      const p = op.params as { checkpoint?: boolean; was?: Partial<Agent>; recoverOn?: string; judgedImage?: JudgedImage };
+      const p = op.params as { checkpoint?: boolean; was?: Partial<Agent>; recoverOn?: string; judgedImage?: JudgedImage; keepImage?: boolean };
       // The image a source switch's check judged it on, judged on it again at its render (HB-1763).
       const judgedImage = p.judgedImage && typeof p.judgedImage === 'object' ? { judgedImage: p.judgedImage } : {};
-      const kicked = kickRebuild(op.agentId!, { checkpoint: p.checkpoint === true, ...(p.recoverOn ? { recoverOn: p.recoverOn } : {}), ...judgedImage, resume: { opId: op.id, was: (p.was ?? {}) as Agent } });
+      const kicked = kickRebuild(op.agentId!, { checkpoint: p.checkpoint === true, ...(p.recoverOn ? { recoverOn: p.recoverOn } : {}), ...judgedImage, ...(p.keepImage ? { keepImage: true } : {}), resume: { opId: op.id, was: (p.was ?? {}) as Agent } });
       // The recovery a source switch chained after it (HB-0832): chained again, while the agent is
       // on the source it was asked for (switched again since, that switch says what follows).
       if (kicked && p.recoverOn && store.getAgent(op.agentId!)?.aiProfileId === p.recoverOn) deps.afterRebuild(op.agentId!);
@@ -284,7 +285,10 @@ const operationRules = {
     const log = ctx.logFor?.(op.agentId);
     const deps = depsFor(ctx, op);
     if (!deps) throw new Error('the machine it is on is not known here any more');
-    const rdeps = { store: ctx.store, operations: ctx.operations, provider: deps.provider, log, reapply: () => reapplyCurrentSettings(deps, op.agentId!), afterStart: ctx.afterStart };
+    const rdeps = {
+      store: ctx.store, operations: ctx.operations, provider: deps.provider, log, reapply: () => reapplyCurrentSettings(deps, op.agentId!), afterStart: ctx.afterStart,
+      removeReposAgain: (ref: string, copiedAt: number) => removeReposAgain(deps, op.agentId!, ref, copiedAt, log),
+    };
     return action ? recoverBackupRestore(rdeps, op.id, action) : resumeBackupRestore(rdeps, op.id);
   },
   'restore-snapshot'(ctx, op, action) {
@@ -359,7 +363,7 @@ export const RECOVERY_AT_START = {
     'pending-joins': { beforeOperations: 'resumePendingJoins', error: 'pending joins could not be taken up' },
     'first-contact': { beforeOperations: 'resumeContacts', error: 'first-contact watches could not be taken up' },
     'download-stop': { resume: startCutOffDownloads },
-    'app-stop': { leave: 'A new submission reads the last App cancellation before fetching its source.' },
+    'app-stop': { leave: 'A new submission reads the last App cancellation before fetching its source, and a restored backup the App it stopped.' },
     'model-apply': { resume: 'resumeSettings' },
     'docs-sync': { resume: 'resumeDocs' },
     'knock-door': { resume: 'resumeKnockDoors' },
@@ -379,7 +383,9 @@ export const RECOVERY_AT_START = {
     'pending-image': { leave: 'A guard counted only while the import or move that wrote it is its agent\'s and has not ended (followersOf, tagPublish.ts): one left after that ends does nothing, under a later one too.' },
     'not-answering': { leave: 'The next sweep counts on from it, or clears it once the gateway answers (HB-2147).' },
     'instruction-alert': { leave: 'The next usage pass compares its reading of the instruction files with what the trail last said, and says a change once (HB-0518).' },
+    'folders-at-build': { leave: 'What the container was made with, until the next one is made (HB-2118).' },
     'copy-without-bot': { leave: 'A fact Archive and Delete read: the copies made since the agent last ran left its Telegram bot here (HB-2132).' },
+    'google-to-attach': { leave: 'A fact its AGENTS.md and its view read: the Google accounts its copy came with that its owner has not attached here yet (HB-2135).' },
   } as const satisfies Record<AgentHoldKind, HoldRule>,
 } as const;
 

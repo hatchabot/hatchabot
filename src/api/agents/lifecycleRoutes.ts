@@ -162,7 +162,7 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
     return reply.code(202).send(restored.value);
   });
 
-  type DeleteRoute = { Params: { id: string }; Querystring: { recycleBot?: string } };
+  type DeleteRoute = { Params: { id: string }; Querystring: { recycleBot?: string; machineGone?: string } };
   app.delete<DeleteRoute>('/v1/agents/:id', async (req, reply) => {
     const agent = ownedAgent(req, req.params.id);
     if (!agent || agent.state === 'DELETED') return deleteAgent(req, reply);
@@ -184,9 +184,14 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
     // An adopt held on a torn copy is not one: its files go with the volume.
     if (refuseAgentWork(agent, reply, { deleting: true })) return reply;
     // The waits, the teardown and the tombstone (agentRecords.ts remove).
+    // ?machineGone=<its machine's name>: that machine is gone for good (HB-2097).
     ownerReplyFor(req, agent.id);
-    const gone = await records.remove(agent, { recycleBot: req.query.recycleBot }, (tombstone) => publicAgent(tombstone, ownerIdOf(req)));
-    return gone.ok ? gone.value : reply.code(gone.status).send({ error: gone.error });
+    const { recycleBot, machineGone } = req.query;
+    const gone = await records.remove(agent, { recycleBot, machineGone }, (tombstone, leftBehind) =>
+      ({ ...publicAgent(tombstone, ownerIdOf(req)), ...(leftBehind !== undefined ? { leftBehind } : {}) }));
+    if (gone.ok) return gone.value;
+    const { ok: _refused, status, ...why } = gone;
+    return reply.code(status).send(why);
   };
 
   // Machine settings, read as they are set: by the machine owner (HB-0061).

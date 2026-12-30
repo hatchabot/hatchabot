@@ -360,7 +360,7 @@ export function createHosts(deps: HostsDeps, installs?: { underWay(hostId: strin
         ? `${host.name} reports the same Docker as "${twin.name}", so nothing Hatchabot ran there was removed. If it is really another machine (a cloned one can report the same Docker), remove the containers and volumes named ${prefix}-embed… (and any …-browser) with docker on it.`
         : sameDaemon === true || shared ? undefined
         : !reachable
-        ? `${host.name} ${answers ? 'could not be told apart from this machine\'s Docker' : 'did not answer'}, so what Hatchabot ran there is still on it: remove the containers and volumes named ${prefix}-embed… (and any …-browser) with docker on that machine.`
+        ? `${host.name} ${answers ? 'could not be told apart from this machine\'s Docker' : 'did not answer'}, so what Hatchabot ran there is still on it: remove the containers and volumes named ${prefix}-embed… (and any …-browser) with docker on that machine, and those of any agent deleted without it (agent.left_behind in Hatchabot's log names them).`
         : emb.leftThere || left.length
           ? `Some of what Hatchabot ran on ${host.name} could not be removed (${[emb.leftThere, ...left].filter(Boolean).join('; ')}): remove it with docker on that machine.`
           : undefined;

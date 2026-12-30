@@ -106,17 +106,21 @@ export function lookForTailscaleAt(where: TailscaleLookup | undefined): void { l
 /** The places searched, for the words that say where to put the command. */
 export const TAILSCALE_PLACES = 'the service\'s PATH, /usr/local/bin, /usr/bin, /opt/homebrew/bin, /snap/bin, /usr/sbin, /usr/local/sbin, /opt/local/bin, Linuxbrew and the Tailscale app';
 
-function run(bin: string, args: string[], timeoutMs = 4000): Promise<string | undefined> {
+/** How long a look may take: its limits are never less than the usual ones, and `stopped` ends it. */
+interface Patience { until: number; stopped?: AbortSignal }
+const patient = (usual: number, wait?: Patience) => ({ timeout: Math.max(usual, wait ? Math.ceil(wait.until - Date.now()) : 0), signal: wait?.stopped });
+
+function run(bin: string, args: string[], timeoutMs = 4000, wait?: Patience): Promise<string | undefined> {
   return new Promise((resolve) => {
-    execFile(bin, args, { env: serviceEnvironment(), timeout: timeoutMs, encoding: 'utf8' }, (err, stdout) =>
+    execFile(bin, args, { env: serviceEnvironment(), ...patient(timeoutMs, wait), encoding: 'utf8' }, (err, stdout) =>
       resolve(err ? undefined : String(stdout).trim()));
   });
 }
 
 /** Whether `bin --version` answers, and, when it does not, whether no such command exists at all (ENOENT). */
-function answersVersion(bin: string): Promise<{ ok: boolean; missing?: true }> {
+function answersVersion(bin: string, wait?: Patience): Promise<{ ok: boolean; missing?: true }> {
   return new Promise((resolve) => {
-    execFile(bin, ['--version'], { env: serviceEnvironment(), timeout: 2500, encoding: 'utf8' }, (err, stdout) =>
+    execFile(bin, ['--version'], { env: serviceEnvironment(), ...patient(2500, wait), encoding: 'utf8' }, (err, stdout) =>
       resolve(!err && String(stdout).trim() ? { ok: true }
         : (err as NodeJS.ErrnoException | null)?.code === 'ENOENT' ? { ok: false, missing: true } : { ok: false }));
   });
@@ -133,19 +137,19 @@ const underTestRunner = (): boolean => !!process.env.VITEST;
  * HATCHABOT_TAILSCALE_BIN. Anything else with no command that answers is
  * "cannot tell" (`{}`), which keeps a cleanup pending as before.
  */
-async function findBin(): Promise<{ bin?: string; absent?: true }> {
+async function findBin(wait?: Patience): Promise<{ bin?: string; absent?: true }> {
   // A named binary is the only one used: tests point this at a shim, so no
   // test can ever reach the machine's real Tailscale (HATCHABOT_TAILSCALE_BIN).
   // One that is named and does not answer is never "no Tailscale here".
   const named = process.env.HATCHABOT_TAILSCALE_BIN?.trim();
-  if (named) return (await answersVersion(named)).ok ? { bin: named } : {};
+  if (named) return (await answersVersion(named, wait)).ok ? { bin: named } : {};
   // Nor even looked up: under a test runner, a test that named none has none.
   const where = lookupForTests ?? (underTestRunner() ? undefined : KNOWN_TAILSCALE);
   if (!where) return {};
   let missing = true;
   for (const b of where.bins) {
     if (b.startsWith('/') && !existsSync(b)) continue;
-    const r = await answersVersion(b);
+    const r = await answersVersion(b, wait);
     if (r.ok) return { bin: b };
     if (!r.missing) missing = false;
   }
@@ -378,7 +382,7 @@ export async function writePublicUrl(
   envPath: string,
   url: string,
 ): Promise<{ ok: boolean; replaced?: boolean; error?: string }> {
-  if (!/^https:\/\/[a-z0-9.-]+$/i.test(url)) return { ok: false, error: 'That does not look like an address to write.' };
+  if (!/^https:\/\/[a-z0-9.-]+(?::\d{1,5})?$/i.test(url)) return { ok: false, error: 'That does not look like an address to write.' };
   return writeEnvVar(envPath, 'HATCHABOT_PUBLIC_URL', url, (cur) => {
     let address: URL;
     try { address = new URL(cur); } catch { return false; } // URL.parse is Node 22.1+; engines allow 22.0
@@ -525,14 +529,31 @@ export function parseFunnelStatus(raw: string | undefined): { readable: boolean;
   return { readable: true, entries };
 }
 
+/**
+ * An address that is surely another machine's: an IP that none of this one's interfaces has. Undecided stay a tailnet
+ * address (a tailscaled without a network device has its own on no interface) and one of Docker's networks (a bridge
+ * nothing uses is not listed), and any address where the interfaces cannot be read or, as the machine boots, none is
+ * on a network yet: its own address is not listed then either.
+ */
+function anotherMachines(host: string): boolean {
+  const ip = plainIp(host.toLowerCase().replace(/^\[|\]$/g, ''));
+  if (!isIP(ip) || ip === '0.0.0.0' || ip === '::' || /^(?:127\.|::1$|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|172\.(?:1[6-9]|2\d|3[01])\.|fd7a:115c:a1e0:)/.test(ip)) return false;
+  try {
+    const own = Object.values(networkInterfaces()).flat();
+    const onNetwork = own.some(nic => nic && !nic.internal && !/^(?:172\.(?:1[6-9]|2\d|3[01])\.|169\.254\.|fe80:)/i.test(nic.address));
+    return onNetwork && !own.some(nic => nic?.address === ip);
+  } catch { return false; }
+}
+
 /** Does a Funnel target land on this local port? */
 function targetMatchesPort(target: string, localPort: number): boolean {
-  // Whatever name this machine is called by (loopback, a LAN or tailnet address, its hostname): the port is what matters.
+  // Whatever name this machine is called by (loopback, a LAN or tailnet address, its hostname): the port is what
+  // matters. Another machine's address is none of them: a NAS on the same port number is not Hatchabot (HB-2181).
   if (/^\d+$/.test(target)) return Number(target) === localPort;
   try {
     const url = new URL(target.includes('://') ? target : 'tcp://' + target);
     const port = url.port || (['https:', 'https+insecure:'].includes(url.protocol) ? '443' : url.protocol === 'http:' ? '80' : undefined);
-    return Number(port) === localPort;
+    return Number(port) === localPort && !anotherMachines(url.hostname);
   } catch { return false; }
 }
 
@@ -550,13 +571,31 @@ export function targetsPort(entry: FunnelEntry, localPort: number): boolean {
   return entry.targets.some(target => targetMatchesPort(target, localPort));
 }
 
-export async function funnelStatus(privateBindings?: ListenerBinding[]): Promise<FunnelStatus> {
-  const found = await findBin();
+/** How long a held-Off start waits for the listing, and the pause between asks. Tests set their own: under a test runner it asks once. */
+export const heldStartWait = { ms: underTestRunner() ? 0 : FUNNEL_COMMAND_TIMEOUT_MS, pauseMs: 1000 };
+
+/**
+ * The listing for a held-Off start, which is refused without one (HB-2047).
+ * As the machine boots, or under load, Tailscale answers late, or says at once
+ * that it is not up yet: it is asked again until it answers or the time is up.
+ * `stopped`: Hatchabot is told to stop meanwhile.
+ */
+export async function funnelStatusForStart(stopped?: AbortSignal): Promise<FunnelStatus> {
+  const until = Date.now() + heldStartWait.ms;
+  for (;;) {
+    const status = await funnelStatus(undefined, { until, stopped });
+    if (status.readable || stopped?.aborted || Date.now() + heldStartWait.pauseMs >= until) return status;
+    await new Promise((resolve) => { setTimeout(resolve, heldStartWait.pauseMs); });
+  }
+}
+
+export async function funnelStatus(privateBindings?: ListenerBinding[], wait?: Patience): Promise<FunnelStatus> {
+  const found = await findBin(wait);
   // No tailscale command on this machine at all (a Caddy-only deploy): Funnel publishes nothing here (HB-2047).
   if (found.absent) return { readable: true, entries: [] };
   const bin = found.bin;
   if (!bin) return { readable: false, entries: [] };
-  const status = parseFunnelStatus(await run(bin, ['funnel', 'status', '--json']));
+  const status = parseFunnelStatus(await run(bin, ['funnel', 'status', '--json'], undefined, wait));
   if (!privateBindings) return status;
   const candidates = status.entries.filter(e => mayReachPrivateListener(e, privateBindings));
   if (!candidates.length) return status;

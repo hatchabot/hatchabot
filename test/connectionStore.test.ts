@@ -119,7 +119,7 @@ describe('connection storage', () => {
       | 'retireConnection' | 'attachConnection' | 'clearConnectionRemoval'
     >();
     expectTypeOf<keyof Vault['reads']>().toEqualTypeOf<
-      'listAgentConnections' | 'getAgent' | 'listConnections' | 'listConnectionAttachments' | 'getAgentApp'
+      'listAgentConnections' | 'connectionRemovals' | 'getAgent' | 'listConnections' | 'listConnectionAttachments' | 'getAgentApp'
     >();
   });
 });

@@ -16,6 +16,7 @@ import { hashPassword } from '../src/api/signIn/accountsAuth.js';
 import { principalOf } from '../src/api/principal.js';
 import { requestLogSerializer } from '../src/api/requestLog.js';
 import { readSigninKey, verifySigninToken } from '../src/api/signIn/signinLink.js';
+import { createAppAddress } from '../src/orchestrator/reach/appAddress.js';
 import { Store } from '../src/store/store.js';
 import { fullDisk } from './helpers/fullDisk.js';
 import { viaServe } from './helpers/viaServe.js';
@@ -186,6 +187,22 @@ describe('a sign-in link (accounts mode)', () => {
     const sig = (await import('node:crypto')).sign(null, Buffer.from(`hatchabot-signin-link/v1\n${body}`), k).toString('base64url');
     expect((await open(f, `${body}.${sig}`)).statusCode).toBe(400);
     expect(verifySigninToken(`${body}.${sig}`, readSigninKeyOk(), URL_HERE)).toEqual({ ok: false, reason: 'lifetime' });
+  });
+
+  it('to the address written for links since the start works at once, and so does one to the address before it until the restart (HB-1388)', async () => {
+    const { f } = await accountsApp({ ownerPassword: true });
+    const WRITTEN = 'https://box.example-tailnet.example';
+    expect((await open(f, tok({ url: WRITTEN }))).statusCode).toBe(400);
+    const address = createAppAddress({ publicUrl: () => URL_HERE, port: () => 8080, publicStatus: () => undefined, refreshOn: false });
+    try {
+      address.use(WRITTEN);
+      for (const url of [WRITTEN, URL_HERE]) expect((await open(f, tok({ url }))).headers.location, url).toBe('/');
+      expect((await open(f, tok({ url: 'https://elsewhere.example' }))).statusCode).toBe(400);
+      // Started with no address: the written one is enough.
+      delete process.env.HATCHABOT_PUBLIC_URL;
+      expect((await open(f, tok({ url: WRITTEN }))).headers.location).toBe('/');
+    } finally { address.stop(); }
+    expect((await open(f, tok({ url: WRITTEN }))).statusCode).toBe(503);
   });
 
   it('is refused for an account that is not here or is turned off', async () => {

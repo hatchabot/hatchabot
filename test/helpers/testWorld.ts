@@ -40,7 +40,7 @@ function channelStub(secrets: SecretStore, availableBots = 0) {
       if (ex) { ex.token = t; ex.ownerId = ownerId ?? null; }
       else entries.push({ username: u, token: t, ownerId: ownerId ?? null });
     },
-    // A lease left to a downloaded copy (archive.ts leaveBotToCopy, HB-1781): noted on the entry, while it is that agent's.
+    // A lease left to a downloaded copy (leaveBot.ts leaveBotToCopy, HB-1781): noted on the entry, while it is that agent's.
     markLeftToCopy: (u: string, agentId: string) => {
       const e = entries.find((x) => x.username === u && x.leasedTo === agentId);
       if (e) e.leftBy = agentId;

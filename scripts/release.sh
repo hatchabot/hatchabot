@@ -68,7 +68,7 @@ git remote get-url "$PUBLIC" >/dev/null 2>&1 \
 git fetch -q origin main || die "Could not fetch main from origin."
 AHEAD="$(git rev-list --count origin/main..HEAD)"; BEHIND="$(git rev-list --count HEAD..origin/main)"
 [ "$AHEAD" = 0 ] && [ "$BEHIND" = 0 ] \
-  || die "Local main is not origin/main ($AHEAD commits ahead, $BEHIND behind) — land the version commit (scripts/land.sh) or pull first."
+  || die "Local main is not origin/main ($AHEAD commits ahead, $BEHIND behind) — land the version commit (house land) or pull first."
 
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 OUT="$(bash scripts/release-check.sh "$VERSION" ${COMMIT:+--commit "$COMMIT"} --repo "$SLUG" --public "$PUBLIC" --notes "$WORK/notes.md" --wait-ci)" || die "The release check stopped (exit $?) — its reason is above; with none, run scripts/release-check.sh $VERSION by hand."

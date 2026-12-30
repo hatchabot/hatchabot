@@ -5,6 +5,7 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import { keyedLock } from '../../util/queues.js';
 import { rethrowIfCrash } from '../coordination/operations.js';
+import { cameWith, noteHeld, waitingAccounts } from './carriedAccounts.js';
 
 /**
  * Platform-managed Google connections (docs/connections-design.md, Phase 2 —
@@ -250,11 +251,13 @@ export class OAuthStateJar {
 }
 
 type AttachedConnections = Pick<Store, 'listAgentConnections'> & Pick<ConnectionStore, 'getConnection'>;
+type HeldAccounts = AttachedConnections & Parameters<typeof waitingAccounts>[0];
 
 export interface ConnectionSyncDeps {
   store: Pick<ConnectionStore, 'getConnection' | 'markConnectionMaterialized' | 'markNoSend' | 'attachmentsWithNoSend' | 'recordAccessCheck'
     | 'noteConnectionRemoved' | 'addConnectionRemoval' | 'clearConnectionRemoval'>
-    & Pick<Store, 'listAgentConnections' | 'listAccessChecks' | 'connectionRemovals' | 'getAgent' | 'listConnections'>;
+    & Pick<Store, 'listAgentConnections' | 'listAccessChecks' | 'connectionRemovals' | 'getAgent' | 'listConnections'>
+    & Parameters<typeof noteHeld>[0];
   secrets: SecretStore;
   provider: RuntimeProvider;
   log?: (event: string, detail: Record<string, unknown>) => void;
@@ -567,16 +570,21 @@ export const isAccountEmail = (email: string): boolean =>
 
 /**
  * The accounts an agent holds through Hatchabot, for its AGENTS.md: attached
- * and imported at least once. Sorted, so an unchanged list never rewrites the
+ * and imported at least once, or held since its copy was made, attached here
+ * or not (carriedAccounts.ts, HB-2135). Sorted, so an unchanged list never rewrites the
  * agent's file. Only plain addresses and service names reach a file the model
  * reads as instructions.
  */
-export function attachedGoogleAccounts(store: AttachedConnections, agentId: string): Array<{ email: string; services: string[]; gmailNoSend: boolean }> {
-  return store.listAgentConnections(agentId).flatMap((at) => {
-    const conn = at.materializedAt ? store.getConnection(at.connectionId) : undefined;
-    if (!conn || !isAccountEmail(conn.email)) return [];
+export function attachedGoogleAccounts(store: HeldAccounts, agentId: string): Array<{ email: string; services: string[]; gmailNoSend: boolean }> {
+  const came = cameWith(store, agentId).filter((a) => a.held && isAccountEmail(a.email));
+  const attached = store.listAgentConnections(agentId);
+  const waiting = came.filter((a) => !attached.some((at) => store.getConnection(at.connectionId)?.email === a.email))
+    .map((a) => ({ email: a.email, services: [...a.services].sort(), gmailNoSend: a.gmailNoSend === true }));
+  return attached.flatMap((at) => {
+    const conn = store.getConnection(at.connectionId);
+    if (!conn || !isAccountEmail(conn.email) || !(at.materializedAt || came.some((a) => a.email === conn.email))) return [];
     return [{ email: conn.email, services: conn.services.filter((s) => /^[a-z]+$/.test(s)).sort(), gmailNoSend: at.gmailNoSend }];
-  }).sort((a, b) => a.email.localeCompare(b.email));
+  }).concat(waiting).sort((a, b) => a.email.localeCompare(b.email));
 }
 
 export type GmailTestWhy =
@@ -969,13 +977,16 @@ export async function offAgainIfDetached(
  * the next provision. Re-running is safe: the import overwrites the entry
  * for that email with the vault's token (--force; without it gog refused
  * every account it already held — review, 2026-09-29).
+ * `owed`: for one change still to reach the agent, judged in its turn: a sync
+ * that ran while this waited may have brought it, and then nothing is done.
  */
 export function syncConnections(
   deps: ConnectionSyncDeps,
   agentId: string,
   runtimeRef: string,
+  owed?: () => boolean,
 ): Promise<void> {
-  return withConnectionLock(agentId, () => syncConnectionsNow(deps, agentId, runtimeRef));
+  return withConnectionLock(agentId, async () => { if (!owed || owed()) await syncConnectionsNow(deps, agentId, runtimeRef); });
 }
 
 async function syncConnectionsNow(
@@ -1004,7 +1015,8 @@ async function syncConnectionsNow(
   // agent was STOPPED, so the live detach never ran and the credential would
   // otherwise outlive the attachment across a rebuild. Scope strictly to the
   // owner's own vault emails, so an account the AGENT self-connected in chat
-  // (not a platform connection) is never touched (audit 2026-09-08).
+  // (not a platform connection) is never touched (audit 2026-09-08). Nor one
+  // it came with that waits to be attached: its owner was told it is there.
   // Connections deleted while this agent was down: gone from the vault, so
   // the vault check below no longer knows them (night review, 2026-09-28).
   // A record is cleared only once the account is verifiably off the volume,
@@ -1024,7 +1036,7 @@ async function syncConnectionsNow(
     const parsed = JSON.parse(res.stdout) as { accounts?: Array<{ email?: string }> };
     for (const acc of parsed.accounts ?? []) {
       const email = acc.email;
-      if (email && vaultEmails.has(email) && !attachedEmailsNow().has(email)) {
+      if (email && vaultEmails.has(email) && !attachedEmailsNow().has(email) && !waitingAccounts(deps.store, agentId).some((w) => w.email === email)) {
         // A failure is remembered, so deleting the vault entry later can't lose the email.
         const r = await dematerializeConnection(deps, { id: agentId, runtimeRef }, email);
         if (!r.ok) deps.store.addConnectionRemoval(agentId, email);
@@ -1045,6 +1057,7 @@ async function syncConnectionsNow(
   // is removing, and for any other account gog names (one the agent added).
   const held = await gogAccounts(deps, runtimeRef);
   if (held) {
+    noteHeld(deps.store, agentId, held);
     recordGoogleSeen(deps.store, agentId, held, [
       ...attachedEmailsNow(),
       ...deps.store.connectionRemovals(agentId),

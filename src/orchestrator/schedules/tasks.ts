@@ -5,12 +5,16 @@ import type { CronMarkStore } from '../../store/cronMarkStore.js';
 import type { Store } from '../../store/store.js';
 import { whileBusy } from '../coordination/busy.js';
 import type { Trace } from '../coordination/trace.js';
-import { CronSystemOwnedError, addCron, cronTargetFor, deleteCron, editCron, listCronRuns, listCrons, markCutOffQuietAdd, runCronNow, setCronEnabled, type Cron } from './crons.js';
+import { CronSystemOwnedError, addCron, cronTargetFor, deleteCron, editCron, listCronRuns, listCrons, markCutOffQuietAdd, readCronStore, runCronNow, setCronEnabled, type Cron } from './crons.js';
 import { retryPendingSchedules, type TemplateTasksStore } from './templateTasks.js';
+import { onceName } from './taskNotes.js';
 import { givenTimeZone } from './timezone.js';
 
 /** An edit's write found the agent on another runtime than the one its task was read from (HB-0906). */
 const REPLACED = Symbol('runtime replaced');
+
+/** How long ticking "Tell me" may wait for the agent's machine to say what kind of task it is. */
+const NOTE_LOOK_MS = 3_000;
 
 /** A template task not added yet, and why (HB-0231). */
 export interface WaitingTask { name: string; message: string; cron?: string; everyMs?: number; tz?: string; why: string | null }
@@ -49,7 +53,7 @@ export interface ScheduledTasks {
   /** A new task, pointed where its results go. Its id, the zone it was made in, and whether it is told on the phone. */
   add(agent: Agent, task: NewTask): Promise<ScheduleRefusal | { id?: string; tz?: string; noted: boolean }>;
   /** Told on the owner's phone when it runs, or not (HB-0537): Hatchabot's own setting; the task is not touched. */
-  setNote(agent: Agent, jobId: string, on: boolean | 'slack'): void;
+  setNote(agent: Agent, jobId: string, on: boolean | 'slack'): Promise<void>;
   /**
    * A task changed in place, and switched on or off with it (`turn`), its
    * note kept once the rest took (`notify`, HB-0559).
@@ -72,7 +76,7 @@ export interface ScheduledTasks {
  * (TemplateTasksStore: those tasks, the agent, and where a task's results
  * go); nothing else of Store (test/cronMarkStore.test.ts holds the type).
  */
-export type TasksStore = { cronMarks: Pick<CronMarkStore, 'cronNotes' | 'setCronNote' | 'addQuietedCron' | 'forgetAdoptFingerprint'> } & Pick<Store, 'listAgentEnv'> & TemplateTasksStore;
+export type TasksStore = { cronMarks: Pick<CronMarkStore, 'cronNotes' | 'setCronNote' | 'setCronNoteOnce' | 'addQuietedCron' | 'forgetAdoptFingerprint'> } & Pick<Store, 'listAgentEnv'> & TemplateTasksStore;
 
 export interface ScheduledTasksDeps {
   store: TasksStore;
@@ -94,9 +98,18 @@ export function createScheduledTasks(deps: ScheduledTasksDeps): ScheduledTasks {
     name: t.name, message: t.message, cron: t.cron, everyMs: t.everyMs, tz: t.tz, why: t.why ?? null,
   }));
 
-  const setNote = (agent: Agent, jobId: string, on: boolean | 'slack') => {
+  const keepNoteOf = (agent: Agent, jobId: string, on: boolean | 'slack', job?: Cron) => {
     store.cronMarks.setCronNote(agent.id, jobId, on, Date.now());
+    if (on && job) store.cronMarks.setCronNoteOnce(agent.id, jobId, onceName(job));
     trace(agent.id)('cron.note_set', { id: jobId, on: !!on, ...(on === 'slack' ? { destination: on } : {}) });
+  };
+  // Whether it is a one-time task is read now, not at the next quick pass: one
+  // due before that is gone by then (HB-2120). The note is kept either way.
+  const setNote = async (agent: Agent, jobId: string, on: boolean | 'slack') => {
+    keepNoteOf(agent, jobId, on);
+    if (!on) return;
+    const job = (await readCronStore(providerFor(agent.hostId), agent.runtimeRef!, agent.slug, { timeoutMs: NOTE_LOOK_MS }))?.jobs.find((j) => j.id === jobId);
+    if (job) store.cronMarks.setCronNoteOnce(agent.id, jobId, onceName(job));
   };
 
   return {
@@ -165,7 +178,7 @@ export function createScheduledTasks(deps: ScheduledTasksDeps): ScheduledTasks {
       // or failed still turned the note on or off (HB-0559).
       const keepNote = () => {
         if (notify === undefined) return;
-        setNote(agent, jobId, notify);
+        keepNoteOf(agent, jobId, notify, job);
       };
       const provider = providerFor(agent.hostId);
       // Only a task of this agent's, and only one that carries a message:
@@ -228,7 +241,7 @@ export function createScheduledTasks(deps: ScheduledTasksDeps): ScheduledTasks {
         setCronEnabled(providerFor(agent.hostId), agent.runtimeRef!, jobId, enabled),
       );
       if (!ok) return false;
-      if (notify !== undefined) setNote(agent, jobId, notify);
+      if (notify !== undefined) await setNote(agent, jobId, notify);
       return true;
     },
 

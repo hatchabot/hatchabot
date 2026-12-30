@@ -3,7 +3,7 @@
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
 /* offers: agentAttention, attentionCleared, attentionFingerprint, capBytes, capLabel, embedModeText,
-   fillMemoryCapRow, isRechecking, MEMORY_CAP_CHOICES, opNotice, opSpan, recheckNote, SWAP_CHOICES, v2FollowOp,
+   fillMemoryCapRow, folderGoneWords, foldersNotThere, isRechecking, MEMORY_CAP_CHOICES, opNotice, opSpan, recheckNote, SWAP_CHOICES, v2FollowOp,
    v2LintRead, v2OpGoing, v2OpLine */
 
 // ---- memory cap: a ceiling on the agent's container, its own or its class's or the fleet default ----
@@ -359,7 +359,15 @@ function isRechecking(a) {
 /** How many rebuild-fixable issues are currently hidden by isRechecking(). */
 function recheckHiddenCount(a) {
   return (a.rebuild ? 1 : 0) + (a.pendingModel && a.pendingModel !== a.model ? 1 : 0)
-    + (a.peersPending ? 1 : 0) + (a.dataSources || []).filter(d => d.syncError).length;
+    + (a.peersPending ? 1 : 0) + (a.dataSources || []).filter(d => d.syncError || d.atBuild === 'gone').length;
+}
+/** The shared folders its last build left out, as they were not on the machine (HB-2118); none while that is being checked again. */
+function foldersNotThere(a) {
+  return isRechecking(a) ? [] : (a.dataSources || []).filter(d => d.atBuild === 'gone');
+}
+function folderGoneWords(a) {
+  const gone = foldersNotThere(a), one = gone.length === 1;
+  return `${one ? 'Its shared folder' : 'Its shared folders'} ${gone.map(d => d.hostPath || d.mountName).join(', ')} ${one ? 'was' : 'were'} not there when it was last built, so it does not have ${one ? 'it' : 'them'}. Put ${one ? 'it' : 'them'} back (or plug in the drive), then Rebuild`;
 }
 function recheckNote(a) {
   const n = isRechecking(a) ? recheckHiddenCount(a) : 0;
@@ -538,6 +546,7 @@ function agentAttention(a) {
   const rechecking = isRechecking(a);
   const unsynced = rechecking ? [] : (a.dataSources || []).filter(d => d.syncError);
   if (unsynced.length) out.push({ key: 'unsynced:' + unsynced.map(d => d.mountName).join(','), icon: '⚠', why: unsynced.map(d => `${d.mountName} didn't sync — ${d.syncError}`).join('; ') });
+  if (foldersNotThere(a).length) out.push({ key: 'folder:' + foldersNotThere(a).map(d => d.mountName).join(','), icon: '⚠', why: folderGoneWords(a) });
   if (templateUnfilled(a)) out.push({ key: 'template', icon: '⚙', why: TEMPLATE_WHY });
   if (a.opsDrift) out.push({ key: 'opsDrift', icon: '🔒', why: `its safety settings were changed (${a.opsDrift}), so its access to Hatchabot is paused — Rebuild it to restore them` });
   if (a.migratedTo) out.push({ key: 'migrated', icon: '📦', why: `moved to ${a.migratedTo} — this is a leftover copy` });
@@ -605,7 +614,7 @@ function agentAttention(a) {
   return out.map((x, i) => [x, i]).sort(([x, i], [y, j]) => (y.sev ?? V2_ATTN_SEV[y.key.split(':')[0]] ?? 40) - (x.sev ?? V2_ATTN_SEV[x.key.split(':')[0]] ?? 40) || i - j).map(([x]) => x);
 }
 /** Alerts severity by key: an operation waiting for a choice and a failure first, then a loop, a budget at 100% and a spike (their own sev), then the rest. */
-const V2_ATTN_SEV = { op: 100, failed: 95, silent: 93, 'not-started': 90, pending: 70, opsDrift: 65, nobot: 50, unsynced: 50, template: 45, migrated: 45, rebuild: 42 };
+const V2_ATTN_SEV = { op: 100, failed: 95, silent: 93, 'not-started': 90, pending: 70, opsDrift: 65, nobot: 50, unsynced: 50, folder: 50, template: 45, migrated: 45, rebuild: 42 };
 
 function v2SetSleep(id, value) { return v2SetAgentPolicy(id, { hibernate: value || null }); }
 function v2SetFilesCap(id, value) { return v2SetAgentPolicy(id, { filesMaxMb: value ? Number(value) : null }); }

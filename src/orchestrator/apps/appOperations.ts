@@ -12,6 +12,7 @@
  */
 import type { SecretStore } from '../../secrets/secretStore.js';
 import { dropAppPendingInTurn } from './appPending.js';
+import { changeAgentApp } from './restoredApp.js';
 import type { AppPending } from '../../store/appPendingStore.js';
 import type { AgentApp, OperationRow, Store } from '../../store/store.js';
 import {
@@ -348,7 +349,7 @@ async function useNew(deps: AppOpDeps, op: OpHandle, kind: string, p: AppOpParam
     next.guidanceNotice = fromCreation && !p.fromApp
       ? current?.guidanceNotice
       : guidanceAfterChange(current, next, d.facts.slug, kind, p);
-    deps.store.setAgentApp(next);
+    changeAgentApp(deps.store, next.agentId, next);
     const gen = p.pendingGen ?? (seeded ? legacyCreationRequest(deps.store.appPending.getAppPending(next.agentId), op.get()) : undefined);
     if (gen) dropAppPendingInTurn(deps.store, deps.secrets, next.agentId, gen);
   }, 'immediate');

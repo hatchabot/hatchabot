@@ -6,6 +6,7 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { AppPendingStore } from '../../store/appPendingStore.js';
 import type { AgentApp, Store } from '../../store/store.js';
+import { changeAgentApp, noteAppStop, stopMark } from './restoredApp.js';
 import { appChoices, guidanceAfterChange, legacyCreationRequest, putTasksBack, TASKS_BACK, type AppOpParams } from './appOperations.js';
 import { ALLOW_SHARED, appOwnValues, dropAppPendingInTurn, onePendingChange, pendingSecretRefs, resolvePendingValues, stashOldPendingSecrets, stashPendingSecrets } from './appPending.js';
 import {
@@ -15,6 +16,7 @@ import {
   appPaths,
   appTaskNames,
   checkCodeSize,
+  currentSha,
   fieldsToAsk,
   installRelease,
   manifestAt,
@@ -357,7 +359,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
     store.transact(() => {
       const row = op.get();
       next.guidanceNotice = guidanceAfterChange(store.getAgentApp(next.agentId), next, slug, row.kind, row.params);
-      store.setAgentApp(next);
+      changeAgentApp(store, next.agentId, next);
       trace(next.agentId)(event, detail);
       op.done(message);
       alsoThen?.();
@@ -788,7 +790,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       // The app's own values only: a key starting with `__` is Hatchabot's
       // own (the yes below is the route's `allowShared`, nothing in the
       // values), so it is dropped here, before anything reads them (HB-1755).
-      const stopGeneration = store.agentHold(a.id, 'app-stop');
+      const stopGeneration = stopMark(store.agentHold(a.id, 'app-stop'));
       const values = appOwnValues(given);
       // Packed, where an inspection only lists the files (HB-1017): this is where a new agent's
       // install is accepted, so code over the size limit is refused here, not
@@ -820,7 +822,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
         // secrets with no row to name them, swept at the next start, and the
         // request waiting with its own.
         const committed = store.transact(() => {
-          if (store.agentHold(a.id, 'app-stop') !== stopGeneration) return false;
+          if (stopMark(store.agentHold(a.id, 'app-stop')) !== stopGeneration) return false;
           const replaced = waiting.getAppPending(a.id);
           waiting.setAppPending(a.id, { source, ref, ...(commit ? { commit } : {}), fromCreation, values: { ...stash.values, ...(allowShared ? { [ALLOW_SHARED]: true } : {}) } });
           if (replaced) store.retireAppSecrets(secrets, pendingSecretRefs(a.id, replaced.values));
@@ -849,13 +851,19 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       // on (its bot changed): then Update writes it, as the same commit's install does.
       // One that cannot be told is said, not taken for "nothing new" (HB-1016).
       const hasValues = !!o.values && Object.keys(o.values).length > 0;
-      const refreshed = at.sha === had.sha && !hasValues
+      // And only while that commit is what runs: under a record that names it, an
+      // older one can (a backup restored by v2.211.1 or older, HB-2102).
+      const nothingNew = at.sha === had.sha && !hasValues && await currentSha(appDeps(a), had.app).then((live) => !!live && at.sha.startsWith(live), (e: unknown) => {
+        rethrowIfCrash(e);
+        throw outcome(e instanceof AppError ? e : new AppError(`Could not read which release of ${had.app} runs (${(e as Error)?.message ?? e}). Nothing was changed; try again.`), { unchanged: true });
+      });
+      const refreshed = nothingNew
         ? await staleFilledFields(appDeps(a), at.manifest).catch((e: unknown) => {
           rethrowIfCrash(e);
           throw outcome(e instanceof AppError ? e : new AppError(`Could not check the settings Hatchabot fills for ${had.app} (${(e as Error)?.message ?? e}). Nothing was changed; try again.`), { unchanged: true });
         })
         : [];
-      if (at.sha === had.sha && !hasValues && !refreshed.length) {
+      if (nothingNew && !refreshed.length) {
         store.transact(() => {
           const now = appStillAsWas(a, had);
           const row = store.getAgentApp(a.id)!;
@@ -915,7 +923,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
         throw Object.assign(new AppError('The install or the agent has changed. Reload its App row.'), { stale: true });
       }
       const dropped = dropAppPendingInTurn(store, secrets, a.id, requestId === 'legacy' ? null : requestId);
-      if (dropped) store.setAgentHold(a.id, 'app-stop', randomUUID());
+      if (dropped) noteAppStop(store, a.id);
       return dropped;
     }, 'immediate')),
     remove: async (a, had) => {
@@ -928,8 +936,8 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
         // changed meanwhile: appStillAsWas).
         await onePendingChange(a.id, async () => store.transact(() => {
           dropAppPendingInTurn(store, secrets, a.id);
-          store.deleteAgentApp(a.id);
-          store.setAgentHold(a.id, 'app-stop', randomUUID());
+          changeAgentApp(store, a.id, undefined);
+          noteAppStop(store, a.id);
         }, 'immediate'));
         return removed;
       });

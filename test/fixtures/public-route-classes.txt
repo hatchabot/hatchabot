@@ -127,6 +127,7 @@ signed-in GET /v1/channels/connectors
 signed-in GET /v1/channels/slack/manifest
 signed-in GET /v1/cli-tokens
 signed-in GET /v1/connections
+signed-in GET /v1/conversations/search
 signed-in GET /v1/costs
 signed-in GET /v1/diagnostics
 signed-in GET /v1/discord-bots

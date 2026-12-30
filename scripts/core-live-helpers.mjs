@@ -86,9 +86,21 @@ export function judgeSearch(out, expected, { skipProviderRefusals = false } = {}
   return { verdict: 'pass', detail: `${provider} answered with ${count} result${count === 1 ? '' : 's'}` };
 }
 
-export function coreSearchChecks(out, expected) {
+/**
+ * `turnedAway`: asked only when DuckDuckGo's search failed with OpenClaw's own
+ * words for a provider that threw ("provider_error: Search failed. …",
+ * 2026.9.8), which hide whether it was refused. It asks DuckDuckGo from the
+ * agent, and is true for the 202 its page for automated traffic comes with
+ * (HB-2254). Anything else stays a failure.
+ */
+export async function coreSearchChecks(out, expected, turnedAway = async () => false) {
   const j = judgeSearch(out, expected, { skipProviderRefusals: true });
   if (j.verdict === 'skip') return { skipped: j.detail };
+  const d = out?.data;
+  if (j.verdict === 'fail' && out?.ok && expected === 'duckduckgo' && String(d?.provider).toLowerCase() === expected && d.error === 'provider_error'
+      && /provider_error: Search failed\./.test(String(d.message ?? '')) && await turnedAway()) {
+    return { skipped: 'duckduckgo refused the search: automated-traffic refusal (HTTP 202 to the agent, asked beside it)' };
+  }
   return [[`the running gateway's web_search is answered by ${expected}, with results`, j.verdict === 'pass', j.detail]];
 }
 

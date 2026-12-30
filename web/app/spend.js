@@ -127,7 +127,7 @@ async function v2LoadMachine(force = false, fleetHosts) {
 }
 /** The machine line's backup, from this install's newest set (`latest`, none yet when absent) and who it left out. */
 function v2BackupOf(latest, miss) {
-  if (!latest) return { warn: 'none yet — the nightly job runs at 03:30' };
+  if (!latest) return { warn: 'none yet — the nightly job runs at about 4 in the morning' };
   const ageDays = Math.floor((Date.now() - Date.parse(latest.date + 'T00:00:00')) / 86400000);
   const { why, key } = v2BackupWarn(latest, ageDays, miss);
   // latest and miss stay for the alert, which folds in each agent's own (v2MachineAlerts).

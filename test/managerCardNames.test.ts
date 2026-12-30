@@ -56,18 +56,9 @@ describe('a card says what it is about in words', () => {
     expect(w.provider.execLog.filter((c) => c[0] === 'cron' && c[1] === 'rm')).toEqual([['cron', 'rm', SHOPPING]]);
   });
 
-  it('run_cron says that a one-time task still to come will not come then', async () => {
+  it('run_cron says when a one-time task is for, and not that it will not come then: OpenClaw keeps it (HB-2119)', async () => {
     const w = await home();
-    const card = await w.ask('run_cron', { job: BINS });
-    expect(card).toContain(`▶ Run the task “Take the bins out” (once, ${day(AT)}, `);
-    expect(card).toContain(`It is a one-time task, and this counts as its one run: it will not come on ${day(AT)}, `);
-  });
-
-  it('…and says no such thing of one whose time has passed, or of turning one off', async () => {
-    const w = await home();
-    expect(await w.ask('run_cron', { job: PAST })).toMatch(/^▶ Run the task “Call the dentist” \(once, [^)]+\) on "House Calendar" now$/);
-    const off = await home();
-    expect(await off.ask('set_cron_enabled', { job: BINS, enabled: false })).not.toContain('one run');
+    expect(await w.ask('run_cron', { job: BINS })).toMatch(new RegExp(`^▶ Run the task “Take the bins out” \\(once, ${day(AT)}, [^)]+\\) on "House Calendar" now$`));
   });
 
   it('restore_snapshot says when it was taken, and its label', async () => {

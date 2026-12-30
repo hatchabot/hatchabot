@@ -3,7 +3,7 @@ import type { Store } from '../../store/store.js';
 import { BUSY_MESSAGE, isBusy, ownsReservation, type Reservation } from './busy.js';
 import { agentWorkState } from '../../store/agentWorkState.js';
 import { dockerHoldRefusal } from './dockerHold.js';
-import { holdDeleteEnds, operationWords, type Operation } from './operations.js';
+import { buildCutOff, holdDeleteEnds, operationWords, type Operation } from './operations.js';
 
 const reserved = { message: BUSY_MESSAGE };
 const rebuilding = { message: 'It is being rebuilt; it starts by itself when that is done.' };
@@ -50,7 +50,8 @@ export function agentWorkRefusal(id: string, checks?: Checks | StartChecks): Wor
   if ((starting || checks?.ownerRequired) && !owns) return { message: 'Not found' };
   if (starting?.start.migratedTo) return { message: `It moved to ${starting.start.migratedTo}.` };
   const operation = state?.operation;
-  if (operation && !(checks?.deleting && holdDeleteEnds(operation))) {
+  // A Delete judges a cut-off build by whether its machine answers (agentRecords.ts remove).
+  if (operation && !(checks?.deleting && (holdDeleteEnds(operation) || buildCutOff(operation)))) {
     return operationRefusalFor(operation, owns);
   }
   if (checks?.operationOnly) return undefined;

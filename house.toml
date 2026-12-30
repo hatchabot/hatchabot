@@ -1,0 +1,22 @@
+# The house standards this repository follows: one set of rules and command names for all of
+# the maintainer's repositories. Each rule under [skip] is not met yet, and says why.
+standard = "v0.5.0"   # the release of the standards it follows; .github/workflows/house.yml names its commit
+tier = "full"
+backlog = "HB"        # the prefix of its backlog ids
+
+# What must have passed before a pull request is merged into the development repository's main:
+# each a workflow's name and a job's. CI's privacy job runs on the public repository only, so it
+# is skipped there and is not one of them.
+[land]
+checks = ["CI / test", "CI / ui", "CI / secrets", "CI / upgrade", "kit-checks / kit-checks", "house / doctor"]
+
+[hooks]
+land = "bash scripts/land-hook.sh"   # gitleaks and the privacy check, before house land pushes anything
+# These two are not used here yet (HB-2248, HB-2249). Without a hook they would run all the same,
+# and ask nothing of what the scripts ask, so each one refuses and names the script.
+release = "sh -c 'echo \"Not with house release here: scripts/release.sh X.Y.Z checks what a release needs (docs/releasing.md).\" >&2; exit 1'"
+promote = "sh -c 'echo \"Not with house promote here: scripts/promote.sh vX.Y.Z stable|beta checks what a promotion needs (docs/releasing.md).\" >&2; exit 1'"
+
+[skip]
+gate = "types, tests and the web app's checks run on every change, but there is no format check, and CI runs the suite in shards, not by the block's own lines (HB-2245)"
+releases = "releases and promotions use this repository's own scripts (HB-2248, HB-2249)"

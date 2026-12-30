@@ -16,9 +16,10 @@ import { keyedLock } from '../../util/queues.js';
 import { ChannelTakenError, type Store } from '../../store/store.js';
 import { AgentBusyError, whileBusy } from '../coordination/busy.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
-import { botMayAnswerElsewhere, copyElsewhere, type OthersElsewhere } from '../coordination/dockerHold.js';
+import { botElsewhere, botMayAnswerElsewhere, copyElsewhere, noteBotLeft, type OthersElsewhere } from '../coordination/dockerHold.js';
 import { rethrowIfCrash } from '../coordination/operations.js';
 import { stopAndConfirm } from '../coordination/quiesce.js';
+import { leaveBotToCopy } from '../../channels/leaveBot.js';
 import { claimFirstContact } from '../members/claim.js';
 import { announceToMembers, scrubChannelAllowlist } from '../members/members.js';
 import type { ChatBots } from './chatBots.js';
@@ -130,6 +131,11 @@ export interface BotChangesDeps {
   warn: (detail: Record<string, unknown>, msg: string) => void;
   error: (detail: Record<string, unknown>, msg: string) => void;
 }
+
+/** What becomes of a Telegram bot taken off an agent while something elsewhere may be answering on it (`botElsewhere`): the answer's `botLeft`, for a person to read. */
+const leftWords = (bot: string, left: Exclude<OthersElsewhere, false>): string => left === 'held'
+  ? `@${bot} was not put back in its pool: its container may still answer on it from the other Docker. Stop it there (docker --context <it> stop <its container>) before giving the bot to another agent, with its token from @BotFather.`
+  : `@${bot} was left to the downloaded copy, which may be answering on it: it was not put back in its pool, and nobody on it was told. If no copy uses it, add it again with its token from @BotFather.`;
 
 /** A queued bot name as the card reads it (`name`, `retryAt`), or undefined (a Telegram card's too). */
 export const queuedName = (v: unknown): { name: string; retryAt?: string } | undefined => {
@@ -400,12 +406,14 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     // pool (#10).
     const provider = providerFor(agent.hostId);
     let parked = false;
+    let left: OthersElsewhere = false;
     let refused: string | undefined;
     try {
       refused = await whileBusy(agent.id, 'telegram-detach', async () => {
         const now = store.getAgent(agent.id);
         if (!now?.runtimeRef || (now.state !== 'RUNNING' && now.state !== 'STOPPED') || now.hostId !== agent.hostId) return BUSY;
         if (store.getChannelForAgent(agent.id)?.accountId !== row.accountId) return BUSY;
+        left = botElsewhere(store, now);
         // Whatever the record says: a STOPPED row whose container still ran
         // (state drift) kept polling a token the pool then leased out (HB-0273).
         try { await stopAndConfirm(provider, now.runtimeRef); }
@@ -418,17 +426,27 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
         // Its rebuild is owed from here, before its bot goes anywhere (chatBots.ts owedAfterHandover, HB-0830).
         owedAfterHandover(agent.id);
         const pool = deps.channel.pool;
-        parked = pool?.owns(row.accountId) ?? false;
-        if (pool && !parked) {
-          try {
-            await pool.addToPool(row.accountId, await secrets.get(row.secretRef), agent.ownerId, { handoff: { agentId: agent.id, secretRef: row.secretRef } });
-            parked = true;
-          } catch (err) { trace(agent.id)('channel.recycle_failed', { error: String(err).slice(0, 200) }); }
+        if (left) {
+          // As Archive and Delete leave it: parked, the next agent here answered on it beside the copy, whose people were told it no longer replies (HB-2200).
+          trace(agent.id)('bot.not_parked', { why: left });
+          await leaveBotToCopy(deps.channel, row.accountId, agent.id, trace(agent.id), row.secretRef);
+        } else {
+          parked = pool?.owns(row.accountId) ?? false;
+          if (pool && !parked) {
+            try {
+              await pool.addToPool(row.accountId, await secrets.get(row.secretRef), agent.ownerId, { handoff: { agentId: agent.id, secretRef: row.secretRef } });
+              parked = true;
+            } catch (err) { trace(agent.id)('channel.recycle_failed', { error: String(err).slice(0, 200) }); }
+          }
+          await deps.channel.release(row.accountId, { reason: 'detached', agentId: agent.id, rowSecretRef: row.secretRef });
         }
-        await deps.channel.release(row.accountId, { reason: 'detached', agentId: agent.id, rowSecretRef: row.secretRef });
         retireChatSecrets(store.rawDb(), secrets, () => {
           const current = store.getChannelForAgent(agent.id);
           store.deleteChannelForAgent(agent.id);
+          if (left) {
+            if (pool.owns(row.accountId)) pool.markLeftToCopy(row.accountId, agent.id); // its retire failed
+            noteBotLeft(store, now);
+          }
           return [current?.secretRef];
         });
         forgetBotName(agent.id);
@@ -449,7 +467,8 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     ).catch(() => false);
     // `agent` as it was before the stop above: stopped by its owner, it stays so.
     const applied = rebuildOrOwe(agent, { handover: true });
-    return answer(202, { released: row.accountId, parked, ...pendingRebuildReply(applied) });
+    // `parked: false` is a token that could not be saved: a bot left elsewhere is said in its own words.
+    return answer(202, { released: row.accountId, ...(left ? { botLeft: leftWords(row.accountId, left) } : { parked }), ...pendingRebuildReply(applied) });
   };
 
   // ---- Slack and Discord (docs/channels-slack-discord-design.md) ----------
@@ -848,7 +867,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     // going back and the new row; a pasted bot was parked (free to lease) BEFORE
     // the stop, and a stop that failed still swapped the row — the agent kept
     // polling a bot the next agent could take (concurrency review, 2026-10-09).
-    type Swapped = { fresh: { accountId: string; secretRef: string; deepLink?: string }; told: number };
+    type Swapped = { fresh: { accountId: string; secretRef: string; deepLink?: string }; told: number; left: OthersElsewhere };
     let out: Swapped | { code: number; error: string };
     try {
       out = await whileBusy(agent.id, 'telegram-swap', async (): Promise<Swapped | { code: number; error: string }> => {
@@ -857,6 +876,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
           || store.getChannelForAgent(agent.id, 'telegram')?.accountId !== old.accountId) {
           return { code: 409, error: 'It changed meanwhile — look again, then try again.' };
         }
+        const left = botElsewhere(store, now);
         // Lease the new identity BEFORE letting go of the old one: the farewell
         // has to name it, and a failure here must leave the agent as it was.
         let fresh;
@@ -897,7 +917,8 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
           }
 
           // Say goodbye on the bot that still works, and where to find it next.
-          const told = await announceToMembers(
+          // Not on one that a copy may be answering on: that chat goes on (HB-2200).
+          const told = left ? 0 : await announceToMembers(
             { store, provider: providerFor(now.hostId), log: trace(agent.id) },
             {
               agentId: agent.id, runtimeRef: now.runtimeRef, accountId: old.accountId,
@@ -914,7 +935,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
             return { code: 409, error: `It would not stop, so it stays on @${old.accountId}. Try again in a moment.` };
           }
           const pool = deps.channel.pool;
-          const leftToCopy = pool?.leaseHandedOff?.(old.accountId, agent.id);
+          const leftToCopy = !!left || pool?.leaseHandedOff?.(old.accountId, agent.id);
           const replace = () => {
             if (!telegramPoolAllowsSetup(store.rawDb(), fresh.accountId, agent.id, fresh.secretRef, fresh.poolLease)) {
               throw new ChannelTakenError('telegram', fresh.accountId);
@@ -925,10 +946,11 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
               createdAt: new Date().toISOString(),
             } as never);
             if (leftToCopy) pool.markLeftToCopy(old.accountId, agent.id);
+            if (left) noteBotLeft(store, now);
           };
           try {
             let replaced = false;
-            if (pool && !pool.owns(old.accountId)) {
+            if (pool && !left && !pool.owns(old.accountId)) {
               try {
                 await pool.addToPool(old.accountId, await secrets.get(old.secretRef), agent.ownerId, {
                   handoff: { agentId: agent.id, secretRef: old.secretRef },
@@ -947,13 +969,15 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
             rebuildOrOwe(agent, { handover: true });
             return { code: 409, error: 'That bot changed while the agent stopped. Its previous bot is still connected.' };
           }
-          if (leftToCopy) await pool.removeFromPool(old.accountId, { leasedTo: agent.id }).catch(() =>
+          if (left) trace(agent.id)('bot.not_parked', { why: left });
+          if (left && !pool.owns(old.accountId)) { /* a pasted one: its token went with its row */ }
+          else if (leftToCopy) await pool.removeFromPool(old.accountId, { leasedTo: agent.id }).catch(() =>
             trace(agent.id)('pool.left_lease_kept', { username: old.accountId, agentId: agent.id }));
           else await deps.channel.release(old.accountId, { reason: 'swapped', agentId: agent.id, rowSecretRef: old.secretRef }).catch((err: unknown) =>
             deps.warn({ agentId: agent.id, err: String(err) }, 'old bot release failed'));
           forgetBotName(agent.id);
           trace(agent.id)('channel.swapped', { from: old.accountId, to: fresh.accountId, told });
-          return { fresh, told };
+          return { fresh, told, left };
         } finally { await fresh.manualWrite?.finish(); }
       });
     } catch (err) {
@@ -961,7 +985,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
       throw err;
     }
     if ('error' in out) return refuse(out.code, out.error);
-    const { fresh, told } = out;
+    const { fresh, told, left } = out;
 
     // A rebuild writes the whole Telegram block from the new row — the account
     // key, the token, the allowlist and the door policy together. Doing that by
@@ -970,6 +994,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     return answer(200, {
       swapped: true, from: old.accountId, to: fresh.accountId,
       deepLink: fresh.deepLink, told, rebuilding: applied === 'rebuilding',
+      ...(left ? { botLeft: leftWords(old.accountId, left) } : {}),
       ...pendingRebuildReply(applied),
     });
   };

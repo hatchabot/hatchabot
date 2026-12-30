@@ -71,3 +71,20 @@ describe('the test beds keep the test credential out of /tmp (HB-0042)', () => {
     expect(shared).toContain(`$(seq -f 't%g' 1 "$TENANTS")`);
   });
 });
+
+it.each(['clean-install-test.sh', 'shared-host-test.sh', 'make-debian-test-image.sh'])('%s hands lxc its words whole through sg, whose shell is sh (HB-2252)', (name) => {
+  const src = readFileSync(`scripts/${name}`, 'utf8');
+  const def = src.split('\n').filter((l) => /^L\(\) \{.*\}$/.test(l)).join('\n');
+  const dir = mkdtempSync(join(tmpdir(), 'hb-sg-'));
+  try {
+    const shim = (file: string, body: string) => writeFileSync(join(dir, file), body, { mode: 0o755 });
+    shim('id', '#!/bin/sh\necho users\n'); // a shell without the lxd group
+    shim('sg', '#!/bin/sh\nexec /bin/sh -c "$3"\n');
+    shim('lxc', '#!/bin/sh\nfor a; do printf "%s\\0" "$a"; done\n');
+    shim('grep', '#!/bin/sh\nexec /usr/bin/grep "$@"\n');
+    const words = ['exec', 'vm', '--', 'su', '-', 'ubuntu', '-c', "set -e\n  test \"$(date)\" && echo 'it''s' \\ $HOME; true\n", '', 'a b'];
+    const r = spawnSync('/bin/bash', ['-c', `${def}\nL "$@"`, '_', ...words], { encoding: 'utf8', env: scriptEnv(dir, pathEntry(dir)) });
+    expect(r.stderr).toBe('');
+    expect(r.stdout.split('\0').slice(0, -1)).toEqual(words);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

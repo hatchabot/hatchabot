@@ -265,7 +265,11 @@ and says so; left out, the ref is looked up when the install runs.
   its tests passed, with **⬆ Update** (the newest commit; its tests run first
   and the running version stays if they fail, with their output shown),
   **↩ Roll back** and **Stop app**. An agent without one offers "Run an app
-  from a repo…". A failed install from a new agent shows why, with Try again.
+  from a repo…". An app stopped there keeps its settings and data in the
+  agent: run again, it has them still, except those changed in the dialog. A
+  failed install from a new agent shows why, with Try again. After a backup of
+  the agent is restored, the row shows the release that came back with it, and
+  the restore says so.
 
 ## Writing an app for this (what to tell Claude Code)
 

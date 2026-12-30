@@ -13,13 +13,25 @@
  * (crons.ts readCronStore): a task's `lastRunAtMs` newer than the last one
  * told is a run to tell. The setting is Hatchabot's (store `cron_notes`), not
  * the task's, so OpenClaw's own task is never changed for it.
+ *
+ * A one-time task is gone once it has run well: OpenClaw deletes it. So its
+ * setting keeps that it is one, and when it is gone the pass asks its run
+ * history, which OpenClaw keeps (`cron runs`; 2026.9 for 7 days): a run there is told
+ * (usedUpRun), and none means someone deleted it (HB-2120).
  */
-import type { Cron } from './crons.js';
+import type { Cron, CronRun } from './crons.js';
 
-/** A task the owner asked to be told about: since when, and the run last told. */
-export interface TaskNoteSetting { jobId: string; sinceMs: number; seenRunMs?: number }
+/**
+ * A task the owner asked to be told about: since when, and the run last told.
+ * `once`: a one-time task, by its name; `goneAtMs`: since when it is known to
+ * be gone, while its run history could not be read.
+ */
+export interface TaskNoteSetting { jobId: string; sinceMs: number; seenRunMs?: number; once?: string; goneAtMs?: number }
 
 export interface TaskNoteDue { jobId: string; name: string; status: 'ok' | 'error'; runAtMs: number }
+
+/** How long a one-time task's run history is asked for once the task is gone, if it cannot be read. */
+export const ONCE_HISTORY_MS = 24 * 3_600_000;
 
 /** At most this many task notes per owner an hour, apart from the alerts' own budget (push.ts PushBudget). */
 export const TASK_NOTES_PER_HOUR = 10;
@@ -29,7 +41,8 @@ export const TASK_NOTES_PER_HOUR = 10;
  * one has now been looked at for, told or not (a skipped run is not news, and
  * is not looked at again). `gone`: settings whose task is no longer there, or
  * is OpenClaw's own (only when the list holds any task at all: an empty read
- * forgets nothing).
+ * forgets nothing). A one-time task that is gone is in none of these: the
+ * caller asks its history (usedUpRun).
  */
 export function dueTaskNotes(settings: readonly TaskNoteSetting[], jobs: readonly Cron[]): {
   due: TaskNoteDue[];
@@ -40,6 +53,7 @@ export function dueTaskNotes(settings: readonly TaskNoteSetting[], jobs: readonl
   const due: TaskNoteDue[] = [], seen: Array<{ jobId: string; runMs: number }> = [], gone: string[] = [];
   for (const s of settings) {
     const job = byId.get(s.jobId);
+    if (!job && s.once !== undefined) continue;
     if (!job || job.system) { if (jobs.length) gone.push(s.jobId); continue; }
     const last = job.lastRunAtMs;
     // A run that started before the setting was turned on is not one it asked about.
@@ -50,6 +64,21 @@ export function dueTaskNotes(settings: readonly TaskNoteSetting[], jobs: readonl
     }
   }
   return { due, seen, gone };
+}
+
+/** What a note calls a one-time task (its name), or undefined for one that repeats. */
+export const onceName = (job: Pick<Cron, 'scheduleKind' | 'name'>): string | undefined =>
+  (job.scheduleKind === 'at' ? job.name?.trim() || 'A scheduled task' : undefined);
+
+/**
+ * The run that used up a one-time task now gone, if it is one to tell. Only a
+ * run that went well deletes the task: with none, someone deleted it, also
+ * one whose failed run they were told of or saw for themselves.
+ */
+export function usedUpRun(s: TaskNoteSetting, runs: readonly CronRun[]): TaskNoteDue | undefined {
+  const run = runs.find((r) => r.status === 'ok');
+  return run && run.runAtMs > (s.seenRunMs ?? s.sinceMs)
+    ? { jobId: s.jobId, name: s.once ?? 'A scheduled task', status: 'ok', runAtMs: run.runAtMs } : undefined;
 }
 
 const cap = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);

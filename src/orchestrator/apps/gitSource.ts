@@ -133,6 +133,12 @@ export function gitSyncReason(stderr: string, mode: 'deploy-key' | 'public' = 'd
   if (/could not resolve hostname|network is unreachable|connection timed out/i.test(s)) {
     return "Couldn't reach the git host from this agent — network or DNS.";
   }
+  if (/operation too slow|timeout, server \S+ not responding/i.test(s)) {
+    return 'The git host stopped answering in the middle of the download. A rebuild tries again.';
+  }
+  if (s.includes(NOT_IN_TIME) || /^docker exec timed out/m.test(s)) {
+    return `It was still downloading after ${CLONE_MINUTES} minutes, and was stopped: a very big repo, or a slow connection. A rebuild tries again.`;
+  }
   // Unrecognised: keep git's own words, trimmed to something renderable.
   return s.split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 200) || 'Clone failed.';
 }
@@ -160,6 +166,77 @@ export function retainedCloneCheck(clone: string, url: string): string {
     `mv ${shq(clone)} "$aside"; echo "Another repository's clone was here ($cur): kept at $aside" >&2 ;; esac; fi`;
 }
 
+/** How long a repo may take to download. The script ends it then, a little before its own limit. */
+const CLONE_MINUTES = 30;
+export const GIT_SYNC_TIMEOUT_MS = (CLONE_MINUTES + 2) * 60_000;
+const NOT_IN_TIME = 'the download did not finish in time';
+
+/**
+ * `c` is the clone's place and `d` where it is downloaded: on the same volume,
+ * in the folder every backup and copy of it leaves out (STATE_CACHE_EXCLUDES).
+ * A download of it still going on (Hatchabot started again meanwhile, or the
+ * source is being removed) is ended: `timeout` ends all of its processes.
+ */
+const endDownload = (clone: string) =>
+  `c=${shq(clone)}; d=/home/node/.openclaw/tmp/hb-clone/\${c##*/}; pkill -f "$d/" 2>/dev/null || true`;
+
+/** Ends the download of this name, if one is under way (endRepoDownload). */
+export function buildEndDownloadScript(mountName: string): string {
+  assertMountName(mountName);
+  return endDownload(`/home/node/.openclaw/${mountName}`);
+}
+
+/**
+ * The clone itself, for both kinds of source: downloaded beside its place and
+ * moved there once it is whole. One cut short (a limit, its container
+ * replaced) used to lie at the place itself: every later sync found its .git
+ * and left it, an empty folder that read as synced (HB-2103). So a clone an
+ * older release left is looked at once; `hatchabot.cloned` in its config says
+ * it is whole. One with a commit stays where it is, and gets the files its
+ * checkout did not come to, and the one it was cut off in (what is there of
+ * it begins as the repo's does): each is written beside and moved in whole,
+ * and the index, whose absence says there are such files, comes last. One
+ * without a commit is replaced once the new one is there (never by an empty
+ * one: the repo is, and it was whole), and what it holds besides git's own is
+ * kept beside it.
+ * Each run works in a folder of its own (`w`): one that was ended still takes
+ * its folder away, and took the next one's with it.
+ * The host has a minute to answer, as before; only a download gets longer,
+ * and one that has brought nothing for three minutes is over.
+ */
+function cloneStep(clone: string, url: string, env: string, git: string): string {
+  return `${endDownload(clone)}; rm -rf "$d"
+g() { git --git-dir="$c/.git" --work-tree="$c" "$@"; }
+beside() { trap 'rm -rf "$w"' EXIT; mkdir -p "$d"; w=$(mktemp -d "$d/XXXXXX"); }
+if [ -d "$c/.git" ] && [ "$(g config --get hatchabot.cloned)" = true ]; then :
+elif [ -d "$c/.git" ] && [ -n "$(g rev-parse -q --verify HEAD || g for-each-ref --count=1 refs/heads)" ]; then
+  if [ ! -e "$c/.git/index" ] && g rev-parse -q --verify HEAD >/dev/null; then
+    beside; export GIT_INDEX_FILE="$w/index"; g read-tree HEAD; g ls-files -z -m > "$w/list"
+    g checkout-index -q -z --stdin --prefix="$w/files/" < "$w/list"
+    while IFS= read -r -d '' f; do
+      new="$w/files/$f"; at="$c/$f"
+      if [ -f "$at" ] && [ ! -L "$at" ]; then n=$(stat -c %s "$at"); [ "$n" -lt "$(stat -c %s "$new")" ] && cmp -s -n "$n" "$at" "$new" || continue
+      elif [ -e "$at" ] || [ -L "$at" ]; then continue; fi
+      [ -d "\${at%/*}" ] || mkdir -p "\${at%/*}" 2>/dev/null || continue
+      mv -fT "$new" "$at"
+    done < "$w/list"
+    unset GIT_INDEX_FILE; rm -f "$c/.git/index.lock"; mv "$w/index" "$c/.git/index"
+  fi
+  g config hatchabot.cloned true
+else
+  if [ ! -d "$c/.git" ] && [ -n "$(ls -A "$c" 2>/dev/null)" ]; then echo "fatal: destination path '$c' already exists and is not an empty directory." >&2; exit 1; fi
+  beside
+  ${env} timeout 60 ${git} -C "$w" ls-remote -q ${shq(url)} HEAD >/dev/null || { [ $? != 124 ] || echo "Connection timed out" >&2; exit 1; }
+  ${env} timeout -k 10 ${CLONE_MINUTES * 60} ${git} -c http.lowSpeedLimit=1 -c http.lowSpeedTime=180 clone --quiet ${shq(url)} "$w/new" || { case $? in 124|137) echo "${NOT_IN_TIME}" >&2 ;; esac; exit 1; }
+  if [ -d "$c/.git" ] && [ -z "$(git -C "$w/new" for-each-ref --count=1)" ]; then g config hatchabot.cloned true
+  else
+    git -C "$w/new" config hatchabot.cloned true
+    if ls -A "$c" 2>/dev/null | grep -qvxF .git; then mv "$c" "$c.replaced-$(date +%Y%m%d%H%M%S)"; elif [ -e "$c" ]; then mv "$c" "$w/old"; fi
+    mv -T "$w/new" "$c"
+  fi
+fi`;
+}
+
 /**
  * The idempotent clone script for a PUBLIC repo: https, no credentials, no ssh
  * setup. Prompts are disabled so a private repo fails fast instead of hanging
@@ -176,7 +253,7 @@ export function buildPublicGitSyncScript(
   return [
     'set -e',
     retainedCloneCheck(clone, src.httpsUrl),
-    `if [ ! -d ${q(clone)}/.git ]; then GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https git -c credential.helper= clone --quiet ${q(src.httpsUrl)} ${q(clone)}; fi`,
+    cloneStep(clone, src.httpsUrl, 'GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https', 'git -c credential.helper='),
     `git -C ${q(clone)} remote set-url origin ${q(src.httpsUrl)}`,
     `git -C ${q(clone)} config remote.origin.pushurl ${q('PUSH-DISABLED-read-only-public-clone')}`,
     `git -C ${q(clone)} config user.name ${q(commit.name)}`,
@@ -226,7 +303,7 @@ export function buildGitSyncScript(
     `rm -f ${key}.pub ${key}-cert.pub`,
     hostKeyTrustLine(src.host, kh),
     retainedCloneCheck(clone, src.sshUrl),
-    `if [ ! -d ${q(clone)}/.git ]; then GIT_SSH_COMMAND=${q(sshCmd)} git clone ${q(src.sshUrl)} ${q(clone)}; fi`,
+    cloneStep(clone, src.sshUrl, `GIT_SSH_COMMAND=${q(`${sshCmd} -o ServerAliveInterval=30 -o ServerAliveCountMax=6`)}`, 'git'),
     // A clone kept from the public (https) source has that address and a
     // disabled push URL: both go, or the writable source cannot push (#89).
     `git -C ${q(clone)} remote set-url origin ${q(src.sshUrl)}`,
@@ -268,8 +345,9 @@ export function buildGitRemovalScript(mountName: string, repoUrl: string | null,
   if (RESERVED_GIT_MOUNT_NAMES.has(mountName)) return [...lines, keyGone].join('\n');
   if (repoUrl && !opts.keepClone) {
     const same = sameRepoUrls(repoUrl).map(shq).join('|');
+    lines.push(`${endDownload(clone)}; rm -rf "$d"`);
     lines.push(`if [ -d ${clone}/.git ]; then case "$(git -C ${clone} config --get remote.origin.url 2>/dev/null)" in ${same}) rm -rf ${clone} ;; *) ${unsetKey} ;; esac; fi`);
-    lines.push(`if [ -d ${clone}/.git ]; then case "$(git -C ${clone} config --get remote.origin.url 2>/dev/null)" in ${same}) exit 1 ;; esac; fi`);
+    lines.push(`if [ -d ${clone}/.git ]; then case "$(git -C ${clone} config --get remote.origin.url 2>/dev/null)" in ${same}) exit 1 ;; esac; fi; [ ! -e "$d" ] || exit 1`);
   } else {
     lines.push(`if [ -d ${clone}/.git ]; then ${unsetKey}; fi`);
   }

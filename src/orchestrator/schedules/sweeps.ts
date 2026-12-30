@@ -8,11 +8,11 @@ import type { CronMarkStore } from '../../store/cronMarkStore.js';
 import type { Store } from '../../store/store.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import type { Trace } from '../coordination/trace.js';
-import { CRON_QUICK_CHECK_MS, legacyTaskFingerprint, cronTargetFor, readCronStore, retargetDue, retargetImplicitCrons, type AttachedBots, type Cron, type CronTargetStore } from './crons.js';
+import { CRON_QUICK_CHECK_MS, CronTaskUnknownError, legacyTaskFingerprint, cronTargetFor, listCronRuns, listCrons, readCronStore, retargetDue, retargetImplicitCrons, type AttachedBots, type Cron, type CronRun, type CronTargetStore } from './crons.js';
 import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
 import { commandOwnersFor } from '../members/commandOwners.js';
 import { agentTimeZone } from './timezone.js';
-import { dueTaskNotes, taskNoteText } from './taskNotes.js';
+import { ONCE_HISTORY_MS, dueTaskNotes, onceName, taskNoteText, usedUpRun, type TaskNoteSetting } from './taskNotes.js';
 import { underWay } from '../../util/queues.js';
 
 /**
@@ -37,7 +37,7 @@ export interface TaskSweeps {
  * (test/cronMarkStore.test.ts holds the type).
  */
 export type SweepsStore = {
-  cronMarks: Pick<CronMarkStore, 'quietedCrons' | 'addQuietedCron' | 'setQuietedCrons' | 'cronNotes' | 'agentsWithCronNotes' | 'forgetCronNote' | 'markCronNoted' | 'rememberAdoptFingerprint' | 'adoptFingerprints' | 'forgetAdoptFingerprint'>;
+  cronMarks: Pick<CronMarkStore, 'quietedCrons' | 'addQuietedCron' | 'setQuietedCrons' | 'cronNotes' | 'agentsWithCronNotes' | 'forgetCronNote' | 'markCronNoted' | 'setCronNoteOnce' | 'markCronNoteGone' | 'rememberAdoptFingerprint' | 'adoptFingerprints' | 'forgetAdoptFingerprint'>;
 } & Pick<Store, 'listAllActiveAgents' | 'getAgent' | 'getHost' | 'listAdoptPending'> & CronTargetStore;
 
 export interface TaskSweepsDeps {
@@ -199,7 +199,8 @@ export function createTaskSweeps(deps: TaskSweepsDeps): TaskSweeps {
    * Each run is marked told before the note goes, so a slow or failed send
    * never tells it twice; the notes have their own hourly budget. `readAt`:
    * when the read of `jobs` began; a note turned on since is not forgotten
-   * for a task that read could not have held.
+   * for a task that read could not have held. A one-time task is gone once it
+   * has run: its history says whether it ran or was deleted (HB-2120).
    */
   const noteFinishedTasks = async (a: Agent, jobs: Cron[], current: () => boolean, readAt: number) => {
     if (!current()) return;
@@ -207,6 +208,24 @@ export function createTaskSweeps(deps: TaskSweepsDeps): TaskSweeps {
     if (!settings.length) return;
     const { due, seen, gone } = dueTaskNotes(settings, jobs);
     for (const id of gone) store.cronMarks.forgetCronNote(a.id, id, readAt);
+    for (const s of settings) {
+      const job = jobs.find((j) => j.id === s.jobId);
+      if (job && (onceName(job) !== s.once || s.goneAtMs !== undefined)) store.cronMarks.setCronNoteOnce(a.id, s.jobId, onceName(job));
+    }
+    const goneOnce = settings.filter((s) => s.once !== undefined && s.sinceMs < readAt && !jobs.some((j) => j.id === s.jobId));
+    const answered: string[] = [];
+    for (const s of goneOnce) {
+      const ran = await onceRuns(a, s, !jobs.length);
+      if (!current()) return;
+      if (ran) {
+        const run = usedUpRun(s, ran);
+        if (run) due.push(run);
+        answered.push(s.jobId);
+      } else if (readAt - (s.goneAtMs ?? readAt) > ONCE_HISTORY_MS) {
+        warn({ agent: a.id, task: s.jobId }, 'cron.note_run_unknown');
+        answered.push(s.jobId);
+      } else store.cronMarks.markCronNoteGone(a.id, s.jobId, readAt);
+    }
     const dueIds = new Set(due.map((d) => d.jobId));
     const sinceOf = (jobId: string) => settings.find((s) => s.jobId === jobId)!.sinceMs;
     for (const s of seen) if (!dueIds.has(s.jobId)) store.cronMarks.markCronNoted(a.id, s.jobId, s.runMs, sinceOf(s.jobId));
@@ -236,6 +255,26 @@ export function createTaskSweeps(deps: TaskSweepsDeps): TaskSweeps {
       if (!claimed && !beforeSend()) continue;
       trace(a.id)('cron.noted', { task: d.name, status: d.status, told });
     }
+    // Last: a restart before this finds the run already marked, and tells it no second time.
+    for (const id of answered) store.cronMarks.forgetCronNote(a.id, id, readAt);
+  };
+  /**
+   * The runs of a one-time task gone from the task store; undefined when they
+   * cannot be told now. An empty store (`empty`) is not taken at its word: with
+   * no run either, the gateway's own list has to say the task is gone. Nor is
+   * OpenClaw 2026.9's "not found" at the first look (`goneAtMs`): it says so
+   * too while the run that used the task up is still being written down.
+   */
+  const onceRuns = async (a: Agent, { jobId, goneAtMs }: TaskNoteSetting, empty: boolean): Promise<CronRun[] | undefined> => {
+    try {
+      const provider = providerFor(a.hostId);
+      const runs = await listCronRuns(provider, a.runtimeRef!, jobId).catch((err) => {
+        if (err instanceof CronTaskUnknownError && goneAtMs !== undefined) return [];
+        throw err;
+      });
+      if (empty && !runs.length && (await listCrons(provider, a.runtimeRef!, a.slug)).some((j) => j.id === jobId)) return undefined;
+      return runs;
+    } catch { return undefined; }
   };
   /**
    * The quick check between full passes, every CRON_QUICK_CHECK_MS: a task an

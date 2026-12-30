@@ -29,6 +29,7 @@ describe('second factors: enrolment', () => {
     expect(start.qr).toContain('<svg');
     expect(h.sessions.publicAccess.secondFactorNeed(o.id)).toBe('missing'); // not confirmed: counts for nothing
     expect((await call('POST', '/v1/second-factor/totp/confirm', { id: start.id, code: '000000' })).statusCode).toBe(401);
+    expect((await call('POST', '/v1/second-factor/totp/confirm', { id: start.id, code: { toString: 1, valueOf: 1 } })).statusCode).toBe(401); // was a server error, not counted (HB-2182)
     const secret = base32Decode(start.secret);
     const done = (await call('POST', '/v1/second-factor/totp/confirm', { id: start.id, code: totp(secret) })).json();
     expect(done.backupCodes).toHaveLength(10);

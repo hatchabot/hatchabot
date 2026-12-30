@@ -3,8 +3,9 @@ import { adoptionNotice } from '../../domain/localOwner.js';
 import { offlineOwnerInstructions } from '../../config/firstOwnerSetup.js';
 import { createHmac, randomBytes, scrypt as scryptCb } from 'node:crypto';
 import { promisify } from 'node:util';
-import { loopbackIsRemote, type SharedBucket } from './signInGuards.js';
+import { asText, loopbackIsRemote, type SharedBucket } from './signInGuards.js';
 import { isPublic, viaProxy } from '../trust.js';
+import { namesThisMachine } from '../requestOrigin.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Store } from '../../store/store.js';
 import type { LocalAccount } from '../../domain/types.js';
@@ -140,6 +141,8 @@ export function onThisMachine(req: FastifyRequest, remote = loopbackIsRemote): b
   // "on this machine" and the setup code is asked of everyone (30th audit).
   if (remote()) return false;
   if (!isLoopback(req.ip)) return false;
+  // Nor a web page opened here whose own name was made to answer 127.0.0.1 (HB-2178).
+  if (!namesThisMachine(req.headers)) return false;
   const h = req.headers;
   return !h['x-forwarded-for'] && !h['forwarded'] && !h['x-forwarded-host'] && !h['tailscale-user-login'];
 }
@@ -309,7 +312,7 @@ export function registerAccountRoutes(
       // public route table refuses this route already; this is the second lock.
       if (isPublic(req)) return reply.code(403).send({ error: 'The first account is created on the machine itself or its private address.' });
       if (store.countLocalAccounts() > 0) return reply.code(403).send({ error: HAS_ACCOUNTS });
-      if (!onThisMachine(req, remote) && (req.body?.setupCode ?? '').trim() !== SETUP_CODE) {
+      if (!onThisMachine(req, remote) && asText(req.body?.setupCode).trim() !== SETUP_CODE) {
         // One bucket for the code itself as well as the client's: a forged
         // forwarded-for only escapes the client's (night review).
         if (guard.throttled(req, SETUP_BUCKET)) return reply.code(429).send({ error: 'Too many failed attempts — try again later.' });
@@ -319,11 +322,11 @@ export function registerAccountRoutes(
             'Creating the first account from another machine needs the setup code this server printed when it started. ' +
             (remote()
               ? `Enter the code from the server log ("first-run setup code") on this page. For command-line setup: ${offlineOwnerInstructions()}`
-              : 'Find it in the server log ("first-run setup code"), or create the account on the machine itself.'),
+              : 'Find it in the server log ("first-run setup code"), or create the account on the machine itself, at its localhost address.'),
         });
       }
-      const username = (req.body?.username ?? '').trim();
-      const password = req.body?.password ?? '';
+      const username = asText(req.body?.username).trim();
+      const password = asText(req.body?.password);
       const problem = usernameProblem(username) ?? passwordProblem(password);
       if (problem) return reply.code(400).send({ error: problem });
       const { hash, salt } = await hashPassword(password);
@@ -335,7 +338,7 @@ export function registerAccountRoutes(
       // both passed it and both became host owners (#7). So it is checked
       // again, and account #1 made, in one synchronous transaction: the
       // second request finds the first one's account and is refused.
-      const made = await accounts.createFirst({ username, displayName: req.body?.displayName?.trim() || undefined, pwHash: hash, pwSalt: salt }, recovery);
+      const made = await accounts.createFirst({ username, displayName: asText(req.body?.displayName).trim() || undefined, pwHash: hash, pwSalt: salt }, recovery);
       if (!made) return reply.code(403).send({ error: HAS_ACCOUNTS });
       const { id, adopted } = made;
       if (adopted > 0) app.log.warn({ ownerId: id, rows: adopted }, 'first account adopted this installation\'s data');
@@ -351,14 +354,15 @@ export function registerAccountRoutes(
    * expires — so a link forwarded to the wrong chat stops working.
    */
   app.post<{ Body: { code?: string; password?: string } }>('/v1/local-accounts/claim', async (req, reply) => {
-    if (guard.throttled(req)) return reply.code(429).send({ error: 'Too many attempts — try again later.' });
-    const code = (req.body?.code ?? '').trim();
-    const password = req.body?.password ?? '';
+    // The link bucket here too: the guesses that made someone ask for a reset refused its link on the same phone (HB-2179).
+    if (guard.throttled(req, undefined, 'link')) return reply.code(429).send({ error: 'Too many attempts — try again later.' });
+    const code = asText(req.body?.code).trim();
+    const password = asText(req.body?.password);
     const problem = passwordProblem(password);
     if (problem) return reply.code(400).send({ error: problem });
     const account = code ? store.localAccountByClaim(code) : undefined;
     if (!account) {
-      guard.noteFailure(req);
+      guard.noteFailure(req, undefined, 'link');
       return reply.code(404).send({ error: 'That invitation has been used already, or it has expired. Ask for a new one.' });
     }
     if (ownerFirstClaimFromPublic(store, req, account)) return reply.code(403).send({ error: OWNER_CLAIM_PRIVATE_ONLY });
@@ -371,6 +375,8 @@ export function registerAccountRoutes(
     }
     // A reset (not a first claim) takes the account's command-line tokens with it.
     accounts.claim(account, hash, salt);
+    // Guesses at the old password do not refuse the new one (HB-2179).
+    guard.clearFailures?.(account.username);
     // An owner made from the command line (`hatchabot accounts create`) meets the app here, for the first
     // time: the one person nobody can send a reset link gets a recovery code
     // now, as account #1 does at bootstrap.
@@ -386,7 +392,8 @@ export function registerAccountRoutes(
     // another site can send anyone's browser to junk links, and that must
     // not lock them out of the password form.
     if (guard.throttled(req, undefined, 'link')) return reply.code(429).send({ error: 'Too many attempts — try again later.' });
-    const account = req.query.code ? store.localAccountByClaim(req.query.code) : undefined;
+    const code = asText(req.query.code); // named twice, it is a list
+    const account = code ? store.localAccountByClaim(code) : undefined;
     if (!account) {
       guard.noteFailure(req, undefined, 'link');
       return reply.code(404).send({ error: 'That link has been used already, or it has expired.' });
@@ -423,11 +430,11 @@ export function registerAccountRoutes(
   });
 
   app.post<{ Body: { username?: string; password?: string } }>('/v1/login', async (req, reply) => {
-    const username = (req.body?.username ?? '').trim();
+    const username = asText(req.body?.username).trim();
     // Counted per client AND per account: hopping addresses does not reset it.
     const release = guessSlot(req, username || undefined);
     if (!release) return reply.code(429).send({ error: 'Too many failed attempts — try again later.' });
-    const password = req.body?.password ?? '';
+    const password = asText(req.body?.password);
     const account = username ? store.localAccountByUsername(username) : undefined;
     // One message for every failure: a different answer for "no such user"
     // would turn this endpoint into a username oracle.
@@ -469,7 +476,7 @@ export function registerAccountRoutes(
     if (!me) return reply.code(401).send({ error: 'Sign in first.' });
     const release = guessSlot(req, me.username);
     if (!release) return reply.code(429).send({ error: 'Too many failed attempts — try again later.' });
-    const right = await verifyPassword(req.body?.current ?? '', me.pwHash, me.pwSalt).catch((err: unknown) => { release(); throw err; });
+    const right = await verifyPassword(asText(req.body?.current), me.pwHash, me.pwSalt).catch((err: unknown) => { release(); throw err; });
     if (!right) guard.noteFailure(req, me.username);
     release();
     if (!right) {
@@ -491,7 +498,7 @@ export function registerAccountRoutes(
    * a new one is issued in the same answer — nobody is left without one.
    */
   app.post<{ Body: { username?: string; code?: string; password?: string } }>('/v1/local-accounts/recover-with-code', async (req, reply) => {
-    const username = String(req.body?.username ?? '').trim();
+    const username = asText(req.body?.username).trim();
     // The client's bucket only: anyone could fill the ACCOUNT's bucket with
     // bad passwords and so lock its owner out of recovery too (night review).
     // A code is 20 characters of randomness, so guessing it is not the risk
@@ -499,8 +506,8 @@ export function registerAccountRoutes(
     const release = guessSlot(req);
     if (!release) return reply.code(429).send({ error: 'Too many failed attempts — try again later.' });
     const started = Date.now();
-    const code = normalizeRecoveryCode(String(req.body?.code ?? ''));
-    const password = String(req.body?.password ?? '');
+    const code = normalizeRecoveryCode(asText(req.body?.code));
+    const password = asText(req.body?.password);
     const problem = passwordProblem(password);
     if (problem) { release(); return reply.code(400).send({ error: problem }); }
     const account = username && username.length <= 64 ? store.localAccountByUsername(username) : undefined;
@@ -579,17 +586,17 @@ export function registerAccountRoutes(
     '/v1/local-accounts',
     async (req, reply) => {
       if (!manager(req)) return reply.code(403).send({ error: 'Only the host owner adds accounts.' });
-      const username = (req.body?.username ?? '').trim();
-      const password = req.body?.password ?? '';
+      const username = asText(req.body?.username).trim();
+      const password = asText(req.body?.password);
       // No password given = the good path: the person sets their own through a
       // one-time link, so the owner never invents one and sends it over some
       // other app. A password may still be passed for scripted setups.
-      const problem = usernameProblem(username) ?? (password ? passwordProblem(password) : undefined);
+      const problem = usernameProblem(username) ?? (req.body?.password ? passwordProblem(password) : undefined);
       if (problem) return reply.code(400).send({ error: problem });
       if (store.localAccountByUsername(username)) {
         return reply.code(409).send({ error: 'That username is taken.' });
       }
-      const { id, claimCode } = accounts.add({ username, displayName: req.body?.displayName?.trim() || undefined, password: password ? await hashPassword(password) : undefined });
+      const { id, claimCode } = accounts.add({ username, displayName: asText(req.body?.displayName).trim() || undefined, password: password ? await hashPassword(password) : undefined });
       return reply.code(201).send({ id, username, hostOwner: false, claimCode, claimPath: claimCode ? `/?claim=${claimCode}` : undefined });
     },
   );
@@ -606,12 +613,12 @@ export function registerAccountRoutes(
       if (!target) return reply.code(404).send({ error: 'Not found' });
       const self = !!me && target.id === me.id;
       if (!self && !boss) return reply.code(403).send({ error: "You can only change your own password." });
-      const password = req.body?.password ?? '';
+      const password = asText(req.body?.password);
       const problem = passwordProblem(password);
       if (problem) return reply.code(400).send({ error: problem });
       const release = self ? guessSlot(req, target.username) : () => {};
       if (!release) return reply.code(429).send({ error: 'Too many failed attempts — try again later.' });
-      const right = !self || await verifyPassword(req.body?.current ?? '', target.pwHash, target.pwSalt).catch((err: unknown) => { release(); throw err; });
+      const right = !self || await verifyPassword(asText(req.body?.current), target.pwHash, target.pwSalt).catch((err: unknown) => { release(); throw err; });
       // Counted against the account too: it was checked there but never
       // counted, so a hijacked session could guess without limit (night review).
       if (!right) guard.noteFailure(req, target.username);
@@ -628,6 +635,7 @@ export function registerAccountRoutes(
       if (!accounts.setPassword(target.id, hash, salt, self ? target.pwHash : undefined)) {
         return reply.code(409).send({ error: PASSWORD_CHANGED_MEANWHILE });
       }
+      guard.clearFailures?.(target.username); // as after a reset link (HB-2179)
       // Every session of that account dies with the old hash. Re-issue one for
       // the caller when it's their own, so changing it doesn't log them out.
       if (self) setSessionCookie(sessions, reply, req, mintSession(secret, target.id, hash, Date.now() + TTL_MS, store.sessionEpoch(target.id)));

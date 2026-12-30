@@ -13,6 +13,7 @@ import { dockerHoldOf } from '../coordination/dockerHold.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { claimFirstContact } from '../members/claim.js';
 import { beginOperation, currentBootId, handleFor, kindLabel, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
+import { BuildImageMissing, imageToBuildOn } from '../provisioning/buildImage.js';
 import { rebuildAgent } from '../provisioning/rebuild.js';
 import { renderRefusalOf } from '../coordination/renderRefusals.js';
 import { runProvisionSteps } from '../provisioning/setup.js';
@@ -59,6 +60,8 @@ interface RebuildOptions {
    * queue is judged on it too.
    */
   judgedImage?: JudgedImage;
+  /** On the image its container runs (provisionDeps.ts keepImage): kept on the operation, for a restart. */
+  keepImage?: boolean;
 }
 
 export interface RebuildQueue {
@@ -414,6 +417,7 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
         was: { state: agent.state, hostId: agent.hostId, runtimeRef: agent.runtimeRef, migratedTo: agent.migratedTo ?? null },
         ...(opts.recoverOn ? { recoverOn: opts.recoverOn } : {}),
         ...(opts.judgedImage ? { judgedImage: opts.judgedImage } : {}),
+        ...(opts.keepImage ? { keepImage: true } : {}),
         // Whether a budget's resume asked for it (its `atTurn`): the boot judges the end of one a
         // restart cut off by its budget pause, and only of one that was (HB-1763 review 2). Always
         // written, so an operation without it is an older release's.
@@ -431,6 +435,13 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
       // Requeued operations also recheck budget pauses at their turn after a restart.
       conditionalStart: !!(opts.atTurn || opts.resume), checkpointSlot: opts.checkpoint ? checkpointGate : undefined };
     const task = async () => {
+      // Its image is pulled before it takes a slot: a slow pull on one machine held up those
+      // on every other (HB-2226). Not had, the rebuild says why in its turn. On the image it runs, there is none to pull.
+      let imageNotHad: ProvisionDeps['imageNotHad'];
+      if (run.checkpointSlot && !opts.keepImage) {
+        try { await imageToBuildOn(providerFor(now0.hostId), store.getHost(now0.hostId), now0.image ?? undefined, (d) => trace(agentId)('image.pulling', { agentId, ...d })); }
+        catch (err) { if (err instanceof BuildImageMissing) imageNotHad = { image: now0.image ?? undefined, missing: err }; }
+      }
       if (run.checkpointSlot) await checkpointGate.acquire();
       await rebuildGate.acquire();
       queued();
@@ -454,7 +465,8 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
           trace(agentId)('rebuild.skipped', { why: stale });
           // Stopped or put to sleep while it waited: what it was to carry is
           // not lost, its next start does it (HB-0411).
-          if (budgetStopped || withdrawn || stoppedWhileQueued(agent, now)) oweRebuild(agentId);
+          // Not one on its own image: that is asked for again at its next start, and one owed there would be on the machine's (HB-2118).
+          if (!opts.keepImage && (budgetStopped || withdrawn || stoppedWhileQueued(agent, now))) oweRebuild(agentId);
           op.rolledBack(`Not rebuilt: ${stale}.`);
           return;
         }
@@ -468,7 +480,7 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
             {
               store, operations, secrets, provider: providerFor(now!.hostId), channel: deps.channel,
               log: trace(agentId), checkpointMemory: opts.checkpoint, checkpointTurn: run, embedder: deps.embedder(), opsDoor: deps.opsDoor,
-              ...(keepRunning ? { keepRunning } : {}), ...(opts.judgedImage ? { judgedImage: opts.judgedImage } : {}),
+              ...(keepRunning ? { keepRunning } : {}), ...(opts.judgedImage ? { judgedImage: opts.judgedImage } : {}), ...(opts.keepImage ? { keepImage: true } : {}), ...(imageNotHad ? { imageNotHad } : {}),
             },
             agentId, op,
           );
@@ -481,9 +493,13 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
           } else op.fail(err);
           throw err;
         }
-        const refused = rebuilt.state === 'RUNNING' || rebuilt.state === 'STOPPED' ? renderRefusalOf(agentId) : undefined;
+        const refused = ['RUNNING', 'STOPPED', 'FAILED'].includes(rebuilt.state) ? renderRefusalOf(agentId) : undefined;
         if (rebuilt.state === 'FAILED') {
-          if (op.get().status !== 'failed') op.fail(rebuilt.stateReason ?? 'The rebuild failed.');
+          // A Retry refused before it touched anything: its card says why now, not why it failed before.
+          if (op.get().status !== 'failed') {
+            if (refused) store.setAgentState(agentId, 'FAILED', refused);
+            op.fail(refused ? `Not rebuilt: ${refused}` : rebuilt.stateReason ?? 'The rebuild failed.');
+          }
         }
         else if (refused) op.fail(`Not rebuilt: ${refused} ${rebuilt.state === 'RUNNING' ? 'It keeps running' : 'It stays stopped'} as it was.`);
         else {

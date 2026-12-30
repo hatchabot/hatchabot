@@ -467,6 +467,43 @@
         ok('and after: ' + toastSays(), toastSays().includes('was not parked: its container may still answer on it from the other Docker') && !toastSays().includes('parked in the Bot pool'));
       } finally { window.__answer = {}; delete window.__override['/v1/agents']; await refresh(false); }
     },
+    deleteWithoutAGoneMachine: async () => {
+      // HB-2097: its machine does not answer: Delete says what stays on it, and goes on only once that machine is named as gone.
+      const list = await (await fetch('/v1/agents')).json();
+      const bot = list.find((a) => a.botUsername && a.id === 'a1');
+      const path = '/v1/agents/' + bot.id, gone = path + '?machineGone=Old%20laptop%20%26%20co';
+      const deletes = () => window.__calls.filter((c) => c.method === 'DELETE' && c.path === path).map((c) => c.url);
+      const toastSays = () => document.getElementById('toastBox').textContent;
+      const away = { status: 409, body: { error: 'Made up: it does not answer.', code: 'machine_away', machine: 'Old laptop & co', leftBehind: 'Made up: what stays there.' } };
+      const realPrompt = window.prompt;
+      window.prompt = () => bot.name;
+      try {
+        // Declined: one DELETE, and nothing said of a bot.
+        let before = deletes().length;
+        window.__confirms = [];
+        window.__answer = { ['DELETE ' + path]: [away] };
+        window.__confirmAnswer = false;
+        try { await del(bot.id, bot.name); } finally { window.__confirmAnswer = true; }
+        eq('asked with why, and what stays', window.__confirms, ['Made up: it does not answer.\n\nMade up: what stays there.']);
+        eq('declined: nothing more is sent', deletes().slice(before), [path]);
+        eq('and that is said', toastSays(), 'Nothing was deleted.');
+        // Confirmed: sent again with the machine named, and what stays is said.
+        before = deletes().length;
+        window.__answer = { ['DELETE ' + path]: [away, { body: { leftBehind: 'Made up: what stays there.' } }] };
+        await del(bot.id, bot.name);
+        eq('then without the machine, by its name', deletes().slice(before), [path, gone]);
+        eq('and what stays is said, not that its bot is parked', toastSays(), 'Deleted. Made up: what stays there.');
+        // It came back meanwhile: deleted as ever.
+        window.__answer = { ['DELETE ' + path]: [away, { body: { ok: true } }] };
+        await del(bot.id, bot.name);
+        ok('its bot is parked then: ' + toastSays(), toastSays().includes('is parked in the Bot pool'));
+        // Any other refusal is said, and asks nothing.
+        window.__confirms = [];
+        window.__answer = { ['DELETE ' + path]: [{ status: 502, body: { error: 'Made up refusal.' } }] };
+        await del(bot.id, bot.name);
+        eq('another refusal asks nothing', [window.__confirms, toastSays()], [[], 'Made up refusal.']);
+      } finally { window.prompt = realPrompt; window.__answer = {}; window.__confirms = []; await refresh(false); }
+    },
     emptyHereBotGoesToPool: async () => {
       // HB-1741: "Rebuild here, empty" chosen and no rebuild since: the server parks its bot as for one not held, and Archive and Delete say so.
       const list = await (await fetch('/v1/agents')).json();

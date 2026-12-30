@@ -17,7 +17,7 @@ import { privateValues } from '../scripts/privacy-check.mjs';
  */
 const NOT_READ: Record<string, string> = {
   // Not the household's words, or in another column too, which is read.
-  'agent_proposals.child_name': 'an agent, named in agents', 'agent_seed.name': 'a file', 'managed_crons.name': 'a task', 'member_access_intents.bot_account': 'channels.account_id',
+  'agent_proposals.child_name': 'an agent, named in agents', 'agent_seed.name': 'a file', 'managed_crons.name': 'a task', 'cron_notes.once_name': 'a task', 'member_access_intents.bot_account': 'channels.account_id',
   'discord_bots.add_to_server_url': 'made from the bot id', 'store_migrations.name': 'a step of this code', 'derived_images.machine': 'a host id', 'local_accounts.host_owner': 'yes or no',
   'data_sources.mount_at_host_path': 'yes or no', 'pairing_window.expect': 'a table kept empty', 'pairing_window.opened_for': 'an id of Hatchabot\'s', 'pairing_windows.opened_for': 'an id of Hatchabot\'s',
   // Hatchabot's own ids, not a person's.
@@ -29,8 +29,8 @@ const NOT_READ: Record<string, string> = {
   'agents.persona': 'text', 'agents.member_persona': 'text', 'agents.migrated_to': 'text', 'snapshots.label': 'text', 'problem_reports.title': 'text',
   'cli_tokens.label': 'a device', 'known_devices.label': 'a browser', 'second_factors.label': 'a device', 'discord_bots.servers': 'the servers it is in',
   // Paths and repos the check does not promise (docs/releasing.md, "The privacy check"); a folder shared as a source is read.
-  'adopt_pending.path': 'a path', 'agents.shared_paths': 'paths', 'data_sources.mount_name': 'a folder name', 'data_source_removals.mount_name': 'a folder name',
-  'data_sources.repo_url': 'a repo', 'data_source_removals.repo_url': 'a repo',
+  'adopt_pending.path': 'a path', 'agents.shared_paths': 'paths', 'data_sources.mount_name': 'a folder name', 'data_source_removals.mount_name': 'a folder name', 'data_source_removed.mount_name': 'a folder name',
+  'data_sources.repo_url': 'a repo', 'data_source_removals.repo_url': 'a repo', 'data_source_removed.repo_url': 'a repo',
 };
 /** How a column of ids is written: the pool's capture at a release and its farewell (src/channels/telegramPool.ts), a pairing window (src/store/memberStore.ts). */
 const KEPT_IDS: Record<string, (ids: string[]) => unknown> = {

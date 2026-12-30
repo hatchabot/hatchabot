@@ -11,6 +11,7 @@ import type { ChannelProvisioner } from '../../channels/channel.js';
 import { briefCause } from '../../domain/redact.js';
 import type { OperationRecorder } from '../coordination/operations.js';
 import type { JudgedImage } from '../coordination/judgedImage.js';
+import type { BuildImageMissing } from './buildImage.js';
 import type { OpsDoor } from '../../ops/opsServer.js';
 
 export interface ProvisionDeps {
@@ -57,6 +58,10 @@ export interface ProvisionDeps {
    * refusal at render (the agent kept as it was).
    */
   judgedImage?: JudgedImage;
+  /** A rebuild's: its image (`image`: its pin) was asked for before its turn and could not be had. Not pulled again in the turn, which every other rebuild waits for (HB-2226). */
+  imageNotHad?: { image: string | undefined; missing: BuildImageMissing };
+  /** A rebuild's: on the image its container runs, not the machine's current one; an agent pinned to an image, on that (HB-2118). */
+  keepImage?: boolean;
   /**
    * The machine's embedding service (src/embedder), for agents switched to
    * it: bring it up, and mint this agent's key. Absent (a runner, a test):

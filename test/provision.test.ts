@@ -1,5 +1,8 @@
 import { stubCapabilityProbe } from './helpers/capabilityContainer.js';
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fixtureOpsDoor } from './helpers/opsDoors.js';
 import { memoryBudgetSection } from '../src/domain/memoryCap.js';
 import Database from 'better-sqlite3';
@@ -23,6 +26,10 @@ import { quietOperations } from './helpers/quietOperations.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 import { MemSecrets } from './helpers/memSecrets.js';
 import { WHOLE_TEXT_READ } from './helpers/agentsMdReads.js';
+
+const folders: string[] = [];
+const tempDir = () => { const d = mkdtempSync(join(tmpdir(), 'provision-folder-')); folders.push(d); return d; };
+afterAll(() => { for (const d of folders) rmSync(d, { recursive: true, force: true }); });
 
 /** Channel stub: succeeds by default; can park once; records releases. */
 function stubChannel(secrets: MemSecrets, opts: { parkFirst?: boolean } = {}) {
@@ -814,21 +821,23 @@ describe('buildRuntimeSpec', () => {
   it('data-source folders mount with per-source ro/rw access', async () => {
     const w = await world();
     const { agent } = await provisionAgent(w.deps, INPUT);
-    w.store.insertDataSource({ id: 'd1', agentId: agent.id, kind: 'folder', access: 'ro', mountName: 'notes', hostPath: '/srv/notes', createdAt: 'now' });
-    w.store.insertDataSource({ id: 'd2', agentId: agent.id, kind: 'folder', access: 'rw', mountName: 'work', hostPath: '/srv/work', createdAt: 'now' });
+    const notes = tempDir(), work = tempDir(); // one that is not there is left out (HB-2118)
+    w.store.insertDataSource({ id: 'd1', agentId: agent.id, kind: 'folder', access: 'ro', mountName: 'notes', hostPath: notes, createdAt: 'now' });
+    w.store.insertDataSource({ id: 'd2', agentId: agent.id, kind: 'folder', access: 'rw', mountName: 'work', hostPath: work, createdAt: 'now' });
     const spec = await buildRuntimeSpec(w.deps, agent.id);
     const mounts = (spec.hostMounts ?? []).filter((m) => m.target.startsWith('/data/'));
-    expect(mounts).toContainEqual({ source: '/srv/notes', target: '/data/notes', readonly: true });
-    expect(mounts).toContainEqual({ source: '/srv/work', target: '/data/work', readonly: false });
+    expect(mounts).toContainEqual({ source: notes, target: '/data/notes', readonly: true });
+    expect(mounts).toContainEqual({ source: work, target: '/data/work', readonly: false });
   });
 
   it('a mount-at-host-path folder binds at its ORIGINAL path (adopted agents)', async () => {
     const w = await world();
+    const data = tempDir();
     const { agent } = await provisionAgent(w.deps, INPUT);
-    w.store.insertDataSource({ id: 'd1', agentId: agent.id, kind: 'folder', access: 'ro', mountName: 'srv-data', hostPath: '/srv/data', mountAtHostPath: true, createdAt: 'now' });
+    w.store.insertDataSource({ id: 'd1', agentId: agent.id, kind: 'folder', access: 'ro', mountName: 'srv-data', hostPath: data, mountAtHostPath: true, createdAt: 'now' });
     const spec = await buildRuntimeSpec(w.deps, agent.id);
     // bound at the source path so the agent's existing references resolve…
-    expect(spec.hostMounts).toContainEqual({ source: '/srv/data', target: '/srv/data', readonly: true });
+    expect(spec.hostMounts).toContainEqual({ source: data, target: data, readonly: true });
     // …and NOT remapped under /data/<name>
     expect((spec.hostMounts ?? []).some((m) => m.target === '/data/srv-data')).toBe(false);
   });
@@ -996,7 +1005,7 @@ describe('AGENTS.md "## Data sources" stays in step with reality', () => {
     p.execResponses.set('sh', { code: 0, stdout: '# K\n', stderr: '' });
     p.execLog.length = 0;
     await rebuildAgent(w.deps, agent.id);
-    const clone = p.execLog.map((a) => a[1]!).find((x) => x.includes('git -c credential.helper= clone'));
+    const clone = p.execLog.map((a) => a[1]!).find((x) => x.includes('git -c credential.helper= ') && x.includes(' clone --quiet '));
     expect(clone).toContain("'https://github.com/hatchabot/hatchabot.git'");
     expect(clone).not.toMatch(/ssh-keyscan|_deploy/);
     expect(written(p)).toContain('public, read-only');

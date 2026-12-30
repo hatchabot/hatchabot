@@ -729,10 +729,12 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
     const cfg = publicConfig();
     const m = Math.floor(Date.now() / 60_000);
     if (m !== minute) { minute = m; total = 0; perAddress.clear(); }
-    total += 1;
     const n = (perAddress.get(addr) ?? 0) + 1;
     if (perAddress.size < 20_000 || perAddress.has(addr)) perAddress.set(addr, n);
-    return total > cfg.requestsPerMinute || n > cfg.requestsPerMinutePerAddress;
+    // The address first: counted for everyone, what its own limit refuses shut all the others out (HB-2180).
+    if (n > cfg.requestsPerMinutePerAddress) return true;
+    total += 1;
+    return total > cfg.requestsPerMinute;
   };
 
   // ---- the gate: first half (before the sign-in hook) -------------------------

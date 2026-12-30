@@ -11,11 +11,11 @@ export interface ScriptOptions { timeoutMs?: number; secret?: boolean; readOnly?
  * reads). A script `run` has no answer for (undefined) is the mock's.
  */
 export class ScriptAgent extends MockProvider {
-  constructor(readonly run: (script: string, opts: ScriptOptions) => ExecResult | undefined | Promise<ExecResult | undefined>) { super(); }
+  constructor(readonly run: (script: string, opts: ScriptOptions, ref: string) => ExecResult | undefined | Promise<ExecResult | undefined>) { super(); }
   override async execShell(ref: string, script: string, opts: ScriptOptions = {}): Promise<ExecResult> {
-    return (await this.run(script, opts)) ?? super.execShell(ref, script, opts);
+    return (await this.run(script, opts, ref)) ?? super.execShell(ref, script, opts);
   }
   override async execShellOnVolume(ref: string, script: string, opts: ScriptOptions = {}): Promise<ExecResult> {
-    return (await this.run(script, opts)) ?? super.execShellOnVolume(ref, script, opts);
+    return (await this.run(script, opts, ref)) ?? super.execShellOnVolume(ref, script, opts);
   }
 }

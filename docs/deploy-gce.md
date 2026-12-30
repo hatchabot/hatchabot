@@ -205,7 +205,7 @@ gcloud compute disks add-resource-policies hatchabot-data \
   --zone <ZONE> --resource-policies hatchabot-daily
 
 # b) Off-box tarballs to GCS. The bundled backup unit already tars the DB +
-#    every volume into HATCHABOT_BACKUP_DIR nightly (03:30); sync that to GCS.
+#    every volume into HATCHABOT_BACKUP_DIR nightly (04:05); sync that to GCS.
 gsutil mb -l <REGION> gs://<PROJECT>-hatchabot-backups
 # add a cron/systemd line:  gsutil -m rsync -r /mnt/data/hatchabot-backups gs://<PROJECT>-hatchabot-backups
 ```

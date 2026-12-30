@@ -13,6 +13,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.177.0` (new: before it, only an agent's own bot brought a task's result to a phone)
 - **Code:** `src/orchestrator/schedules/taskNotes.ts` — `dueTaskNotes`, `taskNoteText`, `TASK_NOTES_PER_HOUR`; `src/orchestrator/schedules/crons.ts` — `readCronStore`, `cronStoreReadShell`; `src/orchestrator/schedules/sweeps.ts` — `noteFinishedTasks`, `quickCronRetarget`; `src/orchestrator/ops/ownerNotes.ts` — `ownerNoteReach`, `taskNotePush`; `src/store/cronMarkStore.ts` — `cronNotes`, `setCronNote`, `markCronNoted`; `web/app/panels.js` — `cronNoteBox`, `setCronNote`, `cronNoteHint`
 
+### "Tell me on Telegram when it runs", ticked on a one-time reminder, never tells
+- **Symptom:** the box is ticked on a task that runs once ("remind me tomorrow at nine"). The reminder comes in the web chat, but no note reaches the phone, and the agent's activity log has no line for it. A daily task with the box ticked does tell.
+- **Check:** the task was "once at …" in the Schedule tab, and is no longer listed. In the agent, `openclaw cron runs --id <task>` shows its run.
+- **Cause:** OpenClaw deletes a one-time task once it has run well. Hatchabot looks every 5 minutes, found no such task, and forgot the box.
+- **Fix:** upgrade: when such a task is gone, its run history is read, and a run is told once, also one started with **Run now** and one that ran while Hatchabot was not running. OpenClaw 2026.9 keeps that history for 7 days: an agent asleep or stopped for longer has none to tell. A task that someone deleted before it ran is not told. If the history cannot be read, it is asked for again for a day; the server's log then says `cron.note_run_unknown`. Before upgrading: ask for the reminder in an agent that has a chat app.
+- **Fixed in:** `v2.213.0` (HB-2120).
+- **Code:** `src/orchestrator/schedules/taskNotes.ts` — `usedUpRun`, `onceName`, `ONCE_HISTORY_MS`; `src/orchestrator/schedules/sweeps.ts` — `onceRuns`, `noteFinishedTasks`; `src/store/cronMarkStore.ts` — `setCronNoteOnce`, `markCronNoteGone`
+
 ### A scheduled task runs "ok" every day but its result reaches nobody
 - **Check:** the agent runs OpenClaw 2026.9; the task's delivery names no chat or recipient ("Refusing implicit isolated cron delivery" in the gateway log).
 - **Cause:** 2026.9 refuses to deliver a result that names no chat.

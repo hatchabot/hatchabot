@@ -2,7 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: chatDetachConsequences, skillsOpening, v2LoadBrowser, v2SkillsClose, v2SkillsOwner,
+/* offers: chatDetachConsequences, skillsOpening, telegramLeftNote, v2LoadBrowser, v2SkillsClose, v2SkillsOwner,
    v2SkillsSyncAvailability */
 
 // ---- Slack and Discord (docs/channels-slack-discord-design.md) ------------------------
@@ -146,6 +146,14 @@ async function v2LoadChans(id, session = sheetSession) {
   restorePaneFields(session);
 }
 
+/** Why its Telegram bot does not go back to its pool as it leaves the agent: something elsewhere may be answering on it (the server's botElsewhere); '' when it does. */
+function telegramLeftNote(a) {
+  if (!a?.botUsername) return '';
+  if (v2DockerHeld(a)) return `Its container may still run on the other Docker, so @${a.botUsername} is NOT put back in its pool: that container may still answer on it. Stop it there first (docker --context <it> stop <its container>).`;
+  return a.exportedAt && !a.botStayed && a.state !== 'RUNNING'
+    ? `A copy of it was downloaded, so @${a.botUsername} is NOT put back in its pool: it is left to the copy, which may be talking on it, and nobody on it is told. If no copy runs, start it here first: then its bot goes back.` : '';
+}
+
 /** Move an agent onto a spare bot of the same app, telling everyone on the old one first. */
 async function chanSwap(id, kind) {
   const session = sheetSession;
@@ -154,13 +162,13 @@ async function chanSwap(id, kind) {
   if (!await session.confirm(`Move "${a?.name ?? 'this agent'}" to a different ${label} bot?\n\n`
     + `• It keeps its memory, files, settings and members — nobody has to pair again.\n`
     + `• Everyone must open the NEW bot and say hi; ${label} will not move the old chat.\n`
-    + `• The old ${kind === 'slack' ? 'app' : 'bot'} ${kind === 'telegram' ? 'goes back to the pool' : 'is parked under Settings → Messaging'}, and its chat stops answering.\n\n`
+    + `• ${(kind === 'telegram' && telegramLeftNote(a)) || `The old ${kind === 'slack' ? 'app' : 'bot'} ${kind === 'telegram' ? 'goes back to the pool' : 'is parked under Settings → Messaging'}, and its chat stops answering.`}\n\n`
     + (a && a.state !== 'RUNNING' ? chanApplyNote(id) : `The agent rebuilds afterwards — about a minute; anything it is doing stops.`))) return;
   try {
     const r = kind === 'telegram'
       ? await session.request(`/v1/agents/${id}/channel/swap`, { method: 'POST', body: {} })
       : await session.request(`/v1/agents/${id}/channels/${kind}/swap`, { method: 'POST', body: {} });
-    toast(`Moved to ${kind === 'telegram' ? `@${r.to}` : `“${r.channel?.botName || 'the spare bot'}”`}${r.told ? ` — told ${r.told} ${r.told === 1 ? 'person' : 'people'} on the old bot` : ''}. ${r.rebuildMessage ?? (r.atNextStart ? 'It stays down; this applies when it next starts.' : 'Rebuilding…')}`, 10000);
+    toast(`Moved to ${kind === 'telegram' ? `@${r.to}` : `“${r.channel?.botName || 'the spare bot'}”`}${r.told ? ` — told ${r.told} ${r.told === 1 ? 'person' : 'people'} on the old bot` : ''}. ${r.botLeft ? r.botLeft + ' ' : ''}${r.rebuildMessage ?? (r.atNextStart ? 'It stays down; this applies when it next starts.' : 'Rebuilding…')}`, 10000);
     await refresh(true);
     void v2LoadChans(id, session);
   } catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 9000); }
@@ -1227,15 +1235,16 @@ async function chanSaveRooms(id, kind, btn) {
     } catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 8000); }
   });
 }
-// Shared with Bulk actions so the owner sees the same consequences before either DELETE.
-function chatDetachConsequences(kind) {
+// Shared with Bulk actions so the owner sees the same consequences before either DELETE. `left`: this agent's telegramLeftNote.
+function chatDetachConsequences(kind, left = '') {
   const details = [];
   if (kind === 'telegram' || kind === 'all') details.push(
-    "A Telegram bot goes back to its own pool, which may be the household's shared pool. A pasted token goes into the agent owner's pool if it can be saved, or is forgotten. Detaching Telegram expires every outstanding invite for that agent, including web-chat invites.");
+    (left || "A Telegram bot goes back to its own pool, which may be the household's shared pool. A pasted token goes into the agent owner's pool if it can be saved, or is forgotten. A bot that a downloaded copy may be answering on is left to that copy instead.")
+    + ' Detaching Telegram expires every outstanding invite for that agent, including web-chat invites.');
   if (kind === 'discord' || kind === 'all') details.push('A Discord bot goes to the spare list under Settings → Messaging with its name and servers.');
   if (kind === 'slack' || kind === 'all') details.push('A Slack app goes to the spare list under Settings → Messaging with its workspace and channels.');
   if (kind !== 'telegram') details.push('A shared spare stays shared. If parking fails, Hatchabot tells you it could not be saved as a spare.');
-  details.push('People lose access on each detached app. Goodbye messages are best effort. The agent keeps everything it knows.');
+  details.push(left ? 'The agent keeps everything it knows.' : 'People lose access on each detached app. Goodbye messages are best effort. The agent keeps everything it knows.');
   return details.join(' ');
 }
 async function chanRemove(id, kind) {

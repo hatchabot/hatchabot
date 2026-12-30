@@ -39,7 +39,7 @@ async function loadBackupAge() {
   try {
     const r = await api('/v1/backups?latest=1');
     const newest = (r.backups ?? [])[0];
-    backupAgeH = newest ? (Date.now() - Date.parse(newest.date + 'T03:30:00')) / 3600_000 : null;
+    backupAgeH = newest ? (Date.now() - Date.parse(newest.date + 'T04:05:00')) / 3600_000 : null;
     backupIncomplete = newest?.complete === false;
     backupSilent = '';
   } catch (e) {
@@ -129,7 +129,7 @@ function setupSteps() {
         : httpsDone || tailnet?.reachable
         ? `Reachable at ${((tailnet?.url || appConfig?.appUrl) ?? '').replace(/^https:\/\//, '')}`
         : 'Reach it from your phone, over HTTPS',
-      body: tailnetStepBody() }]),
+      body: tailnetStepBody(), more: !httpsDone && !!tailnet?.url }]),
     ...(managed ? [] : [{ key: 'backup', done: backupAgeH !== null && backupAgeH < 48 && !backupIncomplete, title: backupAgeH !== null && backupAgeH < 48 && !backupIncomplete ? 'Backups are running' : 'Check a backup has actually run', body: html`
       <p class="sub" style="margin:4px 0 6px">Agents keep everything on a volume — memory, files, members. A nightly backup set is what stands between that and a bad day,
         and a backup nobody has looked at is not a backup. ${backupAgeH === null ? backupSilent || 'Nothing has been backed up yet.' : `The newest set is ${Math.round(backupAgeH / 24)} days old${backupIncomplete ? ', and it is incomplete' : ''}.`}</p>
@@ -287,7 +287,7 @@ async function rememberPublicUrl(btn) {
       const r = await api('/v1/tailscale/use-for-links', { method: 'POST', body: {} });
       msg.innerHTML = html`✓ written to <code>${r.written}</code>`;
       rememberAppUrl(r.url);
-      toast(`Links now use ${r.url.replace(/^https:\/\//, '')}.`, 8000);
+      toast(`Links now use ${r.url.replace(/^https:\/\//, '')}.${r.restartNeeded ? ' Restart Hatchabot to finish: until then, sign-in links to any address it had before work too.' : ''}`, r.restartNeeded ? 15000 : 8000);
       setupRedraw();
     }, { on: 'failed' });
   } catch (e) { msg.innerHTML = html`<b style="color:var(--bad)">${e.message}</b>`; }
@@ -353,7 +353,7 @@ function renderSetup() {
   const step = (n, s) => html`
     <div style="display:flex;gap:12px;align-items:flex-start;padding:10px 0;border-top:1px solid var(--line)${s.done ? ';opacity:.6' : ''}">
       <span style="flex:none;width:26px;height:26px;border-radius:50%;background:${s.done ? 'var(--ok)' : s.optional ? 'transparent' : 'var(--accent)'};${s.optional && !s.done ? 'border:2px solid var(--line);color:var(--dim);' : 'color:var(--accent-ink);'}font-weight:800;display:flex;align-items:center;justify-content:center">${s.done ? '✓' : n}</span>
-      <div class="grow"><div class="name" style="font-size:15px">${s.title}${s.optional ? html` <span class="sub" style="font-weight:400">(optional)</span>` : ''}</div>${s.done ? '' : s.body}</div>
+      <div class="grow"><div class="name" style="font-size:15px">${s.title}${s.optional ? html` <span class="sub" style="font-weight:400">(optional)</span>` : ''}</div>${s.done && !s.more ? '' : s.body}</div>
     </div>`;
   const body = html`${firstAgent && done === steps.length ? html`<p class="sub" style="margin:6px 0 0">Everything on the list is done. It stays here so you can check again after a change.</p>` : ''}
       ${steps.map((s, i) => step(i + 1, s))}`;

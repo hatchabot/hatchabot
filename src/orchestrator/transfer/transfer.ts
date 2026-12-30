@@ -40,6 +40,8 @@ import { PARAM_KEY_RE, TemplateParamSchema } from '../../domain/templateParams.j
 import { MAX_DATA_SOURCES, MAX_MOUNT_NAME } from '../apps/dataSourceLimits.js';
 import { FOLDER_TO_CONFIRM, folderShare, foldersStillAsked, MAX_FOLDERS_ASKED, sourceNamesTaken, type FolderAsked } from '../apps/folderShare.js';
 import { validGitMountName, normalizeGitUrl } from '../apps/gitSource.js';
+import { accountsToCarry, attachCarried, MAX_CARRIED_ACCOUNTS, waitingWords, type CarriedAccount } from '../google/carriedAccounts.js';
+import { isAccountEmail } from '../google/googleConnections.js';
 import type { PortableCopyConfig, RuntimeProvider } from '../../providers/provider.js';
 import { manifestSchema as appManifestSchema } from '../apps/apps.js';
 import { TelegramUnavailableError } from '../../channels/telegramManual.js';
@@ -253,6 +255,8 @@ export interface ExportManifest {
      * lists them to the owner as it lists a copy's folders.
      */
     foldersAsked?: FolderAsked[];
+    /** The Google accounts attached to it, whose sign-ins ride its volume (HB-2135): an older release drops the key, as above. */
+    googleAccounts?: CarriedAccount[];
     /** Home-screen icon (one emoji) and its tint. */
     icon?: string;
     iconColor?: string;
@@ -456,6 +460,15 @@ const ManifestSchema = z.object({
       access: z.enum(['ro', 'rw']),
       atHostPath: z.literal(true).optional(),
     })).max(MAX_FOLDERS_ASKED).optional().catch(undefined),
+    // Named in its AGENTS.md and in shell lines: plain addresses and service names only.
+    googleAccounts: z.array(z.object({
+      email: z.string().refine(isAccountEmail),
+      services: z.array(z.string().regex(/^[a-z]{1,32}$/)).max(32),
+      gmailNoSend: z.literal(true).optional(),
+      held: z.literal(true).optional(),
+      signIn: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+      waiting: z.literal(true).optional(),
+    })).max(MAX_CARRIED_ACCOUNTS).optional().catch(undefined),
     // Held to the limit ai.model has: holding an agent on a source's long
     // default pinned that model as its override, and the agent's own backup
     // was refused (HB-0321). Applied only when the destination's source
@@ -642,7 +655,8 @@ interface ExportOptions {
   machineOwner?: boolean;
   source?: { version: string | undefined; image: ExportManifest['image'] };
 }
-interface ExportResult<T> { filename: string; data: T; dropped: string[] }
+/** `dropped`: the chat apps left out. `leftOut`: what else of the agent is, in words (leftOutWords). */
+interface ExportResult<T> { filename: string; data: T; dropped: string[]; leftOut: string[] }
 export type DownloadedCopy = ExportResult<Readable> & { length: number };
 export type DeliverCopy = (file: DownloadedCopy, onFinish?: () => void) => Promise<void>;
 interface DownloadOptions {
@@ -650,6 +664,34 @@ interface DownloadOptions {
   /** For HTTP keep copies, settle the restart record at the response's finish event. */
   deliverBackup?: (file: DownloadedCopy) => Promise<void>;
 }
+/** The tokens in a chat app's secret: one, or Slack's two as JSON. */
+function tokensIn(secret: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(secret);
+    if (parsed && typeof parsed === 'object') return Object.values(parsed).filter((v): v is string => typeof v === 'string' && !!v);
+  } catch { /* one token, as it is */ }
+  return secret ? [secret] : [];
+}
+
+/**
+ * What of the agent's own is not in a copy, though it is no chat app
+ * (HB-2133), by name: for the file's own list, the download's answer, the
+ * page, the CLI, and a move's outcome. It used to be left out in silence.
+ */
+function leftOutWords(left: { settings: boolean; apps: string[]; variables: string[]; files: string[] }): string[] {
+  // Up to about 100 characters of each: a move's outcome holds 600, and says other things too.
+  const few = (all: string[]) => {
+    const said = all.filter((_, i) => i === 0 || all.slice(0, i + 1).join(', ').length <= 100);
+    return said.join(', ') + (said.length < all.length ? ` and ${all.length - said.length} more` : '');
+  };
+  return [
+    ...(left.settings ? ['its OpenClaw settings (its MCP servers, the keys of its skills), which stay here with the shared Telegram bot'] : []),
+    ...(left.apps.length ? [`its chat app${left.apps.length === 1 ? '' : 's'} ${few(left.apps)}, set up in its OpenClaw settings`] : []),
+    ...(left.variables.length ? [left.variables.length === 1 ? `its variable ${few(left.variables)}, which has a chat app's name or token` : `its variables ${few(left.variables)}, which have a chat app's name or token`] : []),
+    ...left.files.map((file) => `its key file ${file}, which could not be read line by line`),
+  ];
+}
+
 export function exportAgent(deps: ExportDeps, agentId: string, opts: ExportOptions & DownloadOptions & { download: true }): Promise<DownloadedCopy>;
 export function exportAgent(deps: ExportDeps, agentId: string, opts?: ExportOptions): Promise<ExportResult<Buffer>>;
 export async function exportAgent(
@@ -701,15 +743,24 @@ export async function exportAgent(
       throw new TransferError("Its Telegram bot's token is missing here, so the copy could not include it. Detach Telegram (it keeps everything it knows), then export again.");
     }
   }
+  // The tokens of the chat apps that stay: a variable under such an app's name
+  // that holds another value is its owner's own, and named as left out.
+  const appTokens: string[] = [];
+  for (const c of omitBot ? [...otherChannels, channel] : otherChannels) appTokens.push(...tokensIn(await secrets.get(c.secretRef).catch(() => undefined) ?? ''));
+  const stayed = new Set<string>();
   const envVars: Array<{ name: string; value: string }> = [];
-  const portable: PortableCopyConfig = { slug: agent.slug, purpose, registrationOnly };
+  const portable: PortableCopyConfig = { slug: agent.slug, purpose, registrationOnly, appDigests: appTokens.map((t) => createHash('sha256').update(t).digest('hex')) };
   if (botToken && channel) {
     portable.telegram = channel.accountId;
     portable.telegramDigest = createHash('sha256').update(botToken).digest('hex');
   }
   const missing: string[] = [];
   for (const e of store.listAgentEnv(agentId)) {
-    if (omittedRefs.has(e.secretRef) || (CHANNEL_TOKEN_ENV.includes(e.name) && !(botToken && e.name === 'TELEGRAM_BOT_TOKEN'))) continue;
+    if (omittedRefs.has(e.secretRef)) continue;
+    if (CHANNEL_TOKEN_ENV.includes(e.name) && !(botToken && e.name === 'TELEGRAM_BOT_TOKEN')) {
+      if (!appTokens.includes(await secrets.get(e.secretRef).catch(() => undefined) ?? '')) stayed.add(e.name);
+      continue;
+    }
     let value: string;
     try { value = await secrets.get(e.secretRef); }
     catch {
@@ -722,6 +773,7 @@ export async function exportAgent(
     }
     if (e.name === 'OPENCLAW_CONFIG_PATH') portable.selector = value;
     else if (e.name !== 'TELEGRAM_BOT_TOKEN' || value === botToken) envVars.push({ name: e.name, value });
+    else stayed.add(e.name);
   }
 
   // The file, all but its state, assembled once BEFORE the stop: what it
@@ -765,6 +817,7 @@ export async function exportAgent(
   // it has, with the access it names, and its manifest schema drops a key it
   // does not know.
   const foldersAsked = foldersStillAsked(store, agent).slice(0, MAX_FOLDERS_ASKED);
+  const googleAccounts = await accountsToCarry({ store, secrets }, agentId);
   const { memoryCap, swapAllowance } = store.transact(() => {
     const current = store.getAgent(agentId);
     if (!current) throw new TransferError('The agent was deleted during the export.');
@@ -787,6 +840,7 @@ export async function exportAgent(
       sharedPaths: agent.sharedPaths,
       ...(dataSources.length ? { dataSources } : {}),
       ...(foldersAsked.length ? { foldersAsked } : {}),
+      ...(googleAccounts.length ? { googleAccounts } : {}),
       // Its owner's choice, not a budget's cheaper one (HB-1165).
       model: ownersModel(store, agent),
       icon: agent.icon,
@@ -858,7 +912,11 @@ export async function exportAgent(
   if (botToken && inspection.telegramEnv && !omittedEnv.has('TELEGRAM_BOT_TOKEN') && !manifest.envVars.some(e => e.name === 'TELEGRAM_BOT_TOKEN')) {
     manifest.envVars.push({ name: 'TELEGRAM_BOT_TOKEN', value: botToken });
   }
-  if (manifest.envVars.length !== envVars.length || inspection.telegramEnv) {
+  for (const e of envVars) if (omittedEnv.has(e.name) && !appTokens.includes(e.value)) stayed.add(e.name);
+  for (const name of inspection.leftOut?.names ?? []) stayed.add(name.slice(0, 128));
+  const leftOut = leftOutWords({ settings: registrationOnly, apps: (inspection.leftOut?.apps ?? []).map((app) => app.slice(0, 64)), variables: [...stayed], files: inspection.leftOut?.files ?? [] });
+  if (leftOut.length) manifest.omitted = [...(manifest.omitted ?? []), ...leftOut.map((what) => `Not in this copy: ${what}.`)];
+  if (manifest.envVars.length !== envVars.length || inspection.telegramEnv || leftOut.length) {
     metaBytes = Buffer.byteLength(JSON.stringify(manifest), 'utf8');
     allowance = stateAllowance(metaBytes);
   }
@@ -911,11 +969,11 @@ export async function exportAgent(
       if (purpose === 'run-elsewhere') noteCopy(store, agentId, new Date().toISOString(), !!botToken);
       // An HTTP backup keeps its restart record until the full response finishes.
       if (downloadHold) store.clearAgentHold(agentId, 'download-stop', downloadHold);
-      log('agent.exported', { agentId, bytes, ...(dropped.length ? { dropped } : {}) });
+      log('agent.exported', { agentId, bytes, ...(dropped.length ? { dropped } : {}), ...(leftOut.length ? { leftOut } : {}) });
     });
     const filename = `${agent.slug}.hatchabot`;
-    if (reader && deliverBackup) await deliverBackup({ filename, data: reader, dropped, length });
-    return { filename, data, dropped, length };
+    if (reader && deliverBackup) await deliverBackup({ filename, data: reader, dropped, leftOut, length });
+    return { filename, data, dropped, leftOut, length };
   } catch (err) {
     reader?.destroy();
     rethrowIfCrash(err);
@@ -1032,6 +1090,8 @@ export interface ImportOptions {
   onOperation?: (id: string, agentId: string) => void;
   /** Link a move delivery inside the import row transaction, before a restart can see the operation. */
   recordMoveOperation?: (id: string) => void;
+  /** It came by a move to the importer's account, not as a file (carriedAccounts.ts, attachCarried). */
+  byMove?: boolean;
   /** Told, before anything is made, the variables the file carries that are left out (clientEnvProblem): the route names them in its answer. */
   onEnvLeftOut?: (names: string[]) => void;
   /**
@@ -1353,12 +1413,12 @@ export type { FolderAsked } from '../apps/folderShare.js';
 const FOLDERS_ASKED_ROOM = 320;
 
 /** What an import's outcome says of the folders its copy asked for: which, the access asked, and where to add them. */
-export function foldersAskedWords(asked: readonly FolderAsked[]): string {
+export function foldersAskedWords(asked: readonly FolderAsked[], room = FOLDERS_ASKED_ROOM): string {
   const named: string[] = [];
   let used = 0;
   for (const f of asked) {
     const one = `${f.path} (${f.access === 'rw' ? 'read and write' : 'read-only'})`;
-    if (used + one.length > FOLDERS_ASKED_ROOM) break;
+    if (used + one.length > room) break;
     named.push(one);
     used += one.length + 2;
   }
@@ -1744,6 +1804,8 @@ async function importAgentInner(
     // (foldersStillAsked): one path (at most 512 characters) fits a timeline line whole.
     for (const f of askedFolders) log(FOLDER_TO_CONFIRM, { agentId: agent.id, ...f });
     if (skippedRepos.length) log('import.repos_refused', { agentId: agent.id, names: skippedRepos.slice(0, 8) });
+    const googleWaits = await attachCarried({ store, secrets }, agent, manifest.agent.googleAccounts ?? [], opts.byMove === true);
+    if (googleWaits.length) log('import.google_to_attach', { agentId: agent.id, accounts: googleWaits.map((a) => a.email) });
     op.step('row-made');
     // Memberships travel verbatim, except the owner seat belongs to whoever
     // imports — it's their installation now. Inside the try: a malformed row
@@ -1902,7 +1964,9 @@ async function importAgentInner(
     // The folders it asked for, in its outcome: the Activity row of the
     // import and the page's toast at its end say so when it finished in the
     // background (a move, a large copy), not only its Data tab.
-    op.done(askedFolders.length ? `Imported. ${foldersAskedWords(askedFolders)}` : 'Imported.');
+    // So are its Google accounts that wait to be attached (HB-2135), before its folders, whose list the Data tab has whole.
+    op.done(['Imported.', ...(googleWaits.length ? [waitingWords(googleWaits)] : []),
+      ...(askedFolders.length ? [foldersAskedWords(askedFolders, googleWaits.length ? 60 : undefined)] : [])].join(' '));
     // Nobody in the owner's seat on its bot: the importer's first message is
     // claimed, as a new agent's is, rather than left a pairing request to
     // find and approve by hand (HB-0076).

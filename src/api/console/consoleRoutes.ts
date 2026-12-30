@@ -32,7 +32,7 @@ import { GuestConsoleLog } from './guestConsoleLog.js';
 import { ownerIdOf } from '../principal.js';
 import { SshClientTooOldError } from '../../providers/provider.js';
 import { deviceLabel } from '../publicAccess.js';
-import { foreignRequest } from '../requestOrigin.js';
+import { foreignRequest, strangersHost } from '../requestOrigin.js';
 import { escapeHtml, NO_COMPRESS, takesAFile, type RouteContext } from '../routeContext.js';
 import { readSessionCookie, requestIsHttps, SESSION_COOKIE_NAME, type RequestLike } from '../signIn/sessionCookie.js';
 import { isPublic, publicClientAddress } from '../trust.js';
@@ -605,6 +605,12 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
     const foreign = foreignRequest(rawReq as RequestLike);
     if (foreign) {
       app.log.warn({ path: redactUrlForLog(url), why: foreign }, 'console.foreign_upgrade_refused');
+      return deny();
+    }
+    // Nor, with sign-in off, one sent to a name a page from elsewhere could have (HB-2178).
+    const stranger = sessions.nobodySignsIn && strangersHost(rawReq.headers);
+    if (stranger) {
+      app.log.warn({ path: redactUrlForLog(url), host: stranger }, 'console.unknown_name_refused');
       return deny();
     }
     const resolve = sessions.principalFromCookieHeader;

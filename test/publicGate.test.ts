@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { syncBuiltinESMExports } from 'node:module';
+import os, { networkInterfaces } from 'node:os';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { agentRow, at } from './helpers/publicWorld.js';
 import { Jar, publicApp, type PublicApp, PUBLIC_HOST } from './helpers/publicApp.js';
 import { totp } from '../src/api/signIn/totp.js';
@@ -406,10 +408,24 @@ describe('smaller things', () => {
     for (const name of ['openclaw_session', 'hatchabot_sessionx', 'theme']) expect(SESSION_COOKIE_NAME.test(name), name).toBe(false);
   });
 
-  it('Funnel pointed at the private port is seen whatever name the target uses; unreadable fails while public access is on', () => {
+  it('Funnel pointed at the private port is seen whatever name the target uses, and another machine on that port number is not (HB-2181); unreadable fails while public access is on', () => {
     const st = (proxy: string) => parseFunnelStatus(JSON.stringify({ AllowFunnel: { 'box.example.com:443': true }, Web: { 'box.example.com:443': { Handlers: { '/': { Proxy: proxy } } } } })).entries[0]!;
-    for (const target of ['http://127.0.0.1:8080', 'http://localhost:8080', 'http://192.168.1.20:8080', 'http://100.64.0.1:8080/', 'https+insecure://box:8080', 'http://[::1]:8080']) expect(targetsPort(st(target), 8080), target).toBe(true);
+    // Each address this machine has; and those it may have without an interface that shows them (its tailnet address, a Docker network's).
+    const own = Object.values(networkInterfaces()).flat().filter((nic) => nic?.family === 'IPv4').map((nic) => `http://${nic!.address}:8080`);
+    for (const target of [...own, 'http://127.0.0.1:8080', 'http://localhost:8080', 'http://0.0.0.0:8080', 'http://100.64.0.1:8080/', 'http://172.31.255.1:8080', 'https+insecure://box:8080', 'http://[::1]:8080', 'http://[::ffff:127.0.0.1]:8080', '8080']) expect(targetsPort(st(target), 8080), target).toBe(true);
     for (const target of ['http://127.0.0.1:18080', 'http://127.0.0.1:808', 'http://127.0.0.1:8092']) expect(targetsPort(st(target), 8080), target).toBe(false);
+    // Another machine's address, on the same port number (HB-2181): told by this one's own. As it boots none is on a network
+    // yet, and its own address is not listed either: undecided, so still counted.
+    const others = ['http://192.0.2.50:8080', 'tcp://192.0.2.50:8080', 'http://[2001:db8::50]:8080'], nic = (address: string, internal = false) => [{ address, internal }] as never;
+    const listed = vi.spyOn(os, 'networkInterfaces');
+    try {
+      const boot = { lo: nic('127.0.0.1', true), docker0: nic('172.17.0.1'), wlan0: nic('fe80::50') };
+      for (const [cards, seen] of [[{ ...boot, eth0: nic('192.0.2.20') }, false], [boot, true], [{}, true]] as const) {
+        listed.mockReturnValue(cards); syncBuiltinESMExports();
+        for (const target of others) expect(targetsPort(st(target), 8080), `${target} ${Object.keys(cards)}`).toBe(seen);
+        for (const target of ['http://172.20.0.5:8080', 'http://[fd7a:115c:a1e0::5]:8080']) expect(targetsPort(st(target), 8080), target).toBe(true);
+      }
+    } finally { listed.mockRestore(); syncBuiltinESMExports(); }
     const facts = { authMode: 'accounts', managed: false, admins: [{ id: 'a', name: 'o', totp: 1, passkeyRpIds: [] }], invitedOnly: true, ownerHeader: false,
       ports: { main: 8080, public: 8092, ops: 8091, embed: 8093 }, autoUpgrade: { ok: true }, loginFailLimit: 10 };
     expect(failingSafeguards(evaluateSafeguards({ ...facts, funnelOnPrivatePort: undefined, publicOn: true })).map((c) => c.id)).toEqual(['separate-listener']);

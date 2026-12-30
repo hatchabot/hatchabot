@@ -98,6 +98,7 @@ export const AGENT_CLEANUP: readonly AgentCleanup[] = [
   { table: 'access_checks', column: 'agent_id', clear: true },
   { table: 'data_sources', column: 'agent_id', clear: true },
   { table: 'data_source_removals', column: 'agent_id', clear: true },
+  { table: 'data_source_removed', column: 'agent_id', clear: true },
   { table: 'agent_env', column: 'agent_id', forget: (s, id) => s.agentEnv.forgetAgentEnv(id), sweep: (s) => s.agentEnv.forgetDeletedAgentsEnv() },
   { table: 'owner_prefs', column: 'key', clear: true, named: "CASE WHEN key LIKE 'voice-network:%' THEN substr(key, 15) END" },
   // What it was making, holding or waiting for, and what is kept of it for a

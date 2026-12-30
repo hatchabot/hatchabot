@@ -103,7 +103,7 @@
       try {
         window.__answer = window.__answer || {};
         window.__answer['POST /v1/apps/inspect'] = [{ status: 200, body: { sha: 'c0ffee0123456789c0ffee0123456789c0ffee01', manifest: MAN, connections: [], ask } }];
-        openAppDlg('install', 'a1');
+        openAppDlg('create');
         document.getElementById('appSource').value = '~/demoapp';
         await appRead();
         eq('ticked as the server reads them', ask.map((f) => document.getElementById('appF_' + f.key).checked), [false, false, true, true, false, false]);
@@ -111,6 +111,88 @@
       } finally {
         if (window.__answer) delete window.__answer['POST /v1/apps/inspect'];
         if (appDlg.open) appDlg.close();
+      }
+    },
+    // HB-2106: an App run again in an agent keeps the settings it had. The boxes show the repo's defaults, so only what
+    // was changed is sent, and the dialog says so.
+    appRunAgainKeepsItsSettings: async () => {
+      demoAppInstall();
+      const MAN = { app: 'demoapp', name: 'Demo App', tasks: [], config: { fields: [] }, connections: [] };
+      const ask = [{ key: 'city', default: 'Toronto' }, { key: 'digest_to', type: 'list', required: true }, { key: 'dry_run', type: 'bool', default: true }, { key: 'mode', default: 'shadow' }];
+      const box = (key) => document.getElementById('appF_' + key);
+      const type = (key, v) => { box(key).value = v; box(key).dispatchEvent(new Event('input', { bubbles: true })); };
+      const says = () => document.getElementById('appForm').textContent.includes('it keeps the settings it had, except those you change here');
+      // The values an Install sends once `change` has been made in the dialog (undefined: it sent none).
+      const sends = async (change) => {
+        window.__answer = window.__answer || {};
+        window.__answer['POST /v1/apps/inspect'] = [{ status: 200, body: { sha: 'c0ffee0123456789c0ffee0123456789c0ffee01', manifest: MAN, connections: [], ask } }];
+        openAppDlg('install', 'a1');
+        document.getElementById('appSource').value = '~/demoapp';
+        await appRead();
+        ok('the dialog says the settings are kept', says());
+        change();
+        const mark = window.__calls.length;
+        await appGo();
+        return window.__calls.slice(mark).find((c) => c.method === 'POST' && c.path === '/v1/agents/a1/app')?.body.values;
+      };
+      try {
+        eq('nothing changed: nothing sent, a required box left blank too', await sends(() => {}), {});
+        eq('only what was changed, a tick taken off too', await sends(() => { type('city', 'Ottawa'); box('dry_run').click(); }), { city: 'Ottawa', dry_run: 'false' });
+        eq('the default typed on purpose, and one emptied', await sends(() => { type('city', 'T'); type('city', 'Toronto'); type('mode', ''); }), { city: 'Toronto', mode: '' });
+        eq('a required one emptied is not sent', await sends(() => { type('digest_to', 'x'); type('digest_to', ''); }), undefined);
+        eq('but asked for', document.getElementById('appErr').textContent, 'Fill in: digest_to.');
+        openAppDlg('create');
+        document.getElementById('appSource').value = '~/demoapp';
+        window.__answer['POST /v1/apps/inspect'] = [{ status: 200, body: { sha: 'c0ffee0123456789c0ffee0123456789c0ffee01', manifest: MAN, connections: [], ask } }];
+        await appRead();
+        ok('a new agent has none to keep', !says());
+        eq('so it is sent every box', appValues(), { city: 'Toronto', digest_to: '', dry_run: 'true', mode: 'shadow' });
+      } finally {
+        if (window.__answer) delete window.__answer['POST /v1/apps/inspect'];
+        if (appDlg.open) appDlg.close();
+        await refresh(false);
+      }
+    },
+    // HB-2106: the account the app's default names is not picked for a person in an agent that is there, unless it is
+    // attached to it already: the agent may have run the app with another. One they pick is sent, the default's too.
+    appRunAgainKeepsItsAccount: async () => {
+      demoAppInstall();
+      sharedCheckReply();
+      const connections = [{ kind: 'google', purpose: 'its mailbox', field: 'mailbox' }], email = 'other@example.org';
+      const MAN = { app: 'demoapp', name: 'Demo App', tasks: [], config: { fields: [] }, connections };
+      const keys = ['POST /v1/apps/inspect', 'POST /v1/agents/a1/connections/attach'];
+      const picked = () => document.getElementById('appConn').value;
+      const open = async (attachedTo, ...how) => {
+        window.__answer = window.__answer || {};
+        window.__override['/v1/connections'] = { connections: [{ id: 'c2', kind: 'google', email, attachedTo }] };
+        window.__answer[keys[0]] = [{ status: 200, body: { sha: 'c0ffee0123456789c0ffee0123456789c0ffee01', manifest: MAN, connections, ask: [{ key: 'mailbox', type: 'email', default: email }] } }];
+        window.__answer[keys[1]] = [{ status: 200, body: { attached: true, live: true } }];
+        openAppDlg(...how);
+        document.getElementById('appSource').value = '~/demoapp';
+        await appRead();
+      };
+      const sent = async () => {
+        const mark = window.__calls.length;
+        await appGo();
+        return window.__calls.slice(mark).filter((c) => c.method === 'POST' && /^\/v1\/agents\/a1\//.test(c.path)).map((c) => [c.path.split('/').pop(), c.body.values ?? c.body.connectionId]);
+      };
+      try {
+        await open([], 'install', 'a1');
+        eq('not picked', picked(), '');
+        eq('nothing attached, no mailbox sent', await sent(), [['app', {}]]);
+        await open([], 'install', 'a1');
+        document.getElementById('appConn').value = 'c2'; document.getElementById('appConn').dispatchEvent(new Event('change', { bubbles: true }));
+        await until(() => document.getElementById('appF_mailbox').dataset.touched);
+        eq('picked by hand', await sent(), [['attach', 'c2'], ['app', { mailbox: email }]]);
+        await open([{ id: 'a1', name: 'House Calendar', state: 'RUNNING' }], 'install', 'a1');
+        eq('attached already: picked', picked(), 'c2');
+        await open([], 'create');
+        eq('a new agent has none to keep: picked', picked(), 'c2');
+      } finally {
+        for (const k of keys) if (window.__answer) delete window.__answer[k];
+        delete window.__override['/v1/connections'];
+        if (appDlg.open) appDlg.close();
+        await refresh(false);
       }
     },
     optionalChoiceClears: async () => {

@@ -101,6 +101,7 @@ export class MockProvider implements RuntimeProvider {
 
   #daemonId?: string;
   async daemonId(): Promise<string> {
+    if (!this.awake) throw new ProviderError('mock runner unreachable', "Its machine isn't answering.");
     // Unique per instance unless the test pins one (the same-daemon case).
     return (this.#daemonId ??=
       this.opts.daemonId ?? `mock-daemon-${Math.random().toString(36).slice(2)}`);
@@ -426,6 +427,7 @@ export class MockProvider implements RuntimeProvider {
     // A named tag answers with that tag's id from `tags` (tests set them), and none named is
     // the provider's image, as the real providers read it (HB-1557); one not in `tags` answers 'mock-image'.
     const ref = image ?? this.image;
+    if (this.notHere.has(ref)) return {};
     const known = this.tags.find((t) => t.tag === ref) ?? this.tags.find((t) => t.imageId === ref && t.openclawVersion) ?? this.tags.find((t) => t.imageId === ref);
     return { platform: this.platform, imageId: known?.imageId ?? 'mock-image', buildInputs: known?.buildInputs, openclawVersion: known?.openclawVersion ?? this.imageOpenclawVersion, channels: this.imageChannels, embedEngine: this.imageEmbedEngine, plugins: this.imagePlugins, pluginInstall: this.imagePluginInstall };
   }
@@ -436,6 +438,17 @@ export class MockProvider implements RuntimeProvider {
   /** What a published base carries once pulled (its labels and layers), by tag; tests set it. */
   publishedInfo = new Map<string, Partial<ImageTagInfo>>();
   pulled: string[] = [];
+  /** Images this daemon does not have (a new runner's): nothing is read of one until it is pulled, which works for a published one. */
+  notHere = new Set<string>();
+  async pullIfMissing(image = this.image, onPull?: (image: string) => void): Promise<{ image: string; pulled: boolean; problem?: string; unanswered?: boolean }> {
+    if (!this.notHere.has(image)) return { image, pulled: false };
+    onPull?.(image);
+    if (!this.publishedBases.has(image)) return { image, pulled: false, problem: `pull access denied for ${image}` };
+    this.pulled.push(image);
+    this.tags = [...this.tags.filter((t) => t.tag !== image), { tag: image, imageId: `pulled-${image}`, ...this.publishedInfo.get(image) }];
+    this.notHere.delete(image);
+    return { image, pulled: true };
+  }
   built: Array<{ tag: string; dockerfile: string; labels: Record<string, string> }> = [];
   buildFails = false;
   /** The user the images it builds run as (a test sets "root" for a line that hid the USER node). */
@@ -583,6 +596,9 @@ export class MockProvider implements RuntimeProvider {
   /** Tests: a runner asleep. */
   awake = true;
   async reachable() { return this.awake; }
+  /** Tests: one reached through another machine, whose own address nothing here can test. */
+  untested = false;
+  async takesConnections() { return this.untested ? undefined : this.awake; }
   /** Its host removed: it holds nothing for the process. */
   dispose(): void {}
   /** Tests: a Stop docker refuses (a hung daemon). */

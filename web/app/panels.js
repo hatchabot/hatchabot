@@ -1246,8 +1246,17 @@ async function del(id, name) {
   // scarce resource, and Settings → Bot pool is where one gets discarded
   // on purpose.
   try {
-    await api(`/v1/agents/${id}`, { method: 'DELETE' });
-    if (a?.botUsername) toast(heldElsewhere ? `Deleted. Bot @${a.botUsername} was not parked: its container may still answer on it from the other Docker.`
+    let r;
+    try { r = await api(`/v1/agents/${id}`, { method: 'DELETE' }); }
+    catch (e) {
+      // Its machine does not answer (HB-2097): the owner may say it is gone for good, by its name, once told what stays on it.
+      if (e.code !== 'machine_away') throw e;
+      const machine = e.data.machine;
+      if (!await askConfirm(`${e.message}\n\n${e.data.leftBehind}`, { yes: 'Delete without it', danger: true })) { toast('Nothing was deleted.', 6000); return; }
+      r = await api(`/v1/agents/${id}?machineGone=${encodeURIComponent(machine)}`, { method: 'DELETE' });
+    }
+    if (r?.leftBehind) toast(`Deleted. ${r.leftBehind}`, 30000);
+    else if (a?.botUsername) toast(heldElsewhere ? `Deleted. Bot @${a.botUsername} was not parked: its container may still answer on it from the other Docker.`
       : copyElsewhere ? `Deleted. Bot @${a.botUsername} was left to the downloaded copy, not parked.` : `Deleted. Bot @${a.botUsername} is parked in the Bot pool, ready for the next agent.`, 8000);
     await refresh(false);
   }

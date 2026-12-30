@@ -83,7 +83,9 @@ bad() {
 }
 
 # lxc, whether or not this shell already has the lxd group.
-L() { if id -nG | grep -qw lxd; then lxc "$@"; else sg lxd -c "lxc $(printf '%q ' "$@")"; fi; }
+# Quoted for any sh: sg gives its command to /bin/sh, which reads bash's own $'…'
+# (what printf %q makes of a word of several lines) as something else (HB-2252).
+L() { if id -nG | grep -qw lxd; then lxc "$@"; else local w c=lxc q="'"; for w; do c+=" '${w//$q/$q\\$q$q}'"; done; sg lxd -c "$c"; fi; }
 vm() { L exec "$VM" -- su - ubuntu -c "$1"; }       # as the new user, a fresh login each time
 vmi() { vm "bash -ic $(printf '%q' "$1") 2>&1" | grep -vE '^bash: (cannot set terminal|no job control)'; }  # …with ~/.bashrc
 # lxc with a time limit and no input: under load a client can sit for minutes.

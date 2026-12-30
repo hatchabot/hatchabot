@@ -181,6 +181,7 @@ export const STUB = `(() => {
     '/v1/budgets': { month: now.slice(0, 7), tz: 'UTC', agents: [] },
     '/v1/backups/readiness': { agents: [], newestSet: now.slice(0, 10), newestFresh: true, staleDays: 2, canRestore: true },
     '/v1/recent': { cap: 8, total: 0, items: [] },
+    '/v1/conversations/search': { agents: [], searched: 14, missed: [] },
     '/v1/security/notices': { notices: [], canSignOutOthers: true },
     '/v1/tailscale': { installed: false, running: false, serving: false },
     // A healthy machine: last night's complete set. (The old { sets: [] } read

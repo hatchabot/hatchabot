@@ -70,6 +70,16 @@ describe('forgot password, over Telegram', () => {
     expect(w.sent).toHaveLength(0);
   }, 10_000);
 
+  it('a name that is not text is answered like a stranger\'s (HB-2182)', async () => {
+    const w = await world();
+    for (const username of [5, { toString: 1, valueOf: 1 }]) {
+      const asked = await w.f.inject({ method: 'POST', url: '/v1/local-accounts/recover', payload: { username } });
+      expect(asked.statusCode, asked.body).toBe(200);
+      expect(asked.json()).toEqual({ ok: true });
+    }
+    expect(w.sent).toHaveLength(0);
+  }, 10_000);
+
   it('a username can ask at most once every few minutes', async () => {
     const w = await world();
     await w.recover('robin');

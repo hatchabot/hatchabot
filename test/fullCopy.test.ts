@@ -84,11 +84,12 @@ echo "$1" >> ${shellWord(runs)}
 export TMPDIR=${shellWord(dir)} HOME=${shellWord(dir)} PATH=${shellWord(path)}
 ${Object.entries(says.image ?? {}).map(([name, value]) => `export ${name}=${shellWord(value)}`).join('\n')}
 if [[ "$1" != write && -f ${shellWord(join(dir, 'writer.cjs'))} ]]; then export NODE_OPTIONS=${shellWord('--require=' + join(dir, 'writer.cjs'))}; fi
+if [[ -f ${shellWord(join(dir, 'sender.cjs'))} ]]; then export NODE_OPTIONS=${shellWord('--require=' + join(dir, 'sender.cjs'))}; fi
 exec ${shellWord(process.execPath)} -e "$script" ${shellWord(volume)} "$@"
 `, { mode: 0o700 });
   const local = new LocalDockerProvider({ docker, image: 'missing-fleet-default', volumeEvent: () => {} });
   const ref = 'docker://hatchabot-kitchen-helper-df918a55';
-  const tar = (args: string[]) => promisify(execFile)(join(bin, 'tools', 'tar'), args, { env: scriptEnv(dir, path), encoding: 'buffer', maxBuffer: 4 * 1024 * 1024 });
+  const tar = (args: string[]) => promisify(execFile)(join(bin, 'tools', 'tar'), args, { env: scriptEnv(dir, path), encoding: 'buffer', maxBuffer: 8 * 1024 * 1024 });
   const stateDir = layout === 'modern' ? '.openclaw' : '.';
   const entryBytes = async (data: Buffer, name: string) => {
     const archive = join(dir, 'copy.tar.gz');
@@ -712,6 +713,38 @@ describe('download purpose decides which bots archive and delete can reuse', () 
     const restored = new Database(restoredFile);
     try { expect(restored.prepare('SELECT note FROM notes').pluck().all()).toEqual(['mint planted']); }
     finally { restored.close(); }
+  });
+
+  it('a move goes on when the agent writes to a file while its volume is measured, and takes what it wrote (HB-2136)', async () => {
+    const f = portableVolume('modern'), log = 'kitchen.log';
+    f.write(f.primary, '{}');
+    writeFileSync(join(f.volume, log), randomBytes(4 * 1024 * 1024));
+    // With the first piece of the archive tar is still far from the end of the file.
+    writeFileSync(join(f.dir, 'writer.cjs'), `
+      const cp = require('node:child_process'), spawn = cp.spawn;
+      cp.spawn = (cmd, ...args) => {
+        const child = spawn(cmd, ...args);
+        if (cmd === 'tar') child.stdout.once('data', () => require('node:fs').appendFileSync(${JSON.stringify(join(f.volume, log))}, 'one more line'));
+        return child;
+      };`);
+    const w = await world(), id = await seedRunningAgent(w);
+    f.useDocker(w);
+    const { data } = await exportAgent(deps(w), id, { purpose: 'run-elsewhere' });
+    expect(f.runs()).toEqual(['run', 'measure', 'run', 'write']);
+    const archive = Buffer.from(JSON.parse(gunzipSync(data).toString()).state, 'base64');
+    expect((await f.entryBytes(archive, './' + log)).subarray(4 * 1024 * 1024).toString()).toBe('one more line');
+  });
+
+  it('the archive that is sent is refused when a file changed as it was read, though the measure takes that (HB-2136)', async () => {
+    const f = portableVolume('modern');
+    f.write(f.primary, '{}');
+    writeFileSync(join(f.dir, 'sender.cjs'), `
+      const cp = require('node:child_process'), spawn = cp.spawn;
+      cp.spawn = (cmd, args, ...rest) => cmd === 'tar' ? spawn('/bin/sh', ['-c', 'tar "$@"; exit 1', 'tar', ...args], ...rest) : spawn(cmd, args, ...rest);`);
+    const w = await world(), id = await seedRunningAgent(w);
+    f.useDocker(w);
+    await expect(exportAgent(deps(w), id, { purpose: 'run-elsewhere' })).rejects.toThrow("Couldn't snapshot the agent's state.");
+    expect(f.runs()).toEqual(['run', 'measure', 'run', 'write']);
   });
 
   it('disconnects during the Docker helper’s live SQLite inspection before stopping the source', async () => {

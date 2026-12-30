@@ -359,15 +359,17 @@ interface MarkOperations {
   quietedCrons(agentId: string): string[];
   addQuietedCron(agentId: string, jobId: string, at: string): void;
   setQuietedCrons(agentId: string, jobIds: readonly string[], at: string, from?: readonly string[]): void;
-  cronNotes(agentId: string): Array<{ jobId: string; sinceMs: number; seenRunMs?: number; destination?: 'slack' }>;
+  cronNotes(agentId: string): Array<{ jobId: string; sinceMs: number; seenRunMs?: number; destination?: 'slack'; once?: string; goneAtMs?: number }>;
   agentsWithCronNotes(): Set<string>;
   setCronNote(agentId: string, jobId: string, on: boolean | 'slack', sinceMs: number): void;
+  setCronNoteOnce(agentId: string, jobId: string, name: string | undefined): void;
+  markCronNoteGone(agentId: string, jobId: string, atMs: number): void;
   forgetCronNote(agentId: string, jobId: string, readAtMs: number): void;
   markCronNoted(agentId: string, jobId: string, runMs: number, sinceMs?: number): boolean;
 }
 
 /** The mark operations Store delegates for its callers from before the move; one added since is the mark store's only. */
-type Delegated = Exclude<keyof MarkOperations, 'forgetCronNote' | 'rememberAdoptFingerprint' | 'adoptFingerprints' | 'forgetAdoptFingerprint'>;
+type Delegated = Exclude<keyof MarkOperations, 'forgetCronNote' | 'setCronNoteOnce' | 'markCronNoteGone' | 'rememberAdoptFingerprint' | 'adoptFingerprints' | 'forgetAdoptFingerprint'>;
 
 /** What cronTargetFor reads: the agent's chat apps, and the owner's ids there. */
 interface TargetReads {
@@ -460,7 +462,7 @@ it('each schedules service, the template tasks and the model review reach only t
 
   // The tasks: a task's note and quiet mark, whether the agent has a TZ of its own, and the template tasks still waiting.
   type Tasks = Parameters<typeof createScheduledTasks>[0];
-  expectTypeOf<Flat<TasksStore>>().toEqualTypeOf<Flat<Marks<'cronNotes' | 'setCronNote' | 'addQuietedCron' | 'forgetAdoptFingerprint'> & Pick<Store, 'listAgentEnv'> & ParkedOperations & TargetReads>>();
+  expectTypeOf<Flat<TasksStore>>().toEqualTypeOf<Flat<Marks<'cronNotes' | 'setCronNote' | 'setCronNoteOnce' | 'addQuietedCron' | 'forgetAdoptFingerprint'> & Pick<Store, 'listAgentEnv'> & ParkedOperations & TargetReads>>();
   expectTypeOf<Tasks['store']>().toEqualTypeOf<TasksStore>();
   expectTypeOf<Shape<Omit<Tasks, 'store'>>>().toEqualTypeOf<{
     providerFor: (hostId: string) => RuntimeProvider;

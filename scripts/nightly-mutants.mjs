@@ -31,7 +31,7 @@
  * user with no docker and no access to the live install.
  */
 import { execFile, execFileSync } from 'node:child_process';
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -120,6 +120,24 @@ function directTests(file) {
       .some((m) => relative(root, resolve(root, dirname(t), m[1])).replace(/\.js$/, '.ts') === file));
 }
 
+/**
+ * A copy of the checkout in `dir` to change and test: every file git knows of or
+ * would add, as a git checkout of its own. The whole of it, not the folders the
+ * code is in: tests read docker/, install.sh, README.md and .gitignore too, and one
+ * that fails for a missing file is a test the check goes without.
+ */
+export function copyCheckout(dir) {
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+  const files = git(root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard').split('\0').filter((f) => f && f !== 'node_modules' && existsSync(join(root, f)));
+  for (const f of files) {
+    mkdirSync(dirname(join(dir, f)), { recursive: true });
+    copyFileSync(join(root, f), join(dir, f));
+  }
+  git(dir, 'init', '-q');
+  git(dir, 'add', '-A', '--force'); // also a tracked file that .gitignore names (.env.example)
+  symlinkSync(join(root, 'node_modules'), join(dir, 'node_modules'));
+}
+
 function parseArgs(argv) {
   const o = { minutes: 150, jobs: 4, seed: new Date().toISOString().slice(0, 10), files: [], list: false };
   const bad = (why) => { console.error(`nightly-mutants: ${why}`); process.exit(2); };
@@ -170,9 +188,11 @@ async function main() {
   const copy = (name) => {
     const dir = join(work, name);
     mkdirSync(dir);
-    for (const d of ['src', 'test', 'web', 'docs', 'scripts', 'deploy']) cpSync(join(root, d), join(dir, d), { recursive: true });
-    for (const f of ['package.json', 'tsconfig.json', 'vitest.config.ts', 'channels.json', '.env.example']) cpSync(join(root, f), join(dir, f));
-    symlinkSync(join(root, 'node_modules'), join(dir, 'node_modules'));
+    try { copyCheckout(dir); } catch (error) {
+      console.error(`nightly-mutants: could not copy the checkout: ${String(error?.stderr || error?.message || error).trim()}`);
+      rmSync(work, { recursive: true, force: true });
+      process.exit(2);
+    }
     return dir;
   };
   const vitest = (cwd, args, limit = TEST_LIMIT) => new Promise((done) => {

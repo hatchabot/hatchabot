@@ -61,7 +61,7 @@ export interface Copies {
   /** Is this file a template (else a full copy)? Read off the event loop where it must be read whole (peekFormat). */
   isTemplate(data: Buffer): Promise<boolean>;
   /** Restore a full copy as the same agent, on `host` (importAgent): its bot, members and memory. */
-  importCopy(host: Pick<Host, 'id' | 'kind' | 'ownerId'>, data: Buffer | UploadedCopy, o: { ownerId: string; aiProfileId?: string; image?: string; recordMoveOperation?: (id: string) => void; onOperation: (id: string, agentId: string) => void; onEnvLeftOut?: (names: string[]) => void }): Promise<Agent>;
+  importCopy(host: Pick<Host, 'id' | 'kind' | 'ownerId'>, data: Buffer | UploadedCopy, o: { ownerId: string; aiProfileId?: string; image?: string; recordMoveOperation?: (id: string) => void; byMove?: boolean; onOperation: (id: string, agentId: string) => void; onEnvLeftOut?: (names: string[]) => void }): Promise<Agent>;
   /** A template stood up as a fresh agent the importer owns, with its setup answers' credentials and repo bindings. */
   importTemplateFile(host: { id: string }, data: Buffer, o: { ownerId: string; aiProfileId?: string; name?: string; values?: Record<string, string>; onRow?: () => void; webOnly?: boolean }): Promise<{ agent: Agent; needs: unknown }>;
   /**
@@ -321,7 +321,7 @@ export function createCopies(deps: CopiesDeps): Copies {
           const id = store.localHostId();
           return id ? providerFor(id) : undefined;
         },
-        recordMoveOperation: o.recordMoveOperation, onOperation: o.onOperation, onEnvLeftOut: o.onEnvLeftOut, watchOwner: watchImportedOwner, afterStart: deps.afterStart },
+        recordMoveOperation: o.recordMoveOperation, byMove: o.byMove, onOperation: o.onOperation, onEnvLeftOut: o.onEnvLeftOut, watchOwner: watchImportedOwner, afterStart: deps.afterStart },
     ),
 
     importTemplateFile: async (host, body, o) => {

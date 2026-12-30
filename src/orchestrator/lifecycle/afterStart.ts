@@ -7,6 +7,7 @@ import type { Store } from '../../store/store.js';
 import { forgetDmPolicy } from '../coordination/dmPolicyMemo.js';
 import { verifyAgentAccess } from '../google/accessOverview.js';
 import type { ConnectionsAndAccess } from '../google/connectionsAndAccess.js';
+import { waitingAccounts } from '../google/carriedAccounts.js';
 import { syncConnections } from '../google/googleConnections.js';
 import { clearStaleRuntimePinsWhenUp } from '../sources/runtimePins.js';
 import { operationsOverFor, STARTS_IT_AT_ITS_END } from '../coordination/operations.js';
@@ -236,7 +237,8 @@ export function createAfterStart(deps: AfterStartDeps): AfterStart {
     }
     // Google accounts attached or detached while it was stopped or asleep take
     // effect now, not at its next rebuild: a detached account used to stay
-    // usable after Start (night review, 2026-09-28). Only for owners who have any.
+    // usable after Start (night review, 2026-09-28). Only for owners who have
+    // any, or an agent whose copy came with one (HB-2135).
     // Then what it can reach is looked at afresh (access overview): its
     // last-verified times move on every start and wake, not only on Verify now.
     const ref = a.runtimeRef;
@@ -250,7 +252,7 @@ export function createAfterStart(deps: AfterStartDeps): AfterStart {
       jobs.push(scrubRemovedDataSources({ store, secrets, provider: providerFor(a.hostId) }, a.id, ref, true, trace(a.id)).catch(() => {}));
     }
     const verifyLater = () => verifyAgentAccess(connSyncDeps(a.hostId), a.id, ref).then(() => undefined, () => undefined);
-    if (store.listConnections(a.ownerId).length || store.connectionRemovals(a.id).length) {
+    if (store.listConnections(a.ownerId).length || store.connectionRemovals(a.id).length || waitingAccounts(store, a.id).length) {
       jobs.push(syncConnections(connSyncDeps(a.hostId), a.id, ref).catch((err: unknown) => trace(a.id)('connection.sync_failed', { error: String(err).slice(0, 200) }))
         .then(() => syncDocsHeld({ ...a, runtimeRef: ref }, providerFor(a.hostId))) // names the accounts it now holds (HB-0394)
         .then(verifyLater)

@@ -372,6 +372,33 @@ drag the icon to one.
   Activity view is shown; if that fails, the view is drawn without them.
   Message text is never written to the logs.
 
+### Find a conversation: which agent was it?
+
+**🔎 Find**, at the end of the View by row, looks for words in what was said
+to every agent, for when you remember the subject but not the agent. The
+switcher (⌘K) has it too, under its list: it takes the name you typed along.
+
+- *What it finds*: messages you or the agent wrote that hold **all** the words
+  you typed. Capitals and accents do not matter, a word matches the start of a
+  longer one ("mortgage" finds "mortgages"), and "quotes" keep a phrase
+  together. It matches words, not meanings: for "real estate", try "house" or
+  "mortgage" too, or ask your Hatchabot agent, which tries several.
+- *Where*: every conversation the agent still has, on Telegram, the other chat
+  apps and the web, those before a `/reset` included. Agents that are asleep, stopped or
+  archived are read from their stored data, and none is woken. Scheduled
+  runs, what an agent looked up with its tools and its sub-agents' work are
+  left out; a result a scheduled task posted into a chat is a message there.
+- *What it shows*: the likeliest agents first, each with its newest matching
+  lines, the matches marked, who said it and when. A click opens the agent.
+  Passwords and keys in a line are masked. An agent that could not be read is
+  named, with why (its machine is off, or it is being rebuilt).
+- *Who sees what*: the owner's search reads all of an agent's conversations,
+  as its console does. A web-chat guest's reads only their own, and a member
+  who cannot chat with the agent here gets nothing from it.
+- *Cost*: no AI is asked and nothing is kept: each search reads the
+  conversations again, a few agents at a time, for up to 45 seconds. The words
+  are never written to the logs.
+
 ### Consoles: tabs, a switcher and an address per agent
 
 Clicking an agent opens its OpenClaw console over the home screen — at once,
@@ -717,6 +744,15 @@ scheduled tasks, images and the rest. It cannot carry any of them out. What it
 prepares appears under **Alerts**, on the home screen and above the
 conversation, and happens only when you press **Confirm**, with your own
 sign-in. Replying "yes" in its chat approves nothing, on purpose.
+
+**It finds the agent you were talking to.** Ask it *"Remind me which agent I
+was talking to about real estate"*: it searches the conversations of all your
+agents for that and for other ways to say it ("house", "mortgage",
+"listing"), and answers with the agent, when it was and what was said. It is
+the same search as **🔎 Find** on the home screen
+([Find a conversation](#find-a-conversation-which-agent-was-it)). The lines it
+finds go to the AI your Hatchabot agent runs on; the search on the home screen
+sends nothing anywhere.
 
 **It tells you what to add.** Naming what to delegate is the hardest part of
 starting, so the app hands that question to the one thing that can answer it
@@ -1389,9 +1425,9 @@ Five distinct verbs, for five intents:
     agent here. A backup preserves any earlier record of a copy running elsewhere.
   - **A copy to run elsewhere** carries an eligible Telegram bot. Only the
     machine owner can export a shared house bot. The download tells you which
-    channels stayed behind. Archive or Delete leaves a bot the copy carries out
-    of the source pool; a house bot that stayed goes back to the house. Archive
-    keeps Discord and Slack for this agent's restore alone.
+    channels stayed behind. Archive, Delete, Detach and Change bot leave a bot the
+    copy carries out of the source pool; a house bot that stayed goes back to the
+    house. Archive keeps Discord and Slack for this agent's restore alone.
     Delete forgets their tokens here. Keep the source stopped while the copy runs.
   - Use `hatchabot download <agent>` for a backup. Add `--run-elsewhere` when
     moving by file, then use `hatchabot restore <file>` on the other machine.
@@ -2410,6 +2446,13 @@ and the background passes move on. It is never read as "the container is
 gone": a call skipped this way answers like a timeout, so no agent is marked
 failed. When it comes back, the next probe lets calls through.
 
+**When a machine is gone for good** (a laptop that died or was sold): Delete
+on its agent says that the machine does not answer and what stays on it, and
+goes on without it once you confirm that the machine, by its name, is gone
+(`hatchabot delete <agent> --machine-gone "<machine>"`). Its bot goes to no
+other agent, as the container left there would answer on it if the machine
+came back. Then remove the machine under Settings → Hosts.
+
 **When Docker is not running** on a machine that is up (Docker Desktop not
 started after a restart, say), its agents' tiles say "Docker on this machine
 isn't answering" (or name the runner), and one line under **Alerts** says to
@@ -2624,6 +2667,8 @@ can act as the connected account. Design and phases:
 naming each attached account, what it reaches, and how to run `gog`. It is
 rewritten when you attach or detach an account and at every start and rebuild, and
 it stays out of templates you share.
+After a restore or a move it names the accounts the agent came with, attached
+there again or not ([moving-agents.md](moving-agents.md) says when they are).
 
 **No send:** ticked by default when you attach an account to an agent. It
 switches sending off in the agent's mail tool for that account; it is not a

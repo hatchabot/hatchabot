@@ -418,6 +418,22 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.191.0` (HB-0836).
 - **Code:** `src/api/signIn/auth.ts` — `clearFailures`, `keep`, `lockMsFor`
 
+### The log shows "unhandled route error" for `/v1/login` or `/v1/local-accounts/…`, and the caller got a 500
+- **Symptom:** a script that signs in or adds accounts gets "Something went wrong" (500), or the log fills with such lines from a visitor at the public address.
+- **Check:** the request sent a username, password or code that is not text: `{"password": 12345678}` in place of `{"password": "12345678"}`.
+- **Cause:** the account routes took every field for text. The error was not counted as a failed sign-in, so no limit slowed whoever sent them.
+- **Fix:** upgrade: such a field is a wrong answer, refused and counted as one. In a script, put the value in quotes.
+- **Fixed in:** `v2.213.0` (HB-2182).
+- **Code:** `src/api/signIn/signInGuards.ts` — `asText`
+
+### A password that was just reset is refused as "Too many failed attempts"
+- **Symptom:** someone forgot their password and tried it many times; then it was reset (a reset link, by the owner, or `hatchabot accounts reset-password`), and signing in with the new one answers "Too many failed attempts — try again later." Or the reset link itself answers "Too many attempts — try again later." on the phone they had tried on.
+- **Check:** the same account signs in once the lock ends (15 minutes, or longer after repeated locks at the public address).
+- **Cause:** the guesses at the old password had locked the account's name, and the lock stayed after the password changed.
+- **Fix:** upgrade: a new password ends the lock on the name, and a reset link opens on a device that is locked out. Until then wait it out, or use a recovery code, which already cleared it. The device the guesses came from still waits out its own 15 minutes at the sign-in form, and a lock on the second factor stays as it is.
+- **Fixed in:** `v2.213.0` (HB-2179).
+- **Code:** `src/api/signIn/auth.ts` — `failureCount`, `clearFailures`
+
 ### A password user on a Google install has no Change password
 - **Symptom:** someone signed in with a password account on an install that uses Google sign-in sees no Change password or recovery-code section in Settings.
 - **Check:** the install's sign-in mode is Google with password accounts on.
@@ -637,3 +653,13 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Use the live owner link. If an older installation already replaced it, ask the owner for another link and upgrade. A private recovery can send a replacement after five minutes. Self-service links issued before the upgrade have no origin marker and remain protected until they expire.
 - **Fixed in:** `v2.209.0` (HB-0458).
 - **Code:** `src/orchestrator/accounts/telegramRecovery.ts` — `createTelegramRecovery`. `src/store/accountStore.ts` — `setLocalAccountClaim`.
+
+### Hatchabot answers "does not know the name …, and nobody signs in here, so it refused this"
+
+- **Symptom:** After an upgrade, Hatchabot at a domain name of your own (`https://hatchabot.example.org`, through a proxy) answers only 403: "Hatchabot does not know the name hatchabot.example.org, and nobody signs in here, so it refused this: …". `http://localhost:8080`, the machine's address and its tailnet address work.
+- **Check:** Sign-in is off (`HATCHABOT_AUTH` is unset or `password`, and `HATCHABOT_PASSWORD` is not set), and `HATCHABOT_PUBLIC_URL` does not name that address. The log has `request.unknown_name_refused` with the name.
+- **Cause:** With sign-in off, every request is the owner's. A web page opened in a browser on the Hatchabot machine could make its own name answer `127.0.0.1` and then use Hatchabot as you: read your agents, or mint itself a command-line token. Hatchabot now refuses a request sent to a name that somebody outside could own. Addresses, names with no dot, home names (`.local`, `.lan`, `.home`, `.home.arpa`, `.internal`, `.localdomain`, `.fritz.box` and the like), tailnet names and the machine's own name pass.
+- **Fix:** Set `HATCHABOT_PUBLIC_URL` to your address, `https://` included, and restart Hatchabot, or turn sign-in on (`HATCHABOT_AUTH=accounts`).
+  With accounts on, the first account made in a browser on the machine itself needs no set-up code only at `http://localhost:8080` or the machine's own name; at another name the page asks for the code from the log.
+- **Fixed in:** `v2.213.0` (HB-2178).
+- **Code:** `src/api/requestOrigin.ts` — `strangersHost`, `namesThisMachine`, `registerHostCheck`. `src/api/signIn/accountsAuth.ts` — `onThisMachine`.

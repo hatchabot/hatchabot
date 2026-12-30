@@ -8,6 +8,7 @@ import { RecentTracker, RECENT_CAP, newestActivity as recentActivity, orderRecen
 import { consoleActivity, cronRunsSignature, markQuietTasks, quietTaskIds, type SessionEntry, sessionsReadShell } from './unread.js';
 import { webChatStoreKey } from './webChat.js';
 import { lastActivityOf } from './lastActivity.js';
+import { createConversationSearch, type SearchAnswer, type SearchOptions, type SearchTerm } from './search.js';
 
 /**
  * An agent's conversations as Hatchabot reads them (HB-0808 step 13,
@@ -18,7 +19,8 @@ import { lastActivityOf } from './lastActivity.js';
  * before the services that read it (the lifecycle's agent list and sweep,
  * the hibernation sweep, the ops agent's turns, the memory search service's
  * move), which are told of it as functions; on the route context as
- * `ctx.conversations`; its routes (/v1/recent, POST /v1/agents/:id/seen) are
+ * `ctx.conversations`; its routes (/v1/recent, /v1/conversations/search,
+ * POST /v1/agents/:id/seen) are
  * in src/api/chat/conversationRoutes.ts. It knows nothing of HTTP.
  *
  * It owns the sessions cache (`sessionsCache`), the quiet tasks' cache
@@ -53,6 +55,8 @@ export interface Conversations {
   forgetAgent(agentId: string): void;
   /** The home screen's Recent list for this person (`all`: the whole week). */
   recent(me: string, all: boolean): Promise<RecentList>;
+  /** The agents this person talked to about something, with the lines that say so (search.ts). */
+  search(me: string, terms: readonly SearchTerm[], opts?: SearchOptions): Promise<SearchAnswer>;
 }
 
 /** The Recent list: its cap, how many the week holds, and the rows (id, name, icon, at, unread, asleep, line, by, said). */
@@ -267,6 +271,7 @@ export function createConversations(deps: ConversationsDeps): Conversations {
     const byKey: RecentPeople['byKey'] = new Map();
     const ownerTg = store.accountTelegram(a.ownerId);
     if (ownerTg) byChannelId.set(ownerTg, { userId: a.ownerId });
+    byKey.set(webChatStoreKey(a.slug, a.ownerId, 'owner', a.transferredLocalOwner), { userId: a.ownerId }); // the owner in the web chat
     for (const m of store.listMemberships(a.id)) {
       if (m.status !== 'active') continue;
       const who = { userId: m.userId, name: m.displayName };
@@ -290,6 +295,7 @@ export function createConversations(deps: ConversationsDeps): Conversations {
   return {
     readSessions, sessionsFor, newestActivity, lastActiveFor, activityEvidence, unreadFor, unreadFrom, unreadNow,
     lastActivityFor: lastActivityOf(store, lastActiveFor),
+    search: createConversationSearch({ store, providerFor, viewerOf: recentViewerOf, peopleOf: recentPeopleOf }),
     forget: (agentId) => { sessionsCache.delete(agentId); },
     forgetAgent: (agentId) => { sessionsCache.delete(agentId); quietTasksCache.delete(agentId); },
     /**

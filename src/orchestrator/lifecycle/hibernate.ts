@@ -21,6 +21,8 @@ import { confirmHibernateStop, finishHibernateMark, STOP_UNCONFIRMED, writeHiber
 import type { Store } from '../../store/store.js';
 import { markRuntimeFailure } from './reconcile.js';
 import { AgentBusyError, whileBusy } from '../coordination/busy.js';
+import { renderRefusedRecently } from '../coordination/renderRefusals.js';
+import { folderGoneSinceBuild } from '../coordination/foldersAtBuild.js';
 import { agentMemoryLimits } from '../../domain/swap.js';
 import { hibernateAfterMs } from '../../domain/hibernateAfter.js';
 import { coalescer, semaphore, underWay } from '../../util/queues.js';
@@ -273,7 +275,8 @@ export async function wakeAgent(deps: HibernateDeps, a: Agent, why: string): Pro
   if (inFlight) return inFlight;
   // Its old container does not have a change made while it slept (a source, a
   // browser, a bot it gave back): this wake is the rebuild that was owed.
-  if (deps.rebuildOnWake && sleeper.rebuildOnStart) {
+  // So is one whose shared folder is gone: Docker would make it at that container's start (HB-2118).
+  if (deps.rebuildOnWake && (sleeper.rebuildOnStart || (!renderRefusedRecently(a.id) && folderGoneSinceBuild(deps.store, sleeper)))) {
     deps.rebuildOnWake(sleeper, why);
     return deps.store.getAgent(a.id) ?? a;
   }

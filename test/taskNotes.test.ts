@@ -12,7 +12,7 @@ import { findShellOperation } from '../src/providers/mockShellOperations.js';
 import { busyDone } from '../src/orchestrator/coordination/busy.js';
 import { testWorld } from './helpers/testWorld.js';
 import { cronStoreReadShell, readCronStore, type Cron } from '../src/orchestrator/schedules/crons.js';
-import { TASK_NOTES_PER_HOUR, dueTaskNotes, taskNoteText } from '../src/orchestrator/schedules/taskNotes.js';
+import { TASK_NOTES_PER_HOUR, dueTaskNotes, taskNoteText, usedUpRun } from '../src/orchestrator/schedules/taskNotes.js';
 
 /**
  * HB-0537: an agent in no chat app writes a scheduled task's result into its
@@ -55,6 +55,14 @@ describe('which runs are told (dueTaskNotes)', () => {
     const s = [{ jobId: 'j1', sinceMs: 0 }, { jobId: 'sys', sinceMs: 0 }];
     expect(dueTaskNotes(s, [job({ id: 'other' }), job({ id: 'sys', system: true, lastRunAtMs: 5, lastStatus: 'ok' })]).gone).toEqual(['j1', 'sys']);
     expect(dueTaskNotes(s, []).gone).toEqual([]);
+  });
+
+  it('a one-time task now gone: its run is told, but not one already told or from before the setting (usedUpRun)', () => {
+    const s = { jobId: 'j1', sinceMs: 1_000, once: 'Water the garden' };
+    const ran = (runAtMs: number) => [{ runAtMs, status: 'ok' }];
+    expect(usedUpRun(s, ran(2_000))).toEqual({ jobId: 'j1', name: 'Water the garden', status: 'ok', runAtMs: 2_000 });
+    expect(usedUpRun({ ...s, seenRunMs: 2_000 }, ran(2_000))).toBeUndefined();
+    expect(usedUpRun(s, ran(1_000))).toBeUndefined();
   });
 });
 
@@ -154,8 +162,11 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
   const taskRuns = (provider: MockProvider, jobs: Array<Record<string, unknown>>) =>
     provider.shellAnswers.set('readCronStore', storeRead(jobs));
 
-  async function world(opts: { db?: Database.Database; bot?: boolean; discord?: (secret: string, user: string, text: string, beforeSend?: () => boolean) => Promise<boolean>; slack?: (secret: string, user: string, text: string, beforeSend?: () => boolean) => Promise<boolean>; afterPush?: () => void } = {}) {
-    const { store, secrets, provider, f, register } = testWorld({ db: opts.db });
+  async function world(opts: { db?: Database.Database; again?: Pick<Awaited<ReturnType<typeof testWorld>>, 'provider' | 'secrets'>; bot?: boolean; discord?: (secret: string, user: string, text: string, beforeSend?: () => boolean) => Promise<boolean>; slack?: (secret: string, user: string, text: string, beforeSend?: () => boolean) => Promise<boolean>; afterPush?: () => void } = {}) {
+    const { store, secrets, provider, f, register } = testWorld({ db: opts.db, ...opts.again });
+    // `again`: Hatchabot started again over the same database and machine, with everything there already.
+    if (!opts.again) await household();
+    async function household() {
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
     const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: {} }, env: {} } as any);
@@ -167,6 +178,7 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
       store.insertChannel({ id: 'c1', agentId: 'ops1', kind: 'telegram', accountId: 'HouseBot', secretRef: 's1', deepLink: 'https://t.me/HouseBot', createdAt: 'now' } as never);
       await secrets.put('s1', BOT);
       store.insertMembership({ id: 'm1', agentId: 'ops1', userId: OWNER, role: 'owner', displayName: 'Me', channelUserId: TG_ID, status: 'active' } as never);
+    }
     }
     const sent: Array<{ url: string; body: Record<string, unknown> }> = [];
     const pushFetch = (async (url: unknown, init?: { body?: unknown }) => {
@@ -413,6 +425,216 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
       store.scrubAgentResidue('a1');
       expect(store.cronNotes('a1')).toEqual([]);
     } finally { await f.close(); }
+  });
+
+  /** OpenClaw's scheduler as `cron run`, `rm`, `list` and `runs` show it: a one-time task that has run well is deleted, and its history stays. */
+  function scheduler(provider: MockProvider, version: '2026.6.11' | '2026.9.8' = '2026.6.11') {
+    // Asked for the runs of a task that is gone and has none: 2026.6.11 gives an empty list, 2026.9.8 (its respondCronJobNotFound) an error.
+    const runsOf = (id: string) => (version === '2026.9.8' && !jobs.has(id) && !history.has(id)
+      ? { code: 1, stdout: '', stderr: `Automation not found: ${id}` } : ok({ entries: history.get(id) ?? [] }));
+    const jobs = new Map<string, Record<string, any>>(), history = new Map<string, Array<Record<string, unknown>>>();
+    const g = {
+      historyFails: undefined as string | undefined,
+      asked: 0,
+      /** Runs as its history is read. */
+      onAsked: undefined as (() => void) | undefined,
+      put: (over: Record<string, unknown> = {}) => { const j = stored(undefined, over); jobs.set(j.id, j); show(); },
+      /** Its run, well (or not), at `at`. */
+      run: (id: string, status: 'ok' | 'error' = 'ok', at = Date.now() + 1) => {
+        const j = jobs.get(id)!;
+        history.set(id, [...(history.get(id) ?? []), { ts: at + 5, jobId: id, action: 'finished', status, runAtMs: at }]);
+        if (j.schedule?.kind === 'at' && status === 'ok') jobs.delete(id);
+        else jobs.set(id, { ...j, state: { lastRunAtMs: at, lastRunStatus: status } });
+        show();
+      },
+      remove: (id: string) => { jobs.delete(id); show(); },
+    };
+    const show = () => taskRuns(provider, [...jobs.values()]);
+    const ok = (body: unknown) => ({ code: 0, stderr: '', stdout: JSON.stringify(body) });
+    const exec = provider.exec.bind(provider);
+    provider.exec = async (...args) => {
+      const [, argv] = args;
+      if (argv[0] !== 'cron') return exec(...args);
+      if (argv[1] === 'list') return ok({ jobs: [...jobs.values()] });
+      if (argv[1] === 'run') { g.run(argv[2]!); return ok({}); }
+      if (argv[1] === 'rm') { g.remove(argv[2]!); return ok({}); }
+      if (argv[1] === 'runs') { g.asked++; g.onAsked?.(); return g.historyFails ? { code: 1, stdout: '', stderr: g.historyFails } : runsOf(argv[3]!); }
+      return exec(...args);
+    };
+    show();
+    return g;
+  }
+  /** A one-time reminder, for tomorrow unless `at` is given. */
+  const once = (over: Record<string, unknown> = {}, at = Date.now() + 86_400_000) => ({ id: 'r1', name: 'Call the dentist', schedule: { kind: 'at', at: new Date(at).toISOString() }, ...over });
+  const RAN = '"Call the dentist" from Kitchen has run.\n\nRead it in Hatchabot: https://box.example.org/#console=kitchen';
+  /** The box ticked a second ago, as a run after it is one it asked about. */
+  const tick = async (w: Awaited<ReturnType<typeof world>>, id = 'r1') => {
+    const on = await w.f.inject({ method: 'PATCH', url: `/v1/agents/a1/crons/${id}`, headers: as, payload: { notify: true } });
+    expect(on.json()).toEqual({ ok: true, notify: true });
+    (w.store as unknown as { db: Database.Database }).db.prepare('UPDATE cron_notes SET since_ms = since_ms - 1000').run();
+  };
+  const texts = (w: Awaited<ReturnType<typeof world>>) => w.sent.map((s) => s.body.text);
+
+  describe.each(['2026.6.11', '2026.9.8'] as const)('a one-time reminder, which OpenClaw %s deletes once it has run (HB-2120)', (version) => {
+    it.each([['beside a daily task', true], ['the only task', false]])('%s: told once when it has run, and then forgotten', async (_what, beside) => {
+      const w = await world(), g = scheduler(w.provider, version);
+      try {
+        if (beside) g.put();
+        g.put(once());
+        await tick(w);
+        await w.quick();
+        expect(texts(w)).toEqual([]);
+        g.run('r1');
+        await w.quick(); await w.quick();
+        expect(texts(w)).toEqual([RAN]);
+        expect(w.store.cronNotes('a1')).toEqual([]);
+        expect(w.store.listEvents(['a1']).filter((e) => e.event === 'cron.noted').map((e) => e.detail)).toEqual([{ task: 'Call the dentist', status: 'ok', told: true }]);
+        expect(g.asked).toBe(1);
+      } finally { await w.f.close(); }
+    });
+
+    it('ticked and run between two looks, or while Hatchabot was not running: told once after it is back', async () => {
+      const db = new Database(':memory:');
+      const w = await world({ db }), g = scheduler(w.provider, version);
+      g.put(once());
+      await tick(w);
+      await w.f.close();
+      g.run('r1', 'ok', Date.now() - 100);
+      const back = await world({ db, again: w });
+      try {
+        await back.quick(); await back.quick();
+        expect(texts(back)).toEqual([RAN]);
+      } finally { await back.f.close(); }
+      // Stopped again after the run was claimed, before the setting went: not told a second time.
+      back.store.setCronNote('a1', 'r1', true, Date.now() - 2_000);
+      back.store.cronMarks.setCronNoteOnce('a1', 'r1', 'Call the dentist');
+      const run = JSON.parse((await w.provider.exec('', ['cron', 'runs', '--id', 'r1'])).stdout).entries[0].runAtMs;
+      expect(back.store.markCronNoted('a1', 'r1', run)).toBe(true);
+      const third = await world({ db, again: w });
+      try {
+        await third.quick();
+        expect(texts(third)).toEqual([]);
+        expect(third.store.cronNotes('a1')).toEqual([]);
+      } finally { await third.f.close(); db.close(); }
+    });
+
+    it('used up by Run now before its time: its run is told', async () => {
+      const w = await world(), g = scheduler(w.provider, version);
+      try {
+        g.put(once());
+        await tick(w);
+        expect((await w.f.inject({ method: 'POST', url: '/v1/agents/a1/crons/r1/run', headers: as })).statusCode).toBeLessThan(300);
+        await busyDone('a1');
+        await w.quick(); await w.quick();
+        expect(texts(w)).toEqual([RAN]);
+      } finally { await w.f.close(); }
+    });
+
+    it.each([
+      ['in Hatchabot', async (w: Awaited<ReturnType<typeof world>>) => { expect((await w.f.inject({ method: 'DELETE', url: '/v1/agents/a1/crons/r1', headers: as })).statusCode).toBe(200); }],
+      ['in its chat', async (_w: unknown, g: ReturnType<typeof scheduler>) => g.remove('r1')],
+      ['in its chat, after a run that failed and was told', async (w: Awaited<ReturnType<typeof world>>, g: ReturnType<typeof scheduler>) => { g.run('r1', 'error'); await w.quick(); g.remove('r1'); }],
+    ])('deleted by a person %s: no note that it has run, and the setting goes', async (what, remove) => {
+      const w = await world(), g = scheduler(w.provider, version);
+      try {
+        // Its time has passed by the look: that alone is not a run.
+        g.put(once({}, Date.now() - 1));
+        await tick(w);
+        await w.quick();
+        await remove(w, g);
+        await busyDone('a1');
+        await w.quick();
+        // 2026.9.8 says the same of a run it is still writing down: believed at the second look.
+        await w.quick();
+        const asked = g.asked;
+        await w.quick();
+        expect(g.asked, 'not asked for again').toBe(asked);
+        expect(texts(w)).toEqual(what.includes('failed') ? [expect.stringContaining('ran, but failed')] : []);
+        expect(w.store.cronNotes('a1')).toEqual([]);
+      } finally { await w.f.close(); }
+    });
+
+    it('its run is written down only after the first look: told at the next', async () => {
+      const w = await world(), g = scheduler(w.provider, version);
+      try {
+        g.put(once());
+        await tick(w);
+        g.historyFails = 'Automation not found: r1';
+        g.run('r1');
+        await w.quick();
+        g.historyFails = undefined;
+        await w.quick(); await w.quick();
+        expect(texts(w)).toEqual([RAN]);
+      } finally { await w.f.close(); }
+    });
+
+    it('its history cannot be read: asked again at the next look, and given up after a day', async () => {
+      const w = await world(), g = scheduler(w.provider, version);
+      try {
+        g.put(once()); g.put(once({ id: 'r2', name: 'Water the plants' }));
+        await tick(w); await tick(w, 'r2');
+        g.historyFails = 'gateway closed';
+        g.run('r1');
+        await w.quick();
+        expect(texts(w)).toEqual([]);
+        g.historyFails = undefined;
+        await w.quick();
+        expect(texts(w)).toEqual([RAN]);
+        g.historyFails = 'gateway closed';
+        g.run('r2');
+        await w.quick();
+        expect(w.store.cronNotes('a1').map((n) => n.jobId)).toEqual(['r2']);
+        (w.store as unknown as { db: Database.Database }).db.prepare('UPDATE cron_notes SET gone_at_ms = gone_at_ms - 86400001').run();
+        await w.quick();
+        expect(texts(w)).toEqual([RAN]);
+        expect(w.store.cronNotes('a1')).toEqual([]);
+      } finally { await w.f.close(); }
+    });
+
+    it('an empty read of the store does not make a reminder still to come a deleted one', async () => {
+      const w = await world(), g = scheduler(w.provider, version);
+      try {
+        g.put(once());
+        await tick(w);
+        taskRuns(w.provider, []);
+        await w.quick();
+        g.put(once());
+        await w.quick();
+        g.run('r1');
+        await w.quick();
+        expect(texts(w)).toEqual([RAN]);
+      } finally { await w.f.close(); }
+    });
+
+    it('the agent is deleted while its history is read: nothing is sent', async () => {
+      const w = await world(), g = scheduler(w.provider, version);
+      try {
+        g.put(once());
+        await tick(w);
+        g.run('r1');
+        g.onAsked = () => w.store.setAgentState('a1', 'DELETING');
+        await w.quick();
+        expect(g.asked).toBe(1);
+        expect(texts(w)).toEqual([]);
+      } finally { await w.f.close(); }
+    });
+
+    it('one ticked before the upgrade is known from the first look on; one made a daily task since is not a reminder any more', async () => {
+      const db = new Database(':memory:');
+      new Store(db, SCHEMA_STEPS.slice(0, 162)); // v2.212.0
+      db.exec("INSERT INTO cron_notes (agent_id, job_id, since_ms) VALUES ('a1', 'r1', 0), ('a1', 'r2', 0)");
+      const w = await world({ db }), g = scheduler(w.provider, version);
+      try {
+        g.put(once()); g.put(once({ id: 'r2', name: 'Water the plants' }));
+        await w.quick();
+        g.put(once({ id: 'r2', name: 'Water the plants', schedule: { kind: 'cron', expr: '0 8 * * *' } }));
+        await w.quick();
+        g.run('r1'); g.run('r2'); g.remove('r2'); g.put();
+        await w.quick();
+        expect(texts(w)).toEqual([RAN]);
+        expect(w.store.cronNotes('a1')).toEqual([]);
+      } finally { await w.f.close(); db.close(); }
+    });
   });
 
   it('with no bot to reach the owner, the list says so and nothing is sent', async () => {

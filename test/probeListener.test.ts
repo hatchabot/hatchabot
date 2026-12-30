@@ -1,3 +1,5 @@
+import { syncBuiltinESMExports } from 'node:module';
+import os from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { rmSync } from 'node:fs';
 import { SHIM_DNS, tailscaleShim } from './helpers/tailscaleShim.js';
@@ -103,10 +105,17 @@ describe('the probe a switch uses unless a test hands one in (HB-1862)', () => {
     // 192.0.2.10 is a documentation address: not this machine's.
     const config = { AllowFunnel: { [hp]: true }, Web: { [hp]: { Handlers: { '/x': { Proxy: 'http://192.0.2.10:47093' } } } } };
     shim.setConfig(config);
-    const probe = tableProbe(() => 'refused');
-    const r = await funnelOff(47092, 8443, { privatePorts: [47093], bindings: [{ port: 47092, address: '127.0.0.1', unconfirmed: true }, { port: 47093 }], probe });
-    expect(r).toMatchObject({ ok: false, removed: [] });
-    expect(probe.asked).toEqual([]);
-    expect(shim.config()).toEqual(config);
+    const listed = vi.spyOn(os, 'networkInterfaces');
+    try {
+      // On a network it is told for another machine's, and is nothing of ours to turn off (HB-2181); before that, undecided.
+      for (const [address, settled] of [['192.0.2.20', true], ['127.0.0.1', false]] as const) {
+        listed.mockReturnValue({ eth0: [{ address, internal: !settled }] } as never); syncBuiltinESMExports();
+        const probe = tableProbe(() => 'refused');
+        const r = await funnelOff(47092, 8443, { privatePorts: [47093], bindings: [{ port: 47092, address: '127.0.0.1', unconfirmed: true }, { port: 47093 }], probe });
+        expect(r, address).toMatchObject({ ok: settled, removed: [] });
+        expect(probe.asked).toEqual([]);
+        expect(shim.config()).toEqual(config);
+      }
+    } finally { listed.mockRestore(); syncBuiltinESMExports(); }
   });
 });

@@ -1559,6 +1559,26 @@
     },
   });
 
+  // HB-2118: a shared folder that was not there at the agent's last build was left out of it: its row and its Overview say so.
+  Object.assign(T, {
+    sharedFolderNotThere: async () => {
+      const at = (name, atBuild) => ({ id: 'ds-' + name, kind: 'folder', access: 'ro', mountName: name, hostPath: '/srv/made-up/' + name, atBuild });
+      const row = (name) => document.querySelector(`#dataList [data-ds="ds-${name}"]`)?.textContent ?? '';
+      try {
+        await withAgents((a) => a.id === 'a1' ? { ...a, dataSources: [at('recipes', 'gone'), at('menus', 'empty'), at('garden')] } : undefined);
+        openV2Agent('a1', 'knowledge');
+        await until(() => row('garden'));
+        ok('the one left out says so, and names no place in the agent', row('recipes').includes('not there when it was last built') && !row('recipes').includes('/data/recipes'));
+        ok('the empty one is mounted, and said', row('menus').includes('→ /data/menus') && row('menus').includes('empty and owned by root'));
+        ok('the one that was there is as before', row('garden').includes('→ /data/garden') && !row('garden').includes('last built'));
+        const box = document.createElement('div');
+        box.innerHTML = agentNotices(v2Find('a1'));
+        ok('its notices name it, with Rebuild', box.textContent.includes('Its shared folder /srv/made-up/recipes was not there when it was last built') && [...box.querySelectorAll('button')].some((b) => b.textContent.trim() === 'Rebuild'));
+        ok('and so does Alerts', agentAttention(v2Find('a1')).some((x) => x.key === 'folder:recipes'));
+      } finally { v2Close(); await agentsCleanup(); }
+    },
+  });
+
   // HB-1999: an import gives a copy none of the folders of this machine it asked for. Its Data tab lists them, with the
   // access asked, each with an Add that goes through the add route: read-only first, writable only where the copy asked to
   // write (and asked again), one at its own path kept there. Made-up folders.

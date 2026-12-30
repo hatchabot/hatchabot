@@ -1,6 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { redactConsoleIdentities } from '../domain/consoleIdentityShape.js';
 import { imageRepository } from '../domain/imageRepository.js';
 import { overlapsConsoleStorage } from '../domain/sharePaths.js';
 import { CONTROL_UI_INVENTORY_SCRIPT, IMAGE_CONTROL_UI } from './controlUiInventory.js';
@@ -53,6 +54,9 @@ function builtFrom(line: string): { buildInputs?: string; derived?: string; reci
     return {};
   }
 }
+
+/** Docker's words for an image that is not there, from `image inspect`. */
+const NO_SUCH_IMAGE = /no such image/i;
 
 interface ImageOptions {
   publishedImage?: (version: string) => Promise<PublishedImage>;
@@ -232,6 +236,21 @@ export class DockerImages implements ImageBuilds {
       if (label.code !== 0 || label.stdout.trim() !== m[1]) return false;
     }
     return (await this.client.run(['tag', published, tag])).code === 0;
+  }
+
+  async pullIfMissing(image = this.image, onPull?: (image: string) => void): Promise<{ image: string; pulled: boolean; problem?: string; unanswered?: boolean }> {
+    // A name Docker could not run is refused by provision(), in its words.
+    if (!imageToRunOk(image)) return { image, pulled: false };
+    const { result: found } = await this.#inspectRuntimeTag(image, ['--format', '{{.Id}}']);
+    // Only Docker's own "not here": one that did not answer says nothing about its images.
+    if (found.code === 0 || !NO_SUCH_IMAGE.test(found.stderr)) return { image, pulled: false };
+    onPull?.(image);
+    const pull = await this.client.run(['pull', '--quiet', image], IO_TIMEOUT_MS);
+    if (pull.code === 0) return { image, pulled: true };
+    // Its machine dropped off during the pull, or the registry said no.
+    if (pull.unreachable || (await this.client.run(['version', '--format', '{{.Server.Version}}'])).code !== 0) return { image, pulled: false, problem: 'its Docker stopped answering during the pull', unanswered: true };
+    const said = redactConsoleIdentities(pull.stderr).trim().split('\n').at(-1)!.slice(0, 300);
+    return { image, pulled: false, problem: (pull.timedOut ? `it was not done after ${Math.round(IO_TIMEOUT_MS / 60_000)} minutes` : said) || `docker pull exited ${pull.code}` };
   }
 
   async buildImage(tag: string, dockerfile: string, labels: Record<string, string>): Promise<{ ok: boolean; error?: string }> {

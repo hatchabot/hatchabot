@@ -47,8 +47,10 @@ export const RECORD = join(ROOT, 'docs', 'live-test-runs.md');
  * and so on the OpenClaw that install builds its agents on, which a deploy does
  * not move. Its pass counts only when its row names the OpenClaw the release
  * ships, or a newer one: `hbt upgrade` moves every other install's agents to
- * that one (HB-2121). Not the clean installs, whose agents are in a VM, on the
- * image the release brings.
+ * that one (HB-2121). So does smoke-adopt, whose control plane is its own and
+ * whose agent is built on an image of this machine (`ownImage`: its row names
+ * that one's OpenClaw, not the install's). Not the clean installs, whose
+ * agents are in a VM, on the image the release brings.
  */
 const ROUTES = 'src/api/routes.ts';
 const CLI = 'src/cli.ts';
@@ -62,7 +64,7 @@ const LIB = 'scripts/live-lib.mjs';
 const PRODUCT_INPUTS = { path: 'scripts/live.mjs', near: /releaseModules|inReleaseWorktree|HB_LIVE_TEST_RELEASE/ };
 const PROVISION = ['src/orchestrator/provisioning', 'src/orchestrator/files/agentsMd.ts', 'src/orchestrator/apps/gitDataSources.ts',
   'src/orchestrator/schedules/templateTasks.ts', 'src/orchestrator/members/commandOwners.ts', 'src/orchestrator/memory/checkpoint.ts',
-  'src/orchestrator/coordination/renderRefusals.ts', 'src/domain/modelRefs.ts', 'src/domain/sharePaths.ts', 'src/domain/slug.ts',
+  'src/orchestrator/coordination/renderRefusals.ts', 'src/orchestrator/coordination/foldersAtBuild.ts', 'src/domain/modelRefs.ts', 'src/domain/sharePaths.ts', 'src/domain/slug.ts',
   'src/domain/copyName.ts', 'src/orchestrator/coordination/agentName.ts',
   'src/domain/memoryCap.ts', 'src/orchestrator/settings/fleetKeys.ts',
   { path: 'src/orchestrator/lifecycle/modelRuntime.ts', near: /switchableModelsFor/ }];
@@ -208,7 +210,7 @@ export const LIVE_TESTS = [
       'src/orchestrator/machines/imageRecipe.ts', 'src/orchestrator/homeScreen/agentIcons.ts',
       'src/orchestrator/files/snapshots.ts', 'src/providers/localDockerProvider.ts',
       { path: 'src/api/agents/lifecycleRoutes.ts', near: /start/ },
-      'src/orchestrator/transfer/transfer.ts', 'src/orchestrator/transfer/downloadFile.ts', 'src/orchestrator/transfer/template.ts', 'src/orchestrator/transfer/templateLimits.ts', ...PROVISION, 'src/orchestrator/transfer/copies.ts', 'src/domain/sourceRules.ts', 'scripts/transfer-scenarios.mjs', 'scripts/transfer-space.mjs', 'src/providers/portableArchive.cjs', 'src/providers/portableConfig.ts', LIB,
+      'src/orchestrator/transfer/transfer.ts', 'src/orchestrator/google/carriedAccounts.ts', 'src/orchestrator/transfer/downloadFile.ts', 'src/orchestrator/transfer/template.ts', 'src/orchestrator/transfer/templateLimits.ts', ...PROVISION, 'src/orchestrator/transfer/copies.ts', 'src/domain/sourceRules.ts', 'scripts/transfer-scenarios.mjs', 'scripts/transfer-space.mjs', 'src/providers/portableArchive.cjs', 'src/providers/portableConfig.ts', LIB,
       { path: 'src/api/data/transferRoutes.ts', near: /'\/v1\/agents\/(:id\/)?(clone|export|backup|import|restore)'/ }, { path: CLI, near: /case '(clone|share|export|import|download|backup|restore)'/ }],
   },
   {
@@ -355,13 +357,13 @@ export const LIVE_TESTS = [
     area: ['src/store', 'scripts/upgrade-check.sh'],
   },
   {
-    name: 'smoke-adopt', cmd: ['bash', 'scripts/smoke.sh'], against: 'checkout', agentOnInstall: false, minutes: '5–10', aiTurns: false,
-    needs: 'nothing (a throwaway control plane on its own ports); -- --with-telegram also takes over a bot from HATCHABOT_SMOKE_BOT_TOKEN',
+    name: 'smoke-adopt', cmd: ['bash', 'scripts/smoke.sh'], against: 'checkout', agentOnInstall: true, ownImage: true, minutes: '5–10', aiTurns: false,
+    needs: 'an agent image on the OpenClaw the release ships: hatchabot-runtime:latest, or the one HATCHABOT_IMAGE names (a throwaway control plane on its own ports); -- --with-telegram also takes over a bot from HATCHABOT_SMOKE_BOT_TOKEN',
     proves: 'switching to Hatchabot: an OpenClaw agent is found and adopted web-only, its workspace and tasks arrive, its console answers, its data folder mounts, a live model change is recorded and its archived workspace can be inspected',
     // The adopt routes and the deferred adopts are the moves, import and export service's (HB-0808 step 12).
     area: [
       ...BOOT_PHASES, 'src/api/agents/inspectRoutes.ts', 'src/orchestrator/diagnostics/inspect.ts',
-      'src/orchestrator/lifecycle/archive.ts', 'src/orchestrator/lifecycle/agentRecords.ts',
+      'src/orchestrator/lifecycle/archive.ts', 'src/channels/leaveBot.ts', 'src/orchestrator/lifecycle/agentRecords.ts',
       { path: 'src/api/agents/lifecycleRoutes.ts', near: /archive|records\.archive/ },
       'src/api/agents/modelRoutes.ts', 'src/api/usage/modelChangeRoutes.ts', 'src/api/usage/requestLedger.ts',
       'src/orchestrator/usage/modelChanges.ts', 'src/orchestrator/usage/modelLedger.ts', 'src/store/modelLedgerStore.ts',
@@ -591,9 +593,13 @@ export function dueAndNewer(tag, runs, tests = LIVE_TESTS, cwd = ROOT, arch = pr
 }
 
 /** What to say before a test that runs an agent on the install (`live`: what it answers): its pass would not count for `tag`. */
-function openclawWarning(tag, live) {
+function openclawWarning(tag, live, image) {
   const ships = tagExists(tag) ? shippedOpenclaw(tag) : undefined;
   if (!ships || speaksFor(live.openclaw, ships)) return '';
+  if (image) {
+    return `⚠ ${tag} ships OpenClaw ${ships}, and ${image}, which this test builds its agent on, ${live.openclaw ? `holds ${live.openclaw}` : 'is not here or does not say which one it holds'}: `
+      + `a pass here will not count for ${tag}. Name an image that holds it: HATCHABOT_IMAGE=<image> (docs/live-tests.md, "A release that ships a new OpenClaw").`;
+  }
   return `⚠ ${tag} ships OpenClaw ${ships}, and this install ${live.openclaw ? `builds its agents on ${live.openclaw}` : 'does not say which one it builds its agents on'}: `
     + `a pass here will not count for ${tag}. Move the install to ${ships} first (docs/live-tests.md, "A release that ships a new OpenClaw").`;
 }
@@ -666,6 +672,14 @@ async function installVersion() {
     const j = await r.json();
     return { version: j.version, openclaw: j.openclaw };
   } catch { return {}; }
+}
+/** The image a test with `ownImage` builds its agent on, as scripts/smoke-adopt-scenario.ts takes it, and the OpenClaw that one holds. */
+function ownImage() {
+  loadEnv();
+  const image = process.env.HATCHABOT_IMAGE || 'hatchabot-runtime:latest';
+  const r = spawnSync('docker', ['image', 'inspect', '--format', '{{index .Config.Labels "org.agentclaw.openclaw-version"}}', image], { encoding: 'utf8', timeout: 20_000 });
+  const v = r.status === 0 ? r.stdout.trim() : '';
+  return { image, openclaw: v && v !== '<no value>' ? v : undefined };
 }
 /**
  * The folder the live install runs from (HB-1759): HATCHABOT_PROD_DIR (this
@@ -857,7 +871,7 @@ async function main() {
     const { parallel, serial } = planRun(dueFor(tag, runs));
     if (!parallel.length && !serial.length) { console.log(`✓ No live test is due for ${tag}.`); return; }
     // Said here too: each child's own warning goes to its log.
-    const warning = live.version === tag && serial.some((n) => LIVE_TESTS.find((t) => t.name === n)?.agentOnInstall) ? openclawWarning(tag, live) : '';
+    const warning = live.version === tag && serial.some((n) => LIVE_TESTS.some((t) => t.name === n && t.agentOnInstall && !t.ownImage)) ? openclawWarning(tag, live) : '';
     if (warning) console.warn(warning);
     const logs = mkdtempSync(join(tmpdir(), 'hb-live-'));
     console.log(`${parallel.length + serial.length} due for ${tag} — alongside: ${parallel.join(', ') || 'none'}; one at a time: ${serial.join(', ') || 'none'}. Logs: ${logs}/<test>.log`);
@@ -888,7 +902,8 @@ async function main() {
     const note = ni >= 0 ? String(before[ni + 1] ?? '') : '';
     const tagAt = before.indexOf('--tag');
     const named = tagAt < 0 ? undefined : before[tagAt + 1];
-    const release = t.against === 'install' || tagAt < 0 ? await installVersion() : { version: named };
+    const built = t.ownImage ? ownImage() : undefined;
+    const release = { ...(t.against === 'install' || tagAt < 0 ? await installVersion() : { version: named }), ...(built ? { openclaw: built.openclaw } : {}) };
     if (!release.version) { console.error('Could not determine the target release (HATCHABOT_URL / HATCHABOT_TOKEN or --tag <release>).'); process.exit(2); }
     if (tagAt >= 0 && (!named || named !== release.version)) { console.error(`The live install must be on the requested release ${named}.`); process.exit(2); }
     if (t.against !== 'install' && (!/^v\d+\.\d+\.\d+$/.test(release.version) || !tagExists(release.version))) {
@@ -905,7 +920,8 @@ async function main() {
     const cwd = t.fromInstall ? installFolder() : ROOT;
     const wrong = t.fromInstall ? installFolderProblem(t, cwd, release.version) : undefined;
     if (wrong) { console.error(`✗ ${t.name} was not run: ${wrong}`); process.exit(2); }
-    const warning = t.agentOnInstall ? openclawWarning(release.version, release) : '';
+    // Not for an image named to the gate: its row says which OpenClaw that one holds.
+    const warning = t.agentOnInstall && !(t.name === 'candidate-gate' && dash >= 0) ? openclawWarning(release.version, release, built?.image) : '';
     if (warning) console.warn(warning);
     console.log(`▶ ${t.name} on ${release.version}${release.openclaw ? ` (OpenClaw ${release.openclaw})` : ''}: ${[program, ...args].join(' ')}${t.fromInstall ? ` (in ${cwd})` : ''}`);
     const t0 = Date.now();
@@ -947,6 +963,8 @@ async function main() {
     const result = problem ? 'fail' : verdict;
     const installed = t.endsOnRelease ? endedOn(tail) : null;
     const ended = t.endsOnRelease && installed !== release.version && result !== 'skip' ? installed ?? 'an unknown version' : null;
+    // The gate's agent ran on the image it checked, whatever the install builds its agents on, and it prints which OpenClaw that holds.
+    const openclaw = (t.name === 'candidate-gate' && /^  OpenClaw v?(\S+) · engine /m.exec(tail)?.[1]) || release.openclaw;
     const rowNote = [
       ...(t.name === 'runner-scenarios' ? [...tail.matchAll(/^  SKIP  (phase [AB])$/gm)].map(m => m[1] + ' skipped') : []),
       // What Install image was checked on (scripts/runner-scenarios.mjs --install-image: each side's image store, the ids).
@@ -954,7 +972,7 @@ async function main() {
       t.name === 'core-features' ? coreSearchNote(tail) : '',
       t.name === 'core-features' ? tail.match(/^  Skipped  C6 [^\n]*?  — (.+)$/m)?.[1] : '',
       problem || paths,
-      release.openclaw ? `OpenClaw ${release.openclaw}` : '',
+      openclaw ? `OpenClaw ${openclaw}` : '',
       note,
       ended ? `ended on ${ended}, not ${release.version}` : '',
     ].filter(Boolean).join('; ').replace(/\|/g, '/').replace(/\s+/g, ' ').trim();

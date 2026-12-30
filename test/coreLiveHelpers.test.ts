@@ -135,15 +135,15 @@ describe('the core-features live web checks (HB-1864)', () => {
   const page = (text: string) => ({ status: 200, ok: true, text });
   const verdict = (checks: Array<[string, boolean, string]>) => checks.every(([, ok]) => ok);
 
-  it('skips a provider refusal, including a keyed quota refusal, and fails a broken or misrouted search', () => {
+  it('skips a provider refusal, including a keyed quota refusal, and fails a broken or misrouted search', async () => {
     const refused = (provider: string, error: unknown) => ({ ...page(''), isError: true, data: { provider, error } });
     for (const details of [
       refused('duckduckgo', { code: 'provider_error', status: 202 }),
       { ...refused('duckduckgo', 'provider_error'), text: 'DuckDuckGo returned its challenge page' },
       { ...refused('duckduckgo', 'provider_error'), text: 'DuckDuckGo returned HTTP 202' },
-    ]) expect(coreSearchChecks(details, 'duckduckgo')).toEqual({ skipped: 'duckduckgo refused the search: automated-traffic refusal' });
-    expect(coreSearchChecks(refused('brave', { status: 402, message: 'payment required' }), 'brave').skipped).toMatch(/brave.*quota/);
-    expect(coreSearchChecks(refused('brave', { code: 429 }), 'brave').skipped).toMatch(/brave.*rate limit/);
+    ]) expect(await coreSearchChecks(details, 'duckduckgo')).toEqual({ skipped: 'duckduckgo refused the search: automated-traffic refusal' });
+    expect((await coreSearchChecks(refused('brave', { status: 402, message: 'payment required' }), 'brave')).skipped).toMatch(/brave.*quota/);
+    expect((await coreSearchChecks(refused('brave', { code: 429 }), 'brave')).skipped).toMatch(/brave.*rate limit/);
     for (const [out, expected] of [
       [refused('duckduckgo', 'provider_error'), 'duckduckgo'],
       [refused('brave', 'provider_error'), 'brave'],
@@ -155,21 +155,39 @@ describe('the core-features live web checks (HB-1864)', () => {
       [{ ...refused('brave', 'rate limit exceeded'), text: 'invalid API key' }, 'brave'],
       [refused('', 'rate limit exceeded'), 'brave'],
       [refused('brave', { code: 429 }), 'duckduckgo'],
-    ]) expect(verdict(coreSearchChecks(out, expected)), JSON.stringify(out)).toBe(false);
-    expect(verdict(coreSearchChecks(refused('duckduckgo', 'provider_error'), 'brave'))).toBe(false);
-    expect(verdict(coreSearchChecks({ ok: false, status: 500, error: 'tool_error' }, 'duckduckgo'))).toBe(false);
-    expect(verdict(coreSearchChecks(refused('brave', 'missing API key'), 'brave'))).toBe(false);
-    expect(verdict(coreSearchChecks(refused('duckduckgo', 'plugin failed on line 429'), 'duckduckgo'))).toBe(false);
-    expect(verdict(coreSearchChecks({ ...page(''), data: { provider: 'duckduckgo', count: 0 } }, 'duckduckgo'))).toBe(false);
-    expect(verdict(coreSearchChecks({ ...page(''), data: { provider: 'brave', count: 1 } }, 'brave'))).toBe(true);
+    ]) expect(verdict(await coreSearchChecks(out, expected)), JSON.stringify(out)).toBe(false);
+    expect(verdict(await coreSearchChecks(refused('duckduckgo', 'provider_error'), 'brave'))).toBe(false);
+    expect(verdict(await coreSearchChecks({ ok: false, status: 500, error: 'tool_error' }, 'duckduckgo'))).toBe(false);
+    expect(verdict(await coreSearchChecks(refused('brave', 'missing API key'), 'brave'))).toBe(false);
+    expect(verdict(await coreSearchChecks(refused('duckduckgo', 'plugin failed on line 429'), 'duckduckgo'))).toBe(false);
+    expect(verdict(await coreSearchChecks({ ...page(''), data: { provider: 'duckduckgo', count: 0 } }, 'duckduckgo'))).toBe(false);
+    expect(verdict(await coreSearchChecks({ ...page(''), data: { provider: 'brave', count: 1 } }, 'brave'))).toBe(true);
   });
 
-  it('counts returned results and requires a positive integer when only count is supplied', () => {
-    const passed = (data: Record<string, unknown>) => verdict(coreSearchChecks({ ...page(''), data: { provider: 'brave', ...data } }, 'brave'));
-    expect(passed({ count: 3, results: [] })).toBe(false);
-    expect(passed({ count: 0, results: [{}] })).toBe(true);
-    for (const count of [0, -1, 0.5, '3', null]) expect(passed({ count })).toBe(false);
-    expect(passed({ count: 1 })).toBe(true);
+  it("asks DuckDuckGo from the agent when OpenClaw's words hide why it failed, and skips only a refusal (HB-2254)", async () => {
+    // What OpenClaw 2026.9.8's gateway gives for a DuckDuckGo that threw, whatever it threw.
+    const hidden = (provider = 'duckduckgo', message = "provider_error: Search failed. Check this search provider's configuration and connection, or choose another provider.") =>
+      ({ ...page(''), isError: true, data: { kind: 'error', provider, error: 'provider_error', message } });
+    const away = vi.fn(async () => true);
+    expect(await coreSearchChecks(hidden(), 'duckduckgo', away)).toEqual({ skipped: 'duckduckgo refused the search: automated-traffic refusal (HTTP 202 to the agent, asked beside it)' });
+    expect(away).toHaveBeenCalledTimes(1);
+    // DuckDuckGo answers the agent: what failed is the agent's search.
+    expect(verdict(await coreSearchChecks(hidden(), 'duckduckgo', async () => false))).toBe(false);
+    // Another provider, another failure, an answer with nothing in it: DuckDuckGo is not asked, and says nothing of them.
+    away.mockClear();
+    for (const [out, expected] of [
+      [hidden('brave'), 'brave'], [hidden('duckduckgo'), 'brave'], [hidden('duckduckgo', 'plugin failed to load'), 'duckduckgo'],
+      [{ ok: false, status: 500, error: 'tool_error' }, 'duckduckgo'], [undefined, 'duckduckgo'], [{ ...page(''), data: { provider: 'duckduckgo', count: 0 } }, 'duckduckgo'],
+    ] as const) expect(verdict(await coreSearchChecks(out, expected, away)), JSON.stringify(out)).toBe(false);
+    expect(away).not.toHaveBeenCalled();
+  });
+
+  it('counts returned results and requires a positive integer when only count is supplied', async () => {
+    const passed = async (data: Record<string, unknown>) => verdict(await coreSearchChecks({ ...page(''), data: { provider: 'brave', ...data } }, 'brave'));
+    expect(await passed({ count: 3, results: [] })).toBe(false);
+    expect(await passed({ count: 0, results: [{}] })).toBe(true);
+    for (const count of [0, -1, 0.5, '3', null]) expect(await passed({ count })).toBe(false);
+    expect(await passed({ count: 1 })).toBe(true);
   });
 
   it('requires a successful fetch of the expected RFC and rejects another page or a failed tool', () => {

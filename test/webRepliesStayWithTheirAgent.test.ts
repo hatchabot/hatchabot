@@ -1099,6 +1099,15 @@ describe('Bulk Detach chat app (HB-1802)', () => {
       : 'Homework Helper: Slack detached. Slack could not be saved as a spare');
   });
 
+  it('names a bot left to a downloaded copy, which is in no pool afterwards (HB-2200)', async () => {
+    const { c, $ } = setup();
+    $('faChatApp').value = 'telegram';
+    c.api = async (_url: string, init?: Init) => init ? { released: 'HomeworkHelperBot', botLeft: '@HomeworkHelperBot was left to the downloaded copy.' } : { channels: [{ kind: 'telegram' }] };
+    await c.faApply();
+    expect($('faResults').innerHTML).toBe('✓ 1 done.');
+    expect($('faErr').textContent).toBe('Homework Helper: Telegram detached. @HomeworkHelperBot was left to the downloaded copy');
+  });
+
   it.each(['discord', 'slack'])('the individual %s sheet reports failed parking', async kind => {
     const { c, toasts } = page(['chanRemove', 'chatDetachConsequences'], {
       chanApplyNote: () => '', api: async () => ({ parked: false }),
@@ -1146,7 +1155,7 @@ describe('Bulk Detach chat app (HB-1802)', () => {
   });
 
   it.each([true, false, undefined])('the Telegram sheet reports the confirmed recycling outcome (parked %s, HB-1806)', async parked => {
-    const { c, toasts } = page(['v2RemoveTelegram', 'chatDetachConsequences'], { chanApplyNote: () => '', api: async () => ({ released: parked === undefined ? undefined : 'CurrentBot', parked, atNextStart: true }) });
+    const { c, toasts } = page(['v2RemoveTelegram', 'chatDetachConsequences', 'telegramLeftNote'], { chanApplyNote: () => '', api: async () => ({ released: parked === undefined ? undefined : 'CurrentBot', parked, atNextStart: true }) });
     await c.v2RemoveTelegram('a1', 'Homework Helper', 'HomeworkHelperBot');
     expect(toasts[0]).toContain(parked === true ? 'back in its pool' : parked === false ? 'token could not be saved in its pool' : '@HomeworkHelperBot detached.');
     expect(toasts[0]).toMatch(parked === undefined ? /^@HomeworkHelperBot / : /^@CurrentBot /);

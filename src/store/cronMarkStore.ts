@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 
 /** A task told on the owner's phone when it runs: since when, and the run last told (taskNotes.ts TaskNoteSetting). */
-export interface CronNoteRow { jobId: string; sinceMs: number; seenRunMs?: number; destination?: 'slack' }
+export interface CronNoteRow { jobId: string; sinceMs: number; seenRunMs?: number; destination?: 'slack'; once?: string; goneAtMs?: number }
 
 /**
  * What Hatchabot keeps of an agent's scheduled tasks beside the tasks
@@ -77,8 +77,9 @@ export class CronMarkStore {
 
   /** The agent's tasks whose runs are told on the owner's phone (HB-0537, taskNotes.ts). */
   cronNotes(agentId: string): CronNoteRow[] {
-    return (this.db.prepare(`SELECT job_id, since_ms, seen_run_ms, destination FROM cron_notes WHERE agent_id = ? ORDER BY job_id`).all(agentId) as Array<{ job_id: string; since_ms: number; seen_run_ms: number | null; destination: string }>)
-      .map((r) => ({ jobId: r.job_id, sinceMs: r.since_ms, ...(r.destination === 'slack' ? { destination: 'slack' as const } : {}), ...(r.seen_run_ms !== null ? { seenRunMs: r.seen_run_ms } : {}) }));
+    return (this.db.prepare(`SELECT job_id, since_ms, seen_run_ms, destination, once_name, gone_at_ms FROM cron_notes WHERE agent_id = ? ORDER BY job_id`).all(agentId) as Array<{ job_id: string; since_ms: number; seen_run_ms: number | null; destination: string; once_name: string | null; gone_at_ms: number | null }>)
+      .map((r) => ({ jobId: r.job_id, sinceMs: r.since_ms, ...(r.destination === 'slack' ? { destination: 'slack' as const } : {}), ...(r.seen_run_ms !== null ? { seenRunMs: r.seen_run_ms } : {}),
+        ...(r.once_name !== null ? { once: r.once_name } : {}), ...(r.gone_at_ms !== null ? { goneAtMs: r.gone_at_ms } : {}) }));
   }
 
   /** Agents with any such task: the quick pass looks only at those. */
@@ -93,6 +94,20 @@ export class CronMarkStore {
         since_ms = MAX(excluded.since_ms, cron_notes.since_ms + 1)
       WHERE cron_notes.destination != excluded.destination`).run(agentId, jobId, sinceMs, on === 'slack' ? 'slack' : 'telegram');
     else this.db.prepare(`DELETE FROM cron_notes WHERE agent_id = ? AND job_id = ?`).run(agentId, jobId);
+  }
+
+  /**
+   * The noted task was read just now: a one-time one, with its name for the
+   * note once OpenClaw has deleted it, or (undefined) one that repeats
+   * (HB-2120, taskNotes.ts). It is there, so not gone.
+   */
+  setCronNoteOnce(agentId: string, jobId: string, name: string | undefined): void {
+    this.db.prepare(`UPDATE cron_notes SET once_name = ?, gone_at_ms = NULL WHERE agent_id = ? AND job_id = ?`).run(name ?? null, agentId, jobId);
+  }
+
+  /** The noted one-time task is gone since `atMs`, and whether it ran could not be read yet: the first time stays. */
+  markCronNoteGone(agentId: string, jobId: string, atMs: number): void {
+    this.db.prepare(`UPDATE cron_notes SET gone_at_ms = ? WHERE agent_id = ? AND job_id = ? AND gone_at_ms IS NULL`).run(atMs, agentId, jobId);
   }
 
   /**

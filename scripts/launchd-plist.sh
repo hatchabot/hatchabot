@@ -23,7 +23,7 @@ case "$KIND" in
   <key>KeepAlive</key><true/>' ;;
   backup) LABEL=com.hatchabot.backup; RUN='./scripts/backup-volumes.sh'; LOG=backup.log
     WHEN='  <key>StartCalendarInterval</key><dict>
-    <key>Hour</key><integer>3</integer><key>Minute</key><integer>30</integer>
+    <key>Hour</key><integer>4</integer><key>Minute</key><integer>5</integer>
   </dict>' ;;
   *) echo "launchd-plist.sh: unknown job $KIND (service or backup)" >&2; exit 2 ;;
 esac

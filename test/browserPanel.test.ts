@@ -14,10 +14,12 @@ import { makeWorld, seedRunningAgent, as, type World } from './support/world.js'
 import * as security from '../src/orchestrator/accounts/security.js';
 import { mintSession } from '../src/api/signIn/accountsAuth.js';
 import { publicApp } from './helpers/publicApp.js';
+import { until } from './helpers/until.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 
 // Made-up frames: "/9j/" is how every JPEG's base64 begins.
 const FRAME = '/9j/4AAQSkZJRgABAQAAAQABAAD';
+const OTHER_FRAME = '/9j/4AAQSkZJRgABAQAAAQACAAE';
 
 /** A relay as the panel sees it: what it was sent, and a way to answer or end it. */
 function fakeChannel() {
@@ -37,6 +39,9 @@ function fakeChannel() {
 }
 const size = { w: 1000, h: 700, mobile: false, dpr: 1 };
 const tick = () => new Promise((r) => setTimeout(r, 0));
+/** Until the page's stream has taken this frame: a JPEG no later one replaced is acknowledged only then, never while nothing is attached (HB-2251). */
+const frameSent = (relay: { sent: Array<{ method: string; params?: Record<string, unknown> }> }, sessionId: number) =>
+  until(`frame ${sessionId} sent on the panel's stream`, () => relay.sent.some((m) => m.method === 'Page.screencastFrameAck' && m.params?.sessionId === sessionId));
 
 describe('what the page may send becomes commands from the fixed list', () => {
   it('each kind of input, as its commands', () => {
@@ -407,11 +412,13 @@ describe('the routes', () => {
     const { w, relay } = await ready();
     const { panel } = (await open(w)).json() as { panel: string };
     const stream = w.f.inject({ method: 'GET', url: `/v1/agents/a1/browser/panel/${panel}/stream`, headers: as() });
-    await new Promise((r) => setTimeout(r, 30));
     relay().emit({ method: 'Page.frameNavigated', params: { frame: { id: 'F1', url: 'https://example.org/' } } });
     relay().emit({ method: 'Page.screencastFrame', params: { data: FRAME, sessionId: 5, metadata: { deviceWidth: 1000, deviceHeight: 700 } } });
+    await frameSent(relay(), 5);
+    // And while the page watches: what is not for it stays here, the next frame goes on.
     relay().emit({ method: 'Network.responseReceived', params: { response: { headers: { 'set-cookie': 'made-up' } } } });
-    await new Promise((r) => setTimeout(r, 30));
+    relay().emit({ method: 'Page.screencastFrame', params: { data: OTHER_FRAME, sessionId: 6, metadata: { deviceWidth: 1000, deviceHeight: 700 } } });
+    await frameSent(relay(), 6);
     await w.f.inject({ method: 'DELETE', url: `/v1/agents/a1/browser/panel/${panel}`, headers: as() });
     const res = await stream;
     expect(res.statusCode).toBe(200);
@@ -421,6 +428,7 @@ describe('the routes', () => {
     expect(events).toEqual([
       { t: 'url', url: 'https://example.org/' },
       { t: 'frame', data: FRAME, w: 1000, h: 700 },
+      { t: 'frame', data: OTHER_FRAME, w: 1000, h: 700 },
       { t: 'closed', why: 'Closed.' },
     ]);
     expect(relay().sent.some((m) => m.method === 'Page.screencastFrameAck' && m.params?.sessionId === 5)).toBe(true);
@@ -672,11 +680,14 @@ describe('the routes', () => {
       const opened = await h.pub('/v1/agents/a1/browser/panel', { jar, body: { w: 1000, h: 700 } });
       expect(opened.status, JSON.stringify(opened.json)).toBe(201);
       const stream = h.pub(`/v1/agents/a1/browser/panel/${opened.json.panel}/stream`, { jar });
-      await new Promise((r) => setTimeout(r, 30));
+      // The stream is open and frames go out on it before the pass is revoked.
+      provider.panelRelays.at(-1)!.emit({ method: 'Page.screencastFrame', params: { data: OTHER_FRAME, sessionId: 6, metadata: { deviceWidth: 1000, deviceHeight: 700 } } });
+      await frameSent(provider.panelRelays.at(-1)!, 6);
       h.sessions.publicAccess.secondFactorsChanged(owner.id);
       provider.panelRelays.at(-1)!.emit({ method: 'Page.screencastFrame', params: { data: FRAME, sessionId: 7, metadata: { deviceWidth: 1000, deviceHeight: 700 } } });
       const res = await stream;
       expect(res.status).toBe(200);
+      expect(res.json).toContain(OTHER_FRAME);
       expect(res.json).not.toContain(FRAME);
       expect(res.json).toContain('"t":"closed"');
       expect(provider.panelRelays.at(-1)!.closed).toBe(true);

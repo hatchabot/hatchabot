@@ -262,6 +262,7 @@ stopped and puts it right on purpose:
 
 | What was interrupted | What Hatchabot does after the restart |
 |---|---|
+| A move to another machine, while that machine was still getting the runtime image | Ends it as failed, with nothing changed: the agent was never stopped. Move it again |
 | A move to another machine, before the agent was recorded there | Undoes it: removes the half-made copy there (if that machine answers), and starts the agent again where it was if it was running. If it will not start, the move ends as failed and says so: the agent stays there stopped, with Start and Rebuild open |
 | A move to another machine, after it was recorded there | Finishes it: starts it there, settles its skills and memory index, then removes the old copy |
 | A move to another machine that would be undone, when the machine it left no longer has the agent | Removes nothing. A copy known to be whole is used where it is; any other is left there, and the move ends as failed, naming both machines |
@@ -311,10 +312,11 @@ line and the Hatchabot agent can read them: `hatchabot ops`, `GET
   bots connect outbound from wherever they run. Deleting the stopped source
   does **not** park its bot in this machine's pool (it would be leased to the
   next agent here while the copy talks on it); `?recycleBot=1` on the delete
-  parks it anyway. Starting the source again makes it an ordinary agent.
+  parks it anyway. Archive, Detach Telegram and Change bot leave the bot to the
+  copy too. Starting the source again makes it an ordinary agent.
   A shared house bot that a copy or a move did not take is still this
   machine's: a move puts it back in the pool as it ends, and says so, and
-  Archive or Delete do after a copy. If the source is started again after such
+  Archive, Delete and Detach do after a copy. If the source is started again after such
   a move, it is rebuilt first and comes up without Telegram.
 - **Data sources travel.** Since v2.165.0 the file carries the agent's repos
   with their deploy keys, and its folders as declarations. The repos come
@@ -339,6 +341,17 @@ line and the Hatchabot agent can read them: `hatchabot ops`, `GET
   not added yet travels on with the next move or Download, in a list of its
   own that an older release (v2.210.0 and before) does not read: there it is
   neither listed nor mounted.
+- **Its Google accounts travel** with their sign-ins, which are on its volume,
+  and the agent is still told that it has them. Whether they are attached to
+  it on the new machine is another matter (HB-2135): the copy names each
+  account, what it reaches and whether it may send mail, never its token. An
+  account you have connected there yourself is attached again when it is a
+  move, or when the copy holds the same sign-in (a Download restored where it
+  was made). Otherwise the outcome names the accounts to connect
+  (⚙ Settings → Connections) and attach (the agent's Data tab (Connections)): a file
+  is not signed, so its word alone never gives an agent your mail. Until then
+  it goes on with the sign-in it came with, which Hatchabot does not look
+  after. A release before this one attaches none.
 - **AI doesn't travel.** The import binds the agent to an AI profile on the
   target (vendor-matched by default, `--profile <id>` to choose). Model
   config is re-applied from the target's profile; memory is untouched.

@@ -1,0 +1,21 @@
+# Compares this repo with the house standards house.toml follows (docs/releasing.md, "The house
+# check"): `house doctor`, not `house check`, because ci.yml already runs the gate, in jobs of its
+# own. The action's commit is the one of the release `standard` names in house.toml: the two change
+# together (test/scriptsLandHook.test.ts).
+name: house
+on:
+  pull_request:                  # as kit-checks.yml: dev CI runs on PRs
+permissions:
+  contents: read
+jobs:
+  doctor:
+    # Dev repo only: the published copy of this file never runs, and cannot fetch the private action.
+    if: github.event.repository.private
+    runs-on: hatchabot-dev
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:   # a read-only job keeps no git credentials (test/workflowPins.test.ts)
+          persist-credentials: false
+      - uses: cksci/house-standards-dev@6f7e1e030263d6dfd17cbe54d0e4945907008013   # v0.5.0
+      - run: house doctor

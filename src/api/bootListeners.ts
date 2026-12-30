@@ -64,7 +64,7 @@ export function listenerPhase(plan: StartPlan, inputs: () => BootListeners): Sta
         recoveryFailed = true;
         app.log.error({ warning }, 'public.recover_failed');
         try {
-          notifyOwners(warning);
+          if (!shutdown.stopping) notifyOwners(warning); // a stop in the middle of the check says nothing of Tailscale
         } catch (err) { app.log.error({ code: switchErrorCode(err) }, 'public.recovery_notice_failed'); }
         if (blockPrivate) throw new Error(warning);
       }

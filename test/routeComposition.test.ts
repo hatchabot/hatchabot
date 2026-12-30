@@ -186,7 +186,7 @@ it('keeps the entry point and its startup sequence limited to wiring and boot ac
   const wiring = new Set(['BlockStatement', 'ReturnStatement', 'VariableDeclaration', 'VariableDeclarator',
     'Identifier', 'ExpressionStatement', 'AwaitExpression', 'CallExpression', 'MemberExpression', 'ArrowFunctionExpression']);
   for (const [name, calls] of Object.entries({
-    registerInstallSignIn: ['withSignInAdmission', 'buildSignInServices', 'registerSignInPrelude', 'registerPublicAccess', 'registerAuth'],
+    registerInstallSignIn: ['withSignInAdmission', 'buildSignInServices', 'registerSignInPrelude', 'registerPublicAccess', 'registerAuth', 'openDoor'],
     registerRoutes: ['withRouteShutdown', 'startRoutes'],
     startRoutes: ['loadHeldTokens', 'registerCompression', 'shutdown.assertRunning', 'buildRouteServices', 'registerFeatures', 'app.after', 'startRouteBackgroundWork', 'services.acceptProviders'],
   })) {

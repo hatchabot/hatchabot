@@ -3,9 +3,9 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { ExecResult } from '../src/providers/provider.js';
-import { MockProvider } from '../src/providers/mockProvider.js';
+import { BUSY_MESSAGE, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { testWorld } from './helpers/testWorld.js';
+import { appVolumeAgent } from './helpers/appVolume.js';
 import { AppError, appChat, hostGit, installRelease, mergeConfig, parseManifest, resolveRelease, type AgentFacts } from '../src/orchestrator/apps/apps.js';
 
 /**
@@ -50,53 +50,14 @@ function repo(manifest: unknown = MANIFEST): string {
   return dir;
 }
 
-/** A fake agent: shell steps run in a temp folder per agent (the apps folder rewritten to it); tasks are a list in memory. */
-const APPS = '/home/node/.openclaw/apps';
-class FakeAgent extends MockProvider {
-  jobs: Array<{ id: string; name: string; enabled: boolean }> = [];
-  #roots = new Map<string, string>();
-  #next = 1;
-  root(ref: string): string {
-    let r = this.#roots.get(ref);
-    if (!r) { r = mkdtempSync(join(tmpdir(), 'hb-agentvol-')); tmp.push(r); this.#roots.set(ref, r); }
-    return r;
-  }
-  #run(ref: string, script: string, input?: Buffer): ExecResult {
-    const s = script.split(APPS).join(this.root(ref));
-    if (s.includes('/home/node')) throw new Error(`a step reaches outside the fake volume: ${s}`);
-    const r = spawnSync('sh', ['-c', s], { input, cwd: this.root(ref), env: { PATH: '/usr/bin:/bin', HOME: this.root(ref), LC_ALL: 'C' } });
-    return { code: r.status ?? 1, stdout: String(r.stdout ?? ''), stderr: String(r.stderr ?? '') };
-  }
-  override async exec(_ref: string, argv: string[]): Promise<ExecResult> {
-    if (argv[0] === 'cron' && argv[1] === 'list') return { code: 0, stdout: JSON.stringify({ jobs: this.jobs }), stderr: '' };
-    if (argv[0] === 'cron' && argv[1] === 'add') {
-      const id = `j${this.#next++}`;
-      this.jobs.push({ id, name: argv[argv.indexOf('--name') + 1]!, enabled: !argv.includes('--disabled') });
-      return { code: 0, stdout: JSON.stringify({ id }), stderr: '' };
-    }
-    if (argv[0] === 'cron' && argv[1] === 'rm') this.jobs = this.jobs.filter((j) => j.id !== argv[2]);
-    if (argv[0] === 'cron' && (argv[1] === 'enable' || argv[1] === 'disable')) {
-      const job = this.jobs.find((j) => j.id === argv[2]);
-      if (job) job.enabled = argv[1] === 'enable';
-    }
-    return { code: 0, stdout: '{}', stderr: '' };
-  }
-  override async execShell(ref: string, script: string): Promise<ExecResult> { return this.#run(ref, script); }
-  override async writeToVolume(ref: string, argv: string[], input: Buffer): Promise<ExecResult> { return this.#run(ref, argv[2]!, input); }
-  config(ref: string) {
-    const f = join(this.root(ref), 'demoapp/data/config.json');
-    return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : null;
-  }
-}
-
-async function world() {
-  const provider = new FakeAgent();
+async function world(appGit = isolatedGit) {
+  const provider = appVolumeAgent(tmp);
   const { db, store, f, register } = testWorld({ provider, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'p', ownerId: OWNER, name: 'Plan', vendor: 'anthropic', kind: 'subscription', model: 'claude-sonnet-5', secretRef: 'ai/p', createdAt: 'now' } as never);
   const agent = (id: string, name: string, state = 'RUNNING') => store.insertAgent({ id, ownerId: OWNER, name, slug: id, state, runtimeRef: `mock://${id}`, aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
   agent('a1', 'Demo');
-  await register({ channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never, appGit: isolatedGit });
+  await register({ channel: { kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 } } as never, appGit });
   const install = (id: string, source: string, values: Record<string, unknown>) => f.inject({ method: 'POST', url: `/v1/agents/${id}/app`, headers: as, payload: { source, values } });
   return { db, store, provider, f, agent, install };
 }
@@ -129,7 +90,7 @@ describe("an app setting's value", () => {
   });
 
   it('a secret value given never reaches an install error, whatever made it (HB-0260)', async () => {
-    const agent = new FakeAgent();
+    const agent = appVolumeAgent(tmp);
     const rel = await resolveRelease(isolatedGit, gitOf(repo({ ...MANIFEST, connections: [], config: { fields: [{ key: 'app_password', secret: true }] } })), 'HEAD');
     const e = await installRelease({ provider: agent, runtimeRef: 'x', facts: FACTS, checkConfig: (c) => { throw new AppError(`refused ${String(c.app_password)}`); } },
       rel, { app_password: 'made-up-app-password' }).then(() => new Error('installed'), (x: unknown) => x as Error);
@@ -146,6 +107,25 @@ describe("an app setting's value", () => {
     // An optional one keeps its empty list.
     expect(mergeConfig(withFields([{ key: 'recipients', type: 'list' }]), FACTS, { recipients: ', ,' }, {})).toMatchObject({ config: { recipients: [] }, missing: [] });
   });
+});
+
+it('an agent another operation takes while the repo is read is told as busy, as it is a moment earlier, and nothing changed', async () => {
+  let during = () => {};
+  const w = await world(async (...a) => { during(); return isolatedGit(...a); });
+  const dir = repo();
+  try {
+    expect((await w.install('a1', dir, { mailbox: 'demo@example.org' })).statusCode).toBe(200);
+    const had = w.provider.live('mock://a1');
+    writeFileSync(join(dir, 'demo', 'next.py'), ''); gitIn(dir, 'add', '-A'); gitIn(dir, 'commit', '-q', '-m', 'next');
+    let free: (() => void) | undefined;
+    during = () => { free ??= markBusy('a1'); };
+    for (const [url, payload] of [['/v1/agents/a1/app/update', {}], ['/v1/agents/a1/app', { source: dir, values: {} }]] as const) {
+      const r = await w.f.inject({ method: 'POST', url, headers: as, payload });
+      free?.(); free = undefined;
+      expect({ status: r.statusCode, body: r.json() }, url).toEqual({ status: 409, body: { error: BUSY_MESSAGE, unchanged: true } });
+    }
+    expect(w.provider.live('mock://a1')).toEqual(had);
+  } finally { await w.f.close(); w.db.close(); }
 });
 
 describe('two copies of one app on one account (HB-0261)', () => {
@@ -196,7 +176,7 @@ describe('two copies of one app on one account (HB-0261)', () => {
       expect(same.statusCode).toBe(409);
       expect(same.json()).toMatchObject({ conflict: ['Demo'] });
       // Its config gone (or its agent stopped): not known, so not free.
-      rmSync(join(w.provider.root('mock://a1'), 'demoapp/data/config.json'));
+      rmSync(join(w.provider.apps('mock://a1'), 'demoapp/data/config.json'));
       const unknown = await w.install('a2', dir, { mailbox: 'other@example.org' });
       expect(unknown.statusCode).toBe(409);
       expect(w.store.getAgentApp('a2')).toBeUndefined();
@@ -227,7 +207,7 @@ describe("the install dialog's question before \"Install anyway?\" (HB-0268)", (
       expect((await check({ app: 'otherapp', connectionId: 'c1' })).json().clashes).toEqual([]);
       // On other@ now: Demo Two runs it there; and Demo's settings cannot be read, so it is counted, as the install counts it.
       expect((await check({ app: 'demoapp', connectionId: 'c2', agentId: 'a3' })).json().clashes).toEqual(['Demo Two']);
-      rmSync(join(w.provider.root('mock://a1'), 'demoapp/data/config.json'));
+      rmSync(join(w.provider.apps('mock://a1'), 'demoapp/data/config.json'));
       expect((await check({ app: 'demoapp', connectionId: 'c2', agentId: 'a3' })).json().clashes).toEqual(['Demo', 'Demo Two']);
       // Someone else's connection, or an agent not the caller's, is not found; nothing changed.
       expect((await check({ app: 'demoapp', connectionId: 'nope' })).statusCode).toBe(404);

@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { defaultMemoryCap, formatMemoryCap, memberMemoryMax, MEMORY_CAP_CEILING_BYTES } from '../../domain/memoryCap.js';
 import { passwordProblem, usernameProblem } from './accountsAuth.js';
+import { asText } from './signInGuards.js';
 import { trackedWork } from '../../util/appShutdown.js';
 import { internalPrincipal, ownerIdOf, principalOf } from '../principal.js';
 import { MACHINE_OWNER_ONLY, zodMessage, type RouteContext } from '../routeContext.js';
@@ -56,7 +57,7 @@ export function registerAccountsRoutes(app: FastifyInstance, ctx: RouteContext):
     const mode = deps.authMode ?? 'password';
     if (mode === 'password') return reply.code(404).send({ error: 'Not found' });
     const started = Date.now();
-    const username = String(req.body?.username ?? '').trim();
+    const username = asText(req.body?.username).trim();
     const asker = { fromPublic: isPublic(req), address: () => addressBucket(publicClientAddress(req)) };
     void trackedWork(() => recovery.ask(username, asker)).catch(() => app.log.warn('Account recovery delivery failed.'));
     const left = 900 - (Date.now() - started);

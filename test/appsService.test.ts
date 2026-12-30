@@ -20,8 +20,9 @@ import { MemSecrets } from './helpers/memSecrets.js';
  * repos and folders, driven as the routes drive them but with no HTTP
  * server. A real store on an in-memory database; a git that answers from a
  * made-up manifest (nothing is cloned or fetched); a secret store in memory
- * that can be held; a runtime provider that refuses every command, so
- * nothing here goes into an agent. Made-up data only.
+ * that can be held; a runtime provider that says which release is live and
+ * refuses every other command, so nothing here goes into an agent. Made-up
+ * data only.
  */
 const OWNER = 'user-owner';
 const MANIFEST = {
@@ -91,7 +92,10 @@ function world(): World {
     if (args.includes('archive')) return ok('tar');
     return { code: 1, stdout: Buffer.from(''), stderr: `unexpected git ${args.join(' ')}` };
   };
-  const provider = { execShell: async () => { throw new Error('no agent here'); } };
+  const provider = { execShell: async (_ref: string, script: string) => {
+    if (script.includes('/current')) return { code: 0, stdout: `releases/${w.sha.slice(0, 12)}`, stderr: '' };
+    throw new Error('no agent here');
+  } };
   w.svc = createAppsAndSources({
     store, operations: quietOperations(store), secrets,
     providerFor: (hostId) => { if (hostId !== 'h1' && hostId !== 'h2') throw new Error(`no host ${hostId}`); return provider as never; },

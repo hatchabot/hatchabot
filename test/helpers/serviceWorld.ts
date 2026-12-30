@@ -24,12 +24,13 @@ case "$*" in
   "--user cat hatchabot.service") cat "$UNIT" ;;
   "--user is-active hatchabot") echo active ;;
   "--user is-enabled hatchabot") echo enabled ;;
+  "--user is-active hatchabot-backup.timer") [ -z "$NO_TIMER" ] ;;
 esac`);
   shim('launchctl', `echo "launchctl $*" >> "$HOME/calls"
 case "$1" in
-  print) [ -z "$FAIL_PRINT" ] ;;
+  print) echo "state = \${JOB_STATE:-waiting}"; [ -z "$FAIL_PRINT" ] ;;
   bootout) [ -z "$FAIL_BOOTOUT" ] ;;
-  bootstrap) if grep -q loader.mjs "$UNIT"; then [ -z "$FAIL_NEW" ]; else [ -z "$FAIL_RESTORED" ]; fi ;;
+  bootstrap) case "$3" in *backup.plist) exit 0 ;; esac; if grep -q loader.mjs "$UNIT"; then [ -z "$FAIL_NEW" ]; else [ -z "$FAIL_RESTORED" ]; fi ;;
   list) echo loaded ;;
 esac`);
   for (const tool of ['curl', 'npm', 'docker', 'node']) shim(tool, 'exit 0');
@@ -47,8 +48,12 @@ args = sys.argv[1:]
 with open(args[-1], 'rb') as src:
     doc = plistlib.load(src)
 if args[0] == '-replace':
-    assert args[1:3] == ['ProgramArguments.2', '-string']
-    doc['ProgramArguments'][2] = args[3]
+    if args[1].startswith('StartCalendarInterval.'):
+        assert args[2] == '-integer'
+        doc['StartCalendarInterval'][args[1].split('.')[1]] = int(args[3])
+    else:
+        assert args[1:3] == ['ProgramArguments.2', '-string']
+        doc['ProgramArguments'][2] = args[3]
     with open(args[-1], 'wb') as dst:
         plistlib.dump(doc, dst)
 else:
@@ -63,7 +68,7 @@ else:
     }
   }
   const env = scriptEnv(home, fixtureToolPath(bin, ['bash', 'cat', 'chmod', 'cmp', 'cp', 'cut', 'dirname', 'grep',
-    'id', 'mkdir', 'mktemp', 'mv', 'python3', 'rm', 'sed', 'stat', 'tail']), { TMPDIR: home, UNIT: unit });
+    'id', 'mkdir', 'mktemp', 'mv', 'python3', 'rm', 'sed', 'stat', 'tail', 'touch']), { TMPDIR: home, UNIT: unit });
   const run = (script: string, args: string[] = [], extra: Record<string, string> = {}) =>
     spawnSync(script, args, { cwd: repo, env: { ...env, ...extra }, encoding: 'utf8' });
   const step = (...args: string[]) => run('./scripts/upgrade-step.sh', args);

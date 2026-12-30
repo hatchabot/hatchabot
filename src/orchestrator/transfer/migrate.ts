@@ -15,6 +15,7 @@ import { stopAndConfirm, UnconfirmedStop } from '../coordination/quiesce.js';
 import { retireChatSecrets } from '../../store/chatSecrets.js';
 import { briefCause } from '../../domain/redact.js';
 import { AgentBusyError, whileBusy } from '../coordination/busy.js';
+import { accountEmails, namedAccounts } from '../google/carriedAccounts.js';
 import { beginOperation, currentBootId, handleFor, recordUnexpectedOperationError, rethrowIfCrash, stepReached, type OpHandle } from '../coordination/operations.js';
 import { randomUUID } from 'node:crypto';
 import { pinnedPeerFetch, type PeerFetch, type PeerRequestInit } from '../../util/peerAddress.js';
@@ -623,6 +624,27 @@ interface MigrateParams {
    * them on this machine (HB-1999). Absent on an older release's move.
    */
   folders?: { count: number; missing: string[] };
+  /** The addresses of its Google accounts when it left (HB-2135). Absent on an older release's move. */
+  google?: string[];
+  /** What else of it was not sent, in words (transfer.ts, leftOutWords). Absent on an older release's move. */
+  leftOut?: string[];
+}
+
+/**
+ * What a move that arrived says, on the machine it left, of its Google
+ * accounts (HB-2135): the destination attaches those its owner has connected
+ * there. `answer` is its restore answer, which lists the others; an older
+ * Hatchabot's has no list, and attached none. After a restart here there is
+ * no answer to read.
+ */
+function googleWords(peerName: string, p: MigrateParams, answer?: { googleToAttach?: unknown }): string {
+  const list = answer?.googleToAttach;
+  const left = Array.isArray(list) ? list.filter((email): email is string => typeof email === 'string') : p.google ?? [];
+  if (!left.length) return '';
+  const one = left.length === 1;
+  return answer
+    ? ` Its ${namedAccounts(left)} ${one ? 'is' : 'are'} not attached to it on ${peerName}: connect ${one ? 'it' : 'each'} there if it is not yet, then attach it on the agent's Data tab (Connections).`
+    : ` Check on ${peerName}, on its Data tab (Connections), that its ${namedAccounts(left)} ${one ? 'is' : 'are'} attached.`;
 }
 
 /**
@@ -654,6 +676,9 @@ function foldersWords(peerName: string, p: MigrateParams, waiting?: number): str
   }
   return words.length ? ` ${words.join(' ')}` : '';
 }
+
+/** What of the agent stayed on this machine, that a copy leaves out (HB-2133). */
+const leftOutHere = (p: MigrateParams): string => (p.leftOut?.length ? ` Not sent with it: ${p.leftOut.join('; ')}.` : '');
 
 function peerDetail(p: MigrateParams): string {
   return (p.refusal ? ` ${p.peerName} said: ${p.refusal}` : '') +
@@ -947,18 +972,20 @@ async function migrateSteps(
     const missing = Array.isArray(answer.missingFolders) ? answer.missingFolders.filter((m): m is string => typeof m === 'string').slice(0, 8).map((m) => m.slice(0, 512)) : [];
     p.folders = { count: folderPaths.length, missing };
   }
+  p.google = accountEmails(store, agentId);
   log('migrate.preflight_ok', { agentId, peer: peer.name });
   if (!isOfferedMoveId(p.moveId)) p.legacySend = { bootId: currentBootId(), started: performance.now() };
-  op.step('preflight-ok', { moveId: p.moveId, legacySend: p.legacySend, noReceipts: p.noReceipts, destinationOwnerId: p.destinationOwnerId, ...(p.folders ? { folders: p.folders } : {}) });
+  op.step('preflight-ok', { moveId: p.moveId, legacySend: p.legacySend, noReceipts: p.noReceipts, destinationOwnerId: p.destinationOwnerId, ...(p.folders ? { folders: p.folders } : {}), ...(p.google.length ? { google: p.google } : {}) });
 
   // 2. Export — this STOPS the source, so from here nothing is polling the bot.
-  const { data, dropped } = await exportAgent(deps, agentId, { source: { version: sourceVersion, image }, machineOwner, purpose: 'run-elsewhere' });
+  const { data, dropped, leftOut } = await exportAgent(deps, agentId, { source: { version: sourceVersion, image }, machineOwner, purpose: 'run-elsewhere' });
   log('migrate.exported', { agentId, bytes: data.length });
   // From here a restart asks the other server before anything is started
   // again here (resumeMigrate): the two-pollers case.
   // Not where an earlier copy took it: that one may be answering on it still (noteCopy, just now).
   p.botStays = dropped.includes('telegram') && botStayed(store, store.getAgent(agentId)!);
-  op.step('exported', { botStays: p.botStays });
+  p.leftOut = leftOut;
+  op.step('exported', { botStays: p.botStays, ...(leftOut.length ? { leftOut } : {}) });
 
   // A refusal describes one delivery. The proxy may also have delivered a
   // copy that is still importing or already running. Consult the move before
@@ -1080,7 +1107,7 @@ async function migrateSteps(
   const bot = await settleArrived(deps, agentId, peer.name, p);
   log('migrate.done', { agentId, peer: peer.name, remoteAgentId: remote.id });
   const waiting = Array.isArray((body as { foldersAsked?: unknown }).foldersAsked) ? (body as { foldersAsked: unknown[] }).foldersAsked.length : 0;
-  op.done(`Moved to ${peer.name}. This copy stays stopped, marked as moved.${bot}${foldersWords(peer.name, p, waiting)}`);
+  op.done(`Moved to ${peer.name}. This copy stays stopped, marked as moved.${bot}${leftOutHere(p)}${googleWords(peer.name, p, body)}${foldersWords(peer.name, p, waiting)}`);
   return {
     movedTo: peer.name,
     remoteAgentId: remote.id,
@@ -1151,7 +1178,7 @@ export async function resumeMigrate(deps: MigrateDeps, opId: string, attempts = 
   if (landed === 'yes') {
     const bot = await settleArrived(deps, agent.id, name, p);
     deps.log?.('migrate.done', { agentId: agent.id, peer: name, afterRestart });
-    op.done(`Moved to ${name} (${name} says it is running there). This copy stays stopped, marked as moved.${bot}${foldersWords(name, p)}`);
+    op.done(`Moved to ${name} (${name} says it is running there). This copy stays stopped, marked as moved.${bot}${leftOutHere(p)}${googleWords(name, p)}${foldersWords(name, p)}`);
     return;
   }
   if (landed === 'isolated' || typeof landed === 'object') {
@@ -1184,7 +1211,7 @@ export async function recoverMigrate(deps: MigrateDeps, opId: string, action: st
   await stopProvisionalStart(deps, op, agentId, p);
   if (action === 'arrived') {
     const bot = await settleArrived(deps, agentId, p.peerName, p);
-    op.done(`Marked as moved to ${p.peerName} (you said it is running there). This copy stays stopped.${bot}${foldersWords(p.peerName, p)}`);
+    op.done(`Marked as moved to ${p.peerName} (you said it is running there). This copy stays stopped.${bot}${leftOutHere(p)}${googleWords(p.peerName, p)}${foldersWords(p.peerName, p)}`);
     return;
   }
   if (action === 'start-here' || action === 'delivery-blocked') {
@@ -1195,7 +1222,7 @@ export async function recoverMigrate(deps: MigrateDeps, opId: string, action: st
         ? await askAboutMove(deps, peer, p.moveId, p.destinationOwnerId, true) : undefined;
       if (state === 'landed') {
         const bot = await settleArrived(deps, agentId, p.peerName, p);
-        op.done(`Moved to ${p.peerName}. This copy stays stopped.${bot}${foldersWords(p.peerName, p)}`);
+        op.done(`Moved to ${p.peerName}. This copy stays stopped.${bot}${leftOutHere(p)}${googleWords(p.peerName, p)}${foldersWords(p.peerName, p)}`);
         return;
       }
       if (typeof state !== 'object') {

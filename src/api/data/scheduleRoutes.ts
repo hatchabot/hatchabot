@@ -120,7 +120,7 @@ export function registerScheduleRoutes(app: FastifyInstance, ctx: RouteContext):
       }
       const note = notify === true && body.destination === 'slack' ? 'slack' : notify;
       if (note !== undefined && !['enabled', 'name', 'message', 'cron', 'everyMinutes', 'tz'].some((k) => body[k] !== undefined)) {
-        tasks.setNote(agent, req.params.jobId, note);
+        await tasks.setNote(agent, req.params.jobId, note);
         return { ok: true, notify };
       }
       if (['name', 'message', 'cron', 'everyMinutes', 'tz'].some((k) => body[k] !== undefined)) {

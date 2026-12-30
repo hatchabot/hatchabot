@@ -47,6 +47,58 @@ if [ "$os" = Linux ] && [ "$mode" = --check ]; then
     fi
   done
 fi
+
+# The nightly backup's job, while it still has the 03:30 it was installed with:
+# where the clocks go forward at 3, that night has no 03:30, and systemd passes
+# it over (HB-2197). Another hour is its owner's choice, and stays, as does a
+# job that is linked, has drop-ins or belongs to another install.
+backup_hour() {
+  local job at dir label=com.hatchabot.backup running="" next=""
+  if [ "$os" = Linux ]; then
+    job="$HOME/.config/systemd/user/hatchabot-backup.timer"
+    at="$(grep -E '^[[:space:]]*On[A-Za-z]+[[:space:]]*=' "$job" 2>/dev/null)" || return 0
+    [ "$at" = 'OnCalendar=*-*-* 03:30:00' ] && [ ! -e "$job.d" ] || return 0
+    dir="$(sed -n 's/^WorkingDirectory=//p' "${job%.timer}.service" 2>/dev/null)" || return 0
+    case "$dir" in %h/*) dir="${dir#%h}"; dir="$HOME${dir//%%/%}" ;; *) dir="${dir//%%/%}" ;; esac
+  else
+    job="$HOME/Library/LaunchAgents/$label.plist"
+    of() { plutil -extract "$1" raw -o - "$job" 2>/dev/null; }
+    [ "$(of StartCalendarInterval.Hour):$(of StartCalendarInterval.Minute)" = 3:30 ] || return 0
+    dir="$(of ProgramArguments.4)" || { dir="$(of ProgramArguments.2)" || return 0; dir="${dir#'cd "'}"; dir="${dir%%'" && '*}"; }
+  fi
+  [[ "$dir" = /* && "$dir" -ef . && ! -L "$job" && ! -L "${job%/*}" && -O "$job" && -w "$job" ]] || return 0
+  if [ "$mode" = --check ]; then
+    report "$job still backs up at 03:30, an hour that the night the clocks go forward may not have. From the install folder run ./scripts/upgrade-step.sh"
+    return 0
+  fi
+  if [ "$os" != Linux ] && at="$(launchctl print "gui/$(id -u)/$label" 2>/dev/null)"; then
+    running=1
+    # Unloaded, a backup that runs now would be cut off: the next upgrade moves it.
+    case "$at" in *'state = running'*) return 0 ;; esac
+  fi
+  next="$(mktemp "$job.XXXXXX")" && cp -p "$job" "$next" || { rm -f -- "$next"; report "$job could not be moved from 03:30 to 04:05."; return 0; }
+  if [ "$os" = Linux ]; then
+    # Stopped first and its last run put at now: 04:05 being past on a day whose
+    # backup is made, it would start another at once (Persistent=true).
+    if systemctl --user is-active hatchabot-backup.timer >/dev/null 2>&1; then running=1; fi
+    if sed -e 's/^OnCalendar=.*/OnCalendar=*-*-* 04:05:00/' -e 's/asleep\/off at 03:30/asleep\/off at 04:05/' "$job" > "$next" &&
+      { [ -z "$running" ] || systemctl --user stop hatchabot-backup.timer >&2; }; then
+      mv -f "$next" "$job" || rm -f -- "$next"
+      systemctl --user daemon-reload >&2 || true
+      at="${XDG_DATA_HOME:-$HOME/.local/share}/systemd/timers/stamp-hatchabot-backup.timer"
+      [ ! -f "$at" ] || touch "$at" || true
+      [ -z "$running" ] || systemctl --user start hatchabot-backup.timer >&2 ||
+        report 'The nightly backup is not scheduled: systemctl --user start hatchabot-backup.timer failed.'
+    fi
+  elif chmod u+w "$next" && plutil -replace StartCalendarInterval.Hour -integer 4 "$next" && plutil -replace StartCalendarInterval.Minute -integer 5 "$next" &&
+    { [ -z "$running" ] || launchctl bootout "gui/$(id -u)" "$job" >&2; }; then
+    mv -f "$next" "$job" || rm -f -- "$next"
+    [ -z "$running" ] || launchctl bootstrap "gui/$(id -u)" "$job" >&2 ||
+      report "The nightly backup is not scheduled: launchctl bootstrap gui/$(id -u) $job failed."
+  fi
+  if [ -e "$next" ]; then rm -f -- "$next"; report "$job could not be moved from 03:30 to 04:05."; fi
+}
+backup_hour
 check_file
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/hatchabot-unit.XXXXXX")" || stop 'could not be checked (no temporary directory).'

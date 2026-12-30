@@ -1,7 +1,7 @@
 # Design: release by workflow, and main through pull requests
 
 Status: **accepted; parts 1, 2, 4 and 5 built** (2026-10-10) — `main`
-through pull requests (`scripts/land.sh`), the release workflow
+through pull requests (`scripts/land.sh`, since 2026-12-29 `house land`), the release workflow
 (`.github/workflows/release.yml`, `scripts/release.sh`), image aliases moved
 only by `.github/workflows/promote-images.yml`, and the privacy check on
 GitHub. Left: the rollout steps below (a dry run, the first real release,

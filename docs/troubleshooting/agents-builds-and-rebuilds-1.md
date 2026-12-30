@@ -349,7 +349,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** Hatchabot restarted after the bot was left to the copy (a pool bot taken out of the pool) but before that was recorded, and the restart undid the archive as if nothing had been given up.
 - **Fix:** upgrade: such an archive is finished after a restart. On an older version, archive the agent again.
 - **Fixed in:** `v2.169.0`
-- **Code:** `src/orchestrator/lifecycle/archive.ts` — `resumeArchive`, `leaveBotToCopy`
+- **Code:** `src/orchestrator/lifecycle/archive.ts` — `resumeArchive`; `src/channels/leaveBot.ts` — `leaveBotToCopy`
 
 ### Agent-to-agent consults always fail with an unauthorized caller
 - **Check:** the agent has peers, yet `/message` calls from it are refused; the stored `agent-call-token/<id>` secret does not match the live hash.
@@ -396,7 +396,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### `scripts/release.sh` refuses: "The agents' browser was last refreshed on …, over 14 days ago"
 - **Check:** `grep CHROMIUM_REFRESH docker/Dockerfile.browser` shows a date more than 14 days before today.
 - **Cause:** on purpose. A machine builds the browser image once and keeps that day's Chromium until the image file changes. A release with an old date would leave every machine on a Chromium with known holes.
-- **Fix:** set `ARG CHROMIUM_REFRESH=` to today's date, run the gates, land it with `scripts/land.sh` as part of the version commit (or as the next patch version), then release.
+- **Fix:** set `ARG CHROMIUM_REFRESH=` to today's date, run the gates, land it with `house land` as part of the version commit (or as the next patch version), then release.
 - **Fixed in:** `v2.181.0` (the check)
 - **Code:** `scripts/release-check.sh`; `docker/Dockerfile.browser`; `src/orchestrator/console/browser.ts` — `browserRefreshDate`
 
@@ -429,6 +429,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade and rebuild the agent. A clone of the same repo is repointed (and can push again with a deploy key); a clone of another repo is moved aside to `<mount>.replaced-<time>` (its files are kept) and the new repo cloned.
 - **Fixed in:** `v2.160.0` (#88, #89)
 - **Code:** `src/orchestrator/apps/gitSource.ts` — `retainedCloneCheck`, `buildGitSyncScript`, `buildPublicGitSyncScript`
+
+### A shared repo's folder in the agent is empty, though its card shows no problem; or it "didn't sync — docker exec timed out"
+- **Symptom:** the agent says the repo has no files. The card said "didn't sync" once and is clean since a Rebuild, or never said anything.
+- **Check:** in the agent, `git -C ~/.openclaw/<repo> log -1` says "does not have any commits yet", and the repo at the git host has some.
+- **Cause:** a download that took over a minute, or was going on when the agent was stopped or rebuilt, was cut short and left a half-made clone in the repo's folder. Every later sync found a clone there and left it as it was.
+- **Fix:** upgrade and rebuild the agent. The repo is downloaded beside its folder and takes its place once it is whole; what the agent had put in the empty folder is kept beside it as `<repo>.replaced-<time>`. A clone with a commit in it is never replaced. A download may take 30 minutes now, and the agent counts as busy meanwhile; **Remove** ends it, and one that brings nothing for three minutes is given up. A repo added while another one downloads is left for the next Rebuild, and its card says "Not downloaded yet". For a repo that takes longer than that, ask the agent to `git clone` it into that folder itself: the sync takes it as it is. One with a deploy key needs that key for it: `GIT_SSH_COMMAND='ssh -i ~/.openclaw/.ssh/<repo>_deploy -o IdentitiesOnly=yes -o UserKnownHostsFile=~/.openclaw/.ssh/known_hosts' git clone <address> ~/.openclaw/<repo>`. Before the upgrade: remove the repo from the agent and add it again.
+- **Fixed in:** `v2.213.0` (HB-2103).
+- **Code:** `src/orchestrator/apps/gitSource.ts` — `cloneStep`, `gitSyncReason`; `src/orchestrator/apps/gitDataSources.ts` — `syncGitDataSources`, `endRepoDownload`
 
 ### A git data source stops syncing with "Couldn't verify the git host's SSH key" (git host key)
 - **Check:** the source's error says it is not the key this agent trusted; in the agent, `ssh-keygen -F <host> -f ~/.openclaw/.ssh/known_hosts` prints the key it trusts, and `ssh-keyscan <host>` prints a different one.

@@ -720,8 +720,8 @@ export const ACCEPTED_HISTORY = '9a8682cc16f9d2588091e3a22aca3fbb321fa1b3';
 /**
  * Pull request branches of the public repo from that same time (2026-10-09 to
  * 10-11), kept by GitHub for good and not on main, that hold the same split
- * names: accepted with it (2026-10-27); #197's older files hold the value
- * accepted on 2026-12-28.
+ * names: accepted with it (2026-10-27); #196's and #197's older files hold the
+ * value accepted on 2026-12-28.
  */
 export const ACCEPTED_PULL_HEADS = [
   'ec947d01252bfde648e6ec6bfb8ae4e2eadd8a2c', // #36
@@ -730,6 +730,7 @@ export const ACCEPTED_PULL_HEADS = [
   '0d016d23d4b777f10f8b27a12f737e6f1ca74fa0', // #188
   'ecb8d9983bdd40080a9794161e1580f354eadbfd', // #229
   '8df9e931dc718dd528248b3e864bc65caa6ef83e', // #197 (since 2026-12-28, with v2.211.1)
+  '4bd567ab7ce2f448921c2f0f605428a855f9b224', // #196 (the same value, in the version before)
 ];
 
 /** v0.* tags, and tags whose commit is not on main: what --tags once leaked. */

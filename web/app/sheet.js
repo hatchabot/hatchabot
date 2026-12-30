@@ -724,25 +724,36 @@ async function appRead() {
       };
       const local = hosts.find(h => h.kind === 'local') || hosts[0];
       const connPicker = needGoogle ? html`<label for="appConn">Google account <span class="sub">— ${needGoogle.purpose}</span></label>
-        <select id="appConn" ${onAction('change', 'appConnPicked')}><option value="">None yet (attach one later in its settings)</option>
+        <select id="appConn" ${onAction('change', 'appConnChosen')}><option value="">${appDlgMode === 'create' ? 'None yet (attach one later in its settings)' : 'None picked: it keeps the account it has, or attach one later'}</option>
           ${appConns.map(c => html`<option value="${c.id}">${c.email}</option>`)}</select>
         ${appConns.length ? '' : html`<div class="sub">No Google account is connected yet: add one in ⚙ Settings → Connections, then come back.</div>`}
         <div id="appConnWarn" class="sub" hidden></div>` : '';
       $('appForm').innerHTML = html`${connPicker}${appDlgMode === 'create' ? html`<label for="appName">Name</label><input type="text" id="appName" maxlength="64" value="${m.name}">
         ${profiles.length > 1 ? html`<label for="appProfile">AI source</label><select id="appProfile">${profiles.map(p => html`<option value="${p.id}"${p.defaultSource ? ' selected' : ''}>${sourceOptionLabel(p)}</option>`)}</select>` : ''}
         <label style="display:flex;align-items:center;gap:8px;margin-top:8px"><input type="checkbox" id="appTelegram" style="width:auto"> Use Telegram — reach it from your phone too, not only here in Hatchabot</label>
-        ${local ? '' : html`<div class="err">No host is configured.</div>`}` : ''}${(r.ask || []).map(field)}`;
+        ${local ? '' : html`<div class="err">No host is configured.</div>`}`
+        : r.ask?.length ? html`<div class="sub" style="margin-top:8px">The boxes show the app's defaults. If this agent ran it before, it keeps the settings it had, except those you change here.</div>` : ''}${(r.ask || []).map(field)}`;
       $('appGoBtn').disabled = false;
       // A field that names the account (e.g. the mailbox) picks it, and the other way round.
       const linked = needGoogle?.field && $('appF_' + needGoogle.field);
       if (linked) {
         const hit = appConns.find(c => c.email.toLowerCase() === linked.value.trim().toLowerCase());
-        if (hit) $('appConn').value = hit.id;
+        // In an agent that is there the box shows the app's default, not what it has: picked for the person only when it
+        // is attached there already, or Install gave the agent an account its app does not use (HB-2106).
+        if (hit && (appDlgMode === 'create' || (hit.attachedTo || []).some(x => x.id === appDlgAgent))) $('appConn').value = hit.id;
         linked.addEventListener('change', () => { const h = appConns.find(c => c.email.toLowerCase() === linked.value.trim().toLowerCase()); if (h) { $('appConn').value = h.id; appConnPicked(); } });
       }
       if (needGoogle) appConnPicked();
     } catch (e) { if (gen.ok()) { $('appInfo').innerHTML = ''; $('appErr').textContent = e.message; } }
   }, { current: () => gen.ok() });
+}
+/** A box a person changed, even back to what it showed. */
+function appTouched(ev) { ev.target.dataset.touched = '1'; }
+/** An account a person picked: the field that names it is theirs too, even when the box already said so. */
+function appConnChosen() {
+  const g = (appInspected?.connections || []).find(x => x.kind === 'google'), f = g?.field && $('appF_' + g.field);
+  if (f && $('appConn').value) f.dataset.touched = '1';
+  return appConnPicked();
 }
 /** The account picked: fill the field that names it, and say who else runs this app on it. */
 function appConnPicked() {
@@ -752,7 +763,7 @@ function appConnPicked() {
   // The account picked is the one the app uses: its field follows every
   // pick, not only the first (picking B after A left A in the mailbox, and
   // the agent was attached to B while the app read A).
-  if (c && f) f.value = c.email;
+  if (c && f && f.value !== c.email) { f.value = c.email; f.dataset.touched = '1'; }
   const others = c ? (c.attachedTo || []).filter(x => x.id !== appDlgAgent && x.state !== 'ARCHIVED' && x.state !== 'DELETED') : [];
   // Whether the app can send mail from it: "no send" where it is attached here stays, and a first attach may send (HB-2205).
   const here = (c?.attachedTo || []).find(x => x.id === appDlgAgent);
@@ -834,6 +845,9 @@ function appValues() {
     const el = $('appF_' + f.key); if (!el) continue;
     // A secret is sent as typed (no trim: it may matter), and only when typed.
     if (f.secret) { if (el.value) out[f.key] = el.value; continue; }
+    // In an agent that is there, only what was changed: Stop app keeps the settings, and the default a box
+    // shows was sent for one left alone, over the agent's own (HB-2106).
+    if (appDlgMode !== 'create' && !el.dataset.touched && (f.type === 'bool' ? el.checked === el.defaultChecked : el.value === el.defaultValue)) continue;
     out[f.key] = f.type === 'bool' ? (el.checked ? 'true' : 'false') : el.value.trim();
   }
   return out;
@@ -847,9 +861,9 @@ async function appGo() {
   const insp = appInspected, mode = appDlgMode, agentId = appDlgAgent, gen = latest.now('appDlg');
   const here = () => gen.ok() && $('appDlg').open;
   const values = appValues();
-  // A blank secret keeps the default, or in an agent that has the app the one
-  // it has (the box is never filled in): the server says if there is none.
-  const missing = (insp.ask || []).filter(f => f.required && !values[f.key] && !(f.secret && (f.default !== undefined || mode !== 'create'))).map(f => f.key);
+  // A blank secret keeps the default. In an agent that is there, what is not
+  // sent is what it has, or the default: the server says if there is none.
+  const missing = (insp.ask || []).filter(f => f.required && !values[f.key] && !(mode === 'create' ? f.secret && f.default !== undefined : !(f.key in values))).map(f => f.key);
   if (missing.length) { $('appErr').textContent = `Fill in: ${missing.join(', ')}.`; return; }
   const mismatch = appConnMismatch();
   if (mismatch) { $('appErr').textContent = mismatch; return; }
@@ -1708,11 +1722,11 @@ async function v2AddTelegram(id, withToken) {
 async function v2RemoveTelegram(id, name, bot) {
   const session = sheetSession;
   if (!session || session.id !== id) return;
-  if (!await session.confirm(`Detach @${bot} from "${name}"?\n\n${chatDetachConsequences('telegram')} You can keep talking to it here. ${chanApplyNote(id)}`, { yes: 'Detach', danger: true })) return;
+  if (!await session.confirm(`Detach @${bot} from "${name}"?\n\n${chatDetachConsequences('telegram', telegramLeftNote(v2Find(id)))} You can keep talking to it here. ${chanApplyNote(id)}`, { yes: 'Detach', danger: true })) return;
   try {
     const r = await session.request(`/v1/agents/${id}/telegram`, { method: 'DELETE' });
     const released = r.released ?? bot;
-    const outcome = r.parked === true ? `@${released} is back in its pool.`
+    const outcome = r.botLeft ? `Telegram detached. ${r.botLeft}` : r.parked === true ? `@${released} is back in its pool.`
       : r.parked === false ? `@${released} detached. Its token could not be saved in its pool.` : `@${released} detached.`;
     toast(`${outcome}${r.rebuildMessage ? ' ' + r.rebuildMessage : r.atNextStart ? ' It stays down; this applies when it next starts.' : ''}`, 6000);
     await refresh(false);
@@ -1730,7 +1744,7 @@ registerPageHooks('sheet', {
 });
 
 registerActions({
-  appConnPicked, appGo, appRead, openAppDlg, openV2Agent, openWebChat, v2AddTelegram, v2AppDismissGuidance, v2AppRemove,
+  appConnChosen, appGo, appRead, appTouched, openAppDlg, openV2Agent, openWebChat, v2AddTelegram, v2AppDismissGuidance, v2AppRemove,
   v2AppRetry, v2AppRollback, v2AppUpdate, v2AppUpdateWith, v2Close, v2FilesSortBy, v2Leave, v2LoadApp,
   v2LoadFiles, v2OpenFile, v2SwitchAgent, v2UploadFiles, webChatSend,
 });

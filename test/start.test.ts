@@ -171,6 +171,7 @@ beforeEach(async () => {
   vi.spyOn(intent, 'clearPublicIntent').mockImplementation(() => {});
   vi.spyOn(tailnet, 'serveStatus').mockResolvedValue({ readable: false, handlers: [] });
   vi.spyOn(tailnet, 'funnelStatus').mockResolvedValue({ readable: true, entries: [] });
+  vi.spyOn(tailnet, 'funnelStatusForStart').mockImplementation(() => tailnet.funnelStatus());
   vi.spyOn(tailnet, 'funnelOff').mockResolvedValue({ ok: true });
   vi.spyOn(tailnet, 'unsetEnvVar').mockResolvedValue({ ok: true });
   vi.spyOn(tailnet, 'tailnetInfo').mockResolvedValue({ installed: false });
@@ -1736,6 +1737,30 @@ it('with the listener for serve closed, the start\'s words leave out another pro
   await until('the closed listener said', () => error.mock.calls.some((c) => /listener for it, 127\.0\.0\.1:39015, is not open/.test(String(c[1]))));
   const said = String(error.mock.calls.find((c) => /is not open/.test(String(c[1])))![1]);
   expect(said).toBe("Tailscale serve was left as it is: Hatchabot's listener for it, 127.0.0.1:39015, is not open. Fixture: the port is taken. hatchabot doctor says what to do.");
+});
+
+it('a Funnel forward to another machine on the app\'s port number is not Hatchabot\'s: Off finishes, and the next start is not refused (HB-2181)', async () => {
+  const shim = tailscaleShim();
+  symlinkSync('/bin/cat', join(dir, 'cat')); // The shim reads its fixture JSON with cat on the isolated PATH.
+  onTestFinished(() => shim.cleanup());
+  vi.stubEnv('HATCHABOT_TAILSCALE_BIN', shim.bin);
+  vi.mocked(tailnet.funnelStatus).mockRestore();
+  vi.mocked(tailnet.funnelOff).mockRestore();
+  vi.spyOn(publicSettings, 'verifyPublicSettingsOff').mockResolvedValue();
+  writeFileSync(deps.env!.HATCHABOT_ENV_FILE!, '');
+  const setup = prepareHttp; // The default bind: every address of this machine.
+  prepareHttp = app => { setup(app); vi.spyOn(app, 'addresses').mockReturnValue([{ address: '0.0.0.0', family: 'IPv4', port: 39011 }]); };
+  deps.port = 39011;
+  const hp = `${SHIM_DNS}:443`;
+  const nas = { AllowFunnel: { [hp]: true }, Web: { [hp]: { Handlers: { '/': { Proxy: 'http://192.0.2.50:39011' } } } } };
+  shim.setConfig(nas);
+  running = await start(deps);
+  const off = await running.app.inject({ method: 'POST', url: '/v1/public-access/off' });
+  expect(off.statusCode, off.body).toBe(200);
+  await running.stop();
+  running = undefined;
+  running = await start(deps); // was refused: "Cannot verify held-Off startup"
+  expect(shim.config()).toEqual(nas);
 });
 
 it.each(['public', 'proxy', 'ops'] as const)('a held-Off start with another program on the %s port leaves its mount (HB-1862, design S99 R1)', async where => {
@@ -5489,7 +5514,9 @@ it('settles a persisted row of every operation and hold kind through start, in r
     'instruction-alert': true, // an observation: the next usage pass reads it (HB-0518)
     'not-answering': true, // an observation: the next sweep counts on from it, or clears it (HB-2147)
     'pending-image': true, // a guard: inert once its import or move has ended (design S91)
+    'folders-at-build': true, // a fact: what its container was made with, until the next one (HB-2118)
     'copy-without-bot': true, // a fact: Archive and Delete read it (HB-2132)
+    'google-to-attach': true, // a fact: its AGENTS.md and its view read it (HB-2135)
   } satisfies Record<import('../src/store/store.js').AgentHoldKind, boolean>;
   const outcomes = {
     'move-host': ['failed', /before it changed anything/], migrate: ['failed', /before anything was sent/],

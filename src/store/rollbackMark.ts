@@ -63,7 +63,7 @@ export const ROLLBACK_MARK_SUFFIX = '.rolled-back';
  *   harmless and needed.
  */
 export const HOLDS_AFTER_ROLLBACK: Record<AgentHoldKind, { fate: 'drop' | 'keep'; why: string }> = {
-  'app-stop': { fate: 'keep', why: 'the last App cancellation identifies submissions that began before Stop' },
+  'app-stop': { fate: 'keep', why: 'the last App cancellation identifies submissions that began before Stop, and keeps the App it stopped for a backup restored from before it' },
   'model-apply': { fate: 'drop', why: 'served, it writes a model to the agent\'s runtime' },
   'class-limits': { fate: 'keep', why: 'account cleanup detached a surviving agent; its container needs the limits that apply to it now' },
   'class-detach': { fate: 'drop', why: 'served, it takes the agent out of its class and changes its limits' },
@@ -88,6 +88,8 @@ export const HOLDS_AFTER_ROLLBACK: Record<AgentHoldKind, { fate: 'drop' | 'keep'
   'judged-image': { fate: 'keep', why: 'a guard: served, it only has a rebuild judge the image it would land on again against the agent\'s model, and refuse one that cannot run it; the rebuild that makes its container clears it, as the next source switch does' },
   'pending-image': { fate: 'drop', why: 'a guard tied to an import or move under way: an older release ends those without clearing it' },
   'copy-without-bot': { fate: 'keep', why: 'a fact about the copies whose times it names: one an older release made since has a time of its own, and counts as having taken the bot (HB-2132)' },
+  'google-to-attach': { fate: 'keep', why: 'a fact about the copy it came from: an account an older release attached or took off since no longer waits, and one its sync took off the volume is seen gone at the next (HB-2135)' },
+  'folders-at-build': { fate: 'drop', why: 'what this release\'s last build of the agent found of its shared folders: an older release may have built it since, with a folder this says it lacks (HB-2118)' },
   'owner-start': { fate: 'drop', why: 'served, it ends the agent\'s budget pause as its owner\'s Start: an older release may have paused it again since, or its owner stopped it' },
 };
 /** The kinds a rollback lets go of (HOLDS_AFTER_ROLLBACK). */

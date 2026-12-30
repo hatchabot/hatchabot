@@ -10,7 +10,7 @@ import { makeWorld, seedRunningAgent, as } from './support/world.js';
 import { MAX_DATA_SOURCES } from '../src/orchestrator/apps/dataSourceLimits.js';
 import * as gitSource from '../src/orchestrator/apps/gitSource.js';
 import { exportTemplate, parseTemplate } from '../src/orchestrator/transfer/template.js';
-import { pathEntry } from './helpers/scriptEnv.js';
+import { fixtureBin, pathEntry } from './helpers/scriptEnv.js';
 
 describe('runtime directories cannot become repo clones or removals (HB-0707)', () => {
   it('refuses reserved names at both clone script builders', () => {
@@ -86,12 +86,11 @@ describe('buildGitSyncScript', () => {
     { name: 'Stock Watcher', email: 'stock-watcher@example.org' },
   );
 
-  it('writes the key, pins the host, and clones only when absent', () => {
+  it('writes the key, pins the host, and clones with it', () => {
     expect(script).toContain('/home/node/.openclaw/.ssh/defs_deploy');
     expect(script).toContain('base64 -d'); // key written from base64
     expect(script).toContain('ssh-keyscan');
-    expect(script).toContain("if [ ! -d '/home/node/.openclaw/defs'/.git ]"); // idempotent clone
-    expect(script).toContain("git clone 'git@github.com:example-owner/defs.git'");
+    expect(script).toContain("clone --quiet 'git@github.com:example-owner/defs.git'"); // when, and to where: test/repoDownload.test.ts
     expect(script).toContain('core.sshCommand');
     expect(script).toContain("user.email 'stock-watcher@example.org'");
   });
@@ -106,7 +105,7 @@ describe('buildGitSyncScript', () => {
     const clean = lines.indexOf('rm -f /home/node/.openclaw/.ssh/defs_deploy.pub /home/node/.openclaw/.ssh/defs_deploy-cert.pub');
     expect(write).toBeGreaterThan(-1);
     expect(clean).toBeGreaterThan(write);
-    expect(clean).toBeLessThan(lines.findIndex((l) => l.includes('git clone')));
+    expect(clean).toBeLessThan(lines.findIndex((l) => l.includes(' clone --quiet ')));
   });
 });
 
@@ -265,6 +264,10 @@ describe('gitSyncReason', () => {
   it('distinguishes the other failures an owner can act on', () => {
     expect(gitSyncReason('ERROR: Repository not found.')).toMatch(/wasn't found/i);
     expect(gitSyncReason('Host key verification failed.')).toMatch(/SSH key/i);
+    // A host gone silent in the middle: ssh asks it (every 30 s), and says this once it has not answered.
+    expect(buildGitSyncScript({ mountName: 'defs', sshUrl: 'git@git.example.org:example-owner/defs.git', host: 'git.example.org' }, 'QkFTRTY0', { name: 'Kitchen', email: 'kitchen@example.org' }))
+      .toMatch(/^ {2}GIT_SSH_COMMAND='[^']* -o ServerAliveInterval=30 [^']*' timeout [^']* clone /m);
+    expect(gitSyncReason('Timeout, server 192.0.2.1 not responding.\r\nfetch-pack: unexpected disconnect while reading sideband packet\nfatal: early EOF')).toMatch(/stopped answering in the middle/);
     expect(gitSyncReason('ssh: Could not resolve hostname github.com')).toMatch(/network or DNS/i);
   });
 
@@ -285,24 +288,24 @@ describe('public repos over https (no deploy key)', () => {
   });
   it('clones over https only, with no key, no ssh setup, no prompts, and push disabled', () => {
     const s = buildPublicGitSyncScript({ mountName: 'hatchabot', httpsUrl: 'https://github.com/hatchabot/hatchabot.git' }, { name: "O'Brien Bot", email: 'helper@example.org' });
-    expect(s).toContain("git -c credential.helper= clone --quiet 'https://github.com/hatchabot/hatchabot.git' '/home/node/.openclaw/hatchabot'");
-    expect(s).toContain('GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https');
-    expect(s).toContain("if [ ! -d '/home/node/.openclaw/hatchabot'/.git ]"); // idempotent
+    expect(s).toMatch(/git -c credential\.helper= (?:-c http\.\S+ )*clone --quiet 'https:\/\/github\.com\/hatchabot\/hatchabot\.git'/);
+    for (const line of s.split('\n').filter((l) => /\b(clone --quiet|ls-remote)\b/.test(l))) expect(line).toContain('GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https');
     expect(s).toContain('remote.origin.pushurl');
     expect(s).toContain("'O'\\''Brien Bot'"); // quoted
     expect(s).not.toMatch(/ssh|base64|_deploy/);
   });
   describe('a clone kept on the volume from an earlier source at the same mount (#88, #89)', () => {
-    // Run the script's own lines on a real clone in a sandbox: the lines that
-    // reach the network are left out (the clone becomes an empty repo with
-    // that origin), and the container's folder is a temp one.
+    // Run the script itself on a real clone in a sandbox: the container's
+    // folder is a temp one, and what reaches the network is stood in for (a
+    // clone is an empty repo with that origin).
     const run = (script: string, base: string) => {
-      const lines = script.split('\n')
-        .filter((l) => !/ssh-keyscan|base64 -d|mkdir -p/.test(l))
-        .map((l) => l.replace(/then .* clone (?:--quiet )?('[^']*') ('[^']*'); fi$/, 'then git init -q $2 && git -C $2 remote add origin $1; fi'))
-        .map((l) => l.split('/home/node/.openclaw').join(base));
-      const env = { PATH: process.env.PATH!, HOME: base, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
-      return execFileSync('bash', ['-c', lines.join('\n')], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      const made = [mkdtempSync(join(tmpdir(), 'hb-git-bin-'))], bin = fixtureBin(made[0]!, made);
+      const real = execFileSync('bash', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      writeFileSync(join(bin, 'git'), `#!/bin/bash\ncase " $* " in *" ls-remote "*) exit 0 ;; *" clone "*) ${real} init -q "\${@: -1}" && ${real} -C "\${@: -1}" remote add origin "\${@: -2:1}"; exit ;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+      writeFileSync(join(bin, 'ssh-keyscan'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+      const env = { PATH: `${bin}:${process.env.PATH!}`, HOME: base, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+      try { return execFileSync('bash', ['-c', script.split('/home/node/.openclaw').join(base)], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); }
+      finally { for (const d of made) rmSync(d, { recursive: true, force: true }); }
     };
     const keptClone = (origin: string) => {
       const base = mkdtempSync(join(tmpdir(), 'hb-git-'));
@@ -320,7 +323,7 @@ describe('public repos over https (no deploy key)', () => {
       run(buildGitSyncScript({ mountName: 'defs', sshUrl: 'git@github.com:example-owner/defs.git', host: 'github.com' }, 'QkFTRTY0', commit), k.base);
       expect(k.git('config', '--get', 'remote.origin.url')).toBe('git@github.com:example-owner/defs.git');
       expect(() => k.git('config', '--get', 'remote.origin.pushurl')).toThrow();
-      expect(readdirSync(k.base)).toEqual(['defs']); // same repo: kept in place
+      expect(readdirSync(k.base).filter((n) => n.startsWith('defs'))).toEqual(['defs']); // same repo: kept in place
       rmSync(k.base, { recursive: true, force: true });
     });
 

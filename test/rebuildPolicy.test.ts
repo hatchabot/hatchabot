@@ -60,6 +60,8 @@ describe('rebuildNeed', () => {
     for (const [keeps, given] of [['UTC', 'America/Toronto'], ['America/New_York', 'Europe/Paris'], ['EST', 'America/Toronto'], ['Europe/Kyiv', 'UTC'], ['Asia/Kolkata', 'Europe/Kyiv']] as const) expect(need(keeps, given)).toEqual(told(keeps, given));
     // The clocks: an hour off for a few weeks of spring, and the same hour of another day, are other ones.
     for (const [keeps, given] of [['America/Phoenix', 'America/Denver'], ['Africa/Cairo', 'Europe/Athens'], ['Pacific/Kiritimati', 'Pacific/Honolulu']] as const) expect(need(keeps, given)).toEqual(told(keeps, given));
+    // Judged by the coming year: London and Lagos had one clock all through 1970, and have two now.
+    expect(need('Africa/Lagos', 'Europe/London')).toEqual(told('Africa/Lagos', 'Europe/London'));
     // The same clock, by the same name, another of its names, or another zone's.
     // (Not Vancouver's and Los Angeles': newer zone data, as of Node 22.24, has them apart.)
     for (const [keeps, given] of [['America/Toronto', 'America/Toronto'], ['Etc/UTC', 'UTC'], ['US/Eastern', 'America/New_York'], ['Asia/Kolkata', 'Asia/Calcutta'],

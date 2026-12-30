@@ -219,7 +219,7 @@ afterEach(() => {
   toClose = [];
 });
 let gatewaySaw: Record<string, string | string[] | undefined> = {};
-async function consoleWorld() {
+async function consoleWorld(more: { nobodySignsIn?: true } = {}) {
   const gw = createServer((req, res) => { gatewaySaw = req.headers; res.end('ok'); });
   gw.on('upgrade', (req, socket, head) => {
     gatewaySaw = req.headers;
@@ -233,7 +233,7 @@ async function consoleWorld() {
   db.prepare('UPDATE agents SET gateway_port = ?, gateway_token = ? WHERE id = ?').run((gw.address() as any).port, 'gw-token', 'a1');
   const calls: Array<{ cookie: string | undefined; https: boolean }> = [];
   const principalFromCookieHeader = (cookie: string | undefined, https: boolean) => { calls.push({ cookie, https }); return { ownerId: OWNER, via: 'identity' } as any; };
-  await register({ sessions: { principalFromCookieHeader } });
+  await register({ sessions: { principalFromCookieHeader, ...more } });
   await app.listen({ port: 0, host: '127.0.0.1' });
   toClose.push(app);
   return { port: (app.server.address() as any).port as number, calls };
@@ -255,6 +255,20 @@ describe('the console proxy', () => {
     expect(calls).toEqual([]); // refused before the cookie was even read
     expect(await upgrade(port, { ...SAME_ORIGIN, 'x-forwarded-proto': 'https', cookie: '__Host-hatchabot_session=x' })).toBe('OPEN');
     expect(calls.at(-1)).toEqual({ cookie: '__Host-hatchabot_session=x', https: true });
+  });
+
+  it('with sign-in off, a page from elsewhere whose name was made to answer here opens no console; a home\'s own names do (HB-2178)', async () => {
+    const { port } = await consoleWorld({ nobodySignsIn: true });
+    expect(await upgrade(port, { ...SAME_ORIGIN, host: 'page.example.net' })).toBe('DESTROYED');
+    for (const host of ['localhost:8080', '192.168.1.20:8080', 'kitchen-box.lan', 'kitchen-box.maple-street.ts.net']) {
+      expect(await upgrade(port, { ...SAME_ORIGIN, host }), host).toBe('OPEN');
+    }
+    // Which installs these are: told by the sign-in itself.
+    for (const [opts, off] of [[{ mode: 'password' }, true], [{ mode: 'password', password: pw('owner') }, undefined], [{ mode: 'accounts' }, undefined]] as const) {
+      const app = Fastify(); toClose.push(app);
+      const { sessions } = await registerInstallSignIn(app, { ...opts, secret: SECRET, store: new Store(new Database(':memory:')) });
+      expect(sessions.nobodySignsIn, JSON.stringify(opts)).toBe(off);
+    }
   });
 
   it('the gateway never sees the session cookie under either name', async () => {

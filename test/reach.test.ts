@@ -2202,4 +2202,40 @@ describe('an install with no tailscale command, or one that does not answer (HB-
     vi.stubEnv('HATCHABOT_TAILSCALE_BIN', shim.bin);
     expect(await h.routes!.recoverPublicAccess('startup')).not.toHaveProperty('blockPrivate');
   });
+
+  /** A start with an Off to verify, whose tailscale runs `first` before it is the shim, and waits `ms` for it. */
+  const heldStart = async (first: string, ms: number) => {
+    const file = join(dir, 'fixture.sqlite');
+    writeFileSync(file + '.public-off-unkept.1234', '');
+    fixtureDb = new Database(file);
+    const slow = join(dir, 'slow-tailscale');
+    writeFileSync(slow, `#!/bin/sh\necho asked >> '${dir}/asked'\n${first}\nexec '${shim.bin}' "$@"\n`);
+    chmodSync(slow, 0o755);
+    vi.spyOn(tailnet.heldStartWait, 'ms', 'get').mockReturnValue(ms);
+    const { h } = await start({ HATCHABOT_TAILSCALE_BIN: slow }, {}, undefined, new Store(fixtureDb));
+    writeFileSync(join(dir, 'asked'), '');
+    return { h, asked: () => readFileSync(join(dir, 'asked'), 'utf8').split('\n').length - 1 };
+  };
+
+  it('a held-Off start waits for a tailscale that takes longer than the usual four seconds, --version included', async () => {
+    const { h } = await heldStart('sleep 4.3', 20_000);
+    expect(await h.routes!.recoverPublicAccess('startup')).not.toHaveProperty('blockPrivate');
+  }, 30_000);
+
+  it('and asks again while Tailscale says that it is not up yet', async () => {
+    const { h, asked } = await heldStart(`[ -e '${dir}/up' ] || { echo 'failed to connect to local tailscaled' >&2; exit 1; }`, 20_000);
+    vi.spyOn(tailnet.heldStartWait, 'pauseMs', 'get').mockReturnValue(50);
+    const started = h.routes!.recoverPublicAccess('startup');
+    await vi.waitFor(() => expect(asked()).toBeGreaterThan(2), 10_000);
+    writeFileSync(join(dir, 'up'), '');
+    expect(await started).not.toHaveProperty('blockPrivate');
+  }, 30_000);
+
+  it('a stop in the middle of that wait ends it, and the command with it', async () => {
+    const { h, asked } = await heldStart(`exec sleep 30`, 20_000);
+    const started = h.routes!.recoverPublicAccess('startup');
+    await vi.waitFor(() => expect(asked()).toBe(1), 10_000);
+    await h.app.close(); // the wait is 20 s and the command 30: this test's own limit is the check that neither runs out
+    expect(await started).toMatchObject({ blockPrivate: true });
+  }, 15_000);
 });

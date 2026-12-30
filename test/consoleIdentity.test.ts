@@ -4,6 +4,7 @@ import {
   CONSOLE_USER_HEADER, GUEST_ROLE, OWNER_ROLE, consoleGatewayAuth, consoleGatewayRoles, consoleIdentity,
   guestConsoleSessionKey, isConsoleIdentity, supportsConsoleIdentity, NO_PROXY_YET,
 } from '../src/openclaw/consoleIdentity.js';
+import { redactSnapshotLabel, redactStoredEventDetail } from '../src/domain/consoleIdentityShape.js';
 import { batchConfigCommands, buildConfigCommands } from '../src/openclaw/configWriter.js';
 import { secretValuesOf, seedFailure } from '../src/providers/localDockerProvider.js';
 import { MemSecrets } from './helpers/memSecrets.js';
@@ -200,5 +201,37 @@ describe('which builds get it (buildRuntimeSpec)', () => {
     process.env.HATCHABOT_CONSOLE_IDENTITY = 'off';
     try { expect((await (await setup('2026.9.6')).spec()).workspace.configPatch.console).toBeUndefined(); }
     finally { if (prev === undefined) delete process.env.HATCHABOT_CONSOLE_IDENTITY; else process.env.HATCHABOT_CONSOLE_IDENTITY = prev; }
+  });
+});
+
+describe('an old snapshot label, cut at 64 characters before its identities were masked', () => {
+  // One whole identity (48 characters) masked since: the 64 are 26 now, and the end can still be the start of another.
+  const old = '<redacted> and owner-0123a';
+
+  it('has the cut identity at its end masked too', () => {
+    expect(old).toHaveLength(64 - 48 + '<redacted>'.length);
+    expect(redactSnapshotLabel(old, false)).toBe('<redacted> and <redacted>');
+  });
+
+  it('is left as it is when it was masked first, or is of a length no cut leaves', () => {
+    expect(redactSnapshotLabel(old, true)).toBe(old);
+    expect(redactSnapshotLabel(`${old}b`, false)).toBe(`${old}b`);
+  });
+});
+
+describe('an old start or resume error, cut before its identities were masked', () => {
+  const cutAt = (length: number) => 'Volume offline at '.padEnd(length - 'guest-abcdef'.length, '.') + 'guest-abcdef';
+  const errorOf = (event: string, detail: Record<string, unknown>) => redactStoredEventDetail(event, detail)!.error;
+
+  it.each([['op.start_failed', 200], ['op.start_failed', 300], ['op.resume_failed', 300]])('%s at %i characters has the cut identity at its end masked', (event, length) => {
+    expect(errorOf(event, { error: cutAt(length) })).toBe(cutAt(length).replace('guest-abcdef', '<redacted>'));
+  });
+
+  it.each([['op.start_failed', 150], ['op.resume_failed', 150], ['op.resume_failed', 200]])('%s at %i characters was not cut, and is left as it is', (event, length) => {
+    expect(errorOf(event, { error: cutAt(length) })).toBe(cutAt(length));
+  });
+
+  it.each([['op.start_failed', 200], ['op.start_failed', 300], ['op.resume_failed', 300]])('%s at %i characters is left as it is when it was masked first', (event, length) => {
+    expect(errorOf(event, { error: cutAt(length), errorMasked: true })).toBe(cutAt(length));
   });
 });

@@ -65,7 +65,9 @@ PASS=0; FAIL=0; RESULTS=()
 ok()  { PASS=$((PASS + 1)); RESULTS+=("✓ $1"); echo "✓ $1"; }
 bad() { FAIL=$((FAIL + 1)); RESULTS+=("✗ $1"); echo "✗ $1"; }
 
-L() { if id -nG | grep -qw lxd; then lxc "$@"; else sg lxd -c "lxc $(printf '%q ' "$@")"; fi; }
+# Quoted for any sh: sg gives its command to /bin/sh, which reads bash's own $'…'
+# (what printf %q makes of a word of several lines) as something else (HB-2252).
+L() { if id -nG | grep -qw lxd; then lxc "$@"; else local w c=lxc q="'"; for w; do c+=" '${w//$q/$q\\$q$q}'"; done; sg lxd -c "$c"; fi; }
 # A script on the VM's stdin, as root.
 root() { L exec "$VM" -- bash -s; }
 # …as a tenant, with the user manager's environment (linger gives it a runtime dir).

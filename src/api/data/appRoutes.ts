@@ -3,6 +3,7 @@ import { ownerReplyLookup } from '../ownerReplies.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { AppError, FULL_COMMIT } from '../../orchestrator/apps/apps.js';
+import { AgentBusyError } from '../../orchestrator/coordination/busy.js';
 import type { SourceRefusal } from '../../orchestrator/apps/dataSources.js';
 import { isPublicGitUrl, PUBLIC_REPO_READ_ONLY } from '../../orchestrator/apps/gitSource.js';
 import type { PublicAccessApi } from '../publicAccess.js';
@@ -84,6 +85,8 @@ export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext, gate?
   // only the machine's owner may install or update (host paths, host git login).
   /** `did`: what was pressed, as a failure that is not one of the App rules says it: an Update's or a roll back's said "The install did not finish". */
   const appFail = (reply: FastifyReply, e: unknown, did: string) => {
+    // Another operation took the agent while the repo was read: refused before anything was done, as a moment earlier (runningTarget).
+    if (e instanceof AgentBusyError) return reply.code(409).send({ error: e.userMessage, unchanged: true });
     const error = redactConsoleIdentities(String((e as Error)?.message ?? e));
     const conflict = (e as { conflict?: string[] })?.conflict;
     // How it left the agent (apps.ts, outcome): the page says "unchanged" only when this does.

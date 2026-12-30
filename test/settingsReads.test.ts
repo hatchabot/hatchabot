@@ -188,7 +188,7 @@ it('keeps environment writes outside config at zero and direct reads under a fal
   expect.soft([...portFiles], 'Read PORT through the catalogue').toEqual([]);
   expect.soft(directReaders, 'Read settings in migrated folders through the catalogue').toEqual([]);
   expect.soft(writes, 'Set live settings through the reader').toEqual([]);
-  const ceiling = 143;
+  const ceiling = 141;
   expect(reads).toBeLessThanOrEqual(ceiling);
   expect(reads, `Lower the ceiling to ${reads}`).toBe(ceiling);
 });

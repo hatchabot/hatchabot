@@ -402,7 +402,7 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
 
   /**
    * A lease about to be left to a downloaded copy or the agent's other
-   * Docker (archive.ts leaveBotToCopy, before its retire), marked while it is
+   * Docker (leaveBot.ts leaveBotToCopy, before its retire), marked while it is
    * still this agent's: a retire that then fails leaves it leased to the
    * agent, and its own restore must not wear it again beside the copy
    * (HB-1781). True when it was marked.
@@ -977,7 +977,7 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
 
   /**
    * Leases on deleted agents (HB-1767). A delete never leaves one but where a
-   * retire meant for it could not be done (archive.ts leaveBotToCopy, while a
+   * retire meant for it could not be done (leaveBot.ts leaveBotToCopy, while a
    * downloaded copy, a move or its other Docker may answer on the bot), or an
    * older release left it: a slot used up for good. At the start
    * (src/index.ts, before the sweep of orphaned bot tokens), one whose agent

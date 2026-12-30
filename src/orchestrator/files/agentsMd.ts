@@ -12,6 +12,7 @@ import { basename } from 'node:path';
 import type { Store } from '../../store/store.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import { readWholeCoreFile, workspacePath, writeFileInAgent } from './snapshots.js';
+import { foldersAtBuild } from '../coordination/foldersAtBuild.js';
 import { conversationDeliverySupported } from '../schedules/crons.js';
 import { attachedGoogleAccounts } from '../google/googleConnections.js';
 import { dataSourcesSection, GOOGLE_ACCOUNTS_HEADING, googleAccountsSection, memoryPolicySection, operatorSection, peerOneLine, peerToolsSection, extractSection, fenceDisagreement, readFences, removeSection, replaceSection, scheduledResultsSection, unsureSections, PEERS_HEADING, DATA_SOURCES_HEADING, INSTALL_HEADING, OPERATOR_HEADING, SCHEDULED_RESULTS_HEADING, toolsMdWithoutInstallSection, withInstallSection } from '../../openclaw/workspace.js';
@@ -114,14 +115,16 @@ export async function syncDataSourceDocs(
   const agent = store.getAgent(agentId);
   if (!agent) return true;
   // Legacy shared folders are read-only mounts and belong in the list too.
+  const built = foldersAtBuild(store, agentId);
   const sources = [
     ...(agent.sharedPaths ?? []).map((p) => ({
       kind: 'folder',
       access: 'ro',
       mountName: basename(p.replace(/\/+$/, '')),
       hostPath: p,
+      atBuild: built.get(p),
     })),
-    ...store.listDataSources(agentId),
+    ...store.listDataSources(agentId).map((d) => ({ ...d, atBuild: d.kind === 'folder' && d.hostPath ? built.get(d.hostPath) : undefined })),
   ];
   const path = `/home/node/.openclaw/agents/${agent.slug}/agent/AGENTS.md`;
   /**

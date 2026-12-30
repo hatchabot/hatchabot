@@ -927,7 +927,7 @@ describe('delete --no-recycle keeps the bot out of the Bot pool (HB-1419)', () =
 
   it('the help names it', () => {
     const r = cli(newHome().home, [], ['help'], env);
-    expect(r.stdout).toContain('delete <agent> [--yes] [--no-recycle]');
+    expect(r.stdout).toContain('delete <agent> [--yes] [--no-recycle] [--machine-gone <machine>]');
     expect(r.stdout).toContain('--no-recycle forgets it instead');
   }, 60_000);
   it("never asks for the bot's token, and says what happens to its bot, from the agent list (HB-1419 review)", () => {
@@ -963,5 +963,38 @@ describe('delete --no-recycle keeps the bot out of the Bot pool (HB-1419)', () =
     const none = run({ webOnly: true });
     expect(none.stdout).not.toContain('note:');
     expect(none.requests.some((x) => x.path.endsWith('/bot-token'))).toBe(false);
+  }, 60_000);
+
+  it('telegram remove asks with where the bot goes: not to the pool while a downloaded copy may answer on it (HB-2200)', () => {
+    const released = { released: 'made_up_porch_bot', atNextStart: true };
+    const run = (a: Record<string, unknown>, reply: Record<string, unknown>, input = 'y\n') => cli(newHome().home, [
+      { path: '/v1/agents', method: 'GET', reply: [{ ...agent, state: 'STOPPED', botUsername: 'made_up_porch_bot', exportedAt: '2026-11-20T10:00:00.000Z', ...a }] },
+      { path: `/v1/agents/${agent.id}/telegram`, method: 'DELETE', reply: { ...released, ...reply } },
+    ], ['telegram', 'remove', agent.id], env, input);
+    const copied = run({}, { botLeft: '@made_up_porch_bot was left to the downloaded copy.' });
+    expect(copied.stderr).toContain('A copy of it was downloaded, which may answer on the bot: it is left to that copy, not saved in its pool, and nobody is told. If no copy runs, start the agent here first: then its bot is saved. All outstanding invites expire');
+    expect(copied.stderr).not.toMatch(/goodbye|save the bot in its pool/);
+    expect(copied.stdout).toContain('Telegram detached. @made_up_porch_bot was left to the downloaded copy. "Porch Helper" stays down until its next start.');
+    const stayed = run({ botStayed: true }, { parked: true });
+    expect(stayed.stderr).toContain('People lose Telegram access. Hatchabot tries to send a goodbye and save the bot in its pool.');
+    expect(stayed.stdout).toContain('@made_up_porch_bot is back in its pool.');
+  }, 60_000);
+
+  it('a machine that does not answer: says what stays on it and the command that goes on without it; named, says so once deleted (HB-2097)', () => {
+    const run = (status: number, reply: unknown, more: string[] = []) => cli(newHome().home, [
+      { path: '/v1/agents', method: 'GET', reply: [{ ...agent, botUsername: 'made_up_porch_bot', botPooled: false }] },
+      { path: `/v1/agents/${agent.id}`, method: 'DELETE', status, reply },
+    ], ['delete', agent.id, '--yes', ...more], env);
+    const refused = run(409, { error: 'Made up: it does not answer.', code: 'machine_away', machine: "Garden's laptop", leftBehind: 'Made up: what stays.' });
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toContain(`Made up: it does not answer.\nMade up: what stays.\nTo delete it without that machine: hatchabot delete ${agent.id} --machine-gone 'Garden'\\''s laptop'`);
+    expect(refused.stdout).not.toContain('deleted');
+    const gone = run(200, { leftBehind: 'Made up: what stays.' }, ['--no-recycle', '--machine-gone', "Garden's laptop"]);
+    expect(gone.status, gone.stderr).toBe(0);
+    expect(deleted(gone)).toEqual([expect.objectContaining({ search: "?recycleBot=0&machineGone=Garden%27s%20laptop" })]);
+    expect(gone.stdout).toContain('"Porch Helper" deleted.\nnote: Made up: what stays.');
+    expect(gone.stdout).not.toContain('Bot pool');
+    // Back after all: the server removed it there, and nothing is said to stay.
+    expect(run(200, {}, ['--machine-gone', 'x']).stdout).not.toContain('note:');
   }, 60_000);
 });

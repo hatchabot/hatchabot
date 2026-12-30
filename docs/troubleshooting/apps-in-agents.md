@@ -486,6 +486,20 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.185.1` (HB-0701).
 - **Code:** `src/orchestrator/apps/apps.ts` — `readTaskOrigins`, `writeTaskOrigins`, `restoreTaskTransition`, `syncTasks`
 
+### After a backup of the agent is restored, Update says "Already running the newest commit" but the app's old version runs; or an app you stopped runs again
+- **Check:** in the agent, `readlink ~/.openclaw/apps/<app>/current` names another release than the App row shows. For an app you had stopped: its scheduled tasks are back on the Tasks page, and the App row offers "Run an app" as if there were none.
+- **Cause:** a restore brings back that night's code and scheduled tasks, but Hatchabot's own record of the app was left as it was.
+- **Fix:** upgrade. The restore now says what came back, and the App row follows it: **Update** puts the newest release on, and an app stopped since has its row again, with **Stop app**. One installed since the backup is not on the agent any more, and the restore says from where to install it again. An agent restored before the upgrade: press **Update**. An app that was stopped before the upgrade is not known: install it again on its App row, then press **Stop app**. Without upgrading, **Roll back** and then **Update** puts the newest release on.
+- **Fixed in:** `v2.213.0` (HB-2102).
+- **Code:** `src/orchestrator/apps/restoredApp.ts` — `followRestoredApp`, `changeAgentApp`; `src/orchestrator/apps/agentApps.ts` — `nothingNew`; `src/orchestrator/backups/backupFiles.ts` — `applyCurrentSettingsOver`
+
+### An app stopped and then run again has the repo's default settings, not the ones it had
+- **Check:** **Stop app**, then **Run an app from a repo…** with the same repo, and install without changing a box: `~/.openclaw/apps/<app>/data/config.json` in the agent has the defaults (or empty values) where its own were.
+- **Cause:** the dialog shows the repo's defaults, and sent every box, changed or not. A value sent replaces the one the agent kept.
+- **Fix:** upgrade: only the boxes you change are sent, and the dialog says the rest keep what the agent had. A setting already replaced is not brought back: run the app again and type it, or restore the file from a backup. `hatchabot app install <agent> <repo>` with no `key=value` always kept them.
+- **Fixed in:** `v2.213.0` (HB-2106).
+- **Code:** `web/app/sheet.js` — `appValues`, `appTouched`; `src/orchestrator/apps/apps.ts` — `mergeConfig`
+
 ### After a failed app replacement, some of the old app's scheduled tasks are gone
 - **Symptom:** after replacing an app failed, the old app is still listed but some of its scheduled tasks are gone, and the operation failed with no recovery choice.
 - **Check:** compare the app's tasks in the agent's Tasks page with its manifest.

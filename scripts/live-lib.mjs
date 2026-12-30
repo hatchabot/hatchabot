@@ -218,8 +218,18 @@ export function summary() {
   return results.some(r => r.ok) && results.every(r => r.ok || r.skipped);
 }
 /** Created IDs are registered before waiting for provisioning or transfer. */
-export async function cleanupAgents(ids = createdIds, request = api, pause = sleep) {
+export async function cleanupAgents(ids = createdIds, ask = api, pause = sleep) {
   const errors = [];
+  // A delete whose connection was lost is asked again: made twice, it is made once (404). Not asked
+  // again, it left the agent running and failed a run whose every part had passed (HB-2253).
+  const request = async (path, options) => {
+    for (let i = 0; ; i++) {
+      try { return await ask(path, options); } catch (err) {
+        if (i >= 4) throw new Error([err.message, err.cause?.code ?? err.cause?.message].filter(Boolean).join(': '));
+        await pause(2000);
+      }
+    }
+  };
   for (const id of ids) {
     const path = '/v1/agents/' + encodeURIComponent(id);
     try {

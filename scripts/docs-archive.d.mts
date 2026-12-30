@@ -1,17 +1,12 @@
 /** scripts/docs-archive.mjs (HB-1632): the record files' moves, as functions of their texts. */
-export const FINISHED: RegExp;
-export const WORK_LEFT: RegExp[];
-export function statusNow(status: string): string;
-export function workLeft(status: string): string | undefined;
-export function isFinished(status: string): boolean;
+export function isClosed(status: string): boolean;
 export const BACKLOG: string;
 export const BACKLOG_ARCHIVE: string;
-export const BACKLOG_POINTER: string;
 export function statusOf(item: string): string;
 export function itemId(item: string): string | undefined;
 export function parseBacklog(text: string): { head: string; sections: Array<{ heading: string; top: string; items: string[] }> };
 export function archiveBacklog(backlog: string, archive: string | undefined): { backlog: string; archive: string | undefined; moved: string[]; back: string[] };
-export function duplicateIds(files: Record<string, string>): string[];
+export function backlogProblems(backlog: string, archive: string): string[];
 
 export const CHANGELOG: string;
 export const CHANGELOG_DIR: string;

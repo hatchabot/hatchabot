@@ -14,6 +14,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.212.0` (HB-2092).
 - **Code:** `src/domain/consoleIdentityShape.ts` — `redactConsoleJsonText`. `src/api/console/consoleRelay.ts` — `consoleRelayBody`. `src/api/console/consoleProxy.ts` — `ownerDisplayMessage`.
 
+### Hatchabot or its agents restart when a file is opened in an agent's console
+
+- **Check:** a picture, audio note, PDF or other download was being opened in an agent's console or web chat, the machine ran out of memory around then (**Resources** showed it at its limit), and it stopped once that agent was stopped.
+- **Cause:** a file from an agent's gateway is held whole in Hatchabot's memory before it goes on to the browser, and older versions held one of any size. An agent is not trusted (docs/public-access.md, "Who Hatchabot trusts"): one under someone else's control could answer with a file that never ends, or in pieces of one byte, which take far more memory than the file. The system then ends the agents' containers first, and Hatchabot after them.
+- **Fix:** upgrade Hatchabot. One file, and all the files opened from one agent at the same moment, may take 256 MiB. Past that the gateway's answer is cut off: a picture shows as broken, a download fails, and a file opened by itself says "This file, or all that is being opened from this agent at once, exceeds the 256 MiB size limit." Agents need no rebuild. For a larger file, copy it off the machine from the agent's folder. On an older version, stop that agent (on the machine itself, or restart Hatchabot, when the app does not answer) and do not open that file again until you have upgraded.
+- **Fixed in:** `v2.213.0` (HB-2094).
+- **Code:** `src/api/console/consoleRelay.ts` — `readConsoleGateway`.
+
 ### A console identity appears in logs, Activity or the browser
 
 - **Check:** Look at the installed version and an existing Hatchabot log excerpt. An affected gateway connection line shows an owner or guest address ending in `@hatchabot.invalid`. On a fixed version, the same line shows `<redacted>`. Keep original log text private.

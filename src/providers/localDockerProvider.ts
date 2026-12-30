@@ -518,18 +518,23 @@ export class LocalDockerProvider implements RuntimeProvider {
    * then fail at once, shaped like a timeout so nothing reads "gone").
    * One probe at a time; this machine is never probed.
    */
-  #reach: { at: number; ok: boolean } | undefined;
+  #reach: { at: number; ok: boolean; untested?: boolean } | undefined;
   /** The probe under way, which every ask meanwhile shares (key ''). */
   readonly #reachPending = coalescer<boolean>();
-  readonly #reachProbe: (host: string, port: number, timeoutMs: number) => Promise<boolean>;
+  readonly #reachProbe: (host: string, port: number, timeoutMs: number) => Promise<boolean | undefined>;
   readonly #target: { host: string; port: number } | undefined;
-  async reachable(): Promise<boolean> {
+  async reachable(opts: { fresh?: boolean } = {}): Promise<boolean> {
     if (!this.#target) return true;
+    if (opts.fresh) this.#reach = undefined;
     const now = Date.now(), r = this.#reach;
     if (r && now - r.at < (r.ok ? REACH_OK_MS : REACH_DOWN_MS)) return r.ok;
     const t = this.#target;
     return this.#reachPending.run('', () => this.#reachProbe(t.host, t.port, REACH_PROBE_MS).catch(() => false)
-      .then((ok) => { this.#reach = { at: Date.now(), ok }; return ok; }));
+      .then((said) => { const ok = said !== false; this.#reach = { at: Date.now(), ok, untested: said === undefined }; return ok; }));
+  }
+  async takesConnections(): Promise<boolean | undefined> {
+    const ok = await this.reachable({ fresh: true });
+    return !this.#target || this.#reach?.untested ? undefined : ok;
   }
   /** Known down right now (no probe): for the few calls that cannot wait on one. */
   #knownDown(): boolean {
@@ -1817,6 +1822,7 @@ export class LocalDockerProvider implements RuntimeProvider {
   checkConsoleMounts(runtimeRefs: string[], database: string, cacheDir: string) { return this.#images.checkConsoleMounts(runtimeRefs, database, cacheDir); }
   copyControlUi(imageId: string, dest: string) { return this.#images.copyControlUi(imageId, dest); }
   copyFromImage(image: string, srcPath: string, destPath: string) { return this.#images.copyFromImage(image, srcPath, destPath); }
+  pullIfMissing(image?: string, onPull?: (image: string) => void) { return this.#images.pullIfMissing(image, onPull); }
   ensureBaseImage(tag: string) { return this.#images.ensureBaseImage(tag); }
   buildImage(tag: string, dockerfile: string, labels: Record<string, string>) { return this.#images.buildImage(tag, dockerfile, labels); }
 
@@ -3769,7 +3775,7 @@ export async function sshRoute(endpoint: string, ssh = 'ssh'): Promise<SshRoute 
  * a Host alias in ~/.ssh/config (another HostName or Port) answered Docker,
  * and then every call to it was refused at once as "not answering"
  * (HB-1057). One reached through another machine (ProxyJump, ProxyCommand)
- * is not probed: a connect from here says nothing of it, and its calls wait
+ * is not probed (undefined): a connect from here says nothing of it, and its calls wait
  * on docker's own time limits, as before the probe. ssh is asked on every
  * probe (milliseconds; reachable() probes at most every REACH_OK_MS): an
  * alias edited to a new HostName, a machine made again elsewhere, is where
@@ -3780,12 +3786,12 @@ export async function sshRoute(endpoint: string, ssh = 'ssh'): Promise<SshRoute 
  * and port 22 failed, and its runner was refused as "not answering" for 30
  * seconds while it was up (HB-1157).
  */
-export function sshReachProbe(endpoint: string, ssh = 'ssh'): (host: string, port: number, timeoutMs: number) => Promise<boolean> {
+export function sshReachProbe(endpoint: string, ssh = 'ssh'): (host: string, port: number, timeoutMs: number) => Promise<boolean | undefined> {
   let last: SshRoute | undefined;
   return async (host, port, timeoutMs) => {
     const route = (await sshRoute(endpoint, ssh)) ?? last;
     last = route;
-    if (route === 'through') return true;
+    if (route === 'through') return undefined;
     return tcpReachable(route?.host ?? host, route?.port ?? port, timeoutMs);
   };
 }

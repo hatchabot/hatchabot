@@ -4,6 +4,13 @@ import type { AppShutdown } from '../../util/appShutdown.js';
 import { waitWithBackoff } from '../../util/backoffWait.js';
 
 /**
+ * A field of a sign-in or account request. What is not text (a number, a list,
+ * an object) reads as nothing given: refused, and counted, as a wrong answer
+ * is, where it was a server error that no limit counted (HB-2182).
+ */
+export const asText = (v: unknown): string => (typeof v === 'string' ? v : '');
+
+/**
  * Containers reach this process from loopback: set at boot when the docker
  * daemon is rootless (index.ts), or by an operator; and on Docker Desktop,
  * where `host.docker.internal` is this machine's loopback, so an agent's

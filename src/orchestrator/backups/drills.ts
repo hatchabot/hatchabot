@@ -123,7 +123,7 @@ export function drillEvery(env?: NodeJS.ProcessEnv): DrillEvery {
   return (DRILL_EVERY as string[]).includes(v) ? (v as DrillEvery) : 'off';
 }
 
-/** The quiet hours a scheduled drill starts in, local time: after the 03:30 backup and the 03–05 rebuilds. */
+/** The quiet hours a scheduled drill starts in, local time: after the 04:05 backup and the 03–05 rebuilds. */
 export const DRILL_HOURS = { from: 5, to: 7 };
 
 /**

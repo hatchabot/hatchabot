@@ -1,13 +1,14 @@
 import { factoryPhases, type FactoryStartup } from '../../util/startPhases.js';
-import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
+import { servicePass, trackedWork, type AppShutdown } from '../../util/appShutdown.js';
 import { createHash } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import { SecretNotFoundError, type SecretStore } from '../../secrets/secretStore.js';
 import { REMOVED_OWNER, type ConnectionCleanup, type ConnectionStore } from '../../store/connectionStore.js';
 import type { Store } from '../../store/store.js';
+import { isBusy, untilFree } from '../coordination/busy.js';
 import type { Trace } from '../coordination/trace.js';
-import { COPY_NOT_DELETED, materializeConnection, offAgainIfDetached, removeQueuedNow, revokeGoogleToken, sameGoogleGrant, withConnectionLock, withGoogleGrantTurn, withVaultTurn, type ConnectionSyncDeps, type OAuthClient } from './googleConnections.js';
+import { COPY_NOT_DELETED, materializeConnection, offAgainIfDetached, removeQueuedNow, revokeGoogleToken, sameGoogleGrant, syncConnections, withConnectionLock, withGoogleGrantTurn, withVaultTurn, type ConnectionSyncDeps, type OAuthClient } from './googleConnections.js';
 import { underWay } from '../../util/queues.js';
 
 /**
@@ -74,7 +75,7 @@ export interface ConnectionVault {
    * turn. Not while the last pass still runs (0 then). How many it ended.
    */
   retryCleanups(): Promise<number>;
-  /** End the pass's timer: at shutdown. */
+  /** End the pass's timer, and the waits for agents that are not free: at shutdown. */
   stop(): void;
 }
 
@@ -121,7 +122,7 @@ interface ConnectionVaultDeps {
     | 'addConnectionRemoval' | 'detachConnection' | 'connectionsOwedClientSecret'
     | 'connectionCleanupsOf' | 'dismissGivenUpCleanup' | 'listAgentsForConnection'
     | 'retireConnection' | 'attachConnection' | 'clearConnectionRemoval'>;
-  reads: Pick<Store, 'listAgentConnections' | 'getAgent' | 'listConnections' | 'listConnectionAttachments' | 'getAgentApp'>;
+  reads: Pick<Store, 'listAgentConnections' | 'connectionRemovals' | 'getAgent' | 'listConnections' | 'listConnectionAttachments' | 'getAgentApp'>;
   secrets: SecretStore;
   providerFor: (hostId: string) => RuntimeProvider;
   trace: Trace;
@@ -138,6 +139,34 @@ export function createConnectionVault(deps: ConnectionVaultDeps, helpers: {
 }): ConnectionVault {
   const { store, reads, secrets, providerFor, trace, oauthFetch } = deps;
   const { getOAuthClient, connSyncDeps, syncGoogleDocs } = helpers;
+
+  const waits = new AbortController();
+  /** Whether a change reaches the agent at once: it runs, and nothing has it. */
+  const reachable = (a: Agent) => a.state === 'RUNNING' && !!a.runtimeRef && !isBusy(a.id);
+  /**
+   * A change that is only written down, because something has the agent (a
+   * setup or a rebuild above all), brought in as soon as that is over, if it
+   * then runs and is still `owed` it. A build syncs the accounts once, with
+   * steps left before it says the agent runs: an account disconnected in them
+   * stayed usable in it until its next start, and one attached did not reach
+   * it (HB-2117). One that does not run then has it from its next start.
+   */
+  const onceFree = (agentId: string, owed: () => boolean): void => {
+    void trackedWork(async () => {
+      await untilFree(agentId, waits.signal);
+      const now = reads.getAgent(agentId);
+      if (waits.signal.aborted || !now || now.state !== 'RUNNING' || !now.runtimeRef || now.migratedTo || !owed()) return;
+      await syncConnections(connSyncDeps(now.hostId), agentId, now.runtimeRef, owed);
+      await syncGoogleDocs(agentId);
+    }).catch((err: unknown) => deps.warn({ agentId, err: String(err) }, 'a changed Google account did not reach its agent'));
+  };
+  /** A recorded removal carried out now on a running agent, else once it is free (onceFree) or at its next start. True: verifiably off already. */
+  const takeOff = async (now: Agent, email: string): Promise<boolean> => {
+    const reached = reachable(now);
+    const off = await removeQueuedNow(connSyncDeps(now.hostId), now, email);
+    if (!off && !reached) onceFree(now.id, () => reads.connectionRemovals(now.id).includes(email));
+    return off;
+  };
 
   /**
    * A deleted connection's token out of the secret store, and its record
@@ -320,7 +349,7 @@ export function createConnectionVault(deps: ConnectionVaultDeps, helpers: {
         }
         const now = reads.getAgent(agent.id) ?? agent;
         let all = true;
-        for (const e of new Set(platform.map((c) => c.email))) all = (await removeQueuedNow(connSyncDeps(now.hostId), now, e)) && all;
+        for (const e of new Set(platform.map((c) => c.email))) all = (await takeOff(now, e)) && all;
         return all;
       });
       trace(agent.id)('connection.detached', { email, removed });
@@ -432,7 +461,7 @@ export function createConnectionVault(deps: ConnectionVaultDeps, helpers: {
         const off = await withConnectionLock(a.id, async () => {
           store.detachConnection(a.id, conn.id);
           const now = reads.getAgent(a.id);
-          return !!now && removeQueuedNow(connSyncDeps(now.hostId), now, conn.email);
+          return !!now && takeOff(now, conn.email);
         });
         if (!off) pendingOn++;
         await syncGoogleDocs(a.id);
@@ -502,13 +531,16 @@ export function createConnectionVault(deps: ConnectionVaultDeps, helpers: {
       // Attached again on purpose: a removal still pending from an earlier
       // detach must not take the account off at the next start (issue #11).
       store.clearConnectionRemoval(agent.id, conn.email);
-      if (now.state !== 'RUNNING' || !now.runtimeRef) return { attached: true, live: false };
+      const reached = reachable(now), written = new Date().toISOString();
+      const later = () => onceFree(now.id, () => reads.listAgentConnections(now.id).some((at) => at.connectionId === conn.id && (at.materializedAt ?? '') < written));
+      if (now.state !== 'RUNNING' || !now.runtimeRef) { later(); return { attached: true, live: false }; }
       const deps = connSyncDeps(now.hostId);
       const r = await materializeConnection(deps, { id: now.id, slug: now.slug, runtimeRef: now.runtimeRef }, conn.id);
       // Defence for a path outside the turn: detached during the import → off again.
       if (await offAgainIfDetached(deps, { id: now.id, runtimeRef: now.runtimeRef }, conn.id, conn.email)) {
         return { attached: false, live: false, error: 'Detached while it was being attached.' };
       }
+      if (!r.ok && !reached) later();
       return { attached: true, live: r.ok, error: r.ok ? undefined : r.error };
     });
     if (!out || 'agentGone' in out) return out;
@@ -530,7 +562,7 @@ export function createConnectionVault(deps: ConnectionVaultDeps, helpers: {
       store.addConnectionRemoval(agent.id, conn.email);
       store.detachConnection(agent.id, conn.id);
       const now = reads.getAgent(agent.id) ?? agent;
-      return removeQueuedNow(connSyncDeps(now.hostId), now, conn.email);
+      return takeOff(now, conn.email);
     });
     trace(agent.id)('connection.detached', { email: conn.email, removed });
     await syncGoogleDocs(agent.id);
@@ -539,6 +571,6 @@ export function createConnectionVault(deps: ConnectionVaultDeps, helpers: {
 
   return {
     list, remove, dismissEnding, attach, detach, disconnect, accountsIn, retryCleanups,
-    stop: () => { if (cleanupTimer) clearInterval(cleanupTimer); cleanupTimer = undefined; },
+    stop: () => { waits.abort(); if (cleanupTimer) clearInterval(cleanupTimer); cleanupTimer = undefined; },
   };
 }

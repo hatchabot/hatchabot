@@ -4,7 +4,7 @@
 // what this file and the ones before it declare (scripts/check-web.mjs).
 /* offers: agentChannelLinks, chanIcon, httpsUrl, renderV2, V2_CHAN_LABEL, V2_MARK_SVG, V2_NEW_GROUP,
    V2_PALETTE, V2_VIEWS, v2CanChat, v2ChannelKinds, v2ColorFor, v2DockerHeld, v2EmptyHereStop, v2Find,
-   gatewayHandoverNotice, v2IconHTML, v2Mine, v2Money, v2PlaceInGroup, v2RenderWho, v2SectionsNow, v2Sort, v2Status, v2View, v2ViewKey */
+   gatewayHandoverNotice, v2IconHTML, v2Mine, v2Money, v2Open, v2PlaceInGroup, v2RenderWho, v2SectionsNow, v2Sort, v2Status, v2View, v2ViewKey */
 
 // ---- the home screen (v2) -----------------------------------------------------
 // The icon home screen: agents as icons in groups, a click opens the agent to
@@ -548,7 +548,7 @@ function renderV2() {
   const views = v2CostsOff() ? V2_VIEWS.filter(([k]) => k !== 'cost') : V2_VIEWS;
   // Real tabs: arrow keys move between them, and each controls the sections below (2026-10-09).
   const viewBar = live.length > 1 ? html`<div class="v2viewbar"><div class="v2views" role="tablist" aria-label="Group agents by" ${onAction('keydown', 'v2TabKeys', [{ $: 'event' }, { $: 'el' }])}>${views.map(([k, l]) =>
-    html`<button role="tab" id="v2view-${k}" aria-selected="${String(k === v2View)}" aria-controls="v2ViewPanel" tabindex="${k === v2View ? 0 : -1}" class="${k === v2View ? 'on' : ''}" ${onAction('click', 'v2SetView', [`${k}`])}>${l}</button>`)}</div>${sortBar}</div>` : '';
+    html`<button role="tab" id="v2view-${k}" aria-selected="${String(k === v2View)}" aria-controls="v2ViewPanel" tabindex="${k === v2View ? 0 : -1}" class="${k === v2View ? 'on' : ''}" ${onAction('click', 'v2SetView', [`${k}`])}>${l}</button>`)}</div>${sortBar}<button id="v2FindBtn" title="Forgot which agent it was? Search what was said to all of them" ${onAction('click', 'openFind')}>🔎 Find</button></div>` : '';
   // View by → Cost: the window its sections and every icon's chip show.
   const costBar = v2View === 'cost' && !v2CostsOff() ? html`<div class="v2costbar" role="group" aria-label="Cost over">${V2_COST_PERIODS.map(([k, l, w]) =>
     html`<button class="su-period${k === v2CostPeriod ? ' on' : ''}" aria-pressed="${String(k === v2CostPeriod)}" title="What each agent cost in ${w}, at API prices" ${onAction('click', 'v2SetCostPeriod', [`${k}`])}>${l}</button>`)}</div>` : '';

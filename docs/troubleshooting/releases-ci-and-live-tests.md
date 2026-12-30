@@ -100,19 +100,33 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.164.2`; the missing warning and the refused fast-lane tag: `v2.211.0` (HB-0502); the file and the publisher's commits looked for in the whole history: `v2.211.0` (HB-2018).
 - **Code:** `scripts/promote.sh` — `pending_gate`, `waiting_tag`, `fast_lane`; `scripts/release-check.sh`; `.github/workflows/promote-images.yml` — `plan`
 
-### The pull request looks green but landing reports "no successful job"
-- **Check:** Check the PR number and head SHA on each Actions run. Open the newest run of each workflow for that PR and SHA. Look for successful `test`, `ui`, `secrets` and `upgrade` jobs in CI, and `kit-checks` in its own workflow. A skipped `privacy` job is expected in the private repo.
-- **Cause:** A workflow or job can be absent even when every visible check is green. A skipped or neutral result also leaves a required job without a pass.
-- **Fix:** If the job is queued, let it finish. If it never started, check that the workflow is enabled for pull requests and the job's condition includes this repo. Correct the trigger or condition and land the corrected commit.
+### The pull request looks green but `house land` says a check is "required, not there yet", "required, but skipped" or that its workflow "ended without it"
+- **Check:** compare `checks` under `[land]` in `house.toml` with the jobs of the pull request's newest runs: `test`, `ui`, `secrets` and `upgrade` of `CI`, `kit-checks` in its own workflow, and `doctor` of `house`, each passed. A skipped `privacy` job is expected in the private repo.
+- **Cause:** a workflow or job can be absent even when every visible check is green, and a skipped one has checked nothing. One not there yet is waited for; the other two close the pull request.
+- **Fix:** if the job is queued, let it finish. If it never started, check that the workflow is enabled for pull requests and the job's condition includes this repo. A job renamed or removed on purpose changes in `house.toml` in the same commit (`test/scriptsLandHook.test.ts` holds the two together). Then land again.
 - **Fixed in:** `v2.204.0` (HB-1683).
-- **Code:** `scripts/land.sh` — `checks`, `WAITING`
+- **Code:** `house.toml` — `checks`; `test/scriptsLandHook.test.ts` — `privateJobs`
 
-### Landing stops because the PR head or base changed
-- **Check:** Inspect the PR's head commit, base branch and merge state. For a merged PR, fetch `origin/main` and check whether it contains the merge commit GitHub reports.
-- **Cause:** A push or a change of base during landing can leave green checks for an earlier head or a merge on a different branch.
-- **Fix:** Review the newer commits and run the checks for the intended PR against `main`. If GitHub reports a merge onto a different base, open the intended PR against `main`. Cleanup preserves a branch that has moved beyond the checked commit.
+### A pull request's `house / doctor` job fails
+- **Check:** open its log. "Unable to resolve action", "not found" or "Set up job" failing means the action could not be fetched. Otherwise it ends with `FAIL:` and the problems; `house doctor` in the checkout says the same.
+- **Cause:** the action is in a private repository, whose owner has to let the workflows of their other private repositories use it; or this repo no longer matches the release `house.toml` names (a backlog entry in another form, a skipped rule whose entry is closed).
+- **Fix:** not fetched: in the house standards repository on GitHub, Settings, Actions, General, Access, "Accessible from repositories owned by" the owner, then run the job again. `FAIL:`: fix what it names; a closed backlog entry moves with `node scripts/docs-archive.mjs backlog`.
+- **Fixed in:** —
+- **Code:** `.github/workflows/house.yml` — `doctor`; `house.toml` — `standard`
+
+### `house land` says "main moved on while the checks ran", or "Every check passed, but the merge failed"
+- **Check:** `git fetch origin && git log --oneline main..origin/main` lists what landed meanwhile; the pull request's page shows its head commit, its base branch and whether it is open.
+- **Cause:** something else landed on `main`, or the pull request got another commit, while the checks ran. The checks passed for commits that would no longer be what is merged.
+- **Fix:** the first closes the pull request: `git pull --rebase`, run the gate, and land again. After the second the pull request is still open: look at what is new in it, then merge it on GitHub or close it, and `git pull --rebase`.
 - **Fixed in:** `v2.204.0` (HB-1683).
-- **Code:** `scripts/land.sh` — `require_main_head`, `delete_checked_branch`
+- **Code:** `house.toml` — `checks`; `docs/releasing.md`, "Branches"
+
+### `house land` stops with "The land hook failed (bash scripts/land-hook.sh: exit 1). Nothing was pushed."
+- **Check:** the line above it, which starts with ✗, says which look at the commits refused.
+- **Cause:** gitleaks found what CI's `secrets` job would refuse; or the privacy check found a private value, or could not read all it needs. It asks before anything leaves the machine.
+- **Fix:** a value found: change it in the commit that added it (`git commit --amend`, or `git rebase` for an older one), as every commit is looked at, then land again. "could not read everything it needs": fix what the check names above it. `HOUSE_LAND_… is not set`: the hook was run by hand; run `house land`.
+- **Fixed in:** —
+- **Code:** `scripts/land-hook.sh` — `scanned`, `HOUSE_LAND_BASE`
 
 ### The release check stops with “Could not read origin's tags”
 
@@ -156,12 +170,26 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.208.0` (HB-1640).
 - **Code:** `.github/workflows/release.yml` (`check`, `prepare` and `publish`); `scripts/release-check.sh` — `ci_passed`
 
-### `scripts/land.sh` says "Still waiting" though every check passed, and the waiting list names "unreadable"
-- **Check:** `gh api repos/cksci/hatchabot-dev/commits/<sha>/status` or `gh api 'repos/cksci/hatchabot-dev/actions/runs?head_sha=<sha>'` fails with the token `land.sh` uses (403, or no network).
-- **Cause:** since this fix, a failed read of the Actions runs or the commit statuses counts as a pending check. Before, `land.sh` took it as "nothing there", so a green result from the other source alone could merge the pull request. The dev repo has no branch rules, so `land.sh` is its only gate.
-- **Fix:** give the token read access to Actions and Commit statuses (or wait out the GitHub outage), then run `scripts/land.sh` again. For a PR left open, verify that each expected job passed for that PR and head SHA, then use the SHA-matched merge command printed by the script.
+### `house land` says "Still waiting" though every check passed, and names something that "could not be read"
+- **Check:** `gh api repos/cksci/hatchabot-dev/commits/<sha>/status` or `gh api 'repos/cksci/hatchabot-dev/actions/runs?head_sha=<sha>'` fails with the token `gh` uses (403, or no network).
+- **Cause:** a read of the Actions runs or the commit statuses that fails counts as a check still running, never as nothing there: a green result from the other source alone could merge the pull request, and the dev repo has no branch rules to stop it. (`gh pr checks` is no test of this: it reads the check-runs API, which a fine-grained token cannot be allowed to.)
+- **Fix:** give the token read access to Actions and Commit statuses (or wait out the GitHub outage). The pull request is still open: once each check in `house.toml` has passed on its newest commit, merge it with the command printed, then `git pull --rebase`.
 - **Fixed in:** `v2.164.2`
-- **Code:** `scripts/land.sh` — `checks`
+- **Code:** `house.toml` — `checks`; `docs/releasing.md`, "Branches"
+
+### `house land` says "GitHub refused to close the pull request, so it is still open"
+- **Check:** `gh pr list --repo cksci/hatchabot-dev --state open` lists the `land/…` pull request.
+- **Cause:** a check failed, and GitHub did not take the request to close it (an outage, a token without the right). Nothing merges it by itself.
+- **Fix:** close it with the command in the message, then fix, commit and land again. For a promote, `scripts/promote.sh` has taken its commit back: close the pull request before running it again, or two of them ask for the same change.
+- **Fixed in:** `v2.168.0`
+- **Code:** `scripts/promote.sh` — `take_back`
+
+### `scripts/promote.sh` says "The promote landed …, but this clone could not follow"
+- **Check:** `git fetch origin && git show origin/main:channels.json` names the release for that channel; `git status` says where the clone stands.
+- **Cause:** the pull request merged, and `git pull --rebase` afterwards failed here (no network at that moment, or a rebase stopped half-way). The fast-lane tag was not made, so the public repo has not changed.
+- **Fix:** `git pull --rebase` (finish or abort a rebase `git status` names first), then the same `scripts/promote.sh` command again: it finds the channel on `main` and only makes the tag.
+- **Fixed in:** —
+- **Code:** `scripts/promote.sh` — `take_back`, `THERE`
 
 ### The `core-features` live test or the candidate gate says "it searched with gemini, not brave", or names a plugin that "is not installed on the agent" or "is no longer part of this OpenClaw"
 - **Check:** the line names the plugin. For a search: the agent's **Test web search** (Advanced tab) says who answered. For a plugin: `openclaw plugins list --json` in the agent lists what it has, and the image's `org.hatchabot.plugins` and `org.hatchabot.channels` labels say what it carries.

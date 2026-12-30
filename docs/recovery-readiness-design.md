@@ -103,7 +103,7 @@ also set from Settings → Backups (written to `.env`, like the rebuild policy).
 A check every 15 minutes runs one when all hold:
 
 - the setting is on, and the last drill is older than the period;
-- it is between 05:00 and 07:00 local (after the 03:30 backup and the
+- it is between 05:00 and 07:00 local (after the 04:05 backup and the
   03–05 rebuild hours);
 - today's set is finished (not running) and no backup run is under way;
 - no drill is running (one at a time).

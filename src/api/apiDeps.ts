@@ -20,6 +20,8 @@ import type { IdentityVerifier } from './signIn/identity.js';
 export interface SessionAccess {
   principalFromCookieHeader?: PrincipalFromCookieHeader;
   publicAccess?: PublicAccessApi;
+  /** Sign-in is off: every request is the owner's, so its Host is looked at (requestOrigin.ts strangersHost). */
+  nobodySignsIn?: true;
 }
 
 /** Inputs supplied to registerRoutes and shared with feature handlers through RouteContext. */

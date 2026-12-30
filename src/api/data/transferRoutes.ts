@@ -367,12 +367,13 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
     try {
       // Under the busy flag for the whole export (copies.ts download).
       ownerReplyFor(req, agent.id);
-      const deliver: DeliverCopy = async ({ filename, data, length, dropped }, onFinish) => {
+      const deliver: DeliverCopy = async ({ filename, data, length, dropped, leftOut }, onFinish) => {
         stream = data;
         if (reply.raw.destroyed) throw new TransferError('The download was interrupted.');
         if (!ownedAgent(req, agent.id)) throw new TransferError('Not found');
         reply.header('x-hatchabot-copy-purpose', purpose);
         if (dropped.length) reply.header('x-hatchabot-dropped', dropped.join(','));
+        if (leftOut.length) reply.header('x-hatchabot-left-out', encodeURIComponent(leftOut.join('; ')));
         // Fastify resolves an awaited reply on premature close too. Only finish
         // settles the durable stop, synchronously before shutdown can begin.
         let finish!: () => void, interrupted!: () => void;
@@ -521,6 +522,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
             body,
             { ownerId, aiProfileId: req.query.aiProfileId, image: req.query.image,
               recordMoveOperation: receipt.recordOperation,
+              byMove: req.headers[MOVE_HEADER] !== undefined,
               onOperation: (id, agentId) => {
                 ownerReplyFor(req, agentId);
                 capRowMade(req); operation = id; receipt.operation(id); onOperation?.(id);
@@ -536,14 +538,19 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
         await receipt.finished('landed');
         return agent;
       };
+      // Always with its list of Google accounts to attach, an empty one too: by it a move tells this from an older Hatchabot, which attaches none (HB-2135).
+      const answer = (agent: Awaited<ReturnType<typeof copies.importCopy>>) => {
+        const view = publicAgent(agent, ownerIdOf(req));
+        return { ...view, googleToAttach: view.googleToAttach ?? [], operation, ...(envNotImported ? { envNotImported } : {}) };
+      };
       try {
         if (req.query.async === '1') {
           const bg = await runInBackground(run, { onError: backgroundError });
           if (bg.started) return accepted(reply, bg.opId, envNotImported && { envNotImported });
-          return reply.code(201).send({ ...publicAgent(bg.value, ownerIdOf(req)), operation, ...(envNotImported ? { envNotImported } : {}) });
+          return reply.code(201).send(answer(bg.value));
         }
         const agent = await run();
-        return reply.code(201).send({ ...publicAgent(agent, ownerIdOf(req)), operation, ...(envNotImported ? { envNotImported } : {}) });
+        return reply.code(201).send(answer(agent));
       } catch (err) {
         if (!entered) await receipt.finished('failed');
         if (err instanceof ImageDecisionNeeded) return reply.code(409).send(imageDecisionBody(err));

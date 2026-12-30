@@ -768,7 +768,8 @@ describe('the class fixes, reviewed', () => {
     // is ticked to follow it: it looks drifted from the edited class only
     // because the edit has not reached it yet.
     const swept = Promise.resolve(send(w, 'POST', '/v1/ai-profiles/key/apply-default-model', { model: HAIKU, models: [SONNET, OPUS55], apply: [notYet] }));
-    await new Promise((r) => setTimeout(r, 30));
+    // The sweep has written while the edit is held: 30 ms was too short for it on a busy runner (HB-2250).
+    await until("the source's new default written", () => w.store.getAIProfile('key')!.model === HAIKU);
     expect(w.store.getAgent(notYet)!.classId).toBe('c-key');
     gate.resolve();
     expect((await edit).json()).toMatchObject({ skipped: [] });

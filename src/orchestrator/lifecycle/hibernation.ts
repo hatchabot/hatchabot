@@ -51,7 +51,7 @@ export interface HibernationDeps<Sessions> {
   inLimitsTurn: NonNullable<HibernateDeps['inLimitsTurn']>;
   applyCurrentLimits: (agentId: string) => Promise<unknown>;
   /** The agent lifecycle's queue and rebuilds: a rebuild owed at the wake, and whether a required one is due. */
-  kickRebuild: (agentId: string) => boolean;
+  kickRebuild: (agentId: string, opts?: { keepImage?: boolean }) => boolean;
   inFlight: AgentLifecycle['queue']['inFlight'];
   rebuildNeedOf: AgentLifecycle['rebuilds']['rebuildNeedOf'];
   /** Its conversations read fresh (the conversations service's), and the newest activity in them. */
@@ -74,13 +74,18 @@ export function createHibernation<Sessions>(deps: HibernationDeps<Sessions>): Hi
     inLimitsTurn: deps.inLimitsTurn, applyCurrentLimits: (agentId) => deps.applyCurrentLimits(agentId),
     // A change was made while it slept. Refused at render time (a source with no
     // key, say) it stays down: it is a stopped agent then, with the reason on its
-    // trail, or every message would ask for the same refused rebuild again.
+    // trail, or every message would ask for the same refused rebuild again. One
+    // whose shared folder went (HB-2118) has no such change: under the `manual`
+    // policy it is rebuilt on the image it runs, and refused it stays asleep; its
+    // next wake finds the refusal and starts the container it has, as Start does.
     rebuildOnWake: (a, why) => {
-      if (!deps.kickRebuild(a.id)) return;
+      if (!deps.kickRebuild(a.id, { keepImage: !a.rebuildOnStart && rebuildPolicy() === 'manual' })) return;
       trace(a.id)('rebuild.on_wake', { why });
       void deps.inFlight(a.id)?.then(() => {
         const now = store.getAgent(a.id);
-        const refused = now?.state === 'STOPPED' && now.hibernatedAt ? renderRefusalOf(a.id, { lasting: true }) : undefined;
+        // Not there to start: a change it lacks is owed, or its volume is gone (HB-1739).
+        const cannotStart = !!now?.rebuildOnStart || store.agentHold(a.id, 'docker-elsewhere') !== undefined;
+        const refused = now?.state === 'STOPPED' && now.hibernatedAt && cannotStart ? renderRefusalOf(a.id, { lasting: true }) : undefined;
         if (!refused) return;
         store.setHibernated(a.id, null);
         trace(a.id)('hibernate.wake_abandoned', { error: refused, attempts: 1 });

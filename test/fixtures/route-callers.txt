@@ -21,6 +21,7 @@ account GET /v1/cli-tokens
 account GET /v1/config
 account GET /v1/connections
 account GET /v1/connections/google/callback
+account GET /v1/conversations/search
 account GET /v1/costs
 account GET /v1/diagnostics
 account GET /v1/discord-bots

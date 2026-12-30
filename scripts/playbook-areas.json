@@ -836,7 +836,6 @@
   "The use-case checker calls a named UI scenario a stale test reference": "releases-ci-and-live-tests",
   "The daily privacy sync fails with \"HTTP 403: Resource not accessible by personal access token\"": "releases-ci-and-live-tests",
   "The `stable` channel (and the image `:stable`) went back to an older release after a promote": "releases-ci-and-live-tests",
-  "`scripts/land.sh` says \"Still waiting\" though every check passed, and the waiting list names \"unreadable\"": "releases-ci-and-live-tests",
   "The `core-features` live test or the candidate gate says \"it searched with gemini, not brave\", or names a plugin that \"is not installed on the agent\" or \"is no longer part of this OpenClaw\"": "releases-ci-and-live-tests",
   "The candidate gate warns on its practice turn": "releases-ci-and-live-tests",
   "The skills live test fails S3b with \"in the agent's usage as …, twice or more\"": "releases-ci-and-live-tests",

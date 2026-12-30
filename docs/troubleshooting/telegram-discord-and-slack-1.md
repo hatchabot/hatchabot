@@ -196,7 +196,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** delete left a pool bot's lease to go back to the pool, and archive parked even a pasted bot, although a copy elsewhere could be answering on it; the next new agent here leased it.
 - **Fix:** upgrade; such a bot leaves this machine's pool (a pool bot) or is not parked (a pasted one), without a goodbye through it, unless you delete with "recycle the bot" (`?recycleBot=1`). Already doubled: give the agent here another bot (Change bot) and remove the shared one from the pool (Settings → Messaging → Telegram).
 - **Fixed in:** `v2.168.0`
-- **Code:** `src/orchestrator/lifecycle/archive.ts` — `leaveBotToCopy`, `copyElsewhere`, `archiveAgent`; `src/orchestrator/lifecycle/agentRecords.ts` — `bot.not_parked`
+- **Code:** `src/channels/leaveBot.ts` — `leaveBotToCopy`; `src/orchestrator/lifecycle/archive.ts` — `copyElsewhere`, `archiveAgent`; `src/orchestrator/lifecycle/agentRecords.ts` — `bot.not_parked`
 
 ### Two agents answer on one Telegram bot after "Change bot", or the new agent's bot gets no messages
 - **Check:** the agent's trail has `channel.stop_failed` near `channel.swapped`, or two agents' containers both poll the same `@bot` (Telegram 409 Conflict in the gateway log).

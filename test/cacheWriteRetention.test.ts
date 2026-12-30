@@ -108,6 +108,13 @@ describe('cache writes are priced by the cache they went to, where the transcrip
     expect(addMix({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, PLAIN)).not.toHaveProperty('cacheWrite1h');
   });
 
+  it('a mix of one long call that others are added to keeps that call\'s tier, and is one call no longer', () => {
+    const sum = addMix({ ...LONG1H, calls: 1 }, { ...SHORT1H, calls: 1 });
+    expect(sum).not.toHaveProperty('calls');
+    expect(sum.long).toEqual(LONG1H);
+    expect(priceMix(HAIKU, sum)).toBeCloseTo(LONG1H_USD + SHORT1H_USD, 12);
+  });
+
   it('the price list says both rates, the long-prompt ones too', () => {
     const haiku = priceList().find((r) => r.id === HAIKU)!;
     expect(haiku).toMatchObject({ cacheWrite: 0.125, cacheWrite1h: 0.2, long: { cacheWrite: 0.625, cacheWrite1h: 1 } });

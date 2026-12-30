@@ -672,6 +672,17 @@ export function holdDeleteEnds(op: Operation | undefined): Operation | undefined
 }
 
 /**
+ * A rebuild or a setup a restart cut off, or one held with only Try again to
+ * choose: what is left of it waits for the agent's machine, for ever when that
+ * is gone. A Delete without that machine ends it, and only such a Delete
+ * (agentRecords.ts remove, HB-2097).
+ */
+export function buildCutOff(op: Operation | undefined): Operation | undefined {
+  if (op?.kind !== 'rebuild' && op?.kind !== 'provision') return undefined;
+  return op.status === 'interrupted' || op.status === 'held' || (op.status === 'running' && op.bootId !== currentBootId()) ? op : undefined;
+}
+
+/**
  * A kind's choice or restart rule that ends with a start (an adopt's, HB-0980):
  * the agent is started as the Start button starts it (power.ts startStopped:
  * the rebuild it is owed is that start, its limits go on, its sleep mark

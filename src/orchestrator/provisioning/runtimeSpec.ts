@@ -23,6 +23,7 @@ import { buildWorkspaceSeed } from '../../openclaw/workspace.js';
 import { memoryCapFor } from '../../domain/memoryCap.js';
 import { agentMemoryLimits } from '../../domain/swap.js';
 import { folderMountNameProblem } from '../apps/dataSourceLimits.js';
+import { type FoldersAtBuild, judgeFolders, recordFoldersAtBuild } from '../coordination/foldersAtBuild.js';
 import type { Agent, AIProfile, Channel, Host } from '../../domain/types.js';
 import { ownSearchKeys, readWebSearch, searchProviderFor } from '../settings/webSearch.js';
 import { opsToolsFingerprint } from '../../ops/opsTools.js';
@@ -33,6 +34,7 @@ import { effectiveModel, modelProviderOf } from '../../domain/modelRefs.js';
 import { localModelUrl } from '../../domain/sourceRules.js';
 import { sharePathProblem, hostPathTargetProblem } from '../../domain/sharePaths.js';
 import { commandOwnersFor } from '../members/commandOwners.js';
+import { imageToBuildOn } from './buildImage.js';
 import type { ProvisionDeps } from './provisionDeps.js';
 import { DockerHeldError, volumeHoldLeft, volumeMade } from '../coordination/dockerHold.js';
 
@@ -138,19 +140,12 @@ export async function buildRuntimeSpec(
   // this build rather than failing it; the Messaging tab says why.
   const slackRow = store.getChannelForAgent(agentId, 'slack');
   const discordRow = store.getChannelForAgent(agentId, 'discord');
-  let channelPlugins: string[] = [];
-  let bakedPlugins: string[] = [];
-  let pluginInstall: 'link' | 'npm' | undefined;
-  let openclawVersion: string | undefined;
-  let engineless = false;
-  try {
-    const info = rebuild?.info ?? await deps.provider.currentImageInfo(agent.image ?? undefined);
-    channelPlugins = info.channels ?? [];
-    bakedPlugins = info.plugins ?? [];
-    pluginInstall = info.pluginInstall;
-    openclawVersion = info.openclawVersion;
-    engineless = info.embedEngine === 'none';
-  } catch { /* no image info: no new channels this build */ }
+  // Nothing read of an image whose machine does not answer: no new channels this build.
+  const info = rebuild?.info ?? (await imageToBuildOn(deps.provider, host, agent.image ?? undefined, (d) => deps.log?.('image.pulling', { agentId, ...d }))).info;
+  let channelPlugins = info.channels ?? [];
+  const bakedPlugins = info.plugins ?? [];
+  const { pluginInstall, openclawVersion } = info;
+  const engineless = info.embedEngine === 'none';
 
   // Memory search engine. `shared` is the service on the machine the agent is
   // built on — this one's, or a runner's own (before 2.147 runners had none,
@@ -344,6 +339,12 @@ export async function buildRuntimeSpec(
     const problem = folderMountNameProblem(d.mountName) || (d.mountAtHostPath ? hostPathTargetProblem(d.hostPath) : undefined);
     if (problem) throw new ProviderError(`shared folder refused at build: ${problem}`, `A shared folder is no longer safe to mount: ${problem} Remove it from the agent's Data, then rebuild.`);
   }
+  // One that is gone is left out: Docker would make it, empty and owned by
+  // root, and the agent would take that for its files (HB-2118).
+  const folders = judgeFolders(store, agent, host.kind === 'local');
+  const folderLeftOut = (p: string) => folders[p] === 'gone' || folders[p] === 'runner';
+  const gone = Object.keys(folders).filter((p) => folders[p] === 'gone');
+  if (gone.length) deps.log?.('data_source.left_out', { agentId, names: gone.map((p) => basename(p)).join(', ') });
   const seedFiles = store.getAgentSeed(agentId);
   const limits = agentMemoryLimits(store, agent);
   const spec: ProvisionSpec = {
@@ -486,7 +487,7 @@ export async function buildRuntimeSpec(
       // Legacy owner-chosen folders, always read-only. An agent runs with
       // permission prompts disabled and is reachable by everyone in it, so write
       // access would make one bad instruction destructive.
-      ...(agent.sharedPaths ?? []).map((p) => ({
+      ...(agent.sharedPaths ?? []).filter((p) => !folderLeftOut(p)).map((p) => ({
         source: p,
         target: `/data/${basename(p)}`,
         readonly: true,
@@ -496,7 +497,7 @@ export async function buildRuntimeSpec(
       // sources are cloned onto the volume in Slice B, not mounted here.)
       ...store
         .listDataSources(agent.id)
-        .filter((d) => d.kind === 'folder' && d.hostPath)
+        .filter((d) => d.kind === 'folder' && d.hostPath && !folderLeftOut(d.hostPath))
         .map((d) => ({
           source: d.hostPath!,
           // Adopted agents bind at the original host path so their existing
@@ -509,12 +510,12 @@ export async function buildRuntimeSpec(
   // An own key equal to the fleet's is the fleet's, as the search watch reads it (webSearch.ts).
   const brave = spec.env.BRAVE_API_KEY;
   const searchKeyFrom = !brave ? 'none' : perAgentEnv.BRAVE_API_KEY === brave && brave !== searchKey ? 'own' : 'fleet';
-  renderedFrom.set(spec, { peerIds: callToken && !agent.ops ? peerIds : [], profileId: profile.id, model: effectiveModel(agent, profile), rebuildOnStart: agent.rebuildOnStart, searchKey: searchKeyFrom });
+  renderedFrom.set(spec, { peerIds: callToken && !agent.ops ? peerIds : [], profileId: profile.id, model: effectiveModel(agent, profile), rebuildOnStart: agent.rebuildOnStart, searchKey: searchKeyFrom, folders });
   return spec;
 }
 
 /** The source and model each spec was rendered with: what recordApplied stamps (audit #094). And whose Brave key it holds (HB-0578 review). */
-const renderedFrom = new WeakMap<RuntimeSpec, { peerIds: string[]; profileId: string; model: string; rebuildOnStart?: string; searchKey: 'own' | 'fleet' | 'none' }>();
+const renderedFrom = new WeakMap<RuntimeSpec, { peerIds: string[]; profileId: string; model: string; rebuildOnStart?: string; searchKey: 'own' | 'fleet' | 'none'; folders: FoldersAtBuild }>();
 
 /**
  * Record what the runtime is actually running. Called only after a provider
@@ -533,11 +534,12 @@ export function recordApplied(store: Store, agentId: string, spec?: RuntimeSpec,
   // the manager's lockdown put back and is the rebuild it needed: a later one is
   // new, not what a Clear covered (HB-0409, HB-0473). A need this one did not
   // cure shows once more. A mere start makes no container and drops nothing.
-  if (agent && spec) store.dropAttentionAckKeys(agentId, ['restart:', 'memory', 'opsDrift', 'rebuild:']);
+  if (agent && spec) store.dropAttentionAckKeys(agentId, ['restart:', 'memory', 'opsDrift', 'rebuild:', 'folder:']);
   if (agent && rendered) store.setAgentApplied(agentId, rendered.profileId, rendered.model);
   else if (agent && profile) store.setAgentApplied(agentId, profile.id, effectiveModel(agent, profile));
   // Whose searches its Brave calls spend, until the next build (sourceUsage.ts attributeBrave).
   if (agent && rendered) store.recordAppliedSearchKey(agentId, rendered.searchKey);
+  if (agent && rendered) recordFoldersAtBuild(store, agentId, rendered.folders);
   const skills = spec?.workspace.configPatch.curatedSkills;
   if (agent && !agent.ops && skills !== undefined) store.setAgentCuratedSkillsApplied(agentId, skills);
   // This container was made from the settings as they are: nothing is owed to

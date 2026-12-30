@@ -32,6 +32,7 @@ import { syncDataSourceDocs, syncInstallDocs } from '../files/agentsMd.js';
 import { type JudgedImage, type ProvisionDeps, defaultSleep, userMessageFor } from './provisionDeps.js';
 import { judgedImageHeld } from '../coordination/judgedImage.js';
 import { buildRuntimeSpec, recordApplied, forgetEmbedDecision } from './runtimeSpec.js';
+import { BuildImageMissing, imageToBuildOn } from './buildImage.js';
 import { clearRenderRefused, noteRenderRefused } from '../coordination/renderRefusals.js';
 import { reindexMemoryIfSwitched } from './memoryIndex.js';
 import { supersedeOwedHook, runRebuildHook, waitForSkillsSettled, waitForHealthy } from './readiness.js';
@@ -208,7 +209,26 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string, op?: OpHa
   }
   const readForRender = async () => {
     const pin = store.getAgent(agentId)?.image;
-    const info: RuntimeInfo = await provider.currentImageInfo(pin).catch(() => ({}));
+    const refuse = (reason: string, transient: boolean) => {
+      log('rebuild.failed', { agentId, reason, keptAs: agent.state });
+      noteRenderRefused(agentId, reason, { transient });
+    };
+    const runs = deps.keepImage && !pin ? await provider.info(agent.runtimeRef!).catch((): RuntimeInfo => ({ dockerDown: true })) : undefined;
+    const own = runs?.imageId;
+    if (runs && !own) {
+      // A container that is gone names no image, now or later: only a Docker that did not answer is worth asking again at once.
+      return refuse('Which image it runs could not be read, and this machine rebuilds nothing onto a newer one on its own. Try again, or press Rebuild.', !!(runs.dockerDown || runs.runnerAway));
+    }
+    let info: RuntimeInfo;
+    try {
+      const notHad = deps.imageNotHad?.image === (pin ?? undefined) ? deps.imageNotHad?.missing : undefined;
+      info = own || notHad ? await provider.currentImageInfo(own ?? pin).catch((): RuntimeInfo => ({}))
+        : (await imageToBuildOn(provider, store.getHost(agent.hostId), pin ?? undefined, (d) => log('image.pulling', { agentId, ...d }))).info;
+      if (notHad && !info.imageId) throw notHad;
+    } catch (err) {
+      if (!(err instanceof BuildImageMissing)) throw err;
+      return refuse(err.userMessage, err.transient);
+    }
     const current = store.getAgent(agentId);
     const profile = current && store.getAIProfile(current.aiProfileId);
     let refusal = { reason: 'The agent or its rebuild destination changed during the image check. Try again.', moved: true };
@@ -218,7 +238,7 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string, op?: OpHa
       if (!problem) {
         // Docker can retag the image during render or stop. Seed and create from the ID that passed.
         const requiresVersion = profile.kind === 'subscription' && SUBSCRIPTION_MIN_OPENCLAW[effectiveModel(current, profile)];
-        return { agent: current, profile, info, imageId: requiresVersion ? info.imageId : undefined, kept };
+        return { agent: current, profile, info, imageId: own ?? (requiresVersion ? info.imageId : undefined), kept };
       }
       refusal = problem;
     }

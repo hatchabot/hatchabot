@@ -20,6 +20,7 @@ import { backupFolder } from './backupFolder.js';
 import { whileBusy } from '../coordination/busy.js';
 import { beginOperation, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import { reapplyCurrentSettings } from '../provisioning/runtimeSpec.js';
+import { removeReposAgain } from '../apps/gitDataSources.js';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 import type { OpsDoor } from '../../ops/opsServer.js';
 
@@ -159,6 +160,7 @@ export function createBackupSets(deps: BackupSetsDeps): BackupSets {
           { store, operations: deps.operations, secrets, provider: providerFor(agent.hostId), channel: deps.channel, log: trace(agent.id), embedder: deps.embedder(), opsDoor: deps.opsDoor },
           agent.id,
         ),
+        removeReposAgain: (ref, copiedAt) => removeReposAgain({ store, secrets, provider: providerFor(agent.hostId) }, agent.id, ref, copiedAt, trace(agent.id)),
         // Started again after it: what a Start runs once up — detached Google
         // accounts come off, web chat and pins follow (B022).
         afterStart: deps.afterStart,

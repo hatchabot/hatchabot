@@ -264,7 +264,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
   ./scripts/launchd-plist.sh backup "$REPO" "$JOB_PATH" > "$BACKUP_PLIST"
   launchctl unload -w "$BACKUP_PLIST" 2>/dev/null || true
   launchctl load -w "$BACKUP_PLIST"
-  echo "Nightly backups at 03:30: launchctl {load|unload} -w $BACKUP_PLIST"
+  echo "Nightly backups at 04:05: launchctl {load|unload} -w $BACKUP_PLIST"
 else
   say "Installing the systemd user service…"
   ./scripts/install-service.sh

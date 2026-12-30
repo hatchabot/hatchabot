@@ -20,9 +20,12 @@ export function bindLiveSettings<A extends unknown[], T>(fn: (...args: A) => T):
   return (...args) => serviceSettings.run(values, fn, ...args);
 }
 
+/** Whether these are the running process's own settings (what it wrote since its start counts), not a test's or a file's. */
+export const isLiveEnv = (env: NodeJS.ProcessEnv): boolean => env === process.env;
+
 export function readSetting(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
   const values = overrides();
-  if (env === process.env && values.has(name)) return values.get(name);
+  if (isLiveEnv(env) && values.has(name)) return values.get(name);
   return env[name];
 }
 

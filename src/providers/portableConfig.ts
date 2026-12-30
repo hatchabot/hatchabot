@@ -40,8 +40,8 @@ export function portableArchiveProblem(stderr: unknown): string {
 }
 
 export function portableArchiveArgs(volume: string, copy: PortableCopyConfig, measure: boolean | 'inspect', stateRoot?: string): string[] {
-  const { slug, purpose, registrationOnly, telegram, telegramDigest, selector, allowedEnv } = copy;
+  const { slug, purpose, registrationOnly, telegram, telegramDigest, selector, allowedEnv, appDigests } = copy;
   const workspace = WORKSPACE_DIR_TEMPLATE.replace('{slug}', slug);
   return ['-e', script, volume, measure === 'inspect' ? 'inspect' : measure ? 'measure' : 'write',
-    JSON.stringify({ slug, purpose, stateRoot, workspace, registrationOnly, telegram, telegramDigest, selector, allowedEnv, standardEnv: CHANNEL_TOKEN_ENV }), ...STATE_CACHE_EXCLUDES];
+    JSON.stringify({ slug, purpose, stateRoot, workspace, registrationOnly, telegram, telegramDigest, selector, allowedEnv, appDigests, standardEnv: CHANNEL_TOKEN_ENV }), ...STATE_CACHE_EXCLUDES];
 }

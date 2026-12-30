@@ -566,7 +566,7 @@ describe('the 30th audit: an AI source is in use where its token RUNS, and a bui
     store['db'].prepare('UPDATE agents SET ai_profile_id = ? WHERE id = ?').run('p9', 'a1');
     store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'kitchenbot', secretRef: 'chan/c1', deepLink: 'https://t.me/kitchenbot', createdAt: 'now' });
     await secrets.put('chan/c1', 'fake-token-K');
-    const deps = { store, secrets } as never;
+    const deps = { store, secrets, provider: { currentImageInfo: async () => ({}) } } as never;
     await expect(buildRuntimeSpec(deps, 'a1')).resolves.toBeTruthy();
     store['db'].prepare('UPDATE ai_profiles SET shared = 0 WHERE id = ?').run('p9');
     await expect(buildRuntimeSpec(deps, 'a1')).rejects.toThrow(/no longer shared/);

@@ -1074,6 +1074,65 @@ describe('a loopback peer before Docker answers (HB-1720)', () => {
   });
 });
 
+describe('a field that is not text is a wrong answer like any other (HB-2182)', () => {
+  // Each was a server error (500) with its stack in the log, and no miss was counted.
+  const ODD: unknown[] = [5, true, ['harbor'], { harbor: 1 }, { toString: 1, valueOf: 1 }];
+  const AWAY = '192.0.2.60';
+  const send = (f: any, method: string, url: string, payload: unknown, more: object = {}) =>
+    f.inject({ method, url, ...more, headers: { 'content-type': 'application/json', ...(more as any).headers }, payload: payload === undefined ? undefined : JSON.stringify(payload) });
+
+  it('signed out: refused with the usual words', async () => {
+    const { f } = await app();
+    for (const odd of ODD) {
+      _resetLoginThrottle();
+      const said = async (url: string, payload: unknown, more = {}) => {
+        const r = await send(f, 'POST', url, payload, more);
+        return [r.statusCode, r.json().error];
+      };
+      const wrongLogin = [401, 'Wrong username or password'], tooShort = [400, 'Password must be at least 8 characters.'];
+      const spent = [404, 'That invitation has been used already, or it has expired. Ask for a new one.'];
+      const at = JSON.stringify(odd);
+      expect(await said('/v1/local-accounts/bootstrap', { username: 'harbor', password: 'correct-horse', setupCode: odd }, { remoteAddress: AWAY }), at).toEqual([403, expect.stringContaining('setup code')]);
+      expect(await said('/v1/local-accounts/bootstrap', { username: odd, password: 'correct-horse' }), at).toEqual([400, 'Username must be 3–64 characters.']);
+      expect(await said('/v1/local-accounts/bootstrap', { username: 'harbor', password: odd }), at).toEqual(tooShort);
+      expect(await said('/v1/login', { username: odd, password: 'correct-horse' }), at).toEqual(wrongLogin);
+      expect(await said('/v1/login', { username: 'harbor', password: odd }), at).toEqual(wrongLogin);
+      expect(await said('/v1/local-accounts/claim', { code: odd, password: 'correct-horse' }), at).toEqual(spent);
+      expect(await said('/v1/local-accounts/claim', { code: 'nope', password: odd }), at).toEqual(tooShort);
+      expect(await said('/v1/local-accounts/recover-with-code', { username: 'harbor', code: 'nope', password: odd }), at).toEqual(tooShort);
+    }
+    expect((await send(f, 'POST', '/v1/local-accounts/recover-with-code', { username: ODD[4], code: ODD[4], password: 'correct-horse' })).statusCode).toBe(401);
+    expect((await send(f, 'GET', '/v1/local-accounts/claim?code=one&code=two', undefined)).statusCode).toBe(404);
+  }, 60_000);
+
+  it('signed in: a current password that is not text is a wrong one, and a new one is no password', async () => {
+    const { f, store } = await app();
+    const me = { headers: { cookie: cookieOf(await bootstrap(f, 'harbor', 'correct-horse')) } };
+    for (const [i, odd] of ODD.entries()) {
+      _resetLoginThrottle();
+      const at = JSON.stringify(odd);
+      expect((await send(f, 'POST', '/v1/local-accounts/me/recovery-code', { current: odd }, me)).statusCode, at).toBe(401);
+      expect((await send(f, 'POST', '/v1/local-accounts/me/password', { current: odd, password: 'long enough' }, me)).statusCode, at).toBe(401);
+      expect((await send(f, 'POST', '/v1/local-accounts/me/password', { current: 'correct-horse', password: odd }, me)).statusCode, at).toBe(400);
+      expect((await send(f, 'POST', '/v1/local-accounts', { username: odd }, me)).statusCode, at).toBe(400);
+      expect((await send(f, 'POST', '/v1/local-accounts', { username: `kim${i}`, password: odd }, me)).statusCode, at).toBe(400);
+      expect(store.localAccountByUsername(`kim${i}`), at).toBeUndefined(); // not made with a link instead of the password given
+      expect((await send(f, 'POST', '/v1/local-accounts', { username: `kim${i}`, displayName: odd }, me)).statusCode, at).toBe(201);
+    }
+  }, 60_000);
+
+  it('counted: ten of them, and the address waits', async () => {
+    const { f } = await app();
+    await bootstrap(f, 'harbor', 'correct-horse');
+    const from = { remoteAddress: AWAY };
+    const ten = async (path: string, body: unknown) => Promise.all(Array.from({ length: 10 }, () => send(f, 'POST', path, body, from))).then((all) => all.map((r) => r.statusCode));
+    expect(await ten('/v1/local-accounts/claim', { code: 5, password: 'correct-horse' })).toEqual(Array(10).fill(404));
+    expect((await send(f, 'POST', '/v1/local-accounts/claim', { code: 'nope', password: 'correct-horse' }, from)).statusCode).toBe(429);
+    expect(await ten('/v1/login', { username: 5, password: 'x' })).toEqual(Array(10).fill(401));
+    expect((await send(f, 'POST', '/v1/login', { username: 'harbor', password: 'correct-horse' }, from)).statusCode).toBe(429);
+  }, 60_000);
+});
+
 describe('the claim link lookup (HB-0054)', () => {
   it('counts misses and refuses a guesser, without locking anyone out of the password form', async () => {
     const { f } = await app();

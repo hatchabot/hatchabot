@@ -245,6 +245,7 @@ const UI_FILES = [
   'two-pages.js', // what one page saves while another is open
   'phone.js', // const P: what has to fit a phone, run at 360 and 390 px
   'bulk-detach.js', // desktop and phone: detaching chat apps from selected agents
+  'find.js', // Find a conversation, on desktop and phone
   'release-notes.js', // the installed changelog from the home footer, on desktop and phone
   'landscape.js', // const L: a rotated phone
   'run.js', // runs the window's suite, scenario by scenario, and reports

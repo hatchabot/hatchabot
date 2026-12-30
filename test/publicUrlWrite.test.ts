@@ -98,9 +98,17 @@ describe('writing HATCHABOT_PUBLIC_URL', () => {
     },
   );
 
+  it('takes an address with a port: Hatchabot served beside another program, by the setup guide\'s own command (HB-2183)', async () => {
+    const p = env('PORT=8080\n');
+    expect(await writePublicUrl(p, `${URL_}:8444`)).toMatchObject({ ok: true, replaced: false });
+    expect(systemdSetting(p, 'HATCHABOT_PUBLIC_URL')).toBe(`${URL_}:8444`);
+  });
+
   it('refuses a url that is not one, and says when there is no .env', async () => {
     const p = env('PORT=8080\n');
-    expect((await writePublicUrl(p, 'http://localhost:8080')).ok).toBe(false);
+    for (const not of ['http://localhost:8080', `${URL_}:`, `${URL_}:port`, `${URL_}:8444/app`, `${URL_}:8444\nHATCHABOT_AUTH=password`]) {
+      expect((await writePublicUrl(p, not)).ok, not).toBe(false);
+    }
     expect((await writePublicUrl(join(p, 'nope'), URL_)).ok).toBe(false);
   });
 });

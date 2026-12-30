@@ -2,8 +2,9 @@
 Description=Hatchabot nightly volume backup timer
 
 [Timer]
-OnCalendar=*-*-* 03:30:00
-# If the box was asleep/off at 03:30, run on next boot instead of skipping.
+# Not 03:30: where the clocks go forward at 3, that night has none, and systemd skips it (HB-2197).
+OnCalendar=*-*-* 04:05:00
+# If the box was asleep/off at 04:05, run on next boot instead of skipping.
 Persistent=true
 
 [Install]

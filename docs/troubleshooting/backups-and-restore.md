@@ -44,7 +44,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### The backup alert says an agent is "not in it", naming a runner
 - **Check:** the backup set's record lists it under `skipped`.
 - **Cause:** before v2.133.0 only this machine's volumes were backed up. Now a runner that does not answer is skipped and named.
-- **Fix:** upgrade; keep the runner awake at backup time (03:30) or accept the skip.
+- **Fix:** upgrade; keep the runner awake at backup time (04:05; 03:30 with a timer from before HB-2197) or accept the skip.
 - **Fixed in:** `v2.133.0`
 - **Code:** `src/orchestrator/backups/backupFiles.ts` — `agentsMissingFromSet`; `scripts/backup-volumes.sh` — `skipped_list`
 
@@ -75,6 +75,13 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade Hatchabot. The restore now leaves alone any id an active seat holds — that person is back — and removes again only the ids that were taken off and not returned. Existing agents need no rebuild.
 - **Fixed in:** `v2.212.0` (HB-2100).
 - **Code:** `src/orchestrator/members/members.ts` — `revokedScrubTargets`. `src/orchestrator/backups/backupFiles.ts` — `applyCurrentSettingsOver`.
+### After a backup is restored, the agent can use a repo you had removed from it; or a repo you added since is missing
+- **Symptom:** the Data tab lists no such repo, but its folder is in the agent and it can fetch, or push, again. Or the other way round: the repo is on the Data tab with no warning, and the agent says its folder is not there.
+- **Check:** in the agent, `ls ~/.openclaw/.ssh` shows a `<repo>_deploy` for a repo that is not on the Data tab. For a repo that is missing: it was added after the backup you restored was made.
+- **Cause:** a backup holds the deploy keys and the repo folders of that night. A restore brought them back, and did not look at which repos were removed or added since.
+- **Fix:** upgrade: a restore takes the key and the folder of a repo removed since off again before the agent starts, and says which repos were added since; their cards say so too, until a **Rebuild** puts them on. A repo removed before that upgrade is not known: after restoring a backup from before its removal, add the repo to the agent again and remove it. Either way, delete a removed repo's deploy key at the git host: a key that is gone there opens nothing, whatever a backup holds.
+- **Fixed in:** `v2.213.0` (HB-2104).
+- **Code:** `src/orchestrator/apps/gitDataSources.ts` — `removeReposAgain`, `markReposSharedSince`; `src/orchestrator/backups/backupFiles.ts` — `applyCurrentSettingsOver`
 
 ### A backup set says incomplete: an agent's volume is missing
 - **Check:** the newest set's `backup-status.json` lists the volume under `missing` (and in `failedVolumes`), and the run's log says an agent on this machine uses it but Docker has no volume by that name; `docker volume ls` does not show it.
@@ -132,7 +139,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### An old backup set is still there past the retention ("kept <date> past N days")
 - **Check:** the run's log says "kept <date> past N days: the newest copy of <volume>"; that agent's runner was skipped (asleep) in the newer sets.
 - **Cause:** since v2.153.0 a set is kept while it holds the newest copy of an active agent's volume. Before that, an agent on a runner that was always asleep at backup time lost every backup once the sets aged out.
-- **Fix:** keep the runner awake at 03:30 (or run a backup while it is up). The old set goes once a newer set holds that agent.
+- **Fix:** keep the runner awake at backup time (04:05) (or run a backup while it is up). The old set goes once a newer set holds that agent.
 - **Fixed in:** `v2.153.0`
 - **Code:** `scripts/backup-volumes.sh` — `newer_vols`
 
@@ -202,7 +209,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ### An agent's Recovery row says "left out of the last N backups: its machine was asleep or offline"
 - **Check:** Settings → Backups, the "Left out of" column; the machine line shows the runner "not answering"; `<set>/backup-status.json` lists the volume under `skipped`.
-- **Cause:** the agent lives on a runner that did not answer at the 03:30 backup, so its volume was skipped (not failed); retention keeps its last copy.
+- **Cause:** the agent lives on a runner that did not answer at the nightly backup, so its volume was skipped (not failed); retention keeps its last copy.
 - **Fix:** keep the runner awake at backup time, or run **Back up now** while it is; meanwhile **Download copy** keeps a copy by hand.
 - **Fixed in:** `v2.157.0`
 - **Code:** `src/orchestrator/backups/recoveryReadiness.ts` — `computeReadiness`
@@ -283,6 +290,22 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade, then restore or import the archive again; both spellings now unpack into the agent's home.
 - **Fixed in:** `v2.171.0`
 - **Code:** `src/providers/localDockerProvider.ts` — `importState`
+
+### An agent restored from a Download, or moved to another Hatchabot, has lost its keys, its MCP servers or a chat app
+- **Symptom:** a script or a skill of the agent says a key is missing, after it came back from a copy or moved. Nothing said that something was left out.
+- **Check:** the download's message (the page and the CLI), the outcome of the move, and `omitted` in the file name what stayed behind. A copy made before this fix names only its Slack and Discord bots.
+- **Cause:** a copy leaves out what belongs to a chat app that stays. It also left out the two files where OpenClaw keeps extra keys (`~/.openclaw/.env` and `~/.env`), whole, and any variable with a chat app's name, and said so nowhere.
+- **Fix:** upgrade and make the copy again. The key files go along, less each line with a chat app's token or name; what is left out is named. Set those again on the new agent (Advanced → Environment). A key file with a value over several lines, or that is not UTF-8 text, is left out whole: put it back by hand. An agent of a household member on the shared Telegram bot still leaves its OpenClaw settings (MCP servers, keys of its skills) behind, because the bot's token is in them; the copy says so.
+- **Fixed in:** `v2.213.0` (HB-2133)
+- **Code:** `src/providers/portableArchive.cjs` — `keyLines`; `src/orchestrator/transfer/transfer.ts` — `leftOutWords`
+
+### A backup on the night the clocks went forward is missing
+- **Symptom:** no nightly set on the last Sunday of March, in a country whose clocks go from 03:00 to 04:00 (Finland, Greece, Romania, the Baltics, Ukraine).
+- **Check:** on Linux, `systemctl --user cat hatchabot-backup.timer` says `OnCalendar=*-*-* 03:30:00`. `hatchabot doctor` says it too.
+- **Cause:** that night has no 03:30, and systemd passes over a time that does not exist.
+- **Fix:** upgrade. The upgrade moves the job to 04:05, unless its owner chose another hour, has drop-ins for it, or a backup is running on a Mac at that moment (then the next upgrade does). By hand: `./scripts/upgrade-step.sh` in the install folder.
+- **Fixed in:** `v2.213.0` (HB-2197)
+- **Code:** `scripts/upgrade-step.sh` — `backup_hour`, `deploy/hatchabot-backup.timer`
 
 ### Import of a downloaded copy freezes the browser for a long while, or the tab dies on a phone, before anything is uploaded
 - **Check:** the file is a full copy (a Download, hundreds of MB; a template is a few hundred KB at most). After choosing it, the page stops answering for seconds to minutes with no network traffic in DevTools, or a phone's browser shows "This page is not responding" / reloads the tab. The server log has no `import` line yet.

@@ -12,7 +12,7 @@ import { makeWorld, seedRunningAgent, as, type World } from './support/world.js'
 import { urlHost } from './helpers/urlHost.js';
 import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 import Database from 'better-sqlite3';
-import { leaveBotToCopy } from '../src/orchestrator/lifecycle/archive.js';
+import { leaveBotToCopy } from '../src/channels/leaveBot.js';
 import { worlds, world } from './helpers/trackedWorlds.js';
 import { testWorld } from './helpers/testWorld.js';
 import { OWNER } from './support/world.js';

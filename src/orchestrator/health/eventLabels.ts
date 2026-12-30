@@ -53,6 +53,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'host.image_copy_started': 'copying the runtime image to a runner',
   'host.image_copied': (d) => `runtime image copied to a runner (${(Number(d.bytes ?? 0) / 1e9).toFixed(1)} GB)`,
   'host.image_copy_failed': (d) => `copying the runtime image to a runner failed: ${String(d.error ?? '')}`.trim(),
+  'agent.left_behind': (d) => `an agent was deleted without its machine, which is gone — ${String(d.leftThere ?? '')}`,
   'host.removed': (d) => d.leftThere ? `runner removed — ${String(d.leftThere)}` : 'runner removed, and what Hatchabot ran there with it',
   'embedder.removed': (d) => d.leftThere ? `a runner's memory search service forgotten here; still on that machine (${String(d.leftThere)})`
     : d.onMachine === false ? 'a runner\'s memory search service forgotten here (that machine was not touched)' : 'a runner\'s memory search service removed',
@@ -181,13 +182,17 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'agent.exported': 'exported',
   'bot.not_parked': (d) => d.why === 'held'
     ? "its bot was not parked in the pool, nor freed for the next agent: Hatchabot held the agent while its Docker had none of this machine's agents, so its container may still answer on that bot from the other Docker"
+    : d.why === 'machine gone' ? 'its bot was not parked in the pool, nor freed for the next agent: its container is still on a machine that is gone, and would answer on that bot if it came back'
     : 'its bot was left to the downloaded copy: not parked in the pool, nor freed for the next agent',
   'bot.kept_for_restore': (d) => `its ${d.kind === 'slack' ? 'Slack app' : 'Discord bot'} was kept for its restore alone, and nobody was told it no longer answers there: ${d.why === 'held' ? "Hatchabot held the agent while its Docker had none of this machine's agents, so its container may still answer on it from the other Docker" : 'a downloaded copy may answer on it'}`,
   'bot.retire_failed': (d) => `its bot ${d.accountId ? `@${String(d.accountId)} ` : ''}could not be taken out of the pool, so it stays held: ${String(d.error ?? '')}`.trim(),
   'import.folders_not_here': (d) => `imported without ${Array.isArray(d.folders) ? d.folders.length : 'its'} folder(s) this machine does not have`,
   'import.folder_to_confirm': (d) => `its copy asked for the folder ${String(d.path ?? '')} of this machine (${d.access === 'rw' ? 'read and write' : 'read-only'}): it was not given; add it on its Data tab if it should have it`,
+  'import.google_to_attach': (d) => `came with the use of ${Array.isArray(d.accounts) ? d.accounts.length : 'a'} Google account(s): attach on its Data tab the ones it should keep`,
+  'restore.app_unread': 'restored, but which App its volume holds could not be read: Update or Install the App again if it has one',
   'import.repos_refused': (d) => `imported without ${Array.isArray(d.names) ? d.names.length : 'its'} repo(s) whose folder name or address is not allowed`,
   'import.parts_dropped': (d) => `imported without its ${Array.isArray(d.parts) ? d.parts.map((p) => ({ setup: 'setup fields', switches: 'switches', app: 'app record' } as Record<string, string>)[String(p)] ?? String(p)).join(', ') : 'unreadable parts'}: they did not pass their checks`,
+  'data_source.left_out': (d) => `built without its shared folder ${String(d.names ?? '')}, which was not on this machine. Put it back where it was (or plug in the drive it is on), then Rebuild`,
   'data_source.checked': (d) => `data source tested: ${d.ok ? 'reachable' : `not reachable${d.reason ? ` (${String(d.reason)})` : ''}`}`,
   'agent.archiving': (d) => d.checkpoint ? 'archiving — saving its conversation to memory first' : 'archiving',
   'agent.archived': 'archived',
@@ -348,6 +353,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
       : `a restart cut off its download, and it could not be started again: ${String(d.error ?? '')}`.trim(),
   'host.drain_stop_failed': 'an agent would not stop for the drain',
   'image.ensure': 'runtime image checked',
+  'image.pulling': (d) => `getting its runtime image onto ${String(d.on ?? 'its machine')} (it is not there yet; this can take several minutes)`,
   'image.rebuilt_from_recipe': 'image rebuilt from its recipe',
   'image.unpinned': 'back on the default image',
   'import.rollback_step_failed': 'a step of the import rollback failed',
@@ -638,4 +644,4 @@ export function eventLabel(event: string, detail?: Record<string, unknown>): str
 }
 
 /** Steps that mean "still working" when they are the newest event of a busy agent. */
-export const IN_PROGRESS = new Set(['runtime.seeding', 'runtime.provisioned', 'runtime.started', 'runtime.healthy', 'runtime.syncing', 'runtime.settling', 'memory.reindex', 'memory.reindex_retry', 'datasource.git_synced', 'installdocs.synced', 'installdocs.agentsmd_cleaned', 'installdocs.toolsmd_cleaned', 'agentsmd.synced', 'runtime.ready']);
+export const IN_PROGRESS = new Set(['image.pulling', 'runtime.seeding', 'runtime.provisioned', 'runtime.started', 'runtime.healthy', 'runtime.syncing', 'runtime.settling', 'memory.reindex', 'memory.reindex_retry', 'datasource.git_synced', 'installdocs.synced', 'installdocs.agentsmd_cleaned', 'installdocs.toolsmd_cleaned', 'agentsmd.synced', 'runtime.ready']);

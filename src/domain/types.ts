@@ -338,6 +338,8 @@ export interface DataSource {
   /** git only: why the last clone/refresh failed (usually the deploy key isn't
    *  on the repo host yet). Cleared on the next successful sync. */
   syncError?: string;
+  /** A repo's: since when it has been whole on the agent. Undefined: it is not yet. */
+  onAgentSince?: string;
   /** git only: when the last clone/refresh was attempted. */
   syncedAt?: string;
   createdAt: string;

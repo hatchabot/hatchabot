@@ -270,6 +270,7 @@ async function faDetachApps(agent, choice, reasons) {
     }
     detached.push(label);
     remaining.delete(kind);
+    if (answer?.botLeft) problems.push(answer.botLeft.replace(/\.$/, '')); // left to a downloaded copy: not in the pool for the next agent
     if (answer?.parked === false) problems.push(kind === 'telegram' ? 'Telegram token could not be saved in its pool' : `${label} could not be saved as a spare`);
     if (!answer?.atNextStart && i + 1 < kinds.length) {
       // The 202 accepts the detach before the rebuild finishes. Let its queued/running

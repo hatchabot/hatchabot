@@ -12,7 +12,9 @@ import { isBusy } from '../coordination/busy.js';
 import { publicOperation } from '../coordination/operations.js';
 import { botStayed, dockerHoldOf } from '../coordination/dockerHold.js';
 import { effectiveModel } from '../../domain/modelRefs.js';
+import { foldersAtBuild } from '../coordination/foldersAtBuild.js';
 import { foldersToOffer } from '../apps/folderShare.js';
+import { waitingAccounts } from '../google/carriedAccounts.js';
 
 /**
  * The agent as it leaves this process (HB-1619): the one shape the routes,
@@ -160,6 +162,7 @@ export function createAgentView(deps: AgentViewDeps): AgentView {
     // Its volume there now, but containers that are not Hatchabot's can still write into it (a copy, HB-1743): their names and the context they are on (`copying`, `copyingContext`), so its 🐳 notice gives the copy's words, as its reason does (HB-1759).
     const cls = agent.classId ? store.getAgentClass(agent.classId) : undefined;
     const held = dockerHoldOf(store, agent.id);
+    const googleWaiting = waitingAccounts(store, agent.id).map((a) => a.email);
     const switched =
       (agent.appliedProfileId && agent.appliedProfileId !== agent.aiProfileId) ||
       (!!agent.appliedModel && !!desiredModel && agent.appliedModel !== desiredModel);
@@ -184,6 +187,8 @@ export function createAgentView(deps: AgentViewDeps): AgentView {
       rebuildWaits: switched ? !!(agent.appliedProfileId && agent.appliedProfileId !== agent.aiProfileId) || !!agent.rebuildOnStart || (!!desiredModel && deps.modelWaitingForImage(agent.id) === desiredModel) : undefined,
       peersPending: peersNotInstalled(agent.id),
       foldersAsked: foldersAskedFor(agent),
+      // The Google accounts its copy came with, still to be attached here (HB-2135).
+      googleToAttach: googleWaiting.length ? googleWaiting : undefined,
       className: cls?.ownerId === viewerId ? cls?.name : undefined,
       profileModels: desired && desired.vendor !== 'local'
         ? [desired.model, ...(desired.models ?? [])].filter((m, i, a) => a.indexOf(m) === i)
@@ -200,7 +205,10 @@ export function createAgentView(deps: AgentViewDeps): AgentView {
   };
 
   /** Legacy shared_paths + data_sources, as one uniform list for the app. */
-  const dataSourcesFor = (agent: Agent) => [
+  const dataSourcesFor = (agent: Agent) => {
+    /** What its container's build found of a folder: not there, so left out, or empty and owned by root (HB-2118). */
+    const built = foldersAtBuild(store, agent.id);
+    return [
     ...(agent.sharedPaths ?? []).map((p) => ({
       id: `legacy:${p}`,
       kind: 'folder' as const,
@@ -208,6 +216,7 @@ export function createAgentView(deps: AgentViewDeps): AgentView {
       mountName: basename(p),
       hostPath: p,
       mountAtHostPath: undefined,
+      atBuild: built.get(p),
       legacy: true,
     })),
     ...store.listDataSources(agent.id).map((d) => ({
@@ -216,6 +225,7 @@ export function createAgentView(deps: AgentViewDeps): AgentView {
       access: d.access,
       mountName: d.mountName,
       hostPath: d.hostPath,
+      atBuild: d.kind === 'folder' && d.hostPath ? built.get(d.hostPath) : undefined,
       mountAtHostPath: d.mountAtHostPath,
       repoUrl: d.repoUrl,
       // Public half of the deploy key — safe to show, and the owner needs it to
@@ -226,7 +236,8 @@ export function createAgentView(deps: AgentViewDeps): AgentView {
       syncError: d.syncError,
       legacy: false,
     })),
-  ];
+    ];
+  };
 
   /**
    * The folders of this machine its imported copy asked for and was not given
@@ -242,12 +253,15 @@ export function createAgentView(deps: AgentViewDeps): AgentView {
   /** One-line "reads 2 folders · 1 writable folder" for the card. */
   const dataSummaryFor = (all: ReturnType<typeof dataSourcesFor>): string | undefined => {
     if (!all.length) return undefined;
-    const ro = all.filter((d) => d.kind === 'folder' && d.access === 'ro').length;
-    const rw = all.filter((d) => d.kind === 'folder' && d.access === 'rw').length;
+    const folders = all.filter((d) => d.kind === 'folder');
+    const mounted = folders.filter((d) => d.atBuild !== 'gone' && d.atBuild !== 'runner');
+    const ro = mounted.filter((d) => d.access === 'ro').length;
+    const rw = mounted.length - ro, missing = folders.length - mounted.length;
     const git = all.filter((d) => d.kind === 'git').length;
     const parts: string[] = [];
     if (ro) parts.push(`reads ${ro} folder${ro > 1 ? 's' : ''}`);
     if (rw) parts.push(`${rw} writable folder${rw > 1 ? 's' : ''}`);
+    if (missing) parts.push(`${missing} folder${missing > 1 ? 's' : ''} not there`);
     if (git) parts.push(`${git} git repo${git > 1 ? 's' : ''}`);
     return parts.join(' · ');
   };

@@ -2,6 +2,50 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.213.0] — 2026-12-30
+
+### Upgrading
+
+- **With sign-in off, Hatchabot answers only under a name of this machine.** If yours has sign-in off, sits behind a proxy with a login of its own and is opened at a domain of your own, put that address in `HATCHABOT_PUBLIC_URL` **before** you upgrade: every page there answers 403 without it. Addresses, names with no dot, home and Tailscale names and the machine's own name go on working, and with sign-in on nothing changes.
+- **The nightly backup runs at 04:05, no longer 03:30.** The upgrade moves a timer that still has 03:30; an hour you chose yourself stays. A runner has to be awake at 04:05 for its agents to be in the backup.
+- Three database steps (163 to 165) add columns, and there is one new table. They are additive, so a rollback to v2.212.0 runs on the database as it is.
+- No new settings, and agents run on without a rebuild. A tab left open asks you to **Reload**.
+- A repo you stopped sharing before this upgrade still comes back when a backup from before then is restored. One you stop sharing from now on does not.
+
+### Added
+
+- **Find a conversation.** **🔎 Find** on the home screen looks for words in what was said to every agent, for when you remember the subject but not the agent. It reads stopped, sleeping and archived agents too, without waking them, and shows the likeliest agent first with the lines that match. No AI is asked, and nothing is kept.
+- The Hatchabot agent can do it as well: ask *"Remind me which agent I was talking to about real estate"*. It tries other words for the subject too. The lines it finds go to the AI it runs on.
+- **An agent on a machine that is gone for good can be deleted**, and the machine then removed: Delete says what stays there and goes on once you confirm the machine by name. On the command line it is `hatchabot delete <agent> --machine-gone "<machine>"`.
+
+### Changed
+
+- **"Tell me on Telegram when it runs" works for a one-time reminder too.** Ticked on one, it never told you.
+- **A shared folder that is not there is left out of the agent's build, and said**, on its Data tab, in Alerts and to the agent. Before, Docker made an empty folder in its place and every check called it fine. Once the folder is back, the next Rebuild shares it again. Start, or a message to a sleeping agent, rebuilds one whose folder has gone.
+- **A Download copy, and a move to another Hatchabot, carry the agent's key files**, less its chat bots' tokens, and name what they leave out.
+- After a restore from a copy or a move, the app names the Google accounts the agent came with. One you have connected there is attached again after a move, or when the copy holds the same sign-in; the others wait for you to attach them.
+- After **Use for links**, sign-in links to the new address work at once, and those to the old one until the restart.
+
+### Fixed
+
+Security and public access:
+
+- **A web page opened on the machine Hatchabot runs on could act as its owner while sign-in was off**, or make the first account before you did.
+- One visitor sending very many requests no longer shuts everyone out of the public address.
+- Files opened from an agent's console can no longer fill the machine's memory: one agent's may take 256 MB at a time.
+- **Restoring a backup no longer gives an agent back a repo you stopped sharing**, or its deploy key.
+- A password that was just reset signs its person in, also after ten wrong guesses. A sign-in field that is not text is a wrong answer, not a server error.
+- A Funnel forward to another machine is no longer taken for Hatchabot's own, **Use this address for links** takes an address with a port, and a start that has to ask Tailscale first waits up to 20 seconds for it.
+
+Agents, Apps and repos:
+
+- A shared repo that takes long to download is on the agent whole, or its card says it is not. It could say "synced" over an empty folder.
+- After a backup is restored, an App shows the release that came back with it, and Hatchabot says so when one you had stopped runs again. An App you stop and run again keeps its settings.
+- A Google account attached or disconnected while a build was ending reaches the agent.
+- A move to another Hatchabot is no longer refused because the agent is at work.
+- After **A copy to run elsewhere**, Detach and Change bot leave the bot to that copy instead of giving it to your next agent.
+- The first agent on a machine that did not have the runtime image yet is set up for the OpenClaw that image has. It used to fail.
+
 ## [2.212.0] — 2026-12-28
 
 ### Upgrading

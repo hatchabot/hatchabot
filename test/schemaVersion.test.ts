@@ -195,6 +195,9 @@ const RECORDED = `
 160 3bef7dcb1253
 161 e5f0740a665a
 162 237dbf78b967
+163 d4a073ba71bf
+164 585cffac60b7
+165 8dd84c2facba
 `;
 
 type Db = Database.Database;
@@ -217,6 +220,8 @@ const rowsOf = (db: Db, table: string, cols = '*'): unknown[] => db.prepare(`SEL
  *   - connection_removed: the accounts taken off an agent, and when, for a
  *     backup restored from before then (HB-1085).
  *   - practice_usage: what each skill Practice spent, per model (HB-0933).
+ *   - data_source_removed: the repos taken off an agent, and when, for a
+ *     backup restored from before then (HB-2104).
  */
 const TABLES_SINCE_2_190 = Object.keys(TABLE_FIRST_STEP);
 /**
@@ -381,7 +386,7 @@ describe('a database from before the schema had a number', () => {
         db.exec(`INSERT INTO agents (id, name, slug, owner_id, state, persona, ai_profile_id, host_id, created_at, updated_at)
           VALUES ('garden','Garden','garden','dev-owner','STOPPED','','profile','machine','today','today')`);
         if (conflicting) {
-          db.exec('DROP TABLE adopt_task_routes; DROP TABLE member_access_intents; DROP TABLE member_unlink_epochs');
+          db.exec('DROP TABLE adopt_task_routes; DROP TABLE member_access_intents; DROP TABLE member_unlink_epochs; DROP TABLE data_source_removed');
           db.exec(`INSERT INTO agents (id, name, slug, owner_id, state, persona, ai_profile_id, host_id, created_at, updated_at)
             VALUES ('herbs','Herbs','herbs','dev-owner','STOPPED','','profile','machine','today','today');
             DROP INDEX channels_kind_account_ci;

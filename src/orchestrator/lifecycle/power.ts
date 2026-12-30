@@ -11,6 +11,7 @@ import { hibernateAfterMs } from '../../domain/hibernateAfter.js';
 import { settleStartsOwedOn } from '../coordination/operations.js';
 import { allowEmptyHere } from '../coordination/dockerHold.js';
 import { renderRefusedRecently } from '../coordination/renderRefusals.js';
+import { folderGoneSinceBuild } from '../coordination/foldersAtBuild.js';
 import { stopAndConfirm, UnconfirmedStop } from '../coordination/quiesce.js';
 import type { AutoRebuilds } from './autoRebuilds.js';
 
@@ -91,7 +92,7 @@ export interface PowerDeps {
    * `acceptStart` in the transaction that queues it; `atTurn`, a budget's
    * resume, judged again when its turn comes (HB-1717) and at its end (HB-1763).
    */
-  kickRebuild: (agentId: string, opts: { acceptStart: () => boolean; atTurn?: (at?: 'rebuilt') => boolean; pause?: BudgetPauseRow }) => boolean;
+  kickRebuild: (agentId: string, opts: { acceptStart: () => boolean; atTurn?: (at?: 'rebuilt') => boolean; pause?: BudgetPauseRow; keepImage?: boolean }) => boolean;
   /** The queue's: a setup or rebuild in flight for the agent, waiting its turn included. */
   isInFlight: (agentId: string) => boolean;
   /** The auto rebuilds': why it needs a rebuild, if it does. */
@@ -111,6 +112,9 @@ export interface PowerDeps {
   /** The process's hibernation deps (the idle sweep and the wake poll use the same). */
   hibernateDeps: () => HibernateDeps;
 }
+
+/** This rebuild is no change of the owner's: under the `manual` policy it stays on the image the agent runs (HB-2118). */
+const FOLDER_GONE = 'a folder it was built with is not there now';
 
 export function createPower(deps: PowerDeps): Power {
   const { store, providerFor, trace, kickRebuild, isInFlight, rebuildNeedOf, isArchiving, peersNotInstalled, inLimitsTurn, applyCurrentLimits, tellMemoryBudget, clearPinsWhenUp, disownPauseOnStop } = deps;
@@ -137,11 +141,15 @@ export function createPower(deps: PowerDeps): Power {
    * while a rebuild was refused at render a moment ago (HB-0419), as Start's
    * own checks do. Peers are judged only when the owner starts it: a wake for
    * a message, or a budget's resume, starts the container it has, and the
-   * peers wait for Start or a Rebuild.
+   * peers wait for Start or a Rebuild. And a folder its container was made
+   * with that is gone, whoever starts it: Docker would make it, empty and
+   * owned by root, at that container's start (HB-2118).
    */
+  const folderGone = (agentId: string): boolean => { const a = store.getAgent(agentId); return !!a && folderGoneSinceBuild(store, a); };
   const rebuildOwedAtStart = (agentId: string, ownerAsked: boolean): string | undefined =>
     store.getAgent(agentId)?.rebuildOnStart ? 'a change made while it was down'
       : ownerAsked && !renderRefusedRecently(agentId) && peersNotInstalled(agentId) ? 'its peers changed while it was down'
+      : !renderRefusedRecently(agentId) && folderGone(agentId) ? FOLDER_GONE
       : undefined;
   const startStopped = async (agent: Agent, opts: StartOptions = {}): Promise<StartResult> => {
     // Owed by an operation, and taken over since (its owner's Start or Stop,
@@ -203,7 +211,7 @@ export function createPower(deps: PowerDeps): Power {
         // In the transaction that queues its rebuild: a crash before the reply still leaves this month's pause ended.
         if (opts.ownerAsked && !opts.stillOwed) endedPause = recordOwnerStart(store, agent.id, new Date().toISOString());
         return true;
-      }, atTurn: opts.authorized, pause: opts.pause });
+      }, atTurn: opts.authorized, pause: opts.pause, keepImage: owed === FOLDER_GONE && rebuildPolicy() === 'manual' });
       if (queued) {
         if (endedPause) trace(agent.id)('budget.started_by_hand', {});
         trace(agent.id)('rebuild.on_start', { reasons });

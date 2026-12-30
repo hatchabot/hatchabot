@@ -1,3 +1,5 @@
+import { isIP } from 'node:net';
+import { hostname } from 'node:os';
 import { readSetting } from '../config/liveSettings.js';
 import { routedPath } from './routedPath.js';
 import { redactUrlForLog } from './requestLog.js';
@@ -81,8 +83,13 @@ function normHost(h: string | undefined, scheme: string): string | undefined {
   try { return new URL(`${scheme}//${h}`).host.toLowerCase(); } catch { return undefined; }
 }
 
+/** Hatchabot's own addresses: HATCHABOT_PUBLIC_URL, the public one (docs/public-access.md), and the one written for links since the start, which is the setting from the next restart on (HB-1314). */
+const ownAddresses = (env: NodeJS.ProcessEnv = process.env): URL[] =>
+  [env.HATCHABOT_PUBLIC_URL, readSetting('HATCHABOT_PUBLIC_ACCESS_URL', env), publicUrlWritten(env)]
+    .flatMap((u) => { try { return u?.trim() ? [new URL(u.trim())] : []; } catch { return []; } }); // unparsable: not ours
+
 /** Why this browser request is from somewhere else (undefined: it is not). For every method but GET/HEAD, and for upgrades (reads: foreignRead). */
-export function foreignRequest(req: RequestLike, env: NodeJS.ProcessEnv = process.env): string | undefined {
+export function foreignRequest(req: RequestLike, env?: NodeJS.ProcessEnv): string | undefined {
   const site = first(req.headers['sec-fetch-site'])?.toLowerCase();
   if (site === 'same-origin' || site === 'none') return undefined;
   if (site === 'same-site' || site === 'cross-site') return `sec-fetch-site: ${site}`;
@@ -93,12 +100,56 @@ export function foreignRequest(req: RequestLike, env: NodeJS.ProcessEnv = proces
   try { o = new URL(origin); } catch { return 'origin: unreadable'; }
   const theirs = o.host.toLowerCase();
   const mine = [first(req.headers.host), first(req.headers['x-forwarded-host'])].map((h) => normHost(h, o.protocol));
-  // …and its public address (docs/public-access.md), when it has one.
-  // The address written for links since the start counts too: it is the setting from the next restart on (HB-1314).
-  for (const pub of [env.HATCHABOT_PUBLIC_URL, readSetting('HATCHABOT_PUBLIC_ACCESS_URL', env), env === process.env ? publicUrlWritten() : undefined]) {
-    try { if (pub?.trim()) mine.push(new URL(pub.trim()).host.toLowerCase()); } catch { /* unparsable: not ours */ }
-  }
+  mine.push(...ownAddresses(env).map((u) => u.host));
   return mine.includes(theirs) ? undefined : `origin: ${theirs}`;
+}
+
+/**
+ * The name in a request's Host (HB-2178). A page of any site can make its own
+ * name answer 127.0.0.1, or an address on your network, a moment after it
+ * loaded (DNS rebinding). Its next request comes here, and the browser calls
+ * it same-origin, so nothing above refuses it: only the Host still names the
+ * site, for no page can set that. Such a page has no session here, so the
+ * name matters only where a request needs none: with sign-in off, for
+ * everything (strangersHost); and for account number one, made without the
+ * set-up code on the machine itself (namesThisMachine).
+ */
+const hostName = (host: string): string | undefined => {
+  try { return new URL(`http://${host}`).hostname.replace(/^\[|\]$|\.$/g, ''); } catch { return undefined; }
+};
+/**
+ * Names nobody can own on the internet, so no page comes from one: those kept
+ * for home networks and for a machine itself (RFC 6761, RFC 6762 and its
+ * appendix G, RFC 8375), the ones home routers and Docker give out, and a
+ * tailnet's (Tailscale answers for them, with tailnet addresses alone).
+ */
+const HOME_NAME = /\.(?:localhost|local|localdomain|lan|home|home\.arpa|internal|intranet|private|corp|fritz\.box|ts\.net)$/;
+/** What this machine calls itself. */
+const ownNames = (): string[] => {
+  const own = hostname().toLowerCase().replace(/\.$/, ''), bare = own.split('.')[0]!;
+  return [own, bare, `${bare}.local`];
+};
+
+/**
+ * The name this request was sent to, when somebody outside could own it.
+ * Undefined for an address, a name with no dot, a home's names, this machine's
+ * and Hatchabot's own, and for a client that sends no Host (every browser does).
+ */
+export function strangersHost(headers: RequestLike['headers'], env?: NodeJS.ProcessEnv): string | undefined {
+  const host = first(headers.host);
+  if (!host) return undefined;
+  const name = hostName(host);
+  if (!name) return host.slice(0, 100);
+  if (isIP(name) || !name.includes('.') || HOME_NAME.test(name) || ownNames().includes(name)) return undefined;
+  return ownAddresses(env).some((u) => u.hostname === name) ? undefined : name.slice(0, 253);
+}
+
+/** Whether the request was sent to this machine by a name it has for itself: loopback's, or its own. */
+export function namesThisMachine(headers: RequestLike['headers']): boolean {
+  const host = first(headers.host);
+  if (!host) return true;
+  const name = hostName(host);
+  return !!name && (/^(?:127\.[\d.]+|::1|(?:.+\.)?localhost)$/.test(name) || ownNames().includes(name));
 }
 
 /**
@@ -117,6 +168,22 @@ export function foreignRead(method: string, path: string, headers: RequestLike['
     return `sec-fetch-site: ${site}, ${mode ?? '-'}/${dest ?? '-'} (not a page visit)`;
   }
   return `sec-fetch-site: ${site}`;
+}
+
+/**
+ * With sign-in off every request is the owner's, so one sent to a name that
+ * somebody outside could own is refused, a read too: a page would read the
+ * answer. (Not a WebSocket upgrade: the console proxy asks strangersHost itself.)
+ */
+export function registerHostCheck(app: FastifyInstance): void {
+  app.addHook('onRequest', async (req, reply) => {
+    const path = routedPath(req.url) ?? '';
+    const name = PUBLIC_FILES.some((re) => re.test(path)) ? undefined : strangersHost(req.headers);
+    if (!name) return;
+    app.log.warn({ method: req.method, path: redactUrlForLog(path), host: name }, 'request.unknown_name_refused');
+    return reply.code(403).send({ error: `Hatchabot does not know the name ${name}, and nobody signs in here, so it refused this: a web page from elsewhere could use such a name to act as you. ` +
+      `If it is your own address for Hatchabot, set HATCHABOT_PUBLIC_URL to it, as in https://${name}, and restart Hatchabot, or turn sign-in on with HATCHABOT_AUTH=accounts.` });
+  });
 }
 
 /** Every request through Fastify. (WebSocket upgrades never reach Fastify: the console proxy calls foreignRequest itself.) */

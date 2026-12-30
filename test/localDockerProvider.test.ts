@@ -2241,9 +2241,9 @@ ${config === undefined ? 'process.exit(255);' : `process.stdout.write(${JSON.str
       // Through another machine, as ssh said last: still not probed from here.
       writeFileSync(said, 'hostname 127.0.0.1\nport 22\nproxyjump jump.fixture.invalid\n');
       const through = sshReachProbe('ssh://fixture-alias.invalid', ssh);
-      expect(await through('fixture-alias.invalid', 22, 1_000)).toBe(true);
+      expect(await through('fixture-alias.invalid', 22, 1_000)).toBeUndefined();
       rmSync(said);
-      expect(await through('fixture-alias.invalid', 22, 1_000)).toBe(true);
+      expect(await through('fixture-alias.invalid', 22, 1_000)).toBeUndefined();
       // Never answered: the address as written, as before.
       const never = sshReachProbe(`ssh://127.0.0.1:${srv.port}`, ssh);
       expect(await never('127.0.0.1', srv.port, 1_000)).toBe(true);

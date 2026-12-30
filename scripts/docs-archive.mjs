@@ -6,10 +6,10 @@
  * 750 versions; docs/troubleshooting.md to 1.4 MB, one file of 1,500 entries
  * that the Hatchabot agent and the management chat read at run time.
  *
- *   backlog    an item of backlog.md whose Status says it is finished, with
- *              no work left (isFinished), goes to backlog-archive.md, under
- *              the heading it had; one there whose Status no longer says so
- *              comes back; private like backlog.md (publish.toml `exclude`)
+ *   backlog    an entry of backlog.md that is closed (`Status: fixed in …` or
+ *              `dropped: …`) goes to backlog-archive.md, under the heading it
+ *              had; one there that is open again comes back; private like
+ *              backlog.md (publish.toml `exclude`)
  *   changelog  CHANGELOG.md keeps the versions from its cut on (changelogCut);
  *              older ones go to docs/changelog/<series>.md, linked at its foot
  *   regroup    while a file named after a release or an audit is there,
@@ -38,92 +38,45 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 // The one heading splitter, the playbook's readers' too: a heading in a code fence starts nothing.
-import { cutAtHeadings, headingStarts } from '../src/orchestrator/diagnostics/headings.mjs';
+import { cutAtHeadings, headingLevels, headingStarts } from '../src/orchestrator/diagnostics/headings.mjs';
 
 // ---- backlog.md --------------------------------------------------------------
 
-/**
- * A Status that begins as a finished one: fixed (in any words: "fixed in",
- * "fixed 2026-…", "already fixed"), done, closed, wontfix, a duplicate, not a
- * bug, by design, not reachable, decided and done. Partly or mostly fixed,
- * partially implemented, decided, on hold, built or landed with a release
- * pending, and open, begin otherwise and stay.
- */
-export const FINISHED = /^(?:already fixed|fixed|done|closed|wontfix|won't fix|duplicate of|not a bug|by design|not reachable|decided and done)\b/i;
-/**
- * Finished in other words, and nothing else said: "implemented for v2.187.0."
- * alone, or an owner's decision followed by the release that carried it out
- * ("decided 2026-11-02 by the owner: … Done in v2.172.0 …").
- */
-const FINISHED_TOO = [
-  /^implemented (?:for|in) v\d+\.\d+\.\d+(?: \(completed \d{4}-\d{2}-\d{2}\))?\.?$/i,
-  /^decided \d{4}-\d{2}-\d{2}\b[^]*?\b(?:Done|Fixed) (?:in|for) v\d/,
-];
-/**
- * What says work remains in a Status, as the backlog's Status lines put it.
- * A list of what is left, as a label with a capital ("Left:", "Left open:",
- * "Still open:", "Left (nit):", "Not done:", "Open for an owner's
- * decision:"; "as they were left: back on …" is prose), counts unless it
- * names the items that carry it ("Left: HB-1431") or says there is none.
- * "In part" is the fix's ("fixed in part", "in part:"), not a list's ("a
- * list read only in part offers nothing"). "pending", "awaits", "once" and "until" are not here: in a
- * finished item's Status they describe the fix ("pending runs are one at a
- * time"), never what is still owed.
- */
-export const WORK_LEFT = [
-  /\b(?:Left|Left open|Left as (?:it is|they are)|Still open|Still to do|Open for [^:.]{1,60}|Remaining|To do|Not done)(?: \([^)]*\))?:(?!\s*(?:HB-\d|nothing\b|none\b))/,
-  /\b(?:fixed|done|implemented|built|landed) in part\b|\bin part(?=[:;.,)]|$)/i,
-  /\bpart(?:ly|ially)\b/i,
-  /\bfirst step\b/i,
-  /\bnot yet\b/i,
-  /(?<!too late )\bto be (?:confirmed|checked|seen|tested|verified|done|built)\b/i,
-  /\b(?:remains|still) (?:pending|to come|to do)\b(?!:)/i,
-  /\b(?:stays?|remains?) on hold\b/i,
-];
-/** A Status as it is now: the text before its history ("Was:", "Earlier:", "Before that:"). */
-export const statusNow = (status) => status.split(/\b(?:Was|Earlier|Before that):/)[0].trim();
-/** The words in a Status that say work remains, if any. */
-export const workLeft = (status) => {
-  const now = statusNow(status);
-  for (const re of WORK_LEFT) { const m = re.exec(now); if (m) return m[0]; }
-  return undefined;
-};
-/**
- * An item is finished when its Status, as it is now, says so and says no
- * work remains. One that is not goes back from the archive to backlog.md, so
- * a change of this rule moves items either way.
- */
-export const isFinished = (status) => {
-  const now = statusNow(status);
-  return (FINISHED.test(now) || FINISHED_TOO.some((re) => re.test(now))) && !workLeft(now);
-};
 export const BACKLOG = 'backlog.md';
 export const BACKLOG_ARCHIVE = 'backlog-archive.md';
-/** The line backlog.md's head carries once its finished items have a file of their own. */
-export const BACKLOG_POINTER = '**Finished items** (a Status of fixed, done, closed, wontfix, duplicate of or not a bug that lists no work left: no "Left:", "Still open:", "in part", "first step" or "to be confirmed") are moved word for word, under the heading they had here, to `backlog-archive.md`, which is private like this file, by `node scripts/docs-archive.mjs backlog`; one whose Status comes to say work remains moves back. An id is in one of the two files, never both.';
-const ARCHIVE_HEAD = `# hatchabot backlog: finished items
+const ARCHIVE_HEAD = `# hatchabot backlog: closed entries
 
-The items of \`backlog.md\` whose Status says they are finished (fixed, done, closed, wontfix, a duplicate, not a bug) and lists no work left, moved here word for word under the headings they had there by \`node scripts/docs-archive.mjs backlog\`. Private like \`backlog.md\`: never published (\`publish.toml\` \`exclude\`), and held to the same privacy check. Open, partly fixed, decided and on-hold items stay in \`backlog.md\`, and so do fixed ones with something left ("Left:", "Still open:", "fixed in part"); an item here whose Status comes to say so moves back.
+The entries of \`backlog.md\` that are closed (\`fixed in …\` or \`dropped: …\`), under the headings they had there, moved by \`node scripts/docs-archive.mjs backlog\`. Private like \`backlog.md\`: never published (\`publish.toml\` \`exclude\`), and held to the same privacy check. An entry whose Status is opened again moves back.
 
 `;
 
-/** An item's own Status: the first `- Status:` line's text ("Status note:" lines are not it). */
-export const statusOf = (item) => /^- Status: ?(.*)$/m.exec(item)?.[1] ?? '';
-export const itemId = (item) => /^#### (HB-\d+)\b/.exec(item)?.[1];
+/** The house standards' form of an entry: its heading, and the four things its Status may say. */
+const ENTRY = /^## (HB-\d{4}): \S.*$/;
+const STATUS = /^(?:open|fixed in \S.*|dropped: \S.*|needs owner: \S.*)$/;
+export const itemId = (item) => ENTRY.exec(item.split('\n')[0])?.[1];
+/** An entry's Status: what the first line with text under its heading says, if that is a Status line. */
+export const statusOf = (item) => /^Status: (.*)$/.exec(item.split('\n').slice(1).find((l) => l.trim()) ?? '')?.[1].trim() ?? '';
+/** A Status that closes its entry. One with work left stays `open`, and says what was done in its text. */
+export const isClosed = (status) => /^(?:fixed in |dropped: )\S/.test(status);
 
-/** A backlog file in its parts, each exact: concatenated, they are the file. */
+/** A text cut at its `# ` (1) or `## ` (2) lines outside code fences. The one splitter knows levels 2 and 3, so it is shown each line a level down. */
+function cutAt(text, level) {
+  const lines = text.split('\n');
+  const levels = headingLevels(lines.map((l) => (/^##? /.test(l) ? `#${l}` : l.replace(/^#+ /, ''))));
+  const at = [];
+  for (let i = 0, offset = 0; i < lines.length; offset += lines[i].length + 1, i++) if (levels[i] === level + 1) at.push(offset);
+  return [text.slice(0, at[0] ?? text.length), ...at.map((x, k) => text.slice(x, at[k + 1] ?? text.length))];
+}
+/** A backlog file in its parts, each exact: concatenated, they are the file. A section is a `# ` heading (the title's is the first), its introduction and its entries. */
 export function parseBacklog(text) {
-  const at = text.search(/^### /m);
-  const head = at < 0 ? text : text.slice(0, at);
-  const sections = at < 0 ? [] : text.slice(at).split(/^(?=### )/m).map((chunk) => {
-    const first = chunk.search(/^#### /m);
-    return {
-      heading: chunk.slice(0, chunk.indexOf('\n') < 0 ? chunk.length : chunk.indexOf('\n')).trimEnd(),
-      top: first < 0 ? chunk : chunk.slice(0, first),
-      items: first < 0 ? [] : chunk.slice(first).split(/^(?=#### )/m),
-    };
-  });
-  return { head, sections };
+  const [head, ...chunks] = cutAt(text, 1);
+  return {
+    head,
+    sections: chunks.map((chunk) => {
+      const [top, ...items] = cutAt(chunk, 2);
+      return { heading: top.split('\n')[0].trimEnd(), top, items };
+    }),
+  };
 }
 const ends = (s) => s.replace(/\s+$/, '');
 /** A part as it is when a blank line already follows it; else with one. */
@@ -139,10 +92,10 @@ function placeById(section, item) {
 }
 
 /**
- * Moves backlog's finished items into the archive (made when there is none),
+ * Moves backlog's closed entries into the archive (made when there is none),
  * each under its section's heading there, at the end of it; a section left
- * with no item goes whole, its introduction with it. An archived item that is
- * not finished by the rule (isFinished) moves back, under its heading, in its
+ * with no item goes whole, its introduction with it. An archived one that is
+ * open again (isClosed) moves back, under its heading, in its
  * place by id; its section, if backlog.md has none, comes back, with its
  * introduction, in its place by its items' ids.
  * What neither moves nor receives an item keeps its bytes.
@@ -153,7 +106,7 @@ export function archiveBacklog(backlog, archive) {
   const moved = [];
   const back = [];
   for (const s of a.sections) {
-    const returning = s.items.filter((it) => !isFinished(statusOf(it)));
+    const returning = s.items.filter((it) => !isClosed(statusOf(it)));
     if (!returning.length) continue;
     back.push(...returning.map(itemId));
     s.items = s.items.filter((it) => !returning.includes(it));
@@ -172,7 +125,7 @@ export function archiveBacklog(backlog, archive) {
   a.sections = a.sections.filter((s) => s.items.length || ends(s.top) !== s.heading);
   const kept = [];
   for (const s of b.sections) {
-    const going = s.items.filter((it) => !back.includes(itemId(it)) && isFinished(statusOf(it)));
+    const going = s.items.filter((it) => !back.includes(itemId(it)) && isClosed(statusOf(it)));
     if (!going.length) { kept.push(s); continue; }
     moved.push(...going.map(itemId));
     const staying = s.items.filter((it) => !going.includes(it));
@@ -188,23 +141,30 @@ export function archiveBacklog(backlog, archive) {
   }
   b.sections = kept;
   if (!moved.length && !back.length) return { backlog, archive, moved, back };
-  const pointer = /^\*\*Finished items\*\*.*$/m.exec(b.head);
-  if (pointer) b.head = b.head.slice(0, pointer.index) + BACKLOG_POINTER + b.head.slice(pointer.index + pointer[0].length);
-  else {
-    const rules = /^\*\*Rules:\*\*.*$/m.exec(b.head);
-    const at = rules ? rules.index + rules[0].length : b.head.indexOf('\n');
-    b.head = at < 0 ? `${b.head}\n\n${BACKLOG_POINTER}\n` : `${b.head.slice(0, at)}\n\n${BACKLOG_POINTER}${b.head.slice(at)}`;
-  }
   return { backlog: `${ends(joinBacklog(b))}\n`, archive: `${ends(joinBacklog(a))}\n`, moved, back };
 }
 
-/** Each id once across the files given ({ name: text }), or the ids found twice and where. */
-export function duplicateIds(files) {
+/**
+ * What is not in the house standards' form, as `house doctor` would say it: a heading that is not
+ * an entry's, a Status that is none of the four, an id used twice, an entry in the other's file.
+ */
+export function backlogProblems(backlog, archive) {
+  const problems = [];
   const where = new Map();
-  for (const [name, text] of Object.entries(files)) {
-    for (const [, id] of text.matchAll(/^#### (HB-\d+)\b/gm)) where.set(id, [...(where.get(id) ?? []), name]);
+  for (const [name, text, closed] of [[BACKLOG, backlog, false], [BACKLOG_ARCHIVE, archive, true]]) {
+    for (const item of parseBacklog(text).sections.flatMap((s) => s.items)) {
+      const id = itemId(item);
+      const status = statusOf(item);
+      if (!id) { problems.push(`${name}: a heading that is not "## HB-NNNN: Title": ${item.split('\n')[0].slice(0, 80)}`); continue; }
+      if (where.has(id)) problems.push(`${name}: ${id} is in ${where.get(id)} too`);
+      where.set(id, name);
+      if (!STATUS.test(status)) problems.push(`${name}: ${id}: the line under its heading is not "Status: open", "fixed in …", "dropped: …" or "needs owner: …"`);
+      else if (isClosed(status) !== closed) problems.push(`${name}: ${id} is ${closed ? 'open' : 'closed'}: run node scripts/docs-archive.mjs backlog`);
+    }
+    // An entry under a heading of another depth, or with no space or title, is no entry to the parts above.
+    for (const [line] of text.matchAll(/^#{3,6} +HB-\d{4,}\b.*$/gm)) problems.push(`${name}: a heading that is not "## HB-NNNN: Title": ${line.slice(0, 80)}`);
   }
-  return [...where].filter(([, at]) => at.length > 1).map(([id, at]) => `${id}: ${at.join(', ')}`);
+  return problems;
 }
 
 // ---- CHANGELOG.md ------------------------------------------------------------
@@ -830,10 +790,9 @@ export function plan(root, which = FAMILIES) {
         writes[BACKLOG] = r.backlog;
         writes[BACKLOG_ARCHIVE] = r.archive;
       }
-      said.push(`${BACKLOG}: ${r.moved.length} finished item(s) to ${BACKLOG_ARCHIVE}${r.moved.length ? ` (${r.moved[0]} … ${r.moved.at(-1)})` : ''}`);
-      if (r.back.length) said.push(`${BACKLOG}: ${r.back.length} item(s) back from ${BACKLOG_ARCHIVE}, with work left: ${r.back.join(', ')}`);
-      const twice = duplicateIds({ [BACKLOG]: r.backlog, [BACKLOG_ARCHIVE]: r.archive ?? '' });
-      if (twice.length) errors.push(`Ids in both files: ${twice.join('; ')}`);
+      said.push(`${BACKLOG}: ${r.moved.length} closed entries to ${BACKLOG_ARCHIVE}${r.moved.length ? ` (${r.moved[0]} … ${r.moved.at(-1)})` : ''}`);
+      if (r.back.length) said.push(`${BACKLOG}: ${r.back.length} entries back from ${BACKLOG_ARCHIVE}, open again: ${r.back.join(', ')}`);
+      errors.push(...backlogProblems(r.backlog, r.archive ?? ''));
     }
   }
   if (which.includes('changelog')) {
