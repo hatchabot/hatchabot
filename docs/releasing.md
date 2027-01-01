@@ -43,6 +43,16 @@ Rollback and interrupted repair run the restored release’s step when it exists
   maintainer's command for all their repositories, installed on their
   machine and not part of Hatchabot: `house.toml` is what it reads here, and
   `house land --help` has its options.
+- `house land` merges a pull request itself, by rebase, once every check of
+  the commit it pushed has passed, those in `house.toml` among them. One of
+  those that was skipped, or that its workflow ended without, is a failure.
+  When a check fails, or `main` moves on meanwhile, it closes the pull request
+  and deletes its branch: the commits stay on local `main`, to fix and land
+  again. It exits 0 when landed, 1 when that failed, 2 when it refused before
+  pushing anything, 3 when it stopped waiting (60 minutes, or `--timeout`;
+  the pull request is still open then) and 4 when it landed but local `main`
+  could not be brought to it. `--no-wait` opens the pull request and exits 0,
+  and nothing merges it by itself.
 - **A change to the checks themselves** (a workflow, `house.toml`, the land
   hook, the kit checks or gitleaks' settings) is judged by its own version of
   them. `scripts/land-hook.sh` names those files when it lands one, and does
@@ -54,13 +64,20 @@ Rollback and interrupted repair run the restored release’s step when it exists
 ## The house check (`house doctor`)
 
 `house.toml` names the release of the maintainer's house standards this repo
-follows, and `house doctor` compares the two. It runs on every pull request
+follows, and `house doctor` compares the two; since v0.7.0 that includes that
+the files and functions named in `docs/troubleshooting.md` and
+`docs/architecture-map.md` exist. Since v0.8.0 it also warns, and never fails,
+when the newest run of the nightly mutation check on `main` failed or is a week
+old (`[nightly]`); a runner has no login to ask, so run it here to see that.
+It runs on every pull request
 as the `doctor` job (`.github/workflows/house.yml`, dev repo only: the
 published copy never runs, as the action it uses is private). The gate itself
 stays in `ci.yml`'s jobs, so this is `house doctor` and not `house check`.
-To follow a newer release, change `standard` in `house.toml` and the commit
-and release of the action in `house.yml` together
-(`test/scriptsLandHook.test.ts` holds the release names to each other).
+To follow a newer release, run `house follow`: it changes `standard` in
+`house.toml` and the commit and release of the action in `house.yml` together
+(`test/scriptsLandHook.test.ts` holds the release names to each other), then
+runs `house doctor`. Read what changed in the rules too: doctor does not prove
+every one.
 
 ## The kit checks (known vulnerable pins, unsafe code patterns)
 
@@ -180,7 +197,8 @@ check passes with a warning (`⚠ … is not published yet and its
 publish.toml is not vA.B.C's …`): a `--publisher-copy-matches` given before
 the copy was changed would otherwise hide the mismatch from every later
 release. Check the publisher's issue for that release then.
-`scripts/promote.sh` stops the same way before a fast-lane tag (below).
+A promotion stops the same way, before anything lands (below, "Moving a
+channel").
 
 ## Channels — releasing fast without moving new users
 
@@ -202,9 +220,10 @@ New installs take **`stable`**, which names a release in `channels.json` on
 `main` and moves only when you say so:
 
 ```sh
-./scripts/promote.sh v2.31.0          # stable → v2.31.0
-./scripts/promote.sh v2.32.0 beta     # beta   → v2.32.0
-./scripts/channels.sh                  # where every channel points, and the releases
+house promote beta v2.32.0                # beta   → v2.32.0
+house promote stable v2.32.0              # stable → v2.32.0
+house promote stable v2.32.0 --dry-run    # what would move, and no more
+./scripts/channels.sh                     # where every channel points, and the releases
 ```
 
 **Decided (2026-12-04): `latest` takes every release before its live tests
@@ -213,7 +232,7 @@ run.** The live tests run on the main machine, which follows `latest`
 tested, so holding `latest` back for them would hold back the tests
 themselves. `latest` is the channel of what was released (`release.sh`
 tagged it once CI passed), not yet what passed the live tests; the gate on those is the move of `beta` and
-`stable`, which `promote.sh` refuses while a live test is due or failed on
+`stable`, which is refused while a live test is due or failed on
 the release (docs/live-tests.md; the `telegram` test gates nothing). When the
 release ships a new OpenClaw, the tests that run an agent on the main machine
 are due until they have passed on that OpenClaw or a newer one: a deploy does
@@ -221,100 +240,153 @@ not move the main machine to it, and an upgrade moves everyone else (HB-2121,
 docs/live-tests.md, "A release that ships a new OpenClaw"). An install that chose `latest` takes a
 release as soon as it is out, as the main machine does.
 
-Promote from a `main` that matches `origin/main` exactly (it refuses
-otherwise, so nothing unpushed rides along) and a published release: the
-public repo must have its tag, and its GitHub release must be published
-(not a draft) with `release-manifest.json` (v2.159.0 and later) — a tag
-whose release workflow failed or is still running is refused. It also
-refuses while a release tagged in the dev repo but not published yet has a
-`channels.json` naming another release for the channel: the publisher
-publishes that tag's whole tree, which would put the channel back
-(`HATCHABOT_PROMOTE_IGNORE_PENDING=1` goes on regardless; promote once it
-is published instead). The commit it lands changes `channels.json`
-and nothing else: other staged or unstaged work is left as it was, and it
-refuses before pushing if the commit would hold anything more. Promoting
-forward asks GitHub first: it refuses a release whose CI run for the push to
-`main` failed (the dev repo's; for a release from before the dev repo, the
-public repo's), naming the run, waits for one still running, and stops when
-there is no run or no `gh` — `HATCHABOT_PROMOTE_IGNORE_CI=1` goes on without
-the check. Moving a channel back (a rollback) is not held to it. Neither goes
-on in silence: a promote that skips CI or the live tests, by an override or
-by moving back, is refused unless `HATCHABOT_PROMOTE_REASON='<one line>'`
-says why, which it prints and keeps in the promote commit's message
-(`Not checked: … Why: …`), so `git log -- channels.json` is the record of
-every check skipped (HB-1630). `HATCHABOT_PROMOTE_IGNORE_PENDING=1` (above)
-and `HATCHABOT_PROMOTE_IGNORE_WAITING=1` (below) are kept there too, and ask
-for no reason (HB-2126); a run that only asks for the fast lane again lands no
-commit, so its override is printed and no more. It stops
-(exit 4) when `publish.toml` on `main` has changed since the last release
-tag (`publish.toml at <sha> has changed since vA.B.C, the last release
-tag`): the fast-lane tag goes on `main`, and the publisher's gate holds it
-to its copy of the file as it does a release (above, "A change to
-`publish.toml`"). It asks before the promote lands, so that stop changes
-nothing, and again just before the fast-lane tag: there the channel is on
-`main` already (a promote landed before, or the change landed meanwhile)
-and only the tag is held, as the stop says. Release first, or once the
-owner has changed the copy, `HATCHABOT_PROMOTE_PUBLISHER_COPY_MATCHES=1`
-goes on.
+### Moving a channel
 
-Once the channel's commit has landed on the dev repo's `main`, it asks the
-publisher for the fast lane: a tag `channels-<UTC time>` on that commit. On
-its next run the publisher gates it, checks every release `channels.json`
-names is published, and copies that one file to the public repo
-(`Update channels`; no wait, no digest). That push starts the public repo's
-`.github/workflows/promote-images.yml`, which moves the runtime image's
-`:stable` or `:beta` to that release's image — by the digest in its
-`release-manifest.json`, one alias at a time; a channel moved back by the
-fast lane is a rollback (the tag states it, `rollback <channel> <from> →
-<to>`, which promote.sh writes and the publisher's gate requires), so its
-image moves back too. Any other push that moves a channel back (a release
-tagged before a promote) fails and moves nothing, as does a channel naming
-a tag with no published release. A release made before the release
-workflow (older than v2.159.0) has no manifest: its image tags are left as
-they are. A failed move can be made by hand: Actions → Promote images → Run
-workflow.
+`house promote` is the maintainer's shared command (above, "Branches"). Since
+2026-12-31 it moves this repo's channels, in place of a script of its own
+(HB-2249). Run it in the development checkout. It makes its own checks, then
+runs this repo's: `scripts/promote-hook.sh`, the `promote` hook in
+`house.toml`. Nothing has changed anywhere when either refuses.
 
-`house land` merges a pull request itself, by rebase, once every check of
-the commit it pushed has passed, the five in `house.toml` among them. One of
-those that was skipped, or that its workflow ended without, is a failure.
-When a check fails, or `main` moves on meanwhile, it closes the pull request
-and deletes its branch: the commits stay on local `main`, to fix and land
-again. It exits 0 when landed, 1 when that failed, 2 when it refused before
-pushing anything and 3 when it stopped waiting (60 minutes, or `--timeout`);
-the pull request is still open then. `--no-wait` opens the pull request and
-exits 0, and nothing merges it by itself.
+What `house promote` checks:
 
-A promote waiting on that pull request exits 3 too, as does one that landed
-while this clone could not follow. `promote.sh` goes by what `channels.json`
-on GitHub's `main` says then, not by the exit code, and takes its own commit
-back off local `main`. Once the pull request has merged,
-`git pull --rebase` and run the same `promote.sh` again: it finds the
-channel already on `main` and asks for the fast lane. Run again after a
-channel came back on the public repo (a release that carried an older
-`channels.json`), it asks the publisher once more.
+- **The checkout.** It is on `main`, exactly as GitHub has it, with no
+  uncommitted change to any file git tracks.
+- **The release.** `vX.Y.Z` is an annotated tag on a commit of `main`, and
+  the public repo has it. The tags of v2.163.0 and older are lightweight, so
+  no channel can go back that far; nor can one name a pre-release tag.
+- **The order.** `stable` is never ahead of `beta`. Moving `stable` past
+  `beta` takes `beta` along (accepted by the owner on 2026-12-29), and `beta`
+  cannot go below `stable`: move `stable` back first.
+- **A move back** needs `--back`. No question is asked.
 
-The publisher takes fast-lane tags in order, and holds each to the file the
-one before it left. So while an earlier fast-lane tag asking for another
-`channels.json` is still waiting, promote.sh asks for none: its rollback
-line would be worked out against the wrong file, and the gate would refuse
-it. Run it again once the earlier one has reached the public repo (to go
-sooner: `gh workflow run publish.yml -R cksci/publisher`). It refuses before
-the promote commit lands, so nothing reaches main meanwhile. Each tag the
-publisher publishes is an "Update channels" commit on the public repo dated
-with the tag's own date, so promote.sh finds which tags are published:
-every tag dated up to the newest published one is done (before it, one the
-publisher's gate blocked is never published), and every later one is
-waiting unless its file is the public repo's now. A tag with no
-`channels.json` (one made by hand) stops the publisher, so it counts as
-waiting too. Rolling back both channels asks for two files, and the second
-waits for the first. A blocked tag that is still
-the newest is deleted from origin (`git push origin
-:refs/tags/channels-…`) to go on. `HATCHABOT_PROMOTE_IGNORE_WAITING=1` goes
-on regardless; it leaves the waiting-release check above in place. The same wait
-holds `release.sh` back: a commit that already has a rollback in it, but
+What the hook checks:
+
+- **The release's page.** The release is published on the public repo, not a
+  draft, with its `release-manifest.json`. A tag whose release workflow
+  failed or is still running is refused: installs and the image move need
+  what it builds.
+- **`publish.toml`.** On `main` it is as the newest release tag has it (above,
+  "A change to `publish.toml`"): the publisher's gate holds the promotion's
+  tag to its copy of the file, as it does a release. Release first, or have
+  the owner change the copy and say so (`Publisher-Copy-Matches`, below).
+- **The live tests**, going forward only: none is due for the release
+  ([live-tests.md](live-tests.md)).
+- **CI**, going forward only: the dev repo's run for the push to `main`
+  passed on the release's commit. It waits up to 45 minutes for one still
+  running. The public repo's run on the release must not have failed either
+  (the owner's decision of 2026-11-02, HB-0389); one still running, or that
+  cannot be read, is only said.
+
+`--dry-run` makes the first set of checks and shows what would move. It does
+not run the hook. To ask the hook alone, which changes nothing but the tags
+it fetches:
+
+```sh
+HOUSE_PROMOTE_CHANNEL=stable HOUSE_PROMOTE_VERSION=v2.32.0 HOUSE_PROMOTE_BACK= \
+  HOUSE_PROMOTE_TRAILERS= bash scripts/promote-hook.sh
+```
+
+**Going past a check takes a reason.** There is no environment variable for
+it: each is a trailer, `--trailer '<name>: <why>'`, and without words after
+the colon it does not count.
+
+| Trailer | What it does |
+|---|---|
+| `Rollback-Reason` | Needed for every move back. A move back asks neither the live tests nor CI |
+| `Skip-CI` | CI is not asked, here or on the public repo |
+| `Skip-Live-Tests` | The live tests are not asked |
+| `Publisher-Copy-Matches` | `publish.toml` has changed since the last release, and the owner has changed the publisher's copy to match |
+
+```sh
+house promote stable v2.31.0 --back --trailer 'Rollback-Reason: v2.32.0 loses replies'
+house promote beta v2.33.0 --trailer 'Skip-Live-Tests: the runner is away until Friday'
+```
+
+They end the promote commit's message, so `main` holds the record of every
+check that was not made, and why (HB-1630, HB-2126). A run that only tags a
+promotion again makes no commit, so its trailers are not kept.
+
+```sh
+git log --format='%h %s%n%(trailers:only)' -- channels.json
+```
+
+A promote from before 2026-12-31 has it in the message's own words instead
+(`Not checked: … Why: …`): `git log -- channels.json`.
+
+When nothing refuses, `house promote` commits `channels.json` alone, lands that
+commit as `house land` does, and tags the commit it landed as with
+`channels-<UTC time>`.
+
+### After a promotion: the public repo and the images
+
+The tag asks the publisher for the fast lane. On its next run the publisher
+gates the tag, checks that every release `channels.json` names is published,
+and copies that one file to the public repo (`Update channels`; no wait, no
+digest). Its scheduled runs come hours apart; to go sooner: `gh workflow run
+publish.yml -R cksci/publisher`. Installs that follow the channel move then.
+
+That push starts the public repo's `.github/workflows/promote-images.yml`,
+which moves the runtime image's `:stable` or `:beta` to that release's image,
+by the digest in its `release-manifest.json`, one alias at a time. The tag's
+message states each channel moved back (`rollback <channel> <from> → <to>`):
+the publisher's gate requires it, and the image then moves back too. Any
+other push that moves a channel back fails and moves nothing, as does a
+channel naming a tag with no published release. A failed move can be made by
+hand: Actions → Promote images → Run workflow.
+
+A release that was tagged before the promotion and is published after it does
+not put the channel back: the publish kit keeps the public repo's
+`channels.json` when it publishes a release (kit-v15, 2026-12-06).
+
+### How a promotion ends, and what to do then
+
+| Exit | Meaning | What to do |
+|---|---|---|
+| 0 | Promoted and tagged, or there already | Nothing |
+| 1 | It failed on the way: a check of its pull request, the landing or the tag | Read the last lines, then run the same command again. If the promotion did not land, its commit is off local `main` again: first close its pull request, if that is still open. If it landed, `git pull --rebase` first |
+| 2 | Refused, by `house` or by a hook, and nothing was pushed | Read what it says; for the hook that is the `✗` line above |
+| 3 | Its pull request is still open: it waited 60 minutes (or `--timeout <minutes>`), or was stopped with Ctrl-C | Below |
+| 4 | It landed, but this clone could not follow, and nothing is tagged | `git pull --rebase`, then the same command again |
+
+**After exit 3 the promote commit stays on local `main`.** Do not run `house
+land`: that would open a second pull request for it. Wait until the first one
+has merged (once its checks pass, `gh pr merge <it> --rebase --delete-branch`
+merges it), then `git pull --rebase` and run the same `house promote` again.
+It finds the channel on `main` and only makes the tag. Until then the public
+repo has not changed, and `house promote` run too early says `Local main has 1
+commit(s) that have not landed. Land them.`: wait all the same.
+
+If a check of that pull request failed instead, it never merges, and that
+message stays. Close it and take the commit off local `main`, then promote
+again:
+
+```sh
+gh pr close <it> --delete-branch
+git fetch origin && git log --oneline origin/main..main   # the promote commit, and nothing else
+git reset --keep origin/main
+```
+
+**When the public repo still names the old release** after a publisher run,
+run the same command again. `house promote` compares with the public file, and
+tags the promotion once more when that is behind. This puts right a tag that
+was lost, or whose lines about moving back did not fit the public file, and
+does no harm when the first tag only waits: the second then changes nothing.
+For any other reason the publisher's issue gives, put that right first.
+It asks for
+`--back` when the public file names a newer release than the promotion does. The
+publisher's issue (`channels-…: fast lane blocked`, or `… could not finish`)
+says why a tag was not taken.
+
+Two promotions close together need no wait between them: each tag states its
+moves back as they are when the tags are taken in turn. When an earlier one
+was not taken, the later one may not be either, and the same command again
+puts it right.
+
+`release.sh` does wait: a commit that already has a rollback in it, but
 whose fast lane has not reached the public repo yet, is refused until it has.
-Only `vX.Y.Z` tags count as waiting releases: the publisher never
-publishes a pre-release tag, so `release.sh` refuses to make one.
+
+### The release verbs of the CLI
 
 On the development machine the CLI has the release verbs too — set
 `HATCHABOT_DEV_DIR=<your checkout>` in `~/.config/hatchabot/env` once:
@@ -323,25 +395,25 @@ On the development machine the CLI has the release verbs too — set
 hbt release 2.32.0   # tag it in the dev repo; the publisher publishes it (scripts/release.sh)
 hbt deploy           # this machine: the newest published tag, now   (hbt deploy v2.31.3 for a specific one)
 hbt promote          # stable ← what this machine runs     (hbt promote v2.32.0 beta)
+hbt promote v2.31.0 stable --back --reason 'v2.32.0 loses replies'
 hbt channels         # where everything points
 ```
 
-A forward promotion requires the committed contents of `scripts/live.mjs` in the checkout.
-It then refuses while a **live test** is due for the release
-([live-tests.md](live-tests.md)): the tests that run against the real
-install and machines, which CI cannot. Once the release runs on the
-development machine:
+`hbt promote` runs `house promote` in that checkout, with `--dry-run` too;
+`--reason` becomes the `Rollback-Reason` trailer. For the other trailers run
+`house promote` itself.
+
+Once the release runs on the development machine, run its live tests, which
+CI cannot ([live-tests.md](live-tests.md)), before a promotion forward:
 
 ```sh
 node scripts/live.mjs due                         # what is due, and why
 node scripts/live.mjs run runner-scenarios -- --runner "<name>"
 node scripts/live.mjs run clean-install -- --ai-source "<an AI source name>"   # from nothing, on a fresh Linux VM (LXD)
-git add docs/live-test-runs.md && git commit -m "Live tests: …" && git push
+git add docs/live-test-runs.md && git commit -m "Live tests: …" && house land
 ```
 
-`HATCHABOT_PROMOTE_IGNORE_LIVE=1` promotes without them, with
-`HATCHABOT_PROMOTE_REASON` saying why (above); a rollback is not held to
-them, but says why too.
+### Following a channel
 
 The machine you develop on can run every release first, automatically:
 
@@ -387,8 +459,9 @@ channel moves within about ten minutes.
 So the rhythm is: tag and deploy to your own machines as often as you like;
 promote to `beta` when a release is worth testers' time; promote to `stable`
 once it has run for a while without surprises. Rolling `stable` back is the
-same command with an older tag and `HATCHABOT_PROMOTE_REASON='<why>'` (it
-asks first; with no terminal, `HATCHABOT_PROMOTE_BACK=1` is the yes). CI checks that every tag
+same command with an older tag, `--back` and a `Rollback-Reason` (above,
+"Moving a channel"). `beta` stays where it is: to move it back too, do that
+second. CI checks that every tag
 `channels.json` names exists. The installer remembers each install's channel
 (its `data/channel`), so re-running it upgrades along that channel.
 
@@ -463,11 +536,10 @@ among them. Anything else is "could not check".
 
 ## Cutting a release
 
-With `scripts/release.sh`, and a promote with `scripts/promote.sh`. The
-`house release` and `house promote` commands are not used here yet: the
-first cannot tag an earlier commit of `main` (`--commit`), and the second
-does not ask the publisher again for a channel the public repo has lost.
-Their hooks in `house.toml` refuse, and name the script.
+With `scripts/release.sh`. The shared `house release` command is not used here
+yet, as it cannot tag an earlier commit of `main` (`--commit`, HB-2248): its
+hook in `house.toml` refuses, and names the script. A channel is moved with
+`house promote` (above, "Moving a channel").
 
 1. `npm test && npm run typecheck && npm run test:ui` green on `main` (the last one drives the real page in headless Chrome, in docker: scripts/ui-clickthrough.mjs), and
    **`./scripts/upgrade-check.sh`** — it builds a database with each of a few
@@ -543,8 +615,7 @@ Their hooks in `house.toml` refuse, and name the script.
    tag `vX.Y.Z` exists neither in the dev repo nor on the public repo (a
    name the public repo ever had is used for good), and the commit's
    `channels.json` names no channel an older release than the dev repo's
-   or the public repo's `main` does (its whole tree is published, so it
-   would put the channel back). It checks the release
+   or the public repo's `main` does. It checks the release
    notes (the CHANGELOG section) with `privacy-check.mjs --text`, brings the
    public repo's privacy fingerprints up to date (`--sync-ci`), then makes
    the annotated tag and pushes it, by name, to the dev repo.
@@ -681,9 +752,9 @@ the dev repo to build the bundles (artifacts only, nothing published).
   request whose checks pass; the dev repo has no rule to turn off.
 - **GitHub Actions is down:** wait. A release is made only by the publisher
   and the workflow; `scripts/release.sh` has no local path.
-- **A bad release:** release a new patch version. `scripts/promote.sh` with
-  an older tag rolls a channel (and its image alias) back. A bad release is
-  not edited.
+- **A bad release:** release a new patch version. `house promote` with an
+  older tag, `--back` and a `Rollback-Reason` rolls a channel (and its image
+  alias) back. A bad release is not edited.
 - **Something private leaked into a release:** set the publisher's `HOLD`
   first, so nothing more goes out.
   - *In the release notes:* edit them. An immutable release's title and notes
@@ -721,8 +792,9 @@ job runs there, `ui` too, with rootless podman for its Chrome container
 minutes. The public repo's CI runs on GitHub's runners, where the `test` job is
 four jobs, `test (1/4)` to `test (4/4)`, each a quarter of the suite (`vitest
 run --shard`): a runner there has four vCPUs, and the whole suite did not fit
-in one job (HB-1640). `scripts/promote.sh` reads
-its result on the release and says so (a ⚠ line, not a gate: `public_ci_note`).
+in one job (HB-1640). `scripts/promote-hook.sh` reads
+its result on the release, and a run that failed there stops a promotion
+(`public_ci`).
 
 ## The privacy check
 

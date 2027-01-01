@@ -15,7 +15,7 @@ Fix the field report in GitHub issue #$ARGUMENTS on hatchabot/hatchabot (docs/fi
    a bug, or a setting / the machine? If it is not a bug, draft a reply explaining the setting and stop.
 5. Reproduce it with a failing test first (next to the nearest existing test), then fix it on main:
    adapt the suggested patch if it holds up, write your own if it does not.
-6. Run the gates: `npm run -s typecheck && npm run -s check:web && npm run -s test:ui && npm test`.
+6. Run the gates: `npm run -s typecheck && npm run -s check:format && npm run -s check:web && npm run -s test:ui && npm test`.
    Do not release unless asked.
 7. Draft a reply for the issue: what was wrong, the fix, the release that will carry it. Post it only
    when asked. Keep the reporter's details and agent names out of the changelog.

@@ -255,6 +255,18 @@ describe('the list: each check becomes an item, ranked', () => {
     expect(lim.effect!.text).not.toContain('starts it again');
   });
 
+  it('of two budgets on pace to run over, the one that would run further over comes first', () => {
+    const w = world();
+    // $97 of $120 is on pace for about $197 over; $99 of $100 for about $223.
+    w.agent('a1', 'Garden Notes');
+    w.agent('a2', 'Trip Planner');
+    w.store.setBudget('a1', OWNER, 120, 'warn', iso(NOW));
+    w.store.setBudget('a2', OWNER, 100, 'warn', iso(NOW));
+    w.store.setCostDays('a1', new Map([['2026-10-05', 97]]));
+    w.store.setCostDays('a2', new Map([['2026-10-05', 99]]));
+    expect(w.list().items.filter((x) => x.kind === 'budget-pace').map((x) => x.id)).toEqual(['budget-pace:a2', 'budget-pace:a1']);
+  });
+
   it('a budget at 100% and one past 80% before mid-month; the machine\'s for its owner', () => {
     const w = world();
     w.agent('a1', 'Garden Notes');
@@ -272,6 +284,11 @@ describe('the list: each check becomes an item, ranked', () => {
     expect(pace.kind).toBe('budget-pace');
     expect(pace.alert).toBeUndefined();
     expect(items.indexOf(lim)).toBeLessThan(items.indexOf(pace));
+    // Each says what its own budget does at the limit.
+    expect(lim.evidence).toContain('At the limit it pauses until the 1st');
+    expect(pace.evidence).toContain('At the limit it only warns');
+    w.store.setBudget('a2', OWNER, 50, 'cheaper', iso(NOW));
+    expect(w.list().items.find((x) => x.id === 'budget-pace:a2')!.evidence).toContain('At the limit it moves to the cheapest model its source offers until the 1st');
     // Past mid-month an 80% budget is no longer news.
     expect(buildRecommendations(w.store, OWNER, { now: Date.parse('2026-10-20T12:00:00Z'), tz: 'UTC' }).items.some((x) => x.kind === 'budget-pace')).toBe(false);
     w.store.setBudget('machine', OWNER, 80, 'warn', iso(NOW));
@@ -462,6 +479,13 @@ describe('one cause, one item', () => {
     expect(items.find((x) => x.id === 'budget:a1')).toMatchObject({ proposalId: 'c_raise', action: { kind: 'confirm-card' } });
     expect(items.some((x) => x.id === 'card:c_raise')).toBe(false);
     expect(items.find((x) => x.id === 'card:c_warn')).toMatchObject({ kind: 'proposal' });
+    // A context limit too: the item's own number is the item, another stays a card.
+    card('c_other', 'set_context_cap', '/v1/agents/a1/context-cap', { tokens: 120_000 });
+    card('c_same', 'set_context_cap', '/v1/agents/a1/context-cap', { tokens: 150_000 });
+    items = w.list().items;
+    expect(items.find((x) => x.id === 'conversation:a1')).toMatchObject({ proposalId: 'c_same', action: { kind: 'confirm-card' } });
+    expect(items.some((x) => x.id === 'card:c_same')).toBe(false);
+    expect(items.find((x) => x.id === 'card:c_other')).toMatchObject({ kind: 'proposal' });
   });
 
   it('the quality guard\'s switch-back card is the switch-back item', () => {
@@ -849,6 +873,15 @@ describe('the routes', () => {
     expect(store.getAgent('stock')!.model).toBe('claude-opus-4-8');
     expect(store.listModelChanges({ agentId: 'stock', limit: 1 })[0]).toMatchObject({ via: 'guard' });
     expect(events(store, 'stock')).toHaveLength(1);
+  });
+
+  it('Not now pressed again on an item already put off (a second tab) is taken, not refused as gone', async () => {
+    const { f, store } = await app();
+    const now = Date.now();
+    store.setModelProfile('stock', steady(now), iso(now));
+    const notNow = () => f.inject({ method: 'POST', url: '/v1/recommendations/cheaper:stock/dismiss', headers: as(), payload: {} });
+    expect((await notNow()).statusCode).toBe(200);
+    expect((await notNow()).statusCode).toBe(200);
   });
 
   it('Not now: gone from the list until the cause changes; a spike\'s warning is cleared with it', async () => {

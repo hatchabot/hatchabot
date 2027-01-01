@@ -71,4 +71,3 @@ describe('new-device notices cannot be used to spam', () => {
     expect(sent.map((s) => s.to).sort()).toEqual([members[0]!.id, o.id].sort());
   }, 180_000);
 });
-

@@ -126,3 +126,6 @@ src/orchestrator/voice/voiceNetwork.ts
 
 # Transfer runs within one install. No scenario moves agents between control planes or sends an agent to a different account’s inbox.
 src/orchestrator/transfer/inbox.ts
+
+# No live scenario asks where the channels point or what is installed. The clean installs' area has scripts/release-target.sh, which says what a channel names.
+src/config/releaseCommands.ts

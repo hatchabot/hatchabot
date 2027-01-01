@@ -2,6 +2,25 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.214.0] — 2027-01-01
+
+### Upgrading
+
+- **Do not look at this upgrade with `hatchabot upgrade --dry-run`: on v2.213.0 and older that upgrades.** From this release on it only says what it would do.
+- No database steps and no new settings, and agents run on without a rebuild. A rollback to v2.213.0 needs nothing.
+- For scripts: `hatchabot upgrade`, `channels` and `versions` refuse an option that belongs to another command, and do nothing. Before, it was dropped without a word.
+
+### Added
+
+- **`hatchabot upgrade --dry-run`** says which release the upgrade would go to, whether it would be refused, and whether the machine would follow another channel from then on. It changes nothing.
+- **`hatchabot --version`** prints the release installed here; `hatchabot versions` also says in which folder.
+- **`hatchabot channels` works on every install.** It shows where stable, beta and latest point, what this machine runs and which channel it follows; `hatchabot channels all` lists every published release with its date. `channels` and `versions` take `--json`.
+- **The installer takes `--channel stable|beta|latest` or `--version vX.Y.Z`**, and refuses an option it does not know before it does anything. A channel or version as its first word, and `HATCHABOT_CHANNEL`, work as before. The installer at hatchabot.com has this once stable names this release.
+
+### Fixed
+
+- **`hatchabot upgrade --dry-run` upgraded**, and `hatchabot upgrade --version vX.Y.Z` went to the newest release of the machine's channel instead of the one named. The second is refused now: the version goes without an option, as in `hatchabot upgrade vX.Y.Z`.
+
 ## [2.213.0] — 2026-12-30
 
 ### Upgrading

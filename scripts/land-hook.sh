@@ -15,6 +15,7 @@
 #
 # Exit: 0 nothing found; 1 refused.
 set -euo pipefail
+unset CDPATH   # one of the caller's could take the next line to another checkout
 cd "$(dirname "$0")/.."
 die() { echo "✗ $1" >&2; exit 1; }
 for v in HOUSE_LAND_BASE HOUSE_LAND_HEAD HOUSE_LAND_BRANCH; do

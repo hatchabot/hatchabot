@@ -46,14 +46,19 @@ key that expired), not a bug. Say which it is.
 
 ```sh
 npm run -s typecheck
+npm run -s check:format
 npm run -s check:web
 npm run -s test:ui
 npm test
 ```
 
-A change is not done until all four pass. Chain them (`&&`), so one failure
+A change is not done until all five pass. Chain them (`&&`), so one failure
 stops the rest, after `set -o pipefail` when the output goes through a pipe,
 which hides a failure otherwise. In a fresh clone, `npm ci` first.
+
+`check:format` names each line that ends in a space or is indented with a
+tab, and the like (`scripts/check-format.mjs`). Code is laid out by hand: write
+as the file around it does, and run no formatter over it.
 
 `test:ui` runs the broad click-through with its stubbed API and four Chrome
 flows against an isolated server with the mock provider. To run just those
@@ -134,23 +139,27 @@ with `/* offers: … */`, the names other files may use of it, and
   dev repo's own runner) changes operators in ordinary rules
   (`scripts/nightly-mutants.mjs`) and, on Sundays, runs every public-access
   mutant. Red: a rule written in the last two weeks that no test checks, or a
-  guard nothing watches. It never changes a file that reaches the machine or the
-  network; keep it that way.
+  guard nothing watches; or, but on Sundays, no list of what earlier nights
+  reported, which is kept in GitHub's cache (start one by hand with `first`). It
+  never changes a file that reaches the machine or the network; keep it that way.
 - **Live tests, before promoting:** the gates and CI fake Docker, OpenClaw
   and the machines. After a release deploys to the main machine, run
   `node scripts/live.mjs due` and then `node scripts/live.mjs run <name>` for
-  each test it lists; commit `docs/live-test-runs.md`. `scripts/promote.sh`
-  refuses while any is due, but for one marked `notGating` (`telegram`). What
+  each test it lists; commit `docs/live-test-runs.md`. A channel does not move
+  forward while any is due, but for one marked `notGating` (`telegram`). What
   each proves and needs: `docs/live-tests.md`.
 - **Releasing:** `docs/releasing.md`. `scripts/release.sh X.Y.Z` tags the
-  version commit in the dev repo; once the release is published,
-  `scripts/promote.sh` moves a channel. Not `house release` or `house
-  promote`: they lack checks these two make, and refuse here (`house.toml`).
+  version commit in the dev repo; not `house release`, which refuses here
+  (HB-2248). Once the release is published, `house promote stable|beta vX.Y.Z`
+  moves a channel.
   - The CHANGELOG headings are `## [x.y.z] — YYYY-MM-DD`. It keeps the
     newest two series of 50 minor versions; older ones are in
     `docs/changelog/` (`node scripts/docs-archive.mjs changelog`, which
     `test/docsArchive.test.ts` asks for once a series is due).
-  - Moving a channel forward (`scripts/promote.sh`) checks CI first.
+  - Before a channel moves, `house promote` runs `scripts/promote-hook.sh`. It
+    asks for the release's page and `publish.toml`, and, going forward, the live
+    tests and CI. A move back needs `--back`. That, and going past a check,
+    needs a trailer that says why (docs/releasing.md, "Moving a channel").
 - **Lists a test enforces:**
   - a new API route is classified in `src/api/publicRoutes.ts` (and the table
     in `docs/public-access.md`), and has its line, with its class, in

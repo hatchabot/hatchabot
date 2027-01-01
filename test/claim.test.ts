@@ -1015,4 +1015,3 @@ describe('the owner claim never takes a known person (2026-09-25)', () => {
     expect(await claim({ expect: '555' })).toBe('555');
   });
 });
-

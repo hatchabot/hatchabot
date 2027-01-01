@@ -96,7 +96,7 @@ describe('scripts/build-runtime-image.sh (audit, 2026-10-29)', () => {
   it('reads the version in a version line longer than a pipe holds, first or last: never "not that version" (HB-2020)', () => {
     // The line's words were piped to `grep -q`, which goes at its first match: under pipefail the
     // sed still writing the rest died of SIGPIPE, and the image was taken for one that ran another
-    // OpenClaw and removed. The words are read whole first now, as promote.sh reads channels.json.
+    // OpenClaw and removed. The words are read whole first now, as promote.sh read channels.json.
     const tail = 'made-up-word '.repeat(20_000);
     for (const runs of [`OpenClaw 2026.9.8 ${tail}`, `OpenClaw ${tail}2026.9.8`]) {
       const w = world({ runs });

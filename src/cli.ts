@@ -85,11 +85,17 @@ Commands:
   accounts reset-password <user> [<new>]
                                Reset a password from the machine itself — the
                                way back in when the host owner is locked out.
-  upgrade [channel|vX.Y.Z]     Move this machine to the newest release on its
+  upgrade [channel|vX.Y.Z] [--dry-run]
+                               Move this machine to the newest release on its
                                channel (stable unless you chose another), or
                                to stable | beta | latest | an exact version —
                                which is also how you roll back. Restores the
                                previous release if the new one does not start.
+                               --dry-run: say what it would do, and do nothing
+  channels [all] [--json]      Where stable, beta and latest point now, and what
+                               this machine runs; all: every published release
+  versions [--json]            The release installed here (--version: the same
+                               in one line)
   doctor [--json]              Check this installation: Node, Docker, runtime
                                image, .env, database, service, control plane,
                                disk, backups, Tailscale — with the fix for
@@ -418,8 +424,11 @@ Release (this is the development machine):
                                docs/releasing.md). --publisher-copy-matches: publish.toml changed
                                since the last release, and the publisher's copy now matches it
   deploy [vX.Y.Z]              Put a release on this machine now (default: the newest published tag)
-  promote [vX.Y.Z] [channel]   New installs get it (default: what this machine runs → stable)
-  channels [all]               Where stable, beta and latest point, and every release`;
+  promote [vX.Y.Z] [channel]   New installs get it (default: what this machine runs → stable): house promote,
+                               run in the development checkout. --dry-run: what would move, and stop
+                               (it does not ask CI, the live tests or the release's page).
+                               --back --reason "<why>": to an older release
+  channels [all]               On this machine also the releases not published yet`;
 
 // `hatchabot list | head` must not crash when the pipe closes early.
 process.stdout.on('error', (err: NodeJS.ErrnoException) => {
@@ -911,8 +920,13 @@ export function pairingTargets<T extends { state?: string; role?: string; botUse
   return list.filter((a) => a.state === 'RUNNING' && (!a.role || a.role === 'owner') && (!!a.botUsername || !!a.otherChannels?.length));
 }
 
-const BOOL_FLAGS = new Set(['private', 'no-wait', 'yes', 'help', 'none', 'no-engine', 'overwrite', 'reuse-bot', 'rw', 'candidate', 'check', 'all', 'include-memory', 'drop-pin', 'build-image', 'host-owner', 'cli-token', 'outdated', 'required', 'dry-run', 'now', 'no-checkpoint', 'recover', 'public', 'no-telegram', 'print-id', 'rebuild', 'json', 'wait', 'quiet', 'draft-only', 'invited-only', 'other-key', 'no-recycle', 'run-elsewhere', 'publisher-copy-matches']);
-const VALUE_FLAGS = new Set(['repair-image', 'ref', 'kind', 'at-once', 'max-age', 'agents', 'base', 'email', 'from', 'host', 'label', 'lines', 'name', 'new-password', 'out', 'password', 'persona', 'profile', 'to', 'token', 'url', 'values', 'version', 'timeout', 'every', 'cron', 'tz', 'message', 'limit', 'token-days', 'sort', 'machine-gone']);
+const BOOL_FLAGS = new Set(['private', 'no-wait', 'yes', 'help', 'none', 'no-engine', 'overwrite', 'reuse-bot', 'rw', 'candidate', 'check', 'all', 'include-memory', 'drop-pin', 'build-image', 'host-owner', 'cli-token', 'outdated', 'required', 'dry-run', 'now', 'no-checkpoint', 'recover', 'public', 'no-telegram', 'print-id', 'rebuild', 'json', 'wait', 'quiet', 'draft-only', 'invited-only', 'other-key', 'no-recycle', 'run-elsewhere', 'publisher-copy-matches', 'back']);
+/**
+ * The commands about releases, with the options each has. Any other option was dropped and the command's script ran:
+ * `upgrade --dry-run` upgraded, and `upgrade --version vX` went to the newest (HB-2258). `--yes` is let by: they ask nothing.
+ */
+const SCRIPT_COMMANDS: Record<string, readonly string[]> = { upgrade: ['dry-run'], deploy: [], promote: ['back', 'reason', 'dry-run'], channels: ['json'], versions: ['json'], release: ['draft-only', 'publisher-copy-matches'] };
+const VALUE_FLAGS = new Set(['repair-image', 'ref', 'kind', 'at-once', 'max-age', 'agents', 'base', 'email', 'from', 'host', 'label', 'lines', 'name', 'new-password', 'out', 'password', 'persona', 'profile', 'to', 'token', 'url', 'values', 'version', 'timeout', 'every', 'cron', 'tz', 'message', 'limit', 'token-days', 'sort', 'machine-gone', 'reason']);
 
 export function parseArgs(argv: string[]) {
   const flags = new Map<string, string>();
@@ -1715,11 +1729,31 @@ export function fmtFleetUsage(f: any): string {
 }
 
 export async function main(argv = process.argv.slice(2)) {
+  // Alone it asks for this program's own release; `upgrade-image --version <X>` takes a value.
+  if (argv.length === 1 && (argv[0] === '--version' || argv[0] === 'version')) {
+    const { runningRelease, runningWords } = await import('./config/releaseCommands.js');
+    console.log(`hatchabot ${runningWords(runningRelease(repoDir()))}`);
+    return;
+  }
   const { flags, positional } = parseArgs(argv);
   const [cmd, ...rest] = positional;
   const devDir = process.env.HATCHABOT_DEV_DIR ?? configDefaults().HATCHABOT_DEV_DIR;
   if (!cmd || cmd === 'help' || flags.has('help')) {
     console.log(USAGE + (devDir ? MAINTAINER_USAGE : ''));
+    return;
+  }
+
+  const own = Object.hasOwn(SCRIPT_COMMANDS, cmd) ? SCRIPT_COMMANDS[cmd] : undefined;
+  const foreign = own && [...flags.keys()].find((f) => f !== 'yes' && !own.includes(f));
+  if (foreign) fail(`hatchabot ${cmd} has no option --${foreign}: nothing was done. hatchabot help lists what it takes.`);
+
+  // Where the channels point and what is installed here, for anyone. The development machine's
+  // `channels` is its own script: it marks the dev tags that are not published yet.
+  if (cmd === 'versions' || (cmd === 'channels' && (!devDir || flags.has('json')))) {
+    const { showChannels, showVersions } = await import('./config/releaseCommands.js');
+    if (cmd === 'versions') { showVersions(repoDir(), flags.has('json')); return; }
+    if (rest.length && (rest.length > 1 || rest[0] !== 'all')) fail(`hatchabot channels takes "all" or nothing, not "${rest.join(' ')}"`);
+    if (!showChannels(repoDir(), { all: rest[0] === 'all', json: flags.has('json') })) process.exitCode = 1;
     return;
   }
 
@@ -1729,6 +1763,7 @@ export async function main(argv = process.argv.slice(2)) {
   if (cmd === 'deploy' || cmd === 'promote' || cmd === 'channels' || cmd === 'release') {
     if (!devDir) fail(`"${cmd}" is for the machine Hatchabot is developed on. To update this machine: hatchabot upgrade`);
     const git = (dir: string, ...a: string[]) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    const { spawnSync } = await import('node:child_process');
     let argv: string[];
     if (cmd === 'release') {
       // Tagged in the dev repo; the publisher publishes it and GitHub's release workflow builds it
@@ -1746,14 +1781,25 @@ export async function main(argv = process.argv.slice(2)) {
       const tag = rest[0] ?? published[0];
       argv = [join(devDir, 'scripts', 'deploy-release.sh'), tag ?? fail('no release tags')];
     } else if (cmd === 'promote') {
-      // Default: what this machine runs — you promote what you have been running.
-      let tag = rest[0];
+      // Default: what this machine runs — you promote what you have been running. The two words go in either order, as house has them the other way round.
+      const channel = rest.find((w) => w === 'stable' || w === 'beta');
+      let tag = rest.find((w) => w !== channel);
+      if (rest.length > (channel ? 1 : 0) + (tag ? 1 : 0)) fail(`hatchabot promote takes a release and stable or beta, not "${rest.join(' ')}": nothing was done`);
+      const why = flags.get('reason')?.replace(/\s+/g, ' ').trim();
+      if (why !== undefined && !flags.has('back')) fail('--reason says why a channel goes back: it goes with --back. Nothing was done.');
+      if (why === '') fail('--reason needs words: why the channel goes back. Nothing was done.');
+      if (!existsSync(devDir)) fail(`HATCHABOT_DEV_DIR names ${devDir}, which is not there: it is the development checkout, where a channel is moved`);
       if (!tag) { try { tag = git(repoDir(), 'describe', '--tags', '--exact-match'); } catch { fail('this machine is not on a release — say which: hatchabot promote vX.Y.Z'); } }
-      argv = [join(devDir, 'scripts', 'promote.sh'), tag!, rest[1] ?? 'stable'];
+      // The shared command moves it; scripts/promote-hook.sh, which it runs, asks what a release here needs (HB-2249).
+      const r = spawnSync('house', ['promote', channel ?? 'stable', tag!, ...(['back', 'dry-run'] as const).filter((f) => flags.has(f)).map((f) => `--${f}`),
+        ...(why ? ['--trailer', `Rollback-Reason: ${why}`] : [])], { cwd: devDir, stdio: 'inherit' });
+      if (r.error) fail(`could not run the house command, which moves a channel (docs/releasing.md, "Channels"): ${r.error.message}`);
+      if (r.status) console.error(`A house command shown above is run in ${devDir}. Here, a move back is: hatchabot promote ${tag} ${channel ?? 'stable'} --back --reason "<why>"`);
+      process.exitCode = r.status ?? 1;
+      return;
     } else {
       argv = [join(devDir, 'scripts', 'channels.sh'), ...rest];
     }
-    const { spawnSync } = await import('node:child_process');
     const r = spawnSync('bash', argv, { stdio: 'inherit' });
     process.exitCode = r.status ?? 1;
     return;
@@ -1905,7 +1951,7 @@ export async function main(argv = process.argv.slice(2)) {
     // A shell script, not TypeScript: it checks out a different release of the
     // very code this process is running from, then restarts the service.
     const { spawnSync } = await import('node:child_process');
-    const r = spawnSync('bash', [join(repoDir(), 'scripts', 'upgrade.sh'), ...rest.slice(0, 1)], { stdio: 'inherit' });
+    const r = spawnSync('bash', [join(repoDir(), 'scripts', 'upgrade.sh'), ...rest.slice(0, 1), ...(flags.has('dry-run') ? ['--dry-run'] : [])], { stdio: 'inherit' });
     process.exitCode = r.status ?? 1;
     return;
   }

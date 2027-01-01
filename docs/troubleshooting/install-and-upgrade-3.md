@@ -502,3 +502,12 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** for no network behind a proxy, set `https_proxy` (and `HTTPS_PROXY`) in the environment the upgrade or the timer runs in; for GitHub's limit, wait until the time it says, or name the release (`hatchabot upgrade vX.Y.Z`); for an answer not taken or a tag origin has not got, try again later. For a refusal: `git -C <install> remote set-url origin https://github.com/OWNER/REPO.git` (one URL, a GitHub form), or unset `HATCHABOT_SLUG`, or follow stable (`hatchabot upgrade stable`), or name a version; a private repository's checkout cannot follow latest (it is asked without a token), so follow stable or name a version there. A timer left on latest by an older release's refused upgrade: `hatchabot upgrade stable`. The release named is checked out by its tag, never by a branch of the same name.
 - **Fixed in:** `v2.211.0` (HB-1958).
 - **Code:** `scripts/release-latest.sh` — `origin_slug`, `github_get`, `published_latest`, `fetch_release`, `none_above`, `rl_waiting`, `rl_keep_wait`, `rl_check`; `scripts/release-target.sh` — `newest`, `latest_of`, `reader`, `HATCHABOT_RELEASE_CHECKOUT`, `ABOVE`; `scripts/follow-channel.sh` — `RT_WORDS`, `RUNNING`; `scripts/upgrade.sh` — `unname`; `scripts/upgrade-helpers.sh` — `checkout_recorded`, `release_ref`
+
+### `hatchabot upgrade --dry-run` upgraded, or `hatchabot upgrade --version vX.Y.Z` went to another release
+
+- **Symptom:** `hatchabot upgrade` with an option, such as `--dry-run`, `--check` or `--version vX.Y.Z`, upgraded to the newest release on the machine's channel, with no word about the option. Since the fix `--dry-run` says what the upgrade would do and changes nothing, and any other is refused: "hatchabot upgrade has no option --version: nothing was done".
+- **Check:** `hatchabot --help` lists what `upgrade` takes: a channel or a version, and, once the fix is there, `--dry-run`.
+- **Cause:** the command line knew these options from other commands, and passed only the channel or version on to `scripts/upgrade.sh`.
+- **Fix:** name the release with no option: `hatchabot upgrade vX.Y.Z`, which is also how to go back to the one you had. Before the fix, do not use `--dry-run` with it.
+- **Fixed in:** `v2.214.0` (HB-2258)
+- **Code:** `src/cli.ts` — `SCRIPT_COMMANDS`, `parseArgs`; `scripts/upgrade.sh` — `DRY`

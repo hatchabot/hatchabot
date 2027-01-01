@@ -11,7 +11,7 @@
  * So the door is reached through a container instead:
  *
  *     agent ──► doorman:8091 ──► host.docker.internal:<ops port>   (tools + AI)
- *      ▲                                                            
+ *      ▲
  *      └──── doorman:18790 ◄── 127.0.0.1:<gateway port> on the host (console)
  *
  * The doorman runs no agent code: it is a fixed pair of TCP forwards with no

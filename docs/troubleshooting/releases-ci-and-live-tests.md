@@ -35,9 +35,9 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 - **Check:** Run `git diff HEAD -- scripts/live.mjs` in the promotion checkout and check whether the file exists.
 - **Cause:** The checkout is incomplete. The file may be missing, truncated or locally modified. Older promotion scripts could accept a missing or empty checker.
-- **Fix:** Restore the checker from the checkout's commit and retry the promotion.
+- **Fix:** Restore the checker from the checkout's commit and retry the promotion. `house promote` refuses any uncommitted change to a tracked file, this one included, before it runs `scripts/promote-hook.sh`.
 - **Fixed in:** `v2.210.0` (HB-1894).
-- **Code:** `scripts/promote.sh` — `live_gate`.
+- **Code:** `scripts/promote-hook.sh` — `live_gate`; `scripts/live.mjs`.
 
 ### The live gate reports “Cannot check live-test history”
 
@@ -89,16 +89,16 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** a promote made with `HATCHABOT_PROMOTE_IGNORE_PENDING=1` or `HATCHABOT_PROMOTE_IGNORE_WAITING=1` is in that log as `Promote vX.Y.Z to stable` and no more, though docs/releasing.md calls it the record of every check skipped.
 - **Check:** `git log --format=%B -- channels.json`: a promote that skipped CI or the live tests has a `Not checked: …` line, one that used only those two has none.
 - **Cause:** the two overrides were printed on the screen and written down nowhere.
-- **Fix:** upgrade the checkout: the promote commit's message names them too, and why when `HATCHABOT_PROMOTE_REASON` says it. What an earlier promote went past cannot be read back from the log.
+- **Fix:** upgrade the checkout: the promote commit's message names them too, and why when `HATCHABOT_PROMOTE_REASON` says it. What an earlier promote went past cannot be read back from the log. Neither override is left since `house promote` replaced the script (2026-12-31): it does not wait for either, and a check it goes past is a trailer with its reason in the commit's message (`git log --format='%h %s%n%(trailers:only)' -- channels.json`).
 - **Fixed in:** `v2.212.0` (HB-2126).
-- **Code:** `scripts/promote.sh` — `pending_gate`, `waiting_refusal`, `SKIPPED`
+- **Code:** `scripts/promote-hook.sh` — `why`, `HOUSE_PROMOTE_TRAILERS`; `docs/releasing.md` — `Going past a check takes a reason`
 
 ### The `stable` channel (and the image `:stable`) went back to an older release after a promote
 - **Check:** `gh api 'repos/hatchabot/hatchabot/commits?path=channels.json' --jq '.[0:3][] | .commit.message'` shows a `Release vX.Y.Z` commit after the `Update channels` one, and `channels.json` on the public main names the older release; the Promote images run for that push says "(a rollback)". A promote run again says `⚠ The public repo had this channels.json once and has lost it since` and makes a fast-lane tag: `git ls-remote --tags origin 'refs/tags/channels-*'` lists a `channels-<UTC time>` tag from the time it ran. One that made the tag with no warning is HB-0502, or HB-2018 when the public main last had that file more than 500 changes of its `channels.json` ago (`git fetch public main && git log --oneline FETCH_HEAD -- channels.json | wc -l`). One that said `✓ stable → vX.Y.Z is waiting for the publisher (the fast-lane tag channels-… asks for this channels.json)` and made no tag, though the public main has that tag's `Update channels` commit (`git log --grep='^Update channels$' --format='%h %ad' FETCH_HEAD`) with more than 2000 commits after it, is HB-2018. One that stopped with `origin/main's channels.json does not say stable → vX.Y.Z` although `git show origin/main:channels.json` names it (and made no tag) is HB-0502.
 - **Cause:** a release tagged before the promote went out after it, with its own tree and so its own older `channels.json`; promote-images.yml took the change for a rollback and moved `:stable` back. HB-0502: promote.sh piped text into `grep -q` under `pipefail`, and when grep found the line early and stopped reading, the command still writing could die of SIGPIPE, which read as no match. A promote run again then missed that the public repo had had the file and gave no warning (it still made the fast-lane tag), or misread `channels.json` on main and refused a promote that had landed, before making its fast-lane tag. HB-2018: it looked for that file only in the last 500 changes of the public repo's `channels.json`, so one older than that gave no warning either; and it looked for the publisher's `Update channels` commits only among the public main's newest 2000 commits, so with more than that since, a fast-lane tag long published read as still to come, and the promote said it was waiting for the publisher and asked nothing.
-- **Fix:** upgrade the checkout, then run `scripts/promote.sh <tag> stable` again: it sees the public repo lost the file and asks the publisher once more. It does the same when no fast-lane tag was made: main already names the release, so it only makes the tag. Since the fix, promote.sh refuses while such a release is waiting to publish, release.sh refuses to tag a commit whose `channels.json` is behind, and promote-images.yml refuses a backwards move that is not a fast-lane commit. The publisher itself still carries the tag's `channels.json` in a release (a publish-kit bug, reported to the kit).
+- **Fix:** upgrade the checkout, then run `house promote stable <tag>` again: it sees that the public repo's file is behind and asks the publisher once more. It does the same when no fast-lane tag was made: main already names the release, so it only makes the tag. A release can no longer put a channel back: since kit-v15 (2026-12-06) the publisher keeps the public repo's `channels.json` when it publishes one. release.sh also refuses to tag a commit whose `channels.json` is behind, and promote-images.yml refuses a backwards move that is not a fast-lane commit.
 - **Fixed in:** `v2.164.2`; the missing warning and the refused fast-lane tag: `v2.211.0` (HB-0502); the file and the publisher's commits looked for in the whole history: `v2.211.0` (HB-2018).
-- **Code:** `scripts/promote.sh` — `pending_gate`, `waiting_tag`, `fast_lane`; `scripts/release-check.sh`; `.github/workflows/promote-images.yml` — `plan`
+- **Code:** `docs/releasing.md` — `After a promotion`; `scripts/promote-hook.sh` — `MOVES`; `scripts/release-check.sh` — `channels.json`; `.github/workflows/promote-images.yml` — `plan`
 
 ### The pull request looks green but `house land` says a check is "required, not there yet", "required, but skipped" or that its workflow "ended without it"
 - **Check:** compare `checks` under `[land]` in `house.toml` with the jobs of the pull request's newest runs: `test`, `ui`, `secrets` and `upgrade` of `CI`, `kit-checks` in its own workflow, and `doctor` of `house`, each passed. A skipped `privacy` job is expected in the private repo.
@@ -180,16 +180,23 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### `house land` says "GitHub refused to close the pull request, so it is still open"
 - **Check:** `gh pr list --repo cksci/hatchabot-dev --state open` lists the `land/…` pull request.
 - **Cause:** a check failed, and GitHub did not take the request to close it (an outage, a token without the right). Nothing merges it by itself.
-- **Fix:** close it with the command in the message, then fix, commit and land again. For a promote, `scripts/promote.sh` has taken its commit back: close the pull request before running it again, or two of them ask for the same change.
+- **Fix:** close it with the command in the message, then fix, commit and land again. For a promote, `house promote` has taken its commit back off local `main`: close the pull request before running it again, or two of them ask for the same change.
 - **Fixed in:** `v2.168.0`
-- **Code:** `scripts/promote.sh` — `take_back`
+- **Code:** `docs/releasing.md` — `How a promotion ends, and what to do then`; `house.toml` — `checks`
 
-### `scripts/promote.sh` says "The promote landed …, but this clone could not follow"
+### `scripts/promote.sh` says "The promote landed …, but this clone could not follow", or `house promote` says "The promotion landed. Bring local main to it, then run this again: it tags."
 - **Check:** `git fetch origin && git show origin/main:channels.json` names the release for that channel; `git status` says where the clone stands.
 - **Cause:** the pull request merged, and `git pull --rebase` afterwards failed here (no network at that moment, or a rebase stopped half-way). The fast-lane tag was not made, so the public repo has not changed.
-- **Fix:** `git pull --rebase` (finish or abort a rebase `git status` names first), then the same `scripts/promote.sh` command again: it finds the channel on `main` and only makes the tag.
+- **Fix:** `git pull --rebase` (finish or abort a rebase `git status` names first), then the same `house promote` command again (`scripts/promote.sh` on a checkout that still has it): it finds the channel on `main` and only makes the tag.
 - **Fixed in:** —
-- **Code:** `scripts/promote.sh` — `take_back`, `THERE`
+- **Code:** `docs/releasing.md` — `How a promotion ends, and what to do then`
+
+### `house promote` says "The promote hook failed (bash scripts/promote-hook.sh: exit 1). Nothing was pushed.", or exit 4
+- **Check:** the `✗` line above that message says which check refused. `git log -1` and `channels.json` are as they were.
+- **Cause:** `house promote` runs this repository's own checks (`scripts/promote-hook.sh`) before it moves a channel, and one of them refused: the release has no published page on the public repo, or no `release-manifest.json`; a live test is due; CI failed on the release, here or on the public repo, or has no run for its commit; or a move back gives no reason. Exit 4 is `publish.toml`: it changed since the last release tag, and the publisher holds the promotion's tag to its own copy. `house promote` itself exits 2 for each. `--dry-run` does not run the hook, so it can pass where the promotion is refused.
+- **Fix:** do what the `✗` line says: wait for the Release run, run and land the live tests (`node scripts/live.mjs due`), or fix CI and release again. To go past a check, say why in a trailer, which is kept in the commit's message: `--trailer 'Skip-Live-Tests: <why>'`, `--trailer 'Skip-CI: <why>'`; a move back needs `--back --trailer 'Rollback-Reason: <why>'`. A trailer with no words after the colon does not count. For exit 4, release first, or have the owner change the publisher's copy, then add `--trailer 'Publisher-Copy-Matches: <why>'`. The release's page has no trailer. The `HATCHABOT_PROMOTE_*` variables of the old script do nothing.
+- **Fixed in:** — (these are its checks, not a fault)
+- **Code:** `scripts/promote-hook.sh` — `Rollback-Reason`, `live_gate`, `ci_gate`; `scripts/publisher-copy.sh` — `publisher_copy_check`; `docs/releasing.md` — `Moving a channel`
 
 ### The `core-features` live test or the candidate gate says "it searched with gemini, not brave", or names a plugin that "is not installed on the agent" or "is no longer part of this OpenClaw"
 - **Check:** the line names the plugin. For a search: the agent's **Test web search** (Advanced tab) says who answered. For a plugin: `openclaw plugins list --json` in the agent lists what it has, and the image's `org.hatchabot.plugins` and `org.hatchabot.channels` labels say what it carries.
@@ -435,3 +442,10 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** make the release's OpenClaw the install's default image (docs/releasing.md, "Trying a newer OpenClaw"), then run the tests that are due again and commit the record.
 - **Fixed in:** `v2.212.0` (HB-2121).
 - **Code:** `scripts/live.mjs` — `dueAndNewer`, `shippedOpenclaw`, `openclawWarning`
+
+### `house promote` says "Local main has 1 commit(s) that have not landed. Land them." and refuses every channel
+- **Check:** `git log --oneline origin/main..main` shows one commit, `Promote vX.Y.Z to …`, and an earlier `house promote` ended with exit 3 (it stopped waiting for its pull request).
+- **Cause:** that commit stays on local `main` until its pull request merges. When a check of the pull request failed, or it was closed, it never does.
+- **Fix:** do not run `house land`: it would open a second pull request. If the pull request can still merge, wait for that, then `git pull --rebase` and the same `house promote` again. If not, `gh pr close <it> --delete-branch`, `git fetch origin`, make sure the commit above is the only one, `git reset --keep origin/main`, and promote again.
+- **Fixed in:** — (the shared command works so; this is the way on)
+- **Code:** `docs/releasing.md` — `How a promotion ends, and what to do then`

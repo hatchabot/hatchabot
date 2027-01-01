@@ -389,7 +389,7 @@ RUNS="$(sed -n 1p <<<"$RUNS")" || RUNS=""
 # Its words read whole, then looked in: piped to grep -q, which goes at its
 # first match, the sed still writing a long line's rest died of SIGPIPE under
 # pipefail, and the image read as running another version (HB-2020; HB-0502
-# in promote.sh).
+# in the promote script).
 # A read that fails is no version, as before: the image is not used (not an
 # exit under set -e that left it).
 RUN_WORDS="$(tr -s ' \t' '\n\n' <<<"$RUNS" | sed -e 's/^[(v]*//' -e 's/[),;:]*$//')" || RUN_WORDS=""

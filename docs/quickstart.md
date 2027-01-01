@@ -140,6 +140,9 @@ keeps the data), or both will fight over the same Telegram bots.
 hatchabot upgrade              # the newest release on your channel (stable unless you chose another)
 hatchabot upgrade beta         # switch channel: stable | beta | latest — remembered (the channel timer follows it too)
 hatchabot upgrade v2.31.3      # exactly that release — also how you roll back
+hatchabot upgrade --dry-run    # what any of these would do, and nothing else
+hatchabot --version            # the release installed here
+hatchabot channels             # where stable, beta and latest point (all: every release; --json)
 ```
 
 If the new release does not come up, the previous one is restored. A channel

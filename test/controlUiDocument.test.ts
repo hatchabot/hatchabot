@@ -99,4 +99,3 @@ it('negotiates a 16 KiB list of encodings in under 50 ms of CPU time', () => {
   const worst = 'a' + ' '.repeat(16 * 1024) + 'x';
   expect(cpuMs(() => consoleAssetRepresentation(copy, 'app.js', worst), 50)).toBeLessThan(50);
 });
-

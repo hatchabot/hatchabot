@@ -462,6 +462,8 @@ describe('the daily trend point (review, 2026-09-29)', () => {
     store.addTokenSample('kitchen', 'sub', '2026-09-28T09:00:00.000Z', 1150);   // +50 on the 28th
     snapshotDailyUsage(store, Date.parse('2026-09-28T09:05:00.000Z'));
     expect(store.listUsageSnapshots(OWNER, 30).map((s) => [s.day, s.totalTokens, s.usedTokens])).toEqual([['2026-09-27', 1100, 100], ['2026-09-28', 1150, 50]]);
+    // Its tokens by how they are paid for, as a point made on the day has them.
+    expect(store.listUsageSnapshots(OWNER, 30)[0]!.byBilling).toEqual({ included: 1100, api: 0, local: 0 });
   }));
 });
 

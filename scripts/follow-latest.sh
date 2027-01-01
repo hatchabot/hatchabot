@@ -6,7 +6,7 @@
 #   scripts/follow-latest.sh --uninstall
 #
 # Tagging makes a release `latest`; new installs still take `stable`, which moves
-# only with promote.sh. This is for the machine you develop on: it runs every
+# only with house promote. This is for the machine you develop on: it runs every
 # release first, so a bad one surfaces here before anyone else can install it.
 #
 # Deploys go through deploy-release.sh — health check and automatic rollback.

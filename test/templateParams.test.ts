@@ -1708,6 +1708,17 @@ describe('10th audit regressions', () => {
     expect(store.getAgent('a1')!.paramFiles?.agents).toBe(near);
   });
 
+  it("a master's playbook over the core-file limit already is refused with the size it may be, nothing written", async () => {
+    const over = 'x'.repeat(MAX_FILE_BYTES + 1);
+    const files = new Map([['AGENTS.md', over]]);
+    const { store, merge } = await mergeWorld(files);
+    const res = await merge();
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error).toBe("The master's AGENTS.md is over 256KB — trim it before merging more.");
+    expect(files.get('AGENTS.md')).toBe(over);
+    expect(store.listProposals('a1').map((p) => p.id)).toEqual(['pm1']);
+  });
+
   it('deleting a master scrubs its pending proposals', async () => {
     const { store } = await world();
     store.insertProposal({ id: 'ps1', masterAgentId: 'a1', childAgentId: 'kidY', childName: 'Kid', text: 'text' });

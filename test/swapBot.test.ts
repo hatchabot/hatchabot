@@ -112,4 +112,3 @@ describe('use-case walk-through (2026-09-27)', () => {
     expect((await own.f.inject({ method: 'GET', url: `/v1/agents/${own.id}/bot-token`, headers: { 'x-hatchabot-owner': 'user-member' } })).statusCode).toBe(200);
   });
 });
-

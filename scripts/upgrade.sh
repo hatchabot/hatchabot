@@ -5,6 +5,7 @@
 #   hatchabot upgrade              # along the channel it was installed on (stable by default)
 #   hatchabot upgrade beta         # switch channel (stable | beta | latest) and upgrade
 #   hatchabot upgrade v2.31.3      # exactly that release — also how you roll back
+#   hatchabot upgrade --dry-run    # what any of these would do, and nothing else
 #
 # Same resolution as the installer: stable and beta are named in channels.json
 # on main, latest is the newest release GitHub has published
@@ -173,7 +174,14 @@ trap 'hold_signals; exit 130' INT; trap 'hold_signals; exit 143' TERM; trap 'hol
 CHANNEL_FILE="$DIR/data/channel"; USER_CHANNEL_FILE="$HOME/.config/hatchabot/channel"; PER_INSTALL_FROM=v2.169.0
 remembered_channel() { local f; for f in "$CHANNEL_FILE" "$USER_CHANNEL_FILE"; do [ -f "$f" ] && { tr -d '[:space:]' < "$f"; return 0; }; done; return 0; }
 file_channel() { if [ -f "$1" ]; then tr -d '[:space:]' < "$1"; fi; }
-ARG="${1:-}"
+ARG=""; DRY=0
+for a in "$@"; do
+  case "$a" in
+    --dry-run) DRY=1 ;;
+    -*) echo "upgrade.sh has no option $a: nothing was done."; exit 2 ;;
+    *) [ -n "$ARG" ] || ARG="$a" ;;
+  esac
+done
 CHANNEL="$ARG"
 [ -n "$CHANNEL" ] || CHANNEL="$(remembered_channel)"
 CHANNEL="${CHANNEL:-stable}"
@@ -187,6 +195,37 @@ BUNDLED=0; { [ -f BUNDLE.json ] || [ -f .swapping ]; } && [ ! -d .git ] && BUNDL
 vernewer() { printf '%s\n%s\n' "$1" "$2" | sed 's/-/~/' | sort -V | tail -1 | sed 's/~/-/'; }
 NOTED=0   # 1 once this run wrote the rollback's note for an older release (mark_rolled_back)
 PUT_PATH=""; PUT_ERR=""   # what put_line and put_dir say
+
+# --dry-run ends here, before the channel is written down, the lock and the
+# repairs: it looks the release up as the upgrade does (a checkout fetches the
+# releases' tags for that) and says what the upgrade would do (HB-2257). Its
+# exit codes are the upgrade's: 0, 2 it would refuse, 3 it could not find out.
+if [ "$DRY" = 1 ]; then
+  DRY_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/hatchabot/upgrade-$(printf %s "$DIR" | cksum | cut -d' ' -f1)"
+  [ ! -d "$DRY_STATE.lock.d" ] || echo "Another upgrade of $DIR holds its lock ($DRY_STATE.lock.d): this may be out of date when it ends."
+  if [ -e .swapping ] || [ -e "$DRY_STATE.from" ]; then echo "An upgrade was cut off here before: the next one repairs that first."; fi
+  DRC=0; TARGET="$(HATCHABOT_RELEASE_CHECKOUT= "$DIR/scripts/release-target.sh" "$CHANNEL")" || DRC=$?
+  [ "$DRC" != 1 ] || exit 2
+  [ "$DRC" = 0 ] && [ -n "$TARGET" ] || { echo "Could not find which release $CHANNEL names now — try again later."; exit 3; }
+  if [ "$BUNDLED" = 1 ]; then CUR="$(sed -nE 's/.*"tag":"([^"]+)".*/\1/p' BUNDLE.json 2>/dev/null || true)"
+  else CUR="$(git describe --tags --exact-match 2>/dev/null || git rev-parse --short HEAD)"; fi
+  CUR="${CUR:-an unfinished release}"
+  WOULD=1
+  if [ "$CUR" = "$TARGET" ]; then WOULD=0; echo "Already on $TARGET ($CHANNEL): there is nothing to upgrade."
+  elif [[ "$CHANNEL" != v[0-9]* ]] && [[ "$CUR" == v* ]] && [ "$(vernewer "$CUR" "$TARGET")" = "$CUR" ]; then
+    WOULD=0; echo "On $CUR, which is newer than $CHANNEL ($TARGET): there is nothing to upgrade. Name a version to go back."
+  elif [ "$BUNDLED" = 0 ] && [ -n "$(git --no-optional-locks status --porcelain)" ]; then
+    echo "Would refuse to go from $CUR to $TARGET ($CHANNEL): $DIR has local changes. Nothing was changed."; exit 2
+  fi
+  [ "$WOULD" = 0 ] || echo "Would upgrade $CUR → $TARGET ($CHANNEL)."
+  FOLLOWS="$(remembered_channel)"; FOLLOWS="${FOLLOWS:-stable}"
+  case "$ARG" in
+    v[0-9]*) [ "$FOLLOWS" = "$ARG" ] || echo "Would pin this machine to $ARG: automatic upgrades pause until a channel is named (it follows $FOLLOWS now)." ;;
+    ?*) [ "$FOLLOWS" = "$ARG" ] || echo "Would follow $ARG from then on (it follows $FOLLOWS now)." ;;
+  esac
+  echo "Nothing was changed (--dry-run)."
+  exit 0
+fi
 
 # A channel asked for by name is remembered, so the next plain upgrade follows it
 # — even when there is nothing to install today. Not when the channel timer

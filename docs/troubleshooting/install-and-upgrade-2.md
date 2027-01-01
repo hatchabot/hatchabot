@@ -409,9 +409,9 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### Releasing: the publisher's issue "hatchabot: vX.Y.Z: the gate could not finish" says "the candidate's publish.toml differs from the publisher's copy (exclude)"
 - **Check:** the issue in `cksci/publisher` names `publish.toml` and the keys that differ (`exclude`, `wait_hours`, …); in the dev clone, `git diff <the last release that published> vX.Y.Z -- publish.toml` shows a change since. `kit preflight hatchabot --tag vX.Y.Z` (the owner runs it: it reads the publisher's copy) says the same before a tag. A fast-lane tag says it as `channels-…: fast lane could not finish`.
 - **Cause:** the publisher keeps its own copy of `publish.toml` (`projects/hatchabot.toml` in `cksci/publisher`), and its gate requires the tagged commit's `publish.toml` to equal it, compared as parsed TOML. A change landed in the dev repo alone (for v2.191.0, a path added to `exclude`) never reaches the copy, so the tag stays incomplete on every run until the owner changes it. Nothing before the tag said so: neither this machine nor the dev repo's token can read the copy, and `scripts/release.sh` compared nothing.
-- **Fix:** the owner sets `projects/hatchabot.toml` on `cksci/publisher`'s `main` to the tag's `publish.toml` (`git show vX.Y.Z:publish.toml`), then waits for the next publisher run or starts one (`gh workflow run publish.yml -R cksci/publisher`): the gate finishes and the release's wait starts. Before changing the copy, let any older release still waiting publish: a changed copy strands every candidate gated under the old one (publish kit backlog B-010) until a newer release publishes and supersedes it. Since the fix, `scripts/release.sh` stops before tagging, with exit 4 and `✗ publish.toml at <sha> has changed since vA.B.C, the last release tag`, and prints the file to set the copy to and the releases and fast-lane tags still waiting; once the copy matches, run `scripts/release.sh X.Y.Z --publisher-copy-matches`. `scripts/promote.sh` stops the same way before a fast-lane tag (`HATCHABOT_PROMOTE_PUBLISHER_COPY_MATCHES=1` goes on). docs/releasing.md, "A change to `publish.toml`", has the order.
+- **Fix:** the owner sets `projects/hatchabot.toml` on `cksci/publisher`'s `main` to the tag's `publish.toml` (`git show vX.Y.Z:publish.toml`), then waits for the next publisher run or starts one (`gh workflow run publish.yml -R cksci/publisher`): the gate finishes and the release's wait starts. Before changing the copy, let any older release still waiting publish: a changed copy strands every candidate gated under the old one (publish kit backlog B-010) until a newer release publishes and supersedes it. Since the fix, `scripts/release.sh` stops before tagging, with exit 4 and `✗ publish.toml at <sha> has changed since vA.B.C, the last release tag`, and prints the file to set the copy to and the releases and fast-lane tags still waiting; once the copy matches, run `scripts/release.sh X.Y.Z --publisher-copy-matches`. `house promote` is stopped the same way, by `scripts/promote-hook.sh`, before anything lands (`--trailer 'Publisher-Copy-Matches: <why>'` goes on). docs/releasing.md, "A change to `publish.toml`", has the order.
 - **Fixed in:** `v2.192.0`
-- **Code:** `scripts/publisher-copy.sh` — `publisher_copy_check`, `PUBLISHER_COPY_MATCHES`, `publisher_copy_clear`; `scripts/release.sh` — `--publisher-copy-matches`; `scripts/promote.sh` — `copy_check`, `HATCHABOT_PROMOTE_PUBLISHER_COPY_MATCHES`
+- **Code:** `scripts/publisher-copy.sh` — `publisher_copy_check`, `PUBLISHER_COPY_MATCHES`, `publisher_copy_clear`; `scripts/release.sh` — `--publisher-copy-matches`; `scripts/promote-hook.sh` — `Publisher-Copy-Matches`
 
 ### Releasing: the publisher blocked a release for a fingerprint hit across two lines (`path:N-N+1`)
 - **Check:** the publisher's issue for the release names a fingerprint hit at two lines in a row, such as `docs/features.md:9-10`, and the release passed `scripts/release.sh`'s own privacy check.
@@ -427,31 +427,31 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.174.0`
 - **Code:** `scripts/privacy-check.mjs` — `tailnetValues`, `seenMachinesFile`
 
-### `scripts/promote.sh`: "vX.Y.Z is not published yet (the public repo has no such tag)"
+### `scripts/promote.sh`: "vX.Y.Z is not published yet (the public repo has no such tag)", or `house promote`: "vX.Y.Z is not published"
 - **Check:** `git ls-remote --tags public refs/tags/vX.Y.Z` prints nothing.
 - **Cause:** only a published release can be moved to a channel, and the publisher has not pushed it yet (above). The publisher's fast lane would refuse a `channels.json` naming it.
-- **Fix:** wait until it is published (`./scripts/channels.sh` no longer marks it `not-published`), then promote it.
+- **Fix:** wait until it is published (`./scripts/channels.sh` no longer marks it `not-published`), then promote it. `house promote`, which has replaced the script, says the same when GitHub did not answer: try again. When the tag is there and its release page is not, `scripts/promote-hook.sh` refuses until the public repo's Release run has published it.
 - **Fixed in:** `v2.164.0`
-- **Code:** `scripts/promote.sh` — `PUB_TAG`
+- **Code:** `docs/releasing.md` — `Moving a channel`; `scripts/promote-hook.sh` — `REL`; `scripts/channels.sh` — `not-published`
 
 ### `scripts/promote.sh`: "CI failed on vX.Y.Z" right after "CI for vX.Y.Z is still running — waiting for it…", though the run passes
 - **Check:** `gh run list --repo cksci/hatchabot-dev --workflow ci.yml --limit 3` shows the run in progress or passed; `gh run watch <id>` fails with "Resource not accessible by personal access token"; `gh auth status` shows a `github_pat_` token.
 - **Cause:** promote waited with `gh run watch`, which reads the check-run annotations that a fine-grained token cannot read (HTTP 403); its failure was taken for a failed run. `scripts/release-check.sh` had the same wait and was fixed in v2.166.1.
-- **Fix:** upgrade the checkout: promote now polls the run listing until the run finishes (up to `HATCHABOT_CI_WAIT_SECS`, 45 minutes), as release-check does. On an older checkout, wait until the run has passed, then promote again.
+- **Fix:** upgrade the checkout: promote now polls the run listing until the run finishes (up to `HATCHABOT_CI_WAIT_SECS`, 45 minutes), as release-check does. `scripts/promote-hook.sh`, which `house promote` runs, waits the same way. On an older checkout, wait until the run has passed, then promote again.
 - **Fixed in:** `v2.168.0`
-- **Code:** `scripts/promote.sh` — `ci_gate`, `HATCHABOT_CI_WAIT_SECS`
+- **Code:** `scripts/promote-hook.sh` — `ci_gate`, `ci_runs`, `HATCHABOT_CI_WAIT_SECS`
 
 ### `scripts/release.sh` or `scripts/promote.sh`: "No remote 'public' for the public repo"
 - **Check:** `git remote -v` lists no `public`.
 - **Cause:** a clone made before the dev repo, or a fresh clone of the dev repo: the scripts read the public repo (tags, `channels.json`) through a read-only remote.
-- **Fix:** `git remote add --no-tags public https://github.com/hatchabot/hatchabot.git && git remote set-url --push public DISABLED`.
+- **Fix:** `git remote add --no-tags public https://github.com/hatchabot/hatchabot.git && git remote set-url --push public DISABLED`. `house promote`, which has replaced `scripts/promote.sh`, is not stopped by this: it asks GitHub for the public repo that `publish.toml` names, as `scripts/promote-hook.sh` does.
 - **Fixed in:** `v2.164.0`
-- **Code:** `scripts/release.sh` — `HATCHABOT_PUBLIC_REMOTE`; `scripts/promote.sh` — `HATCHABOT_PUBLIC_REMOTE`
+- **Code:** `scripts/release.sh` — `HATCHABOT_PUBLIC_REMOTE`; `scripts/promote-hook.sh` — `HATCHABOT_PUBLIC_REMOTE`, `public_ci`
 
-### After `scripts/promote.sh`, the channel moved but the runtime image's `:stable` (or `:beta`) did not (before v2.164.0: "Moving the image :stable failed")
+### After a promote, the channel moved but the runtime image's `:stable` (or `:beta`) did not (before v2.164.0: "Moving the image :stable failed")
 - **Check:** the public repo's Actions → Promote images: a run for the `Update channels` push failed, or none ran yet because the publisher has not copied `channels.json` (the public `channels.json` still names the old release).
 - **Cause:** the image alias moves on the public repo, when the publisher's fast lane pushes `channels.json`; a release made before `release-manifest.json` has no image to move by digest. A move fails on a registry error, a missing attestation, or a `:vX.Y.Z` that names another digest (the run says which).
-- **Fix:** wait for the fast lane (start a publisher run to go sooner). A failed move: Actions → Promote images → Run workflow, with the version and the alias (and "allow backwards" for a rollback).
+- **Fix:** wait for the fast lane (start a publisher run to go sooner). When a publisher run has ended and the public `channels.json` still names the old release, run the same `house promote` again: it asks the publisher once more. A failed move: Actions → Promote images → Run workflow, with the version and the alias (and "allow backwards" for a rollback).
 - **Fixed in:** `v2.164.0`
 - **Code:** `.github/workflows/promote-images.yml` — `plan`, `allow_backwards`
 

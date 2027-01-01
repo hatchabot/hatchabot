@@ -17,13 +17,13 @@ They run **before a release reaches anyone else**:
    The batch selects its release once and passes it to every child. An
    install-based child checks the serving version before starting and again
    before recording a pass. A deploy during the batch can make the batch fail.
-4. Promote. `scripts/promote.sh` refuses while any test is due for the tag,
-   except one marked `notGating` in `scripts/live.mjs` (`telegram`), which
-   `due` still lists and `run-due` still runs. `HATCHABOT_PROMOTE_IGNORE_LIVE=1`
-   overrides the gate, as `HATCHABOT_PROMOTE_IGNORE_CI=1` does for CI; a
-   rollback is not held to it.
-   An override or a rollback needs `HATCHABOT_PROMOTE_REASON='<why>'`: it is
-   printed and kept in the promote commit's message (`git log -- channels.json`).
+4. Promote: `house promote beta|stable vX.Y.Z`. It refuses while any test is
+   due for the tag (`scripts/promote-hook.sh` asks), except one marked
+   `notGating` in `scripts/live.mjs` (`telegram`), which `due` still lists and
+   `run-due` still runs. `--trailer 'Skip-Live-Tests: <why>'` goes on without
+   them, and a rollback is not held to them; the reason for either is kept in
+   the promote commit's message ([releasing.md](releasing.md), "Moving a
+   channel").
 
 A test is **due** for a release when it has never passed on that release or
 an earlier one, when a file in its area changed since the release it last

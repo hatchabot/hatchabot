@@ -117,6 +117,7 @@ function world(from?: { db: Database.Database; files: Map<string, string> }): Wo
     forgetSessions: () => {},
     unreadNow: async () => w.unread,
     inFlight: (id) => w.rebuilding.get(id),
+    rebuilds: store, // as the app gives it (routes.ts)
     withCoreFilesTurn: (id, fn) => { w.fileTurns.push(id); return fn(); },
     freshRunning: (id, notRunning) => {
       const a = store.getAgent(id);
@@ -749,6 +750,20 @@ describe('Recover context', () => {
     w.m.stop();
   });
 
+  it('after a rebuild with no saved operation, the recovery it launched keeps its slot', async () => {
+    const w = world();
+    const a = w.agent('a');
+    expect(w.store.listOperations(['a'], 1)).toEqual([]);
+    w.store.setAgentApplied('a', 'p1', 'claude-opus-4-8');
+    w.m.history.afterRebuild('a', Promise.resolve());
+    await vi.waitFor(() => expect(w.shells).toContain('recovery turn'));
+    await vi.waitFor(() => expect(w.traced).toContain('a transcript.recover_after_switch'));
+    await new Promise((r) => setImmediate(r));
+    expect(w.m.history.recovering('a')).toBe(true);
+    expect(await w.m.history.recover(a, false)).toMatchObject({ status: 409 });
+    w.m.stop();
+  });
+
   it('is not run on the old source when the switch\'s rebuild was refused (HB-0892)', async () => {
     const w = world();
     w.agent('a');
@@ -953,7 +968,15 @@ describe('a child\'s distillation and its merge', () => {
   it('is refused with no master, with three waiting, and while its turn is taken', async () => {
     const w = world();
     const orphan = w.agent('o');
-    expect(w.m.proposals.cannotDistill(orphan)).toEqual({ ok: false, status: 400, error: 'This agent has no master to propose to.' });
+    const none = { ok: false, status: 400, error: 'This agent has no master to propose to.' };
+    expect(w.m.proposals.cannotDistill(orphan)).toEqual(none);
+    // A master whose record is gone, and one that was deleted, are no master either.
+    expect(w.m.proposals.cannotDistill(w.agent('c1', { parent: 'nowhere' }))).toEqual(none);
+    w.agent('old');
+    const left = w.agent('c2', { parent: 'old' });
+    w.store.setAgentState('old', 'DELETING');
+    w.store.setAgentState('old', 'DELETED');
+    expect(w.m.proposals.cannotDistill(left)).toEqual(none);
     w.agent('m');
     const c = w.agent('c', { parent: 'm' });
     expect(w.m.proposals.cannotDistill(c)).toBeUndefined();

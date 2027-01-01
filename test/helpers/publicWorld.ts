@@ -115,4 +115,3 @@ export const withTelegram = (w: World, userId: string, tgId: string): void => {
   w.h.store.setAccountTelegram(userId, tgId);
 };
 export const resetRecoveryLimits = (app: PublicApp): void => app.routes!.services.accounts.recovery.resetLimits();
-

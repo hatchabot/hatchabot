@@ -308,6 +308,20 @@ describe('runBudgets', () => {
     expect(store.getAgent('a3')!.state).toBe('RUNNING');
   });
 
+  it('a start that breaks when the month turns leaves the pause open, and the next pass tries again', async () => {
+    const { store, agent, deps } = world();
+    agent('a3', 'Recipe Box');
+    store.setBudget('a3', OWNER, 20, 'pause', iso(NOW));
+    store.setModelProfile('a3', profile(NOW, opus(NOW - DAY, 25)), iso(NOW));
+    await runBudgets(deps, NOW);
+    const nov = Date.parse('2026-11-02T08:00:00Z');
+    const r = await runBudgets({ ...deps, resume: async () => { throw new Error('its machine does not answer'); } }, nov);
+    expect(r.resumed).toEqual([]);
+    expect(store.getAgent('a3')!.state).toBe('STOPPED');
+    expect(store.getBudgetPause('a3', '2026-10')!.resumedAt).toBeUndefined();
+    expect((await runBudgets(deps, nov + 10 * MIN, { record: false })).resumed).toEqual(['a3']);
+  });
+
   it('a pause whose start failed on the 1st still shows, with its own month and spend, until it is up (HB-1011)', async () => {
     const { store, agent, deps } = world();
     agent('a3', 'Recipe Box');
@@ -360,6 +374,28 @@ describe('runBudgets', () => {
     deps.restoreModel = async (a, pin) => { store.setAgentModel(a.id, pin); return true; };
     expect((await runBudgets(deps, nov + 10 * MIN, { record: false })).resumed).toEqual(['d3']);
     expect(budgetView(store, store.getBudget('d3')!, 1, nov, 'UTC', 'd3').downgraded).toBeUndefined();
+  });
+
+  it.each(['d3', MACHINE])("a cheaper model of last month, the budget (%s) used to the dollar this month: it holds the agent there, and it is not said to be on its way back", async (scope) => {
+    const { store, agent, deps } = world();
+    deps.downgrade = async (a, hold) => { hold(null, 'claude-haiku-4-5'); store.setAgentModel(a.id, 'claude-haiku-4-5'); return { from: null, to: 'claude-haiku-4-5' }; };
+    agent('d3', 'Lab Notes');
+    store.setBudget(scope, OWNER, 10, 'cheaper', iso(NOW));
+    store.setModelProfile('d3', profile(NOW, opus(NOW - DAY, 12)), iso(NOW));
+    await runBudgets(deps, NOW);
+    // November 2: exactly $10 of its $10 used, and nothing cheaper than the model it is on.
+    const nov = Date.parse('2026-11-02T08:00:00Z');
+    store.setCostDays('d3', new Map([['2026-11-01', 10]]));
+    deps.downgrade = async () => undefined;
+    let tries = 0;
+    deps.restoreModel = async () => { tries++; return false; };
+    await runBudgets(deps, nov, { record: false });
+    expect(tries).toBe(0);
+    // No pass tries to put its own model back, so its line may not say each one does.
+    const v = budgetView(store, store.getBudget(scope)!, 10, nov, 'UTC', 'd3');
+    expect(v).toMatchObject({ spent: 10, level: 100 });
+    expect(v.downgraded?.ended).toBeUndefined();
+    expect(budgetLine(v, 'it')).not.toContain('could not be put back');
   });
 
   it("a pause its budget no longer holds this month (raised, or set to warn), the start failed, says so as a removed budget's does (HB-1496)", async () => {
@@ -1451,6 +1487,14 @@ describe('a monthly budget for new agents', () => {
     expect(spec.check('free')).toMatchObject({ ok: false });
   });
 
+  it('the largest amount Settings names is one it takes', () => {
+    const spec = MACHINE_DEFAULTS.find((d) => d.key === 'newBudget')!;
+    expect(spec.check('100001 pause')).toMatchObject({ ok: false, error: expect.stringContaining('from 1 to 100000,') });
+    expect(spec.check('100000 pause')).toEqual({ ok: true, value: '100000 pause' });
+    expect(parseNewAgentBudget('100000 pause')).toEqual({ usd: 100_000, atLimit: 'pause' });
+    expect(MACHINE_DEFAULTS.find((d) => d.key === 'newAlertEvery')!.check('100000')).toMatchObject({ ok: true });
+  });
+
   it('a new agent starts with it; none without it', () => {
     const { store } = world();
     const prev = process.env.HATCHABOT_NEW_AGENT_BUDGET;
@@ -2013,6 +2057,16 @@ describe('spend on a model with no known price is unknown, not $0 (HB-0402)', ()
     expect(r.json().message).toMatch(/2 agents/);
     const s = await f.inject({ method: 'PUT', url: '/v1/spend-alert/machine', headers: as(OWNER), payload: { every: 10 } });
     expect(s.json().message).toMatch(/2 agents/);
+  });
+
+  it('the machine total does not count an archived agent, or one being deleted, among those it leaves out', async () => {
+    const { store, f } = await routes();
+    // Both on the source with no price; neither used anything this month.
+    for (const [id, state] of [['old', 'ARCHIVED'], ['going', 'DELETING']] as const) {
+      store.insertAgent({ ...store.getAgent('n1')!, id, name: `Agent ${id}`, slug: id, state, runtimeRef: `mock://${id}` });
+    }
+    const g = (await f.inject({ method: 'GET', url: '/v1/budgets', headers: as(OWNER) })).json();
+    expect(g.machine.priceNote).toMatch(/^2 agents on this machine use models with no price known/);
   });
 });
 

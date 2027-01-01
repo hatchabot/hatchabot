@@ -197,6 +197,17 @@ describe('the model scorecard', () => {
     ]);
   });
 
+  it('never says to move to an older model: with every older one on the source, only the current ones are named as cheaper', async () => {
+    const { store, now } = await world();
+    const older = ['claude-opus-4-7', 'claude-opus-4-6', 'claude-opus-4-5', 'claude-sonnet-4-6', 'claude-sonnet-4-5'];
+    store.insertAIProfile({ id: 'long', ownerId: OWNER, name: 'Long list', vendor: 'anthropic', kind: 'api_key', model: 'claude-fable-5-1', models: [...older, 'claude-opus-5-5', 'claude-sonnet-5-5'], secretRef: 'ai/long', createdAt: 'now' });
+    store.setAgentAIProfile('busy', 'long');
+    const busy = buildScorecard(store, OWNER, { now }).rows.find((r) => r.id === 'busy')!;
+    expect(busy.model).toBe('claude-fable-5-1');
+    // Each older one costs less than Fable 5.1 too, and three are named at most: one offered would show here.
+    expect(busy.cheaperOptions.map((o) => o.model)).toEqual(['claude-sonnet-5-5', 'claude-opus-5-5']);
+  });
+
   it('counts its practice runs in its calls, tokens, month and savings, not its turns or evidence (HB-1270)', async () => {
     const { store, now } = await world();
     const before = buildScorecard(store, OWNER, { now }).rows.find((r) => r.id === 'busy')!;
@@ -339,6 +350,10 @@ describe('model options', () => {
     expect(key.models.find((m) => m.id === 'claude-opus-4-6')?.legacy).toBe(true);
     expect(o.sources.find((s) => s.source === 'Max plan')!.billing).toBe('plan');
     expect(o.notes.join(' ')).toMatch(/tool use/);
+    // By size first, then by price: a dearer small model never stands above a larger one, and equals are not left in the source's order.
+    const listed = ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-haiku-4-5', 'claude-opus-5-5', 'claude-sonnet-4-6', 'claude-opus-4-8'];
+    const [mixed] = modelOptionsFor([{ ...store.listAIProfiles(OWNER)[0]!, vendor: 'anthropic', model: listed[0]!, models: listed }]).sources;
+    expect(mixed!.models.map((m) => m.id)).toEqual(['claude-opus-4-8', 'claude-opus-5-5', 'claude-sonnet-4-6', 'claude-sonnet-5-5', 'claude-haiku-4-5', 'claude-haiku-5-5']);
     await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
     // A member sees the shared plan, never the owner's key.
     const res = await f.inject({ method: 'GET', url: '/v1/model-options', headers: { 'x-hatchabot-owner': MEMBER } });

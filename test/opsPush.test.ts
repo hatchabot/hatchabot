@@ -305,4 +305,3 @@ describe('a push budget, and Discord when Telegram cannot carry it (2026-09-25)'
     expect(dms[1]).toContain('last of these for this hour');
   });
 });
-

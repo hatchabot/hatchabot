@@ -3,13 +3,13 @@
  * The live tests: what each one proves, what it needs, when it is due, and a
  * record of every run (docs/live-test-runs.md). The unit suite fakes Docker,
  * OpenClaw and the machines; these do not. Release, let the main machine
- * deploy it, run what is due, then promote (scripts/promote.sh refuses while
+ * deploy it, run what is due, then promote (promote-hook.sh refuses while
  * anything is due). docs/live-tests.md explains each one.
  *
  *   node scripts/live.mjs list
  *   node scripts/live.mjs due [<tag>]               what is due for that release (default: what the live install runs)
  *   node scripts/live.mjs run <name> [--tag <release>] [--note <text>] [-- <the test's own arguments>]
- *   node scripts/live.mjs gate <tag>                exit 1 when anything that gates is due (promote.sh)
+ *   node scripts/live.mjs gate <tag>                exit 1 when anything that gates is due (promote-hook.sh)
  *
  * A test is due for a release when it has never passed, when a file in its
  * area changed between the release it last passed on and that one, or when a

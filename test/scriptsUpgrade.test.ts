@@ -2543,3 +2543,70 @@ describe('scripts/upgrade.sh writes a rollback down beside the database, for the
     expect(restarts(w)).toHaveLength(2);
   });
 });
+
+describe('upgrade.sh --dry-run says what the upgrade would do, and does nothing (HB-2257)', () => {
+  /** Every file of the install and the home with its text, but for git's own store: the lookup fetches tags into it. */
+  const everything = (w: World) => {
+    const seen: Record<string, string> = {};
+    const walk = (dir: string) => { for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const at = join(dir, e.name);
+      if (at === join(w.install, '.git')) continue;
+      seen[at] = e.isDirectory() ? '/' : readFileSync(at, 'latin1');
+      if (e.isDirectory()) walk(at);
+    } };
+    walk(w.install); walk(w.home);
+    return { ...seen, HEAD: w.git(w.install, 'rev-parse', 'HEAD'), status: w.git(w.install, 'status', '--porcelain') };
+  };
+  const dry = (w: World, ...args: string[]) => {
+    const before = everything(w), r = run(w, { HATCHABOT_INSTALL_CMD: 'false' }, [...args, '--dry-run']);
+    expect(everything(w)).toEqual(before);
+    expect(restarted(w)).toBe(0);
+    return { status: r.status, out: r.stdout + r.stderr };
+  };
+
+  it('along the channel it follows, onto another, and to a version', () => {
+    const w = world();
+    expect(dry(w)).toEqual({ status: 0, out: 'Would upgrade v1.0.0 → v1.1.0 (stable).\nNothing was changed (--dry-run).\n' });
+    expect(dry(w, 'beta').out).toBe('Would upgrade v1.0.0 → v1.1.0 (beta).\nWould follow beta from then on (it follows stable now).\nNothing was changed (--dry-run).\n');
+    expect(dry(w, 'v1.1.0').out).toContain('Would pin this machine to v1.1.0');
+    // The option first is the same.
+    expect(run(w, {}, ['--dry-run', 'beta']).stdout).toBe(dry(w, 'beta').out);
+  });
+
+  it('nothing to do: on it already, or on a newer one than the channel names', () => {
+    const w = world();
+    w.git(w.install, 'checkout', '-q', 'v1.1.0');
+    expect(dry(w)).toEqual({ status: 0, out: 'Already on v1.1.0 (stable): there is nothing to upgrade.\nNothing was changed (--dry-run).\n' });
+    writeFileSync(join(w.src, 'channels.json'), '{"stable":"v1.0.0","beta":"v1.1.0"}\n');
+    w.git(w.src, 'commit', '-q', '-am', 'back'); w.git(w.src, 'push', '-q', w.origin, 'main');
+    expect(dry(w).out).toContain('On v1.1.0, which is newer than stable (v1.0.0)');
+    expect(dry(w, 'v1.0.0').out).toContain('Would upgrade v1.1.0 → v1.0.0 (v1.0.0).');
+  });
+
+  it('what the upgrade would refuse, and what cannot be found out, have its exit codes', () => {
+    const w = world();
+    writeFileSync(join(w.install, 'package.json'), '{"edited":true}\n');
+    expect(dry(w)).toMatchObject({ status: 2, out: expect.stringContaining('has local changes') });
+    w.git(w.install, 'checkout', '-q', '--', 'package.json');
+    expect(dry(w, 'v9.9.9')).toMatchObject({ status: 2, out: expect.stringContaining('There is no release v9.9.9') });
+    renameSync(w.origin, `${w.origin}.gone`);
+    expect(dry(w).status).toBe(3);
+  });
+
+  it('says that an upgrade is running, or was cut off, and leaves both as they are', () => {
+    const w = world(), lock = lockOf(w);
+    mkdirSync(lock, { recursive: true });
+    writeFileSync(lock.replace(/\.lock\.d$/, '.from'), 'v1.0.0\n');
+    const r = dry(w);
+    expect(r.status).toBe(0);
+    expect(r.out).toContain('holds its lock');
+    expect(r.out).toContain('An upgrade was cut off here before');
+  });
+
+  it('refuses an option it does not have', () => {
+    const w = world(), r = run(w, {}, ['--check']);
+    expect(r.status).toBe(2);
+    expect(r.stdout).toContain('upgrade.sh has no option --check: nothing was done.');
+    expect(w.git(w.install, 'describe', '--tags', '--exact-match')).toBe('v1.0.0');
+  });
+});

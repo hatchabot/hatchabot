@@ -48,4 +48,3 @@ describe('POST /v1/groups/rename (2026-09-25)', () => {
     expect((await f.inject({ method: 'POST', url: '/v1/groups/rename', headers: { 'x-hatchabot-owner': 'someone-else' }, payload: { from: 'Money', to: 'Mine' } })).statusCode).toBe(404);
   });
 });
-

@@ -4,13 +4,21 @@
 # guards (scripts/public-access-mutants.mjs). On the private dev repo only, on its
 # own runner: a user with no docker and no access to the live install, which a
 # planted bug must never reach. Red is something to look at, never a gate
-# (scripts/promote.sh reads ci.yml's push runs only).
+# (scripts/promote-hook.sh reads ci.yml's push runs only).
 name: nightly mutation
 
 on:
   schedule:
     - cron: '17 7 * * *'   # daily, UTC
   workflow_dispatch:
+    inputs:
+      minutes:
+        description: How long the sample may take, in minutes
+        default: '150'
+      first:
+        description: This is the first run, so there is no list of earlier finds yet
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -30,22 +38,47 @@ jobs:
           persist-credentials: false
           # Whole: the script asks git when a line was written.
           fetch-depth: 0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: npm
       - run: npm ci
-      # What earlier nights found stays on the runner, outside the checkout.
+      # What earlier nights found (HB-2255). The runner's home folder is emptied after
+      # every job, so the list is kept as a cache: one a run, the newest one restored.
+      # A night that finds none fails, as old finds would count as new: start one by hand
+      # with `first`. Sundays' check does not use it.
+      - name: The list from earlier nights
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/state/hatchabot-nightly-mutation/known.json
+          key: nightly-mutation-known-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: nightly-mutation-known-
       - name: Tonight's check
+        env:
+          MINUTES: ${{ inputs.minutes || '150' }}
+          FIRST: ${{ inputs.first && '--first' || '' }}
         run: |
           if [ "$(date -u +%u)" = 7 ]; then
             node scripts/public-access-mutants.mjs --jobs 4 | tee mutants.log
             exit "${PIPESTATUS[0]}"
           fi
-          node scripts/nightly-mutants.mjs \
+          node scripts/nightly-mutants.mjs --minutes "$MINUTES" $FIRST \
             --state "$HOME/.local/state/hatchabot-nightly-mutation/known.json" \
             --report "$GITHUB_STEP_SUMMARY" | tee mutants.log
           exit "${PIPESTATUS[0]}"
+      # Also after a red run: one that finds something new exits 1, and has just added it.
+      # hashFiles() does not see a file outside the checkout, so a step looks.
+      - name: Is there a list to keep?
+        id: list
+        if: always()
+        run: |
+          if [ -f "$HOME/.local/state/hatchabot-nightly-mutation/known.json" ]; then echo 'there=true' >> "$GITHUB_OUTPUT"; fi
+      - name: Keep the list for the next night
+        if: always() && steps.list.outputs.there == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/state/hatchabot-nightly-mutation/known.json
+          key: nightly-mutation-known-${{ github.run_id }}-${{ github.run_attempt }}
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

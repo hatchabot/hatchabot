@@ -26,6 +26,7 @@ import { quietOperations } from './helpers/quietOperations.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 import { MemSecrets } from './helpers/memSecrets.js';
 import { WHOLE_TEXT_READ } from './helpers/agentsMdReads.js';
+import { answerCommand } from './helpers/answerCommand.js';
 
 const folders: string[] = [];
 const tempDir = () => { const d = mkdtempSync(join(tmpdir(), 'provision-folder-')); folders.push(d); return d; };
@@ -411,6 +412,22 @@ describe('runProvisionSteps', () => {
     w.store.setAgentState(agent.id, 'RUNNING');
     expect(await retryPendingSchedules(w.deps, agent.id)).toEqual([]);
     expect(adds()).toBe(before + 2);
+  });
+
+  it('a template task a started agent refuses is asked for once, and waits for the next start', async () => {
+    const w = await world();
+    const { agent } = await provisionAgent(w.deps, INPUT);
+    w.store.setPendingSchedules(agent.id, [{ name: 'Morning brief', message: 'Post the brief.', everyMs: 3_600_000 }]);
+    answerCommand(w.provider, 'cron add', 'no such model', 1);
+    const adds = () => w.provider.execLog.filter((c) => c[0] === 'cron' && c[1] === 'add').length;
+    const before = adds();
+    const logged: string[] = [];
+    await retryPendingSchedulesWhenUp(w.deps, agent.id, (event) => { logged.push(event); }, async () => {});
+    // Only an agent something else holds is tried again, in the background: time for a try that should not come.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(adds()).toBe(before + 1);
+    expect(logged).toEqual(['schedule.apply_failed']);
+    expect(w.store.getPendingSchedules(agent.id)).toEqual([expect.objectContaining({ name: 'Morning brief', why: expect.stringMatching(/refused it: .*no such model/) })]);
   });
 
   it('two template tasks of one name: the second, refused once, is added on a retry; another task by the name still keeps it waiting (HB-0962)', async () => {

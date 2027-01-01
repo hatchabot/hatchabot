@@ -3273,4 +3273,3 @@ they only ever grow. **Clear peaks** (the whole view) or the × beside one
 agent's peak forgets them: cap hits count from that moment, and the peak
 becomes the highest reading seen since (the column says when you cleared it).
 The containers keep running; nothing else changes.
-

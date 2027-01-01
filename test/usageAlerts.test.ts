@@ -48,6 +48,18 @@ describe('usage spikes', () => {
     expect(usageSpikeText(spikes[0]!)).toMatch(/"Scheduler" used 100M tokens in the last 24 hours — about 5× its usual day \(20M\)/);
   });
 
+  it('the busiest hour is the one with the most in all, not the one with the largest reading', () => {
+    const store = world([{ id: 'sched', name: 'Scheduler', perDay: [0, 20e6, 20e6, 20e6, 20e6, 20e6, 20e6, 20e6] }]);
+    let total = 1_000 + 7 * 20e6;
+    for (const [at, rise] of [['09:10', 30e6], ['09:50', 30e6], ['11:05', 45e6]] as const) {
+      total += rise;
+      store.addTokenSample('sched', 'p', `2026-09-28T${at}:00.000Z`, total);
+    }
+    const [spike] = findUsageSpikes(store, store.listAllActiveAgents(), RULES, NOW);
+    expect(spike!.peakHour).toMatchObject({ tokens: 60e6 });
+    expect(usageSpikeText(spike!)).toContain('The busiest hour began 09:00 UTC (60M).');
+  });
+
   it('a busy two days a week is its usual, not news (an average, not a median)', () => {
     const store = world([{ id: 'wk', name: 'Weekly', perDay: [50e6, 0, 0, 0, 0, 0, 70e6, 70e6] }]);
     expect(findUsageSpikes(store, store.listAllActiveAgents(), RULES, NOW)).toEqual([]);
@@ -88,6 +100,17 @@ describe('usage spikes', () => {
     expect(told).toEqual(['user-o: ⚠️ Hatchabot: "Scheduler" used']);
     expect(store.usageAlertsSince(new Date(NOW - D).toISOString(), { ownerId: OWNER })).toMatchObject([{ agentId: 'sched', tokens: 100e6, usual: 20e6, told: false }]);
     expect(store.usageAlertsSince(new Date(NOW - D).toISOString(), { ownerId: 'someone-else' })).toEqual([]);
+  });
+
+  it('an agent archived after a busy day is not warned about; one still in use is', async () => {
+    const busy = [100e6, 20e6, 20e6, 20e6, 20e6, 20e6, 20e6, 20e6];
+    const store = world([{ id: 'sched', name: 'Scheduler', perDay: busy }, { id: 'old', name: 'Old Garden', perDay: busy }]);
+    store.setAgentState('old', 'ARCHIVED');
+    const told: string[] = [];
+    await runUsageAlerts(alertDeps(store, async (_o, a) => { told.push(a.name); return true; }), NOW);
+    expect(told).toEqual(['Scheduler']);
+    // Nor a line about it on Usage.
+    expect(store.usageAlertsSince(new Date(NOW - D).toISOString(), { ownerId: OWNER }).map((x) => x.agentId)).toEqual(['sched']);
   });
 
   it('a warning that did not reach the owner is tried again hourly until it does (report A30, 2026-10-22)', async () => {

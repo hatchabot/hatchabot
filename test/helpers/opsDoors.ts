@@ -4,4 +4,3 @@ import type { OpsDoor } from '../../src/ops/opsServer.js';
 export function fixtureOpsDoor(at: { host: string; port: number } = { host: '127.0.0.1', port: 12345 }): OpsDoor {
   return { open: async () => at };
 }
-

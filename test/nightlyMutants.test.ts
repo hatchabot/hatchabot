@@ -1,10 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 // @ts-expect-error — a plain .mjs script, no types
-import { copyCheckout, keyOf, refused, shuffled, sites } from '../scripts/nightly-mutants.mjs';
+import { copyCheckout, keyOf, knownFrom, refused, shuffled, sites } from '../scripts/nightly-mutants.mjs';
 
 /**
  * scripts/nightly-mutants.mjs: which changes it makes, and which files it leaves
@@ -46,6 +46,44 @@ describe('the nightly mutation check', () => {
     expect(shuffled(list, '2026-12-24')).not.toEqual(shuffled(list, '2026-12-25'));
     const at = (source: string) => keyOf('a.ts', (sites(source) as Site[])[0]);
     expect(at('const a = x < 3;')).toBe(at('\n\nconst a = x < 3;'));
+  });
+
+  it('fails with no list from earlier runs, unless told that it is the first, and says which (HB-2255)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hb-nightly-known-'));
+    const said = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const file = join(dir, 'known.json'), report = join(dir, 'report.md');
+      const lost = spawnSync(process.execPath, [join(REPO, 'scripts', 'nightly-mutants.mjs'), '--state', file, '--report', report], { encoding: 'utf8', timeout: 25_000 });
+      expect(lost.status, lost.stderr).toBe(2);
+      expect(lost.stderr).toContain(`no list from earlier runs at ${file}`);
+      expect(readFileSync(report, 'utf8')).toContain('Nothing was checked.');
+      expect(existsSync(file)).toBe(false); // or the next night would take it for a list
+      expect(knownFrom(file)).toBeNull();
+      expect([...knownFrom(file, true)]).toEqual([]);
+      writeFileSync(file, JSON.stringify(['a.ts | x < 3 | < -> <=']));
+      expect([...knownFrom(file)]).toEqual(['a.ts | x < 3 | < -> <=']);
+      expect(said.mock.calls.flat()).toEqual([
+        'The first run: there is no list from earlier runs, so every survivor counts as new.',
+        'Loaded the list from earlier runs: 1 survivor already reported.',
+      ]);
+    } finally { said.mockRestore(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('is handed the list from run to run by its workflow, after a red one too', () => {
+    const yaml = readFileSync(join(REPO, '.github/workflows/nightly-mutation.yml'), 'utf8');
+    const state = /--state "\$HOME\/([^"]+)"/.exec(yaml)![1];
+    expect([...yaml.matchAll(/^ {10}path: ~\/(.+)$/gm)].map((m) => m[1])).toEqual([state, state]); // restored, and saved
+    const [restore, check, save] = ['actions/cache/restore@', '--state', 'actions/cache/save@'].map((s) => yaml.indexOf(s)) as [number, number, number];
+    expect(restore).toBeGreaterThan(0);
+    expect(check).toBeGreaterThan(restore);
+    expect(save).toBeGreaterThan(check);
+    expect(yaml.match(/key: nightly-mutation-known-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}$/gm)).toHaveLength(2);
+    expect(yaml).toMatch(/restore-keys: nightly-mutation-known-$/m);
+    // A run that finds something new exits 1, and is the one with something to add.
+    expect(yaml).toContain("if: always() && steps.list.outputs.there == 'true'");
+    // Only by hand, and only when asked: a night on the schedule is never a first one.
+    expect(yaml).toMatch(/^ {6}first:\n.+\n {8}type: boolean\n {8}default: false$/m);
+    expect(yaml).toContain("FIRST: ${{ inputs.first && '--first' || '' }}");
   });
 
   it('tests a whole copy of the checkout: a test that reads docker/ or install.sh does not fail there', () => {

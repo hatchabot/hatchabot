@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathEntry, readerHome } from './helpers/scriptEnv.js';
 import { agentsFilter, appSourceArg, pairingTargets, pickProfile } from '../src/cli.js';
@@ -346,4 +346,105 @@ it('reach on prints why Tailscale refused, and what to run (HB-2108)', () => {
   ], ['reach', 'on', '--yes']);
   expect(on.status).toBe(1);
   expect(on.stderr).toContain(`✗ Tailscale: ${missing[0]!.what} ${missing[0]!.fix}`);
+});
+
+describe('a command a script does refuses an option it does not have (HB-2258)', () => {
+  // The script is never reached: the only bash on this PATH says what it was asked to run.
+  const shims = mkdtempSync(join(sandbox, 'bash-'));
+  writeFileSync(join(shims, 'bash'), '#!/bin/sh\necho "RAN $*"\n', { mode: 0o755 });
+  const run = (...args: string[]) => cli([], args, { PATH: pathEntry(shims), HATCHABOT_DEV_DIR: work });
+
+  it.each([
+    ['upgrade', '--version', 'v2.31.3'], ['upgrade', '--check'], ['upgrade', 'beta', '--json'], ['versions', '--dry-run'],
+    ['deploy', 'v2.31.3', '--dry-run'], ['promote', 'v2.31.3', 'beta', '--json'], ['release', '2.31.3', '--dry-run'], ['channels', '--dry-run'],
+  ])('%s %s %s', (...args) => {
+    const r = run(...args);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain(`hatchabot ${args[0]} has no option ${args.find((a) => a.startsWith('--'))}: nothing was done`);
+    expect(r.status).toBe(1);
+  });
+
+  it('goes on with none, with -y, and with the ones release has', () => {
+    expect(run('upgrade').stdout).toMatch(/^RAN \S+\/scripts\/upgrade\.sh\n$/);
+    expect(run('upgrade', '--dry-run').stdout).toMatch(/^RAN \S+\/scripts\/upgrade\.sh --dry-run\n$/);
+    expect(run('upgrade', '--dry-run', 'beta').stdout).toMatch(/^RAN \S+\/scripts\/upgrade\.sh beta --dry-run\n$/);
+    expect(run('upgrade', 'beta', '-y').stdout).toMatch(/^RAN \S+\/scripts\/upgrade\.sh beta\n$/);
+    expect(run('release', '2.31.3', '--publisher-copy-matches').stdout).toMatch(/^RAN \S+\/scripts\/release\.sh 2\.31\.3 --publisher-copy-matches\n$/);
+  });
+});
+
+describe('promote runs the shared house command in the development checkout (HB-2249)', () => {
+  // The only house on this PATH says what it was asked, a word to a line, and where.
+  const shims = mkdtempSync(join(sandbox, 'house-'));
+  writeFileSync(join(shims, 'house'), '#!/bin/sh\nfor word in "$@"; do echo "[$word]"; done\necho "in $(pwd -P)"\nexit "${HB_HOUSE_EXIT:-0}"\n', { mode: 0o755 });
+  const run = (args: string[], env: Record<string, string> = {}) => cli([], ['promote', ...args], { PATH: pathEntry(shims), HATCHABOT_DEV_DIR: work, ...env });
+
+  it.each<[string, string[], string[]]>([
+    ['to stable when no channel is named', ['v2.31.3'], ['promote', 'stable', 'v2.31.3']],
+    ['to beta', ['v2.31.3', 'beta'], ['promote', 'beta', 'v2.31.3']],
+    ['--dry-run', ['v2.31.3', 'beta', '--dry-run'], ['promote', 'beta', 'v2.31.3', '--dry-run']],
+    ['--back with its reason, spaces and all', ['v2.31.2', '--back', '--reason', "v2.31.3  loses 'some' replies"],
+      ['promote', 'stable', 'v2.31.2', '--back', '--trailer', "Rollback-Reason: v2.31.3 loses 'some' replies"]],
+    ['the channel first, as house has it', ['beta', 'v2.31.3'], ['promote', 'beta', 'v2.31.3']],
+    ['--back alone, which the hook refuses', ['v2.31.2', '--back', '--dry-run'], ['promote', 'stable', 'v2.31.2', '--back', '--dry-run']],
+  ])('%s', (_case, args, asked) => {
+    const r = run(args);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toBe([...asked.map((word) => `[${word}]`), `in ${realpathSync(work)}`, ''].join('\n'));
+  });
+
+  it('ends as house does: refused, failed or still waiting', () => {
+    for (const code of [1, 2, 3]) expect(run(['v2.31.3'], { HB_HOUSE_EXIT: String(code) }).status).toBe(code);
+  });
+
+  it('a reason without --back is refused, and nothing is run', () => {
+    const r = run(['v2.31.2', '--reason', 'v2.31.3 loses replies']);
+    expect([r.status, r.stdout]).toEqual([1, '']);
+    expect(r.stderr).toContain('--reason says why a channel goes back: it goes with --back. Nothing was done.');
+  });
+
+  it('with no house on the PATH it says so, and where to read on', () => {
+    const r = run(['v2.31.3'], { PATH: emptyPath });
+    expect([r.status, r.stdout]).toEqual([1, '']);
+    expect(r.stderr).toContain('could not run the house command, which moves a channel (docs/releasing.md, "Channels")');
+  });
+});
+
+it.each([
+  [['v2.31.3', 'beta', 'v2.31.2'], 'takes a release and stable or beta, not "v2.31.3 beta v2.31.2"'], [['stable', 'beta', 'v2.31.3'], 'takes a release and stable or beta, not "stable beta v2.31.3"'],
+  [['v2.31.2', '--back', '--reason', '  '], '--reason needs words'], [['v2.31.3', '--dry-run'], 'which is not there: it is the development checkout'],
+])('hatchabot promote %j is refused in its own words, and runs nothing', (args, words) => {
+  const shims = mkdtempSync(join(sandbox, 'no-house-'));
+  writeFileSync(join(shims, 'house'), '#!/bin/sh\necho RAN\n', { mode: 0o755 });
+  const r = cli([], ['promote', ...args], { PATH: pathEntry(shims), HATCHABOT_DEV_DIR: words.startsWith('which') ? join(sandbox, 'gone') : work });
+  expect([r.status, r.stdout]).toEqual([1, '']);
+  expect(r.stderr).toContain(words);
+});
+
+describe('the version commands (HB-2257)', () => {
+  const version = `v${JSON.parse(readFileSync('package.json', 'utf8')).version}`;
+
+  it.each(['--version', 'version'])('%s says the release that is running, and asks nobody', (arg) => {
+    const r = cli([], [arg]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toMatch(/^hatchabot v\d+\.\d+\.\d+( \(at commit [0-9a-f]+, which is no release\))?\n$/);
+    expect(r.stdout).toContain(version);
+  });
+
+  it('versions says the one release installed here, and --json the same for a program', () => {
+    const said = cli([], ['versions']), json = cli([], ['versions', '--json']);
+    expect(said.stdout).toContain(version);
+    expect(said.stdout).toContain(resolve('.'));
+    expect(JSON.parse(json.stdout).installed).toMatchObject([{ version: version.slice(1), path: resolve('.'), default: true, running: true }]);
+  });
+
+  it('channels takes "all" or nothing', () => {
+    const r = cli([], ['channels', 'beta']);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('hatchabot channels takes "all" or nothing, not "beta"');
+  });
+
+  it('--version after a command still takes a value', () => {
+    expect(cli([], ['upgrade-image', '--version']).stderr).toContain('--version needs a value');
+  });
 });

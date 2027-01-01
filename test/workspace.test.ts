@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { GOOGLE_ACCOUNTS_HEADING, googleAccountsSection, buildWorkspaceSeed, dataSourcePath, dataSourcesSection, extractSection, fenceDisagreement, fenceScansForTests, memoryPolicySection, readFences, removeInstallSections, removeSectionEverywhere, replaceSection, unsureSections, DATA_SOURCES_HEADING, installConventionsSection, INSTALL_HEADING, toolsMdWithoutInstallSection, withInstallSection, removeSection, peerToolsSection, peerOneLine, PEERS_HEADING } from '../src/openclaw/workspace.js';
 import { GOG_SKILL_MD } from '../src/openclaw/skills.js';
+import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import { cpuMs } from './helpers/cpuTime.js';
 
 // The memory policy is a managed section like the others (files/agentsMd.ts):
@@ -596,6 +597,15 @@ describe('which sections a file leaves alone, so a sync can say so (HB-0520 revi
     expect(fenceDisagreement(clean)).toBeUndefined();
     // Where the readings part: the ```` on line 4 closes line 2's ``` for one only.
     expect(fenceDisagreement(doc)).toEqual({ line: 4, fence: '```', opened: 2 });
+  });
+
+  it('says to close the fence with the one that opened it: a ~~~ or ```` block is not closed by ```', () => {
+    const broken = (open: string, close: string) => ['# Mine', `${open}bash`, 'an example never closed', close, '## Peers', '- an old peer', close, ''].join('\n');
+    const told = (doc: string) => eventLabel('agentsmd.section_unsure', { headings: unsureSections(doc, ['## Peers']), ...fenceDisagreement(doc) });
+    expect(told(broken('~~~', '~~~~'))).toMatch(/line 4: .* opened on line 2 .*"Peers" was left as it was\. Close that fence with ~~~ on a line of its own/);
+    expect(told(broken('````', '`````'))).toMatch(/Close that fence with ```` on a line of its own/);
+    // Done as told, the section is found again.
+    expect(unsureSections(broken('~~~', '~~~~').replace('\n~~~~\n', '\n~~~\n'), ['## Peers'])).toEqual([]);
   });
 
   it('a ``` indented 4 spaces is an indented code block, not a fence: the sections below it are found (fourth review of HB-0520)', () => {

@@ -17,5 +17,5 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
         with:   # a read-only job keeps no git credentials (test/workflowPins.test.ts)
           persist-credentials: false
-      - uses: cksci/house-standards-dev@6f7e1e030263d6dfd17cbe54d0e4945907008013   # v0.5.0
+      - uses: cksci/house-standards-dev@4ef5e1d7d1325c71512462725264db854974a9f7   # v0.11.0
       - run: house doctor

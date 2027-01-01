@@ -15,7 +15,8 @@
  *   node scripts/nightly-mutants.mjs --minutes 20 --jobs 2 --seed 2026-12-24
  *   node scripts/nightly-mutants.mjs --file src/domain/slug.ts   # one file (again: more)
  *   node scripts/nightly-mutants.mjs --list             # the files it may change, and stop
- *   --state FILE     the survivors seen before: one in it is not listed again
+ *   --state FILE     the survivors seen before: one in it is not listed again. No such file: exit 2
+ *   --first          this is the first run, so there is no such file yet: it is made
  *   --report FILE    write the report (Markdown) there too
  *
  * Each night draws other changes, so a survivor not seen before is usually old code
@@ -139,11 +140,11 @@ export function copyCheckout(dir) {
 }
 
 function parseArgs(argv) {
-  const o = { minutes: 150, jobs: 4, seed: new Date().toISOString().slice(0, 10), files: [], list: false };
+  const o = { minutes: 150, jobs: 4, seed: new Date().toISOString().slice(0, 10), files: [], list: false, first: false };
   const bad = (why) => { console.error(`nightly-mutants: ${why}`); process.exit(2); };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--list') { o.list = true; continue; }
+    if (a === '--list' || a === '--first') { o[a.slice(2)] = true; continue; }
     if (!['--minutes', '--jobs', '--seed', '--file', '--state', '--report'].includes(a)) bad(`unknown option ${a}`);
     const v = argv[++i];
     if (!v || v.startsWith('--')) bad(`${a} needs a value`);
@@ -164,6 +165,19 @@ function justWritten(file, line) {
   } catch { return false; }
 }
 
+/** The survivors of earlier runs in `file`, and says whether there was a list. Null when there is none and this is not the first run (HB-2255). */
+export function knownFrom(file, isFirst = false) {
+  if (!file) return new Set();
+  if (existsSync(file)) {
+    const known = new Set(JSON.parse(readFileSync(file, 'utf8')));
+    console.log(`Loaded the list from earlier runs: ${known.size} survivor${known.size === 1 ? '' : 's'} already reported.`);
+    return known;
+  }
+  if (!isFirst) return null;
+  console.log('The first run: there is no list from earlier runs, so every survivor counts as new.');
+  return new Set();
+}
+
 async function main() {
   const o = parseArgs(process.argv.slice(2));
   const all = o.files.length ? o.files : candidates();
@@ -171,8 +185,13 @@ async function main() {
   const started = Date.now();
   const until = started + o.minutes * 60_000;
   const firstUntil = started + o.minutes * 60_000 * FIRST_STAGE;
-  const first = !o.state || !existsSync(o.state);
-  const known = new Set(first ? [] : JSON.parse(readFileSync(o.state, 'utf8')));
+  const known = knownFrom(o.state, o.first);
+  if (!known) {
+    const why = `no list from earlier runs at ${o.state}, so an old find cannot be told from a new one. Nothing was checked. If this is the first run, say so with --first (the workflow's "first").`;
+    console.error(`nightly-mutants: ${why}`);
+    if (o.report) appendFileSync(o.report, `# Nightly mutation check\n\nFailed: ${why}\n`);
+    return 2;
+  }
 
   // This week's changes first: a new rule is the one most likely to have no test.
   let recent = new Set();

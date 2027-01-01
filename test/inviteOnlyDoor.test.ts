@@ -317,4 +317,3 @@ describe('the 30th audit: two windows on one agent', () => {
     expect(writes[writes.length - 1]).toBe('allowlist');
   });
 });
-

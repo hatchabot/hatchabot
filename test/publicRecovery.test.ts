@@ -200,4 +200,3 @@ describe('"Forgot password?" at the public address is held tight', () => {
     expect(new Set(answers)).toEqual(new Set(['200 {"ok":true}']));
   }, 120_000);
 });
-

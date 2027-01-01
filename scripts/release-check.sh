@@ -147,7 +147,7 @@ fi
 # otherwise, and whenever GitHub cannot tell. With --tagged it runs only
 # with --wait-ci (above).
 ci_passed() {
-  # The run for the push to main, as promote.sh reads it: a pull request's run
+  # The run for the push to main, as promote-hook.sh reads it: a pull request's run
   # on the same commit tested it merged onto whatever its base was then.
   command -v gh >/dev/null 2>&1 || die "Can't check CI: the gh command is not installed."
   local RUN ID ST CONCLUSION APPEAR_END WAIT_END appear=${HATCHABOT_CI_APPEAR_SECS:-180}

@@ -1,6 +1,6 @@
 {
   "name": "hatchabot",
-  "version": "2.213.0",
+  "version": "2.214.0",
   "private": true,
   "type": "module",
   "description": "Deployment & management layer for OpenClaw agents",
@@ -17,6 +17,7 @@
     "e2e": "tsx scripts/e2e.ts",
     "typecheck": "tsc --noEmit",
     "check:web": "node scripts/check-web.mjs",
+    "check:format": "node scripts/check-format.mjs",
     "test": "npm run check:web && vitest run",
     "e2e:docker": "tsx scripts/e2e-docker.ts",
     "gate:candidate": "bash scripts/candidate-gate.sh",

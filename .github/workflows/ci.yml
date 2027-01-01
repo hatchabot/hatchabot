@@ -52,6 +52,8 @@ jobs:
       # What is not split runs in the first shard alone.
       - if: matrix.shard == 1
         run: npm run typecheck
+      - if: matrix.shard == 1
+        run: npm run check:format
       # `npm test` also checks the web app's scripts (check-web), in each shard.
       - run: npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
       # A failed run's JUnit report (vitest.config.ts): every failed test's name
@@ -76,8 +78,8 @@ jobs:
   # The real web page, clicked through in headless Chrome against a stubbed
   # API (scripts/ui-clickthrough.mjs). It is one of the required gates
   # (AGENTS.md); CI ran every other gate but this one (#14). Chrome comes from
-  # its Docker image, which GitHub's Ubuntu runners can run. promote.sh reads
-  # this workflow's result, so a failure here also stops a promote.
+  # its Docker image, which GitHub's Ubuntu runners can run. promote-hook.sh
+  # reads this workflow's result, so a failure here also stops a promote.
   ui:
     # Headless Chrome in a container: docker on GitHub's runners, rootless
     # podman on the dev repo's own (the publish kit's runner/containers.sh

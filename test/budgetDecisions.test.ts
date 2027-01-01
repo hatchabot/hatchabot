@@ -13,6 +13,7 @@ import { MACHINE, ownCheaperSwitches, runBudgets } from '../src/orchestrator/usa
 import { createMonthlyBudgets } from '../src/orchestrator/usage/monthlyBudgets.js';
 import type { ModelApplied } from '../src/domain/sourceRules.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
+import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 
 const id = 'kitchen', owner = 'household', month = '2026-10';
 const own = 'claude-opus-4-8', cheap = 'claude-haiku-4-5';
@@ -98,6 +99,28 @@ function probeDecisionReads(store: Store, other: Store) {
   probe(store.budgets, 'spendAlertState');
   return () => transactions.filter(reads => reads.length);
 }
+
+it('does not call an agent paused when other work took it while its own model went back on', async () => {
+  const { store, service, provider, apply } = await house();
+  store.setAgentModel(id, cheap);
+  store.addBudgetPause(id, month, id, at, { fromModel: null, toModel: cheap });
+  store.setBudget(id, owner, 20, 'cheaper', at);
+  store.setBudget(MACHINE, owner, 20, 'pause', at);
+  const stop = vi.spyOn(provider, 'stop');
+  onTestFinished(() => clearBusy(id));
+  apply.mockImplementationOnce(async () => { markBusy(id); return 'live'; }); // a rebuild began meanwhile
+  await service.runPass({ record: false });
+  expect(stop).not.toHaveBeenCalled();
+  expect(store.getAgent(id)!.state).toBe('RUNNING');
+  expect(store.getBudgetPause(id, month)?.kind).not.toBe('pause');
+  expect(store.agentHold(id, 'budget-pause')).toBeUndefined();
+  // Free again: the next pass pauses it.
+  clearBusy(id);
+  await service.runPass({ record: false });
+  expect(stop).toHaveBeenCalled();
+  expect(store.getAgent(id)!.state).toBe('STOPPED');
+  expect(store.getBudgetPause(id, month)?.kind).toBe('pause');
+});
 
 it.each(['pause', 'already stopped', 'cheaper', 'refusal', 'restore', 'reapply refusal'] as const)(
   'locks the %s decision before reading what it will write', async (action) => {

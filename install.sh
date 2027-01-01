@@ -32,12 +32,28 @@ while [ "$DIR" != / ] && [ "$DIR" != "${DIR%/}" ]; do DIR="${DIR%/}"; done
 #   beta    the next stable, for people willing to try it first
 #   latest  the newest tagged release, whatever it is
 #   v2.30.3 exactly that release
-# Set it with HATCHABOT_CHANNEL=beta, or as the first argument. An install
+# Set it with --channel beta or --version v2.30.3, with HATCHABOT_CHANNEL=beta,
+# or as the first argument. An install
 # remembers its channel, so re-running this upgrades along the same one: in
 # its own data/channel from v2.169.0 (HB-0235; one ~/.config/hatchabot/channel
 # for every install of the user's before, still read when there is no other).
 CHANNEL_FILE="$DIR/data/channel"; USER_CHANNEL_FILE="$HOME/.config/hatchabot/channel"
-CHANNEL="${HATCHABOT_CHANNEL:-${1:-}}"
+local first="" named="" opt val
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --channel|--version) opt="$1"; [ $# -ge 2 ] || { echo "$opt needs a value: nothing was done." >&2; exit 1; }; val="$2"; shift 2 ;;
+    --channel=*|--version=*) opt="${1%%=*}"; val="${1#*=}"; shift ;;
+    -*) echo "The installer has no option $1: nothing was done. It takes --channel stable|beta|latest or --version vX.Y.Z." >&2; exit 1 ;;
+    *) [ -n "$first" ] || first="$1"; shift; continue ;;
+  esac
+  case "$opt $val" in
+    '--channel stable'|'--channel beta'|'--channel latest'|'--version v'[0-9]*) ;;
+    *) echo "$opt takes $([ "$opt" = --channel ] && echo 'stable, beta or latest' || echo 'a release, as v2.30.3'), not '$val': nothing was done." >&2; exit 1 ;;
+  esac
+  [ -z "$named" ] || [ "$named" = "$val" ] || { echo "Name one release to install: --channel or --version, not both. Nothing was done." >&2; exit 1; }
+  named="$val"
+done
+CHANNEL="${named:-${HATCHABOT_CHANNEL:-$first}}"
 if [ -z "$CHANNEL" ] && [ -f "$CHANNEL_FILE" ]; then CHANNEL="$(tr -d '[:space:]' < "$CHANNEL_FILE")"
 elif [ -z "$CHANNEL" ] && [ -f "$USER_CHANNEL_FILE" ]; then CHANNEL="$(tr -d '[:space:]' < "$USER_CHANNEL_FILE")"; fi
 CHANNEL="${CHANNEL:-stable}"

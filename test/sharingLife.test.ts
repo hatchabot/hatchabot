@@ -63,6 +63,11 @@ describe('what a shared copy mentions', () => {
     expect(personalSummary(s)).toBe('');
   });
 
+  it('a number too short or too long to be a phone is not counted as one', () => {
+    const s = scanPersonalData([{ where: 'TOOLS.md', text: 'offset +1 23 456\nserial +123 4567 8901 2345 6789' }]);
+    expect(s).toMatchObject({ phones: 0, hits: [] });
+  });
+
   it('counts an international number once, however it is written', () => {
     const s = scanPersonalData([{ where: 'MEMORY.md', text: '+44 20 7946 0958\n+1 416 555 0123\n416.555.0123' }]);
     expect(s.phones).toBe(2);

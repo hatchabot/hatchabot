@@ -101,4 +101,3 @@ v2.75.1 (made public on the owner's call, tested against a fake Slack; a real
 app has not been connected yet). Slack keeps two differences of its own: an app cannot be renamed by API (the manifest names
 it, so *Sync name* is not offered), and a DM from the app needs the
 `im:write` and `chat:write` scopes the manifest asks for.
-

@@ -331,4 +331,3 @@ describe('Discord bot names (2026-09-25)', () => {
     expect((await conn.rename!('tok-secret', 'x')).note).toContain('2–32');
   });
 });
-

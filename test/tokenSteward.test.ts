@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { MemSecrets, testWorld } from './helpers/testWorld.js';
+import { onCommand } from './helpers/modelCommands.js';
 import { READER_FLOORS, USAGE_READER_SCRIPT, type TokenHealthRaw } from '../src/orchestrator/usage/usage.js';
 import { sampleAgentUsage } from '../src/orchestrator/usage/sourceUsage.js';
 import { buildTokenHealth, incidentWords, injectedSize, loopSignals, promptFiles, THRESHOLDS } from '../src/orchestrator/usage/tokenHealth.js';
@@ -396,6 +397,14 @@ describe('loop signals', () => {
     expect(w.fix).toMatch(/last 200 lines/);
     expect(w.fix).toMatch(/30-minute limit/);
     expect(incidentWords({ ...s, detail: { ...s.detail, compaction: false } }).text).toMatch(/did not get going within the 5-minute limit/);
+  });
+
+  it('gives the time alone for a loop that began today, and the day with it for one that began before', () => {
+    // The machine's own clock, whatever its zone.
+    const oct = (day: number, h: number, m = 0) => new Date(2026, 9, day, h, m).getTime();
+    const s = { kind: 'compaction-failing' as const, key: 'main', count: 3, first: new Date(oct(3, 8, 19)).toISOString(), last: new Date(oct(3, 15)).toISOString(), active: true, detail: {} };
+    expect(incidentWords(s, { now: oct(3, 16) }).text).toBe('Compaction failing: 3 attempts failed since 08:19');
+    expect(incidentWords(s, { now: oct(4, 1) }).text).toBe('Compaction failing: 3 attempts failed since Oct 3 08:19');
   });
 });
 
@@ -1110,6 +1119,19 @@ describe('the weekly review task is renamed in place', () => {
     expect(edits(provider)).toEqual([['cron', 'edit', 'job-old', '--message', OPS_MODEL_REVIEW_MESSAGE]]);
     expect(jobs).toEqual([{ ...old, name: 'Monday token look', payload: { kind: 'agentTurn', message: OPS_MODEL_REVIEW_MESSAGE } }]);
     expect(adds(provider)).toEqual([]);
+  });
+
+  it('a rewording OpenClaw did not take is tried again at the next build, not recorded as done', async () => {
+    const { store, provider, agent, jobs, old } = await opsWorld();
+    jobs.push({ ...old, name: MODEL_REVIEW_NAME });
+    store.setManagedCron('a1', MODEL_REVIEW_NAME, 'job-old', '2026-10-03T00:00:00Z', 'older-words-mark');
+    let busy = true;
+    onCommand(provider, (argv) => (busy && argv[0] === 'cron' && argv[1] === 'edit' ? { code: 1, stdout: '', stderr: 'gateway timeout' } : undefined));
+    expect(await syncModelReviewCron({ store, provider }, agent, agent.runtimeRef!, 'weekly')).toBe('failed');
+    expect(jobs[0]).toMatchObject({ payload: old.payload });
+    busy = false;
+    expect(await syncModelReviewCron({ store, provider }, agent, agent.runtimeRef!, 'weekly')).toBe('updated');
+    expect(jobs).toEqual([{ ...old, name: MODEL_REVIEW_NAME, payload: { kind: 'agentTurn', message: OPS_MODEL_REVIEW_MESSAGE } }]);
   });
 
   it('deleted by hand stays deleted: the record moves to the new name, nothing is made again', async () => {

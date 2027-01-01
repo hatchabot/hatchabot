@@ -126,6 +126,11 @@ describe('agentCost: the last 7 days at API prices', () => {
     expect(agentCost(AGENT, stored(mixed), API, 7, NOW)).toMatchObject({ cost: 3, priced: true, partial: true });
   });
 
+  it('a profile kept by the hour with no hours in it costs nothing: its totals are not spread over the week', () => {
+    const quiet = profile({ 'claude-haiku-4-5': { ...model({}), input: 30e6 } });
+    expect(agentCost(AGENT, stored(quiet), API, 7, NOW)).toMatchObject({ cost: 0, tier: 0 });
+  });
+
   it('a profile from before the hour buckets: its daily average × 7, marked approx; one read before the window, nothing', () => {
     // 30 days covered, 30M input tokens on Haiku: $30 → $7 a week.
     const old = profile({ 'claude-haiku-4-5': { ...model({}), input: 30e6, h: undefined } }, { hourly: false });
@@ -193,6 +198,9 @@ describe('a window at API prices, part by part (Usage)', () => {
     expect(Object.keys(pr.agents).sort()).toEqual(['c-big', 'c-plan']);
     expect(pr.unpriced).toBe(true); // Garden Notes on gemini-9-pro
     expect(windowPricing(w.store, STRANGER, 24, now).total).toBe(0);
+    // One being deleted has left the list the chart stands beside: its spend leaves with it.
+    w.store.setAgentState('c-big', 'DELETING');
+    expect(windowPricing(w.store, OWNER, 24, now)).toMatchObject({ total: 5, billing: { api: 0, plan: 5 } });
   });
 });
 

@@ -434,4 +434,3 @@ describe('the guest switch', () => {
     expect(made.json.secondFactor).toBe('guest');
   }, 60_000);
 });
-

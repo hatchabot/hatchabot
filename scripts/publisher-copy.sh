@@ -1,6 +1,6 @@
 # Is the publisher's copy of publish.toml known to match the commit about to
 # be tagged? Sourced by scripts/release.sh (a release tag) and
-# scripts/promote.sh (a fast-lane tag), never run on its own.
+# scripts/promote-hook.sh (a fast-lane tag), never run on its own.
 #
 # The publisher keeps its own copy of the project's publish.toml
 # (projects/<name>.toml in cksci/publisher), and its gate holds every tag to
@@ -86,13 +86,13 @@ publisher_copy_check() {
   else
     pending=" (the public repo's tags could not be read: ./scripts/channels.sh lists them)"
   fi
-  # Fast-lane tags still to come, as promote.sh's waiting_tag reads them:
+  # Fast-lane tags still to come, read as the publisher takes them:
   # dated after the newest "Update channels" commit on the public main, and
   # asking for a channels.json it does not have now. No public main yet (no
   # release published): the fast lane waits for one anyway.
   if git fetch -q --no-tags "${PUBLIC:-public}" +refs/heads/main:refs/hatchabot-copy/public-main 2>/dev/null \
     && git fetch -q --no-tags origin '+refs/tags/channels-*:refs/hatchabot-copy/fl/channels-*' 2>/dev/null; then
-    newest="$(git log -n 2000 --format='%at %s' refs/hatchabot-copy/public-main | sed -n 's/^\([0-9][0-9]*\) Update channels$/\1/p' | sort -n | tail -1)"
+    newest="$(git log --grep='^Update channels$' --format='%at %s' refs/hatchabot-copy/public-main | sed -n 's/^\([0-9][0-9]*\) Update channels$/\1/p' | sort -n | tail -1)"
     cur="$(git rev-parse -q --verify refs/hatchabot-copy/public-main:channels.json 2>/dev/null || true)"
     while read -r t td; do
       [ -n "$t" ] || continue

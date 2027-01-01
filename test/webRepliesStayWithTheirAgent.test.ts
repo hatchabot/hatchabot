@@ -1987,4 +1987,3 @@ describe('web chat: only what was said after the log was read is counted (HB-049
     expect(offered).toEqual([]);
   });
 });
-

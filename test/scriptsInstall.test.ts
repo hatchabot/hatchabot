@@ -102,6 +102,27 @@ describe('install.sh picks the release, and says so when it cannot (review, 2026
     expect(r.stdout).not.toContain('v9.9.9');
   });
 
+  it.each([
+    [['--channel', 'beta'], 'channel beta → release v2.1.0'], [['--channel=beta'], 'channel beta → release v2.1.0'],
+    [['--version', 'v9.9.9'], 'channel v9.9.9 → release v9.9.9'], [['beta'], 'channel beta → release v2.1.0'],
+  ])('%j names the release, over HATCHABOT_CHANNEL when it is an option (HB-2257)', (args, said) => {
+    const w = world(CHANNELS);
+    expect(w.run(args, { HATCHABOT_DRY_RUN: '1' }).stdout).toContain(said);
+    expect(w.run(args, { HATCHABOT_DRY_RUN: '1', HATCHABOT_CHANNEL: 'stable' }).stdout).toContain(args[0]!.startsWith('--') ? said : 'channel stable → release v2.0.0');
+  });
+
+  it.each([
+    [['--channel'], '--channel needs a value'], [['--channel', 'v9.9.9'], "--channel takes stable, beta or latest, not 'v9.9.9'"],
+    [['--version', '9.9.9'], "--version takes a release, as v2.30.3, not '9.9.9'"], [['--chanel', 'beta'], 'has no option --chanel'],
+    [['--channel', 'beta', '--version', 'v9.9.9'], 'not both'],
+  ])('%j is refused, and nothing is done (HB-2257)', (args, said) => {
+    const w = world(`echo "curl $*" >> "$HOME/asked"; exit 22`), r = w.run(args);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(said);
+    expect(existsSync(join(w.home, 'asked'))).toBe(false);
+    expect(existsSync(w.dir)).toBe(false);
+  });
+
   it('the channel named in channels.json; stable never falls back to the newest, beta does', () => {
     const w = world(CHANNELS);
     expect(w.run(['stable'], { HATCHABOT_DRY_RUN: '1' }).stdout).toContain('channel stable → release v2.0.0');

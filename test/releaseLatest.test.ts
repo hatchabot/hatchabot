@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { followedChannel, runningRelease, runningWords, showChannels } from '../src/config/releaseCommands.js';
 import { fixtureBin, fixtureToolPath, pathFree, readerHome, scriptEnv, shellWord, systemTool } from './helpers/scriptEnv.js';
 
 /**
@@ -714,3 +715,92 @@ describe('follow-channel.sh on latest, with the real release-target.sh (HB-1958)
   });
 });
 
+describe('hatchabot channels, by the same scripts as the upgrade (HB-2257)', () => {
+  const listUrl = (page: number) => `https://api.github.com/repos/hatchabot/hatchabot/releases?per_page=100&page=${page}`;
+  const listed = (tag: string, extra: Record<string, unknown> = {}) => ({ tag_name: tag, draft: false, prerelease: false, published_at: '2026-01-02T03:04:05Z', ...extra });
+  const addList = (scripts: string) => writeFileSync(join(scripts, 'release-list.sh'), readFileSync('scripts/release-list.sh'), { mode: 0o755 });
+  /** What it prints, and whether every question had an answer. */
+  function show(dir: string, env: NodeJS.ProcessEnv, opts: { all?: boolean; json?: boolean } = {}) {
+    const said: string[] = [];
+    using _log = vi.spyOn(console, 'log').mockImplementation((line: string) => { said.push(line); });
+    const ok = showChannels(dir, { all: !!opts.all, json: !!opts.json, env });
+    return { ok, out: said.join('\n') };
+  }
+
+  it('a checkout: the three channels, what is installed, and what it follows', () => {
+    const w = world({ channels: '{"stable":"v2.0.0","beta":"v2.1.0"}\n' });
+    w.answer(latestUrl('hatchabot/hatchabot'), { code: 200, body: release('v2.2.0') });
+    expect(show(w.install, w.env)).toEqual({ ok: true, out: '  stable   v2.0.0\n  beta     v2.1.0\n  latest   v2.2.0\n  here     v2.0.0, following stable' });
+    mkdirSync(join(w.install, 'data'));
+    writeFileSync(join(w.install, 'data', 'channel'), 'v2.0.0\n');
+    expect(show(w.install, w.env).out).toContain('here     v2.0.0, pinned to v2.0.0');
+    expect(JSON.parse(show(w.install, w.env, { json: true }).out)).toEqual({
+      channels: { stable: 'v2.0.0', beta: 'v2.1.0', latest: 'v2.2.0' }, follows: 'v2.0.0',
+      running: { version: '2.0.0', release: 'v2.0.0', commit: w.git(w.install, 'rev-parse', '--short', 'HEAD') },
+    });
+  });
+
+  it('a commit that is no release is said as one, also when a promotion\'s tag is on it', () => {
+    const w = world();
+    writeFileSync(join(w.install, 'package.json'), '{"name":"x","version":"2.0.0","private":true}\n');
+    w.git(w.install, 'commit', '-q', '-am', 'an edit'); w.git(w.install, 'tag', 'channels-20260102T030405Z');
+    const short = w.git(w.install, 'rev-parse', '--short', 'HEAD');
+    expect(runningRelease(w.install)).toEqual({ version: '2.0.0', commit: short });
+    expect(runningWords(runningRelease(w.install))).toBe(`v2.0.0 (at commit ${short}, which is no release)`);
+  });
+
+  it('one that could not be learnt is said with its reason, beside those that were', () => {
+    const w = world();
+    const r = show(w.install, w.env), json = JSON.parse(show(w.install, w.env, { json: true }).out);
+    expect(r.ok).toBe(false);
+    expect(r.out).toContain('  stable   v2.0.0\n');
+    expect(r.out).toMatch(/ {2}latest {3}not known: Could not learn which release/);
+    expect(json.channels).toEqual({ stable: 'v2.0.0', beta: 'v2.0.0' });
+    expect(json.problems.latest).toMatch(/^Could not learn/);
+  });
+
+  it('all: every published release over GitHub\'s pages, with no draft, prerelease or tag that is none', () => {
+    const w = world();
+    addList(join(w.install, 'scripts'));
+    w.answer(latestUrl('hatchabot/hatchabot'), { code: 200, body: release('v2.2.0') });
+    const many = Array.from({ length: 97 }, (_, i) => listed(`v1.${i}.0`));
+    w.answer(listUrl(1), { code: 200, body: JSON.stringify([listed('v2.3.0', { draft: true }), listed('v2.2.0'), listed('v2.10.0-beta.1', { prerelease: true }), ...many]) });
+    w.answer(listUrl(2), { code: 200, body: JSON.stringify([listed('v2.0.0'), listed('nightly')]) });
+    const r = show(w.install, w.env, { all: true }), json = JSON.parse(show(w.install, w.env, { all: true, json: true }).out);
+    expect(r.ok, r.out).toBe(true);
+    expect(json.releases).toHaveLength(99);
+    expect(json.releases.slice(0, 3)).toEqual([{ release: 'v2.2.0', date: '2026-01-02' }, { release: 'v2.0.0', date: '2026-01-02' }, { release: 'v1.96.0', date: '2026-01-02' }]);
+    expect(r.out).toContain('  v2.2.0     2026-01-02  ← latest\n  v2.0.0     2026-01-02  ← stable, beta, here\n  v1.96.0    2026-01-02\n');
+    for (const call of w.calls().filter((c) => c.at(-1)!.includes('per_page'))) expectAnonymous(call, call.at(-1)!);
+  });
+
+  it.each([
+    ['a second page that fails', { code: 500, body: '{}' }, /GitHub answered 500/],
+    ['a page that is no list', { code: 200, body: '<html>Sign in</html>' }, /not a list of releases/],
+  ])('all: %s gives no part of the list', (_what, second, why) => {
+    const w = world();
+    addList(join(w.install, 'scripts'));
+    w.answer(latestUrl('hatchabot/hatchabot'), { code: 200, body: release('v2.2.0') });
+    w.answer(listUrl(1), { code: 200, body: JSON.stringify(Array.from({ length: 100 }, (_, i) => listed(`v1.${i}.0`))) });
+    w.answer(listUrl(2), second);
+    const r = show(w.install, w.env, { all: true });
+    expect(r.ok).toBe(false);
+    expect(r.out).toMatch(why);
+    expect(r.out).not.toContain('v1.');
+  });
+
+  it('a bundle install: its own release from BUNDLE.json, and GitHub for the rest', () => {
+    const b = bundle();
+    addList(join(b.app, 'scripts'));
+    writeFileSync(join(b.app, 'package.json'), '{"name":"x","version":"2.1.0"}\n');
+    writeFileSync(join(b.app, 'BUNDLE.json'), '{"version":"2.1.0","tag":"v2.1.0"}\n');
+    mkdirSync(join(b.home, '.config', 'hatchabot'), { recursive: true });
+    writeFileSync(join(b.home, '.config', 'hatchabot', 'channel'), 'beta\n');
+    expect(runningRelease(b.app)).toEqual({ version: '2.1.0', release: 'v2.1.0' });
+    expect(followedChannel(b.app, b.home)).toBe('beta');
+    b.answer(latestUrl('hatchabot/hatchabot'), { code: 200, body: release('v2.2.0') });
+    b.answer(listUrl(1), { code: 200, body: JSON.stringify([listed('v2.2.0'), listed('v2.1.0', { published_at: null })]) });
+    const json = JSON.parse(show(b.app, b.env, { all: true, json: true }).out);
+    expect(json).toMatchObject({ follows: 'beta', channels: { latest: 'v2.2.0' }, releases: [{ release: 'v2.2.0', date: '2026-01-02' }, { release: 'v2.1.0' }] });
+  });
+});

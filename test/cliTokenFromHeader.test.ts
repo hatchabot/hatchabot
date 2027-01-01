@@ -28,4 +28,3 @@ it('reads a 16 KiB authorization field in under 50 ms of CPU time, ordinary or w
     expect(cpuMs(() => cliTokenFromHeader(worst), 50)).toBeLessThan(50);
   }
 });
-

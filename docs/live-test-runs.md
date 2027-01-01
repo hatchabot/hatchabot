@@ -1,8 +1,8 @@
 # Live test runs
 
 Every run of a live test, newest at the bottom. `node scripts/live.mjs run
-<name>` adds the row; commit it. `scripts/promote.sh` reads this file to
-decide what is still due ([live-tests.md](live-tests.md)). Release = the
+<name>` adds the row; commit it. `scripts/promote-hook.sh` reads this
+file to decide what is still due ([live-tests.md](live-tests.md)). Release = the
 version the test ran against: the live install's, or the checkout's for
 tests that run on their own.
 
@@ -380,3 +380,22 @@ tests that run on their own.
 | 2026-12-30 | apps | pass | v2.212.0 | 5 | OpenClaw 2026.9.8 |
 | 2026-12-30 | core-features | pass | v2.212.0 | 2 | C1 skipped: duckduckgo refused the search: automated-traffic refusal (HTTP 202 to the agent, asked beside it); OpenClaw 2026.9.8 |
 | 2026-12-30 | clean-install-ubuntu-2204 | pass | v2.212.0 | 9 | fresh v2.212.0 on ubuntu:22.04; rerun: the VM of the run before stopped by itself |
+| 2026-12-30 | upgrade-check | pass | v2.213.0 | 1 |  |
+| 2026-12-30 | capabilities | pass | v2.213.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-12-30 | privacy | pass | v2.213.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-12-30 | runner-scenarios | pass | v2.213.0 | 15 | copy check from a classic store to a containerd store, ids not the same (not asserted); Install image of hatchabot-runtime:latest (the same build, by its labels) copied from a classic store to a containerd store, ids not the same (not asserted); OpenClaw 2026.9.8 |
+| 2026-12-30 | transfer | pass | v2.213.0 | 10 | OpenClaw 2026.9.8 |
+| 2026-12-30 | apps | pass | v2.213.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-12-30 | console | pass | v2.213.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-12-30 | browser | pass | v2.213.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-12-30 | google-plain-request | pass | v2.213.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-12-30 | skills | pass | v2.213.0 | 3 | OpenClaw 2026.9.8 |
+| 2026-12-30 | core-features | pass | v2.213.0 | 2 | C1 skipped: duckduckgo refused the search: automated-traffic refusal (HTTP 202 to the agent, asked beside it); OpenClaw 2026.9.8 |
+| 2026-12-30 | telegram | skip | v2.213.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-12-30 | candidate-gate | pass | v2.213.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-12-30 | regress-autonomous | pass | v2.213.0 | 6 | OpenClaw 2026.9.8 |
+| 2026-12-30 | restore-drill | pass | v2.213.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-12-30 | smoke-adopt | pass | v2.213.0 | 3 | OpenClaw 2026.9.8 |
+| 2026-12-30 | clean-install | pass | v2.213.0 | 12 | fresh v2.213.0 on ubuntu:24.04, stable to v2.213.0 on ubuntu:24.04 |
+| 2026-12-30 | clean-install-ubuntu-2204 | pass | v2.213.0 | 9 | fresh v2.213.0 on ubuntu:22.04 |
+| 2026-12-30 | clean-install-debian-12 | pass | v2.213.0 | 9 | fresh v2.213.0 on hb-debian-12 |

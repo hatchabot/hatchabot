@@ -4293,4 +4293,3 @@ export function matchKnownProblems(appDir: string, symptom: string, installed: s
   scored.sort((a, b) => b.score - a.score || playbookOrder(a, b, index.newest));
   return { installed, matches: scored.slice(0, max) };
 }
-

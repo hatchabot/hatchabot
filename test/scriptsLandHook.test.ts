@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import Database from 'better-sqlite3';
 import { pathEntry, readerHome, scriptEnv, shellWord, systemPathWithout } from './helpers/scriptEnv.js';
@@ -139,16 +139,21 @@ describe('house.toml says how this repo lands', () => {
   });
 });
 
-// Without a hook, house release and house promote would go on and ask none of what the scripts ask.
-describe('house.toml keeps releases and promotions with the scripts that check them', () => {
-  it.each([['release', 'scripts/release.sh X.Y.Z'], ['promote', 'scripts/promote.sh vX.Y.Z stable|beta']])('the %s hook refuses, and names the script', (name, script) => {
+// Without a hook, house release and house promote would go on and ask none of what this repository needs.
+describe('house.toml holds releases and promotions to the checks of this repository', () => {
+  it('the release hook refuses, and names the script that has them', () => {
     // One basic TOML string, run as house runs it: its words, split as a shell would, and no other shell.
-    const line = new RegExp(`^${name} = (".+")$`, 'm').exec(readFileSync('house.toml', 'utf8'))![1]!;
+    const line = /^release = (".+")$/m.exec(readFileSync('house.toml', 'utf8'))![1]!;
     const home = readerHome('hb-house-'); dirs.push(home);
     const r = spawnSync('/bin/sh', ['-c', `exec ${JSON.parse(line)}`], { cwd: home, encoding: 'utf8', env: scriptEnv(home, '/usr/bin:/bin') });
     expect(r.status).toBe(1);
-    expect(r.stderr).toContain(script);
+    expect(r.stderr).toContain('scripts/release.sh X.Y.Z');
     expect(r.stdout).toBe('');
+  });
+
+  it('the promote hook is scripts/promote-hook.sh, run through bash (test/promoteHook.test.ts)', () => {
+    expect(readFileSync('house.toml', 'utf8')).toMatch(/^promote = "bash scripts\/promote-hook\.sh"/m);
+    expect(existsSync('scripts/promote-hook.sh')).toBe(true);
   });
 });
 

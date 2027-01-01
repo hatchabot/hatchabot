@@ -6,7 +6,7 @@
 #   scripts/follow-channel.sh --uninstall
 #
 # Channels as everywhere else: stable and beta are named in channels.json on
-# main (promote.sh moves them), latest is the newest release GitHub has
+# main (house promote moves them), latest is the newest release GitHub has
 # published (scripts/release-target.sh). The upgrade itself
 # is upgrade.sh's: forward only, and the previous release restored if the new
 # one does not come up. A release that failed is remembered and not retried;

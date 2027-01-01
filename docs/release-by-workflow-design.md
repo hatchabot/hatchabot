@@ -4,7 +4,9 @@ Status: **accepted; parts 1, 2, 4 and 5 built** (2026-10-10) — `main`
 through pull requests (`scripts/land.sh`, since 2026-12-29 `house land`), the release workflow
 (`.github/workflows/release.yml`, `scripts/release.sh`), image aliases moved
 only by `.github/workflows/promote-images.yml`, and the privacy check on
-GitHub. Left: the rollout steps below (a dry run, the first real release,
+GitHub. `scripts/promote.sh`, which this page names, was replaced by the
+shared command `house promote` on 2026-12-31 (`docs/releasing.md`, "Moving a
+channel"). Left: the rollout steps below (a dry run, the first real release,
 then the settings). Originally a proposal (2026-10-10). From a security audit of
 v2.158.2: #37 (CI and main ancestry before publication), #38 (immutable
 releases and artifact provenance), #47 (runtime images bound to release
@@ -139,7 +141,7 @@ a pull request made elsewhere) was not checked. So:
 - **A release that must go out while GitHub Actions is down:** wait. There is
   no local path to publish once the rules are on — that is the point. (A
   local tag push is refused by the tag rule.)
-- **A bad release:** publish a new patch release; `promote.sh` with a lower
+- **A bad release:** publish a new patch release; a promotion to a lower
   version already rolls a channel back. Releases are never deleted or edited.
 
 ## Rollout

@@ -5,10 +5,10 @@
 #
 #   - release.yml calls it for :latest after publishing the newest release;
 #   - a push to main that changes channels.json (the publisher's fast lane,
-#     asked for by scripts/promote.sh) moves :stable/:beta to the release the
+#     asked for by house promote) moves :stable/:beta to the release the
 #     channel now names; a channel moved to an older release by the fast
-#     lane (its commit "Update channels") is a rollback (promote.sh asked
-#     first, the publisher's gate held it to the tag's statement), so that
+#     lane (its commit "Update channels") is a rollback (house promote needed
+#     --back, the publisher's gate held it to the tag's statement), so that
 #     move may go backwards. Any other push moving one back fails, moving
 #     nothing. A channel naming a tag with no published release fails too;
 #     one with no manifest is skipped only from before v2.159.0;
@@ -107,11 +107,11 @@ jobs:
             # "~" sorts a pre-release below its release.
             if [ -n "$OLD" ] && [ "$(printf '%s\n%s\n' "${OLD#v}" "${NEW#v}" | sed 's/-/~/' | sort -V | tail -1 | sed 's/~/-/')" = "${OLD#v}" ]; then BACKWARDS=true; fi
             # A rollback comes only through the fast lane, whose gate holds it
-            # to a statement in promote.sh's tag. A release commit carrying an
+            # to a statement in house promote's tag. A release commit carrying an
             # older channels.json (tagged before a promote) is a mistake: it
             # moved :stable back without a word (audit, 2026-10-20).
             if [ "$BACKWARDS" = true ] && [ "$(printf '%s\n' "$HEAD_MSG" | sed -n 1p)" != "Update channels" ]; then
-              echo "::error::$ch: ${OLD} → $NEW goes back, and not by the fast lane (the commit is \"$(printf '%s\n' "$HEAD_MSG" | sed -n 1p)\"): the image :$ch is left as it is. Promote $ch forward again (scripts/promote.sh), or move it by hand (Run workflow, allow_backwards)."
+              echo "::error::$ch: ${OLD} → $NEW goes back, and not by the fast lane (the commit is \"$(printf '%s\n' "$HEAD_MSG" | sed -n 1p)\"): the image :$ch is left as it is. Promote $ch forward again (house promote), or move it by hand (Run workflow, allow_backwards)."
               exit 1
             fi
             echo "$ch: ${OLD:-unset} → $NEW$([ "$BACKWARDS" = true ] && echo ' (a rollback)')"
@@ -195,7 +195,7 @@ jobs:
             # "~" sorts a pre-release below its release.
             NEWER="$(printf '%s\n%s\n' "$HAS" "$VERSION" | sed 's/-/~/' | sort -V | tail -1 | sed 's/~/-/')"
             if [ "$NEWER" = "$HAS" ] && [ "$BACK" != true ]; then
-              fail ":$ALIAS names $HAS, newer than $VERSION — moving it back needs allow_backwards (promote.sh passes it for a rollback)"
+              fail ":$ALIAS names $HAS, newer than $VERSION — moving it back needs allow_backwards (the plan job passes it for a rollback)"
             fi
           else
             echo "note: :$ALIAS ${CUR:+names $CUR, }with no release label (made before release by workflow, or not there yet) — moving it"

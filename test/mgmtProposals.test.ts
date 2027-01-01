@@ -370,4 +370,3 @@ describe("the owner's management agent hears of the changes a restart cut off (H
       'Hatchabot restarted while it was carrying out a change your owner had confirmed, so it may not have happened, or only in part: "💾 Back up every agent". Its card on the Hatchabot home screen, under Alerts, says Interrupted, with a File it again button that files the same change again for them to confirm. Nothing is tried again by itself.');
   });
 });
-

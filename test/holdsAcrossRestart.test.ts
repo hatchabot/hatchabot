@@ -3656,6 +3656,23 @@ describe("a budget's switch to a cheaper model cut off before its runtime answer
     expect(h.events.filter((e) => e.event === 'budget.downgrade_failed')).toEqual([]);
   });
 
+  it.each(['its switch has ended', "another budget's switch has its place"])('a refused ask changes nothing when %s', async (since) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(NOW);
+    const { h, a } = await cutOffSwitch();
+    const store = h.now.store, ask = store.agentHold(a.id, 'model-apply')!, { month, pausedAt } = store.openCheaperPause(a.id)!;
+    if (since === 'its switch has ended') store.resumeBudgetPause(a.id, month, new Date(NOW).toISOString(), 'budget-changed');
+    else store.addBudgetPause(a.id, month, MACHINE, pausedAt, { fromModel: DEFAULT, toModel: OTHER });
+    const row = store.getBudgetPause(a.id, month);
+    const budgets = budgetsOf(h, h.now);
+    budgets.cheaperRefused(a.id, ask);
+    budgets.stop();
+    expect(store.getBudgetPause(a.id, month)).toEqual(row);
+    expect(store.getAgent(a.id)?.model).toBe(OTHER);
+    expect(store.agentHold(a.id, 'model-apply')).toBe(ask);
+    expect(h.events.filter((e) => e.event === 'budget.downgrade_failed')).toEqual([]);
+  });
+
   it('reopens the model request on disk after its refusal transaction fails', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(NOW);
